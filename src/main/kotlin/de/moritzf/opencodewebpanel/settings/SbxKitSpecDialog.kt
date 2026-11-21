@@ -27,17 +27,20 @@ import javax.swing.JComponent
 
 /** Reads and writes a local kit's descriptor the way the IDE's own editors would. */
 internal object SbxKitSpecFile {
-    /** Text as an editor shows it: `\n` lines, and unsaved edits of an open editor tab win. */
+    /**
+     * Text as an editor shows it: `\n` lines, and unsaved edits of an open editor tab win. A saved
+     * tab does not: its document can be older than the disk until the IDE refreshes.
+     */
     fun read(path: Path): String {
-        val open = cachedDocument(path)?.text
+        val open = unsavedDocument(path)?.text
         return open ?: StringUtil.convertLineSeparators(Files.readString(path))
     }
 
     fun write(project: Project?, path: Path, text: String) {
-        val document = cachedDocument(path)
+        val document = unsavedDocument(path)
         if (document != null) {
-            // An open editor tab holds this file: change its document, or the tab would report
-            // a conflict between its memory and the disk.
+            // An editor tab holds unsaved edits of this file: change its document, or the tab
+            // would report a conflict between its memory and the disk. A saved tab reloads.
             WriteCommandAction.runWriteCommandAction(project) { document.setText(text) }
             FileDocumentManager.getInstance().saveDocument(document)
             return
@@ -58,10 +61,12 @@ internal object SbxKitSpecFile {
         if (SCHEMA_V3.containsMatchIn(text)) null
         else "Docker's OpenCode kits only combine with kits of schemaVersion: \"3\"."
 
-    private fun cachedDocument(path: Path) = runCatching {
-        LocalFileSystem.getInstance().findFileByNioFile(path)?.let {
-            FileDocumentManager.getInstance().getCachedDocument(it)
-        }
+    private fun unsavedDocument(path: Path) = runCatching {
+        val documents = FileDocumentManager.getInstance()
+        LocalFileSystem.getInstance()
+            .findFileByNioFile(path)
+            ?.let(documents::getCachedDocument)
+            ?.takeIf(documents::isDocumentUnsaved)
     }
         .getOrNull()
 

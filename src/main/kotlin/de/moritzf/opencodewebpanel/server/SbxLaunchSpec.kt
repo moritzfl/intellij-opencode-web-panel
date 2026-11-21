@@ -725,14 +725,32 @@ internal data class SbxLaunchSpec(
         fun refreshIdePaths(paths: List<Path>, recursive: Boolean) {
             val app = com.intellij.openapi.application.ApplicationManager.getApplication()
             if (app == null || app.isDisposed) return
-            runCatching {
-                com.intellij.openapi.vfs.LocalFileSystem.getInstance()
-                    .refreshNioFiles(paths, true, recursive, null)
-            }
-                .onFailure { error ->
-                    logger<SbxLaunchSpec>()
-                        .warn("Could not refresh the IDE's view of $paths: ${error.message}")
+            try {
+                val files = com.intellij.openapi.vfs.LocalFileSystem.getInstance()
+                if (app.isDispatchThread) {
+                    files.refreshNioFiles(paths, true, recursive, null)
+                    return
                 }
+                // refreshNioFiles first looks each path up synchronously, and creating an entry
+                // the IDE has not seen waits for the EDT: a sandbox start would stall behind an
+                // open Settings dialog. A worker only asks for a refresh of what is known.
+                for (path in paths) {
+                    var known: Path? = path
+                    while (known != null) {
+                        val file = files.findFileByNioFile(known)
+                        if (file != null) {
+                            file.refresh(true, recursive && known == path)
+                            break
+                        }
+                        known = known.parent
+                    }
+                }
+            } catch (cancelled: com.intellij.openapi.progress.ProcessCanceledException) {
+                throw cancelled
+            } catch (error: Exception) {
+                logger<SbxLaunchSpec>()
+                    .warn("Could not refresh the IDE's view of $paths: ${error.message}")
+            }
         }
 
         fun yamlScalar(value: String): String {

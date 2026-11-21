@@ -70,6 +70,7 @@ internal data class SbxPathState(val problem: String? = null, val file: Boolean 
 internal class SbxPathChecks(private val check: (text: String, workspace: String) -> SbxPathState) {
     private val results = ConcurrentHashMap<Pair<String, String>, SbxPathState>()
     private val running: MutableSet<Pair<String, String>> = ConcurrentHashMap.newKeySet()
+    @Volatile private var generation = 0
 
     /** Null until the check of this text has finished. */
     fun state(raw: String?, workspace: String?, repaint: JComponent): SbxPathState? {
@@ -81,10 +82,14 @@ internal class SbxPathChecks(private val check: (text: String, workspace: String
         }
         if (running.add(key)) {
             val application = ApplicationManager.getApplication()
+            val started = generation
             application.executeOnPooledThread {
-                results[key] =
-                    runCatching { check(text, workspace) }
-                        .getOrElse { SbxPathState(it.message ?: "Cannot check this path.") }
+                val found = runCatching {
+                    check(text, workspace)
+                }
+                    .getOrElse { SbxPathState(it.message ?: "Cannot check this path.") }
+                // A look that started before the disk changed says nothing about it now.
+                if (started == generation) results[key] = found
                 running.remove(key)
                 application.invokeLater({ repaint.repaint() }, ModalityState.any())
             }
@@ -93,7 +98,10 @@ internal class SbxPathChecks(private val check: (text: String, workspace: String
     }
 
     /** After the disk changed under the form: a created kit, a saved descriptor. */
-    fun clear() = results.clear()
+    fun clear() {
+        generation++
+        results.clear()
+    }
 }
 
 /**
@@ -114,6 +122,8 @@ internal class SbxPathCellRenderer(
         column: Int,
     ) {
         val text = (value as? String).orEmpty()
+        // The renderer is shared: without this an empty cell shows the last cell's tooltip.
+        toolTipText = null
         if (text.isBlank()) {
             placeholder?.let { append(it, SimpleTextAttributes.GRAYED_ATTRIBUTES) }
             return
@@ -123,10 +133,16 @@ internal class SbxPathCellRenderer(
         val shown = if (trouble != null) AllIcons.General.Warning else icon(text, found)
         setIcon(shown)
         // The head of the problem fits the cell; the tooltip has all of it.
-        val aside = trouble?.substringBefore(": ")?.substringBefore(';')?.let { "  $it" }.orEmpty()
         val metrics = getFontMetrics(font)
+        val columnWidth = table.columnModel.getColumn(column).width
+        val aside =
+            trouble
+                ?.substringBefore(": ")
+                ?.substringBefore(';')
+                ?.let { "  " + fitEnd(it, columnWidth / 2, metrics::stringWidth) }
+                .orEmpty()
         val room =
-            table.columnModel.getColumn(column).width -
+            columnWidth -
                 (shown?.let { it.iconWidth + iconTextGap } ?: 0) -
                 metrics.stringWidth(aside) -
                 ipad.left -
@@ -138,6 +154,14 @@ internal class SbxPathCellRenderer(
     }
 
     internal companion object {
+        /** [text] cut at its end with an ellipsis until [width] says it fits [room]. */
+        fun fitEnd(text: String, room: Int, width: (String) -> Int): String {
+            if (width(text) <= room) return text
+            var keep = text.length - 1
+            while (keep > 1 && width(text.take(keep).trimEnd() + "…") > room) keep--
+            return text.take(keep).trimEnd() + "…"
+        }
+
         /** [text] with its middle replaced by an ellipsis until [width] says it fits [room]. */
         fun fitMiddle(text: String, room: Int, width: (String) -> Int): String {
             if (width(text) <= room) return text

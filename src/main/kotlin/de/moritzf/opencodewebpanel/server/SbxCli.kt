@@ -603,8 +603,13 @@ internal object SbxCli {
         home: String = System.getProperty("user.home").orEmpty(),
         realPath: String? = null,
     ): String {
-        fun clean(value: String) =
-            posixPath(value).let { if (it.length > 1) it.trimEnd('/') else it }
+        // A root keeps its slash: "D:" alone would be relative to the drive's current folder.
+        fun clean(value: String): String {
+            val posix = posixPath(value)
+            val trimmed = posix.trimEnd('/')
+            val root = trimmed.isEmpty() || (trimmed.length == 2 && trimmed[1] == ':')
+            return if (root) posix else trimmed
+        }
         fun below(parent: String?, child: String): String? {
             val root = parent?.takeIf { it.isNotBlank() }?.let(::clean) ?: return null
             // Windows drive paths differ in case only by spelling.

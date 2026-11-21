@@ -1316,6 +1316,12 @@ class SbxCliTest {
             SbxCli.portableHostPath("C:\\Users\\Ada\\project\\app", "c:/users/ada/project", ""),
         )
         assertEquals(
+            "A drive root keeps its slash",
+            "D:/",
+            SbxCli.portableHostPath("D:\\", "c:/users/ada/project", "C:/Users/Ada"),
+        )
+        assertEquals("/", SbxCli.portableHostPath("/", workspace, home))
+        assertEquals(
             "No workspace and no home leave the path alone",
             "/data/x",
             SbxCli.portableHostPath("/data/x", null, ""),

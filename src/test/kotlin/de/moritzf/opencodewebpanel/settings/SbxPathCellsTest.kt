@@ -1,6 +1,10 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.ui.EditorTextField
 import java.awt.event.KeyEvent
@@ -101,6 +105,42 @@ class SbxPathCellsTest {
         val unix = spec.resolveSibling("spec.yml")
         SbxKitSpecFile.write(null, unix, "kind: mixin\n")
         assertEquals("kind: mixin\n", Files.readString(unix))
+    }
+
+    @Test
+    fun unsavedEditsOfAnOpenEditorTabWinAndAreWrittenThrough() {
+        val spec = temp.newFolder("open-kit").toPath().toRealPath().resolve("spec.yaml")
+        Files.writeString(spec, "schemaVersion: \"3\"\n")
+        ApplicationManager.getApplication().invokeAndWait {
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(spec)!!
+            val documents = FileDocumentManager.getInstance()
+            val document = documents.getDocument(file)!!
+            // A saved tab can be older than the disk: the disk wins.
+            Files.writeString(spec, "schemaVersion: \"3\"\n# from a terminal\n")
+            assertEquals("schemaVersion: \"3\"\n# from a terminal\n", SbxKitSpecFile.read(spec))
+            file.refresh(false, false)
+
+            WriteCommandAction.runWriteCommandAction(null) {
+                document.setText("schemaVersion: \"3\"\n# typed in a tab\n")
+            }
+            assertTrue(documents.isDocumentUnsaved(document))
+            assertEquals("schemaVersion: \"3\"\n# typed in a tab\n", SbxKitSpecFile.read(spec))
+
+            SbxKitSpecFile.write(null, spec, "schemaVersion: \"3\"\n# saved in Settings\n")
+            assertEquals("schemaVersion: \"3\"\n# saved in Settings\n", document.text)
+            assertFalse(documents.isDocumentUnsaved(document))
+            assertEquals("schemaVersion: \"3\"\n# saved in Settings\n", Files.readString(spec))
+        }
+    }
+
+    @Test
+    fun aLongProblemLeavesRoomForThePath() {
+        val width = { text: String -> text.length * 10 }
+        assertEquals("Not found", SbxPathCellRenderer.fitEnd("Not found", 90, width))
+        assertEquals(
+            "Host environment…",
+            SbxPathCellRenderer.fitEnd("Host environment variable X is not set", 170, width),
+        )
     }
 
     @Test

@@ -793,6 +793,12 @@ class OpenCodeProjectSettingsConfigurableTest {
             call("editSelectedKitSpec")
             assertEquals("Edit spec.yaml opens the selected local kit", 3, edited.size)
             assertEquals(spec, edited.last().first)
+
+            // sbx also reads spec.yml; a template written beside it would take its place.
+            val other = Files.move(spec, spec.resolveSibling("spec.yml"))
+            call("addNetworkKit")
+            assertFalse(Files.exists(spec))
+            assertEquals(other, edited.last().first)
         }
     }
 
@@ -844,10 +850,6 @@ class OpenCodeProjectSettingsConfigurableTest {
             configurable.createComponent()
             val starts = ArrayList<Path?>()
             var next = service
-            configurable.chooseFiles = { _, start ->
-                starts += start
-                listOf(next)
-            }
             var chooser: FileChooserDescriptor? = null
             configurable.chooseFiles = { descriptor, start ->
                 chooser = descriptor

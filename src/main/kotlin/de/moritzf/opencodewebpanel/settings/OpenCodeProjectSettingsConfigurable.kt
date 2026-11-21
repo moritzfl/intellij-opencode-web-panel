@@ -287,9 +287,26 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     /** Tests replace these: they cannot show a chooser or a dialog. */
     internal var chooseFiles: (FileChooserDescriptor, Path?) -> List<Path> = ::chooseWithIde
     internal var editKitSpec: (Path, String?) -> Unit = { spec, template ->
-        panel?.let {
-            SbxKitSpecDialog(project, it, spec, portablePath(spec).removePrefix("./"), template)
-                .show()
+        panel?.let { parent ->
+            // Reading the file can fail (not UTF-8, removed meanwhile): say so, do not throw.
+            runCatching {
+                SbxKitSpecDialog(
+                        project,
+                        parent,
+                        spec,
+                        portablePath(spec).removePrefix("./"),
+                        template,
+                    )
+                    .show()
+            }
+                .onFailure { error ->
+                    Messages.showErrorDialog(
+                        parent,
+                        "${SbxCli.posixPath(spec.toString())}: " +
+                            (error.message ?: error.javaClass.simpleName),
+                        "Cannot Edit Kit",
+                    )
+                }
         }
     }
     private val hostPathEditor =
@@ -380,7 +397,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         )
 
     private fun hostPathIsFile(raw: String, workspace: String): Boolean = runCatching {
-        val text = raw.trim().removeSuffix(":ro").removeSuffix(":RO")
+        val text = withoutReadOnlySuffix(raw)
         val host =
             SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
                 .single()
@@ -389,8 +406,15 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     }
         .getOrDefault(false)
 
+    /** sbx's `path:ro` spelling in the host cell, in any case, like [currentSpec] reads it. */
+    private fun withoutReadOnlySuffix(raw: String): String {
+        val text = raw.trim()
+        return if (text.endsWith(":ro", ignoreCase = true) && text.length > 3) text.dropLast(3)
+        else text
+    }
+
     private fun hostPathProblem(raw: String?, workspace: String): String? {
-        val text = raw?.trim().orEmpty().removeSuffix(":ro").removeSuffix(":RO")
+        val text = withoutReadOnlySuffix(raw.orEmpty())
         if (text.isEmpty()) return null
         val host = runCatching {
             SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
@@ -1540,18 +1564,18 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     )
                     return
                 }
-        val spec = SbxLaunchSpec.networkKitSpecPath(workspace)
-        if (!Files.isRegularFile(spec)) {
-            runCatching { SbxLaunchSpec.writeNetworkKitTemplate(workspace) }
-                .onFailure { error ->
-                    Messages.showErrorDialog(
-                        panel ?: kitTable,
-                        error.message ?: error::class.java.simpleName,
-                        "Could Not Write the Extra-Network Kit",
-                    )
-                    return
-                }
-        }
+        // Either descriptor name counts: a template beside spec.yml would take its place.
+        val spec =
+            SbxLaunchSpec.networkKitSpecPath(workspace).parent?.let(SbxCli::localKitSpecFile)
+                ?: runCatching { SbxLaunchSpec.writeNetworkKitTemplate(workspace) }
+                    .getOrElse { error ->
+                        Messages.showErrorDialog(
+                            panel ?: kitTable,
+                            error.message ?: error::class.java.simpleName,
+                            "Could Not Write the Extra-Network Kit",
+                        )
+                        return
+                    }
         selectOrAddKit(SbxCli.networkKitRef())
         editKitSpec(spec, SbxCli.networkKitTemplateYaml())
         kitChecks.clear()
