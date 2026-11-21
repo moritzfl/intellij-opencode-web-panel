@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.jcef
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.ide.browsers.BrowserLauncher
@@ -71,7 +73,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Full opt-in workflow with the shipped SPA, production panel, and a loopback-only model. */
+/**
+ * Full workflow with the shipped SPA, using a loopback fixture unless live inference is requested.
+ */
 class OpenCodeNavigationDiagnosticsSmokeTest {
     companion object {
         @ClassRule @JvmField val application = ApplicationRule()
@@ -94,7 +98,17 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         smoke(sandbox = true)
     }
 
-    private fun smoke(sandbox: Boolean) {
+    @Test
+    fun analyzesAPublicCheckoutWithARealModel() {
+        val model = System.getenv("OPENCODE_NAVIGATION_LIVE_MODEL")
+        assumeTrue(
+            "Opt in with OPENCODE_NAVIGATION_LIVE_MODEL=provider/model",
+            !model.isNullOrBlank(),
+        )
+        smoke(sandbox = false, liveModel = model)
+    }
+
+    private fun smoke(sandbox: Boolean, liveModel: String? = null) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val app = ApplicationManager.getApplication()
         val cli =
@@ -115,16 +129,33 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             it.readText()
                         },
                     )
+        if (liveModel != null) assertTrue("The live provider check uses OpenCode 2.x", v2)
         val ide = temp.newFolder("ide project").toPath().toRealPath()
         val root = temp.newFolder("opencode project").toPath().toRealPath()
-        val workspace = Files.createDirectory(root.resolve("app"))
+        val workspace = root.resolve("app")
         val publicRepo =
-            when (System.getenv("OPENCODE_NAVIGATION_PUBLIC_REPO_SMOKE")) {
-                "github" -> "https://github.com/moritzfl/intellij-opencode-web-panel"
-                "gitlab" -> "https://gitlab.com/gitlab-org/gitlab"
-                else -> null
+            if (liveModel != null) "https://github.com/moritzfl/intellij-opencode-web-panel"
+            else
+                when (System.getenv("OPENCODE_NAVIGATION_PUBLIC_REPO_SMOKE")) {
+                    "github" -> "https://github.com/moritzfl/intellij-opencode-web-panel"
+                    "gitlab" -> "https://gitlab.com/gitlab-org/gitlab"
+                    else -> null
+                }
+        if (liveModel != null) {
+            val git = checkNotNull(OpenCodeServerProtocol.detectExecutablePath("git"))
+            val clone =
+                ProcessBuilder(git, "clone", "-q", "--depth", "1", "$publicRepo.git", "$workspace")
+                    .inheritIO()
+                    .start()
+            if (!clone.waitFor(60, TimeUnit.SECONDS)) {
+                clone.destroyForcibly()
+                error("Public checkout timed out")
             }
-        if (publicRepo != null) {
+            assertEquals("Public checkout succeeded", 0, clone.exitValue())
+        } else {
+            Files.createDirectory(workspace)
+        }
+        if (publicRepo != null && liveModel == null) {
             val git = checkNotNull(OpenCodeServerProtocol.detectExecutablePath("git"))
             for (args in
                 listOf(listOf("init", "-q"), listOf("remote", "add", "origin", publicRepo))) {
@@ -167,13 +198,35 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 modelConfig(v2 = true, port = guestPort),
             )
         }
-        Files.createDirectories(workspace.resolve("src"))
-        Files.writeString(workspace.resolve("src/Main.kt"), "fun main() = Unit\n")
-        Files.writeString(workspace.resolve("src/Other.kt"), "package sample\nclass Widget\n")
+        val reference =
+            if (liveModel == null) "sample.Widget"
+            else "de.moritzf.opencodewebpanel.server.OpenCodeStartupProgressTracker"
+        val existingFile = if (liveModel == null) "src/Main.kt" else "README.md"
+        val expectedMatch =
+            if (liveModel == null) "src/Other.kt:2"
+            else {
+                val relative =
+                    "src/main/kotlin/de/moritzf/opencodewebpanel/server/OpenCodeStartupProgress.kt"
+                val index =
+                    Files.readAllLines(workspace.resolve(relative)).indexOfFirst {
+                        it.startsWith("internal class OpenCodeStartupProgressTracker(")
+                    }
+                check(index >= 0) {
+                    "Update the live fixture to a declaration in the public checkout"
+                }
+                "$relative:${index + 1}"
+            }
+        if (liveModel == null) {
+            Files.createDirectories(workspace.resolve("src"))
+            Files.writeString(workspace.resolve("src/Main.kt"), "fun main() = Unit\n")
+            Files.writeString(workspace.resolve("src/Other.kt"), "package sample\nclass Widget\n")
+        }
 
         val modelScript = workspace.resolve("model.mjs")
-        checkNotNull(javaClass.getResourceAsStream("/jcef/navigation-model.mjs")).use {
-            Files.copy(it, modelScript, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        if (liveModel == null) {
+            checkNotNull(javaClass.getResourceAsStream("/jcef/navigation-model.mjs")).use {
+                Files.copy(it, modelScript, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
         }
         val modelLog = temp.newFile("model.log").toPath()
         fun startModel(command: List<String>) =
@@ -191,14 +244,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
             return checkNotNull(port)
         }
-        var model = if (sandbox) null else startModel(listOf("node", modelScript.toString()))
+        var model =
+            if (sandbox || liveModel != null) null
+            else startModel(listOf("node", modelScript.toString()))
         try {
             val settings =
                 OpenCodeSettingsState().apply {
                     if (cli != null) {
                         binaryMode = OpenCodeBinaryMode.CUSTOM.name
-                        binaryPath =
-                            isolatedLauncher(cli, v2, modelPort(checkNotNull(model))).toString()
+                        val config =
+                            if (liveModel == null) modelConfig(v2, modelPort(checkNotNull(model)))
+                            else liveModelConfig(liveModel)
+                        binaryPath = isolatedLauncher(cli, config, liveModel != null).toString()
                     }
                     waitForIntellijMcpServer = false
                     enableServerLogs = false
@@ -304,25 +361,41 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                         addProperty("directory", serverWorkspace)
                                     },
                                 )
+                            if (liveModel != null) {
+                                add(
+                                    "permissions",
+                                    JsonParser.parseString(
+                                        """[{"action":"*","resource":"*","effect":"deny"}]""",
+                                    ),
+                                )
+                            }
                         },
                     )
                 val originalId =
                     (if (v2) seed.asJsonObject.getAsJsonObject("data") else seed.asJsonObject)
                         .get("id")
                         .asString
-                val text = "Render navigation fixture"
+                val text =
+                    if (liveModel == null) "Render navigation fixture"
+                    else
+                        "Reply with the following Markdown, exactly as written, without fences or commentary:\n\n" +
+                            "[Existing file]($existingFile) · [Logging off](src/DisabledMiss.kt) · " +
+                            "[Missing file](src/MissingFile.kt)\n\nClass reference: `$reference`."
                 val prompt =
-                    if (v2) """{"text":"$text"}"""
-                    else """{"parts":[{"type":"text","text":"$text"}]}"""
+                    if (v2) JsonObject().apply { addProperty("text", text) }
+                    else
+                        JsonParser.parseString("""{"parts":[{"type":"text","text":"$text"}]}""")
+                            .asJsonObject
                 api(
                     connection,
                     "$base/$originalId/" + if (v2) "prompt" else "prompt_async$query",
-                    JsonParser.parseString(prompt).asJsonObject,
+                    prompt,
                 )
                 await("fixture model Markdown") {
-                    api(connection, "$base/$originalId/message" + if (v2) "" else query)
-                        .toString()
-                        .contains("MissingFile.kt")
+                    val messages =
+                        api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                    if (liveModel == null) messages.toString().contains("MissingFile.kt")
+                    else assistantText(messages).contains("[Missing file](src/MissingFile.kt)")
                 }
                 app.invokeAndWait {
                     OpenCodeWebToolWindowContent::class
@@ -383,13 +456,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 clickMarkdown(browser, "a", "Existing file")
                 clickMarkdown(browser, "a", "Missing file")
                 await("unresolved file reaching the local log") { log.snapshot().size == 1 }
-                clickMarkdown(browser, "code", "sample.Widget")
+                clickMarkdown(browser, "code", reference)
                 await("unresolved class reaching the local log") { log.snapshot().size == 2 }
                 val diskLog = OpenCodeNavigationMissLog(logFile)
                 assertTrue(Files.isRegularFile(logFile))
                 assertEquals(log.snapshot(), diskLog.snapshot())
                 assertEquals(
-                    listOf("sample.Widget", "src/MissingFile.kt"),
+                    listOf(reference, "src/MissingFile.kt"),
                     log.snapshot().map { it.reference },
                 )
                 for (miss in log.snapshot()) {
@@ -406,7 +479,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     else list.asJsonArray.size()
                 }
                 assertEquals(1, sessionCount())
-                assertFalse(Files.readString(modelLog).contains("analysis tools="))
+                if (liveModel == null) {
+                    assertFalse(Files.readString(modelLog).contains("analysis tools="))
+                }
                 action.update(event)
                 assertTrue(event.presentation.isEnabledAndVisible)
                 fun useLog(interaction: (DialogWrapper) -> Unit) {
@@ -469,16 +544,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(2, entries.model.size)
                     clickDialogAction(dialog, "Run Analysis")
                 }
-                await("report shown in production panel") {
-                    js(browser, "document.body.innerText.includes('Found: src/Other.kt:2')") ==
-                        "true"
-                }
-                if (publicRepo != null) {
-                    assertEquals(
-                        "Public repository link rendered in the report",
-                        "true",
-                        js(browser, "document.body.innerText.includes('Repository: $publicRepo')"),
-                    )
+                OpenCodeJcefTestHelper.awaitCondition(
+                    "report shown in production panel",
+                    timeoutSeconds = if (liveModel == null) 60 else 120,
+                ) {
+                    js(
+                        browser,
+                        "[...document.querySelectorAll('[data-component=markdown]')].some(" +
+                            "el => el.textContent.includes('$expectedMatch')" +
+                            (if (publicRepo == null) ""
+                            else " && el.textContent.includes('$publicRepo')") +
+                            ")",
+                    ) == "true"
                 }
                 val analysisId =
                     checkNotNull(OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url))
@@ -492,12 +569,26 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val messages =
                     api(connection, "$base/$analysisId/message" + if (v2) "" else query).toString()
                 assertTrue(
-                    messages.contains("sample.Widget") &&
+                    messages.contains(reference) &&
                         messages.contains(runtime) &&
                         messages.contains(checkNotNull(connection.version)),
                 )
+                assertFalse(
+                    "Unselected log entry was included",
+                    messages.contains("src/MissingFile.kt"),
+                )
                 if (publicRepo != null) assertTrue(messages.contains(publicRepo))
-                assertTrue(Files.readString(modelLog).contains("evidence=true"))
+                if (liveModel == null) {
+                    assertTrue(Files.readString(modelLog).contains("evidence=true"))
+                } else {
+                    verifyLiveReport(
+                        connection,
+                        analysisId,
+                        liveModel,
+                        expectedMatch,
+                        checkNotNull(publicRepo),
+                    )
+                }
                 useLog { dialog ->
                     clickDialogAction(dialog, "Clear Log")
                     assertFalse(dialogAction(dialog, "Run Analysis").isEnabled)
@@ -560,7 +651,74 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         return """{"model":"fixture/fixture-model","enabled_providers":["fixture"],$provider}"""
     }
 
-    private fun isolatedLauncher(cli: String, v2: Boolean, port: Int): Path {
+    private fun liveModelConfig(model: String): String =
+        JsonObject()
+            .apply {
+                addProperty("model", model)
+                add("enabled_providers", JsonArray().apply { add(model.substringBefore('/')) })
+                addProperty("update", "disable")
+            }
+            .toString()
+
+    private fun assistantParts(messages: JsonElement): List<JsonObject> =
+        messages.asJsonObject
+            .getAsJsonArray("data")
+            .map(JsonElement::getAsJsonObject)
+            .filter { it.get("type").asString == "assistant" }
+            .flatMap { it.getAsJsonArray("content").map(JsonElement::getAsJsonObject) }
+
+    private fun assistantText(messages: JsonElement): String =
+        assistantParts(messages)
+            .filter { it.get("type").asString == "text" }
+            .joinToString("\n") { it.get("text").asString }
+
+    private fun verifyLiveReport(
+        connection: OpenCodeServerConnection,
+        sessionId: String,
+        model: String,
+        expectedMatch: String,
+        publicRepo: String,
+    ) {
+        var info: JsonObject? = null
+        OpenCodeJcefTestHelper.awaitCondition(
+            "real provider analysis completed",
+            timeoutSeconds = 30,
+        ) {
+            info = api(connection, "/api/session/$sessionId").asJsonObject.getAsJsonObject("data")
+            info?.get("outcome")?.asString == "succeeded"
+        }
+        val tokens = checkNotNull(info).getAsJsonObject("tokens")
+        val input = tokens.get("input").asLong
+        val cached = tokens.getAsJsonObject("cache").get("read").asLong
+        val output = tokens.get("output").asLong
+        assertTrue("No provider token usage: $tokens", input + cached > 0 && output > 0)
+        val messages = api(connection, "/api/session/$sessionId/message")
+        val models =
+            messages.asJsonObject
+                .getAsJsonArray("data")
+                .map(JsonElement::getAsJsonObject)
+                .filter { it.get("type").asString == "assistant" }
+                .map { it.getAsJsonObject("model") }
+                .map { "${it.get("providerID").asString}/${it.get("id").asString}" }
+                .toSet()
+        assertEquals(setOf(model.substringBefore('#')), models)
+        val tools = assistantParts(messages).filter { it.get("type").asString == "tool" }
+        assertTrue(
+            "Expected successful workspace search",
+            tools.any { it.getAsJsonObject("state").get("status").asString == "completed" },
+        )
+        assertTrue(
+            "Unexpected tool in diagnostics",
+            tools.all { it.get("name").asString in setOf("glob", "grep") },
+        )
+        val report = assistantText(messages)
+        assertTrue(report, report.contains(expectedMatch) && report.contains(publicRepo))
+        println(
+            "Live navigation report ($model, $input input + $cached cached, $output output tokens):\n$report",
+        )
+    }
+
+    private fun isolatedLauncher(cli: String, configJson: String, live: Boolean): Path {
         val root = temp.newFolder("isolated server").toPath()
         val env =
             listOf("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
@@ -568,10 +726,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val config =
             Files.createDirectories(env.getValue("XDG_CONFIG_HOME").resolve("opencode"))
                 .resolve("opencode.json")
-        Files.writeString(config, modelConfig(v2, port))
+        Files.writeString(config, configJson)
         fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
         val assignments =
             env.entries.joinToString(" ") { (key, value) -> "$key=${quote(value.toString())}" }
+        val providerEnv =
+            if (live) {
+                // Forward only an explicitly supplied key, never the host configuration or auth DB.
+                """ MISTRAL_API_KEY="${'$'}{MISTRAL_API_KEY:-}" """
+            } else " OPENCODE_DISABLE_MODELS_FETCH=1 "
         val wrapper = root.resolve("run-opencode")
         Files.writeString(
             wrapper,
@@ -579,7 +742,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             #!/bin/sh
             exec env -i PATH="${'$'}PATH" $assignments OPENCODE_TEST_HOME=${quote(env.getValue("HOME").toString())} OPENCODE_SERVER_PASSWORD="${'$'}OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 FIXTURE_KEY=local-fixture ${quote(cli)} "${'$'}@"
             """
-                .trimIndent() + "\n",
+                .trimIndent()
+                .replace(" OPENCODE_DISABLE_MODELS_FETCH=1 ", providerEnv) + "\n",
         )
         assertTrue(wrapper.toFile().setExecutable(true))
         return wrapper
