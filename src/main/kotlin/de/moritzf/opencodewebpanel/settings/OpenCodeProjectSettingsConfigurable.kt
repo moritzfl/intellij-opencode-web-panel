@@ -194,14 +194,15 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             // The chooser stays usable in auto mode as a way to fill the path; only typing is
             // custom-only. Never disable the whole component: disabling hides the browse button
             // completely and it is not reliably shown again after re-enabling.
-            addBrowseFolderListener(
-                null,
+            addCustomPathChooser(
                 FileChooserDescriptorFactory.createSingleFolderDescriptor()
                     .withTitle("Select OpenCode Directory")
                     .withDescription("The folder OpenCode opens for this IDE project.")
                     .withShowHiddenFiles(true),
-            )
-            addActionListener { customProjectDirectoryRadioButton.isSelected = true }
+                project,
+            ) {
+                customProjectDirectoryRadioButton.isSelected = true
+            }
         }
     private val hostRuntimeRadioButton = JBRadioButton("Host CLI")
     private val sbxRuntimeRadioButton = JBRadioButton("Docker Sandbox")

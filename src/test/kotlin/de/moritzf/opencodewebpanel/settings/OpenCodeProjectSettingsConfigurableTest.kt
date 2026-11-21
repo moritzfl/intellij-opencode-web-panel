@@ -4,8 +4,10 @@ import com.intellij.mock.MockProject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.ui.TextBrowseFolderListener
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.PlatformTestUtil
@@ -414,17 +416,20 @@ class OpenCodeProjectSettingsConfigurableTest {
                     .getDeclaredField("myBrowseButton")
                     .apply { isAccessible = true }
                     .get(directoryField) as AbstractButton
-            val browseEvent =
-                java.awt.event.ActionEvent(
-                    directoryField.textField,
-                    java.awt.event.ActionEvent.ACTION_PERFORMED,
-                    "action",
-                )
-            myBrowseButton.actionListeners.forEach { listener ->
-                if (listener.javaClass.name.contains("BrowseFolderActionListener")) return@forEach
-                listener.actionPerformed(browseEvent)
-            }
-            assertTrue("browsing must select the custom radio", customRadio.isSelected)
+            val chooser = myBrowseButton.actionListeners.single { it is TextBrowseFolderListener }
+            assertEquals(
+                "Opening the dialog must not change the mode",
+                1,
+                myBrowseButton.actionListeners.size,
+            )
+            val selectedDir = temp.newFolder("other-project").toPath().toRealPath()
+            val selected = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(selectedDir)!!
+            chooser.javaClass
+                .getDeclaredMethod("onFileChosen", VirtualFile::class.java)
+                .apply { isAccessible = true }
+                .invoke(chooser, selected)
+            assertTrue("picking a folder must select the custom radio", customRadio.isSelected)
+            assertEquals(selectedDir, Path.of(directoryField.text))
             // Mode toggles must never disable the browse affordance; only the text field follows
             // the mode.
             for (custom in listOf(false, true, false, true)) {
