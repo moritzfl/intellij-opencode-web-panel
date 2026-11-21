@@ -10,6 +10,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.PlatformTestUtil
@@ -190,6 +191,14 @@ class OpenCodeSettingsConfigurableTest {
                 val buttons = field<OpenCodeLogPathButtons>(name)
                 assertTrue(SwingUtilities.isDescendingFrom(buttons.copyButton, server))
                 assertTrue(SwingUtilities.isDescendingFrom(buttons.revealButton, server))
+                assertEquals(
+                    when {
+                        SystemInfo.isMac -> "Reveal in Finder"
+                        SystemInfo.isWindows -> "Reveal in File Explorer"
+                        else -> "Reveal in File Manager"
+                    },
+                    buttons.revealButton.text,
+                )
             }
         }
     }

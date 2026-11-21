@@ -8,6 +8,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.SystemInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeLogPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import java.awt.datatransfer.StringSelection
@@ -39,10 +40,17 @@ internal class OpenCodeLogPathButtons(
             }
         }
 
+    private val fileManager =
+        when {
+            SystemInfo.isMac -> "Finder"
+            SystemInfo.isWindows -> "File Explorer"
+            else -> "File Manager"
+        }
+
     val revealButton =
-        JButton("Reveal", AllIcons.Nodes.Folder).apply {
-            toolTipText = "Show the $name or its nearest existing folder in the system file manager"
-            accessibleContext.accessibleName = "Reveal $name in the system file manager"
+        JButton("Reveal in $fileManager", AllIcons.Nodes.Folder).apply {
+            toolTipText = "Show the $name in $fileManager, or open the nearest existing folder"
+            accessibleContext.accessibleName = "Reveal $name in $fileManager"
             addActionListener {
                 withLogPath(this) { path ->
                     val selectFile: ((Path) -> Unit)? =
