@@ -358,6 +358,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
 
                 override fun getColumnClass(): Class<*> = Boolean::class.javaObjectType
 
+                // Give long paths the spare width, not the single checkbox.
+                override fun getMaxStringValue(): String = name
+
                 override fun setValue(item: ExtraMountRow, value: Boolean?) {
                     item.readOnly = value == true
                 }
@@ -557,12 +560,14 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     cell(sbxOpenCodeV1RadioButton)
                         .comment(
                             "Docker's OpenCode 1.x kit (${SbxCli.V1_KIT}). Upgrade OpenCode updates it inside the sandbox.",
+                            maxLineLength = SANDBOX_HELP_COLUMNS,
                         )
                 }
                 row {
                     cell(sbxOpenCodeV2RadioButton)
                         .comment(
                             "Docker's OpenCode 2 kit. Choose it before the first start when sharing an OpenCode 2 config.",
+                            maxLineLength = SANDBOX_HELP_COLUMNS,
                         )
                 }
                 indent {
@@ -574,6 +579,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             .rowComment(
                                 "Keep latest. Pin a tag or sha256: digest only while a new Docker image is broken; Docker keeps recent tags only. " +
                                     "<a href=\"$OPENCODE_IMAGE_TAGS_PAGE\">Tags on Docker Hub</a>",
+                                maxLineLength = SANDBOX_HELP_COLUMNS,
                                 action =
                                     HyperlinkEventAction { event ->
                                         val href = event.url?.toString() ?: event.description
@@ -582,37 +588,45 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             )
                 }
                 row {
-                    comment("Switching the version or image needs a new sandbox; Apply asks first.")
+                    comment(
+                        "Switching the version or image needs a new sandbox; Apply asks first.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
+                    )
                 }
             }
             row("Working directory:") {
                 cell(sbxWorkingDirectoryField)
                     .comment(
                         "Where OpenCode runs inside the project, e.g. ./app in a monorepo (default ./). Restarts OpenCode; the sandbox stays.",
+                        maxLineLength = 54,
                     )
             }
             row {
                 cell(sbxShareHostConfigCheckBox)
                     .comment(
                         "Settings, skills, agents, commands and plugins from your OpenCode config folder. Credentials written into those files are readable in the sandbox; auth.json is never shared, so sign in inside the sandbox or use sbx secret. Needs a new sandbox; Apply asks first.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row {
                 cell(sbxProtectSandboxFilesCheckBox)
                     .comment(
                         "So OpenCode cannot change its own launch settings, launcher or network kit. Takes effect at the next Reset Sandbox.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row {
                 cell(sbxPersistSandboxSessionsCheckBox)
                     .comment(
                         "Stored on this computer in a plugin folder, separate from the Host CLI's conversations. Takes effect at the next Reset Sandbox.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row {
                 cell(sbxEnableIntellijMcpCheckBox)
                     .comment(
                         "Restarts OpenCode. The standalone launcher (opencode-sbx.sh) runs without it.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             resourcesGroup =
@@ -621,12 +635,14 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                         cell(sbxMemoryField)
                             .comment(
                                 "e.g. 4g or 512m (default ${SbxCli.DEFAULT_MEMORY}). Takes effect at the next Reset Sandbox.",
+                                maxLineLength = SANDBOX_HELP_COLUMNS,
                             )
                     }
                     row("CPUs:") {
                         cell(sbxCpusField)
                             .comment(
                                 "1 to 32 (default ${SbxCli.DEFAULT_CPUS}). Takes effect at the next Reset Sandbox.",
+                                maxLineLength = SANDBOX_HELP_COLUMNS,
                             )
                     }
                     row {
@@ -635,6 +651,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             .align(AlignX.FILL)
                             .comment(
                                 "Host files or folders inside the sandbox. Adding, removing or changing Read-only needs a new sandbox; a new sandbox path applies on restart.",
+                                maxLineLength = SANDBOX_HELP_COLUMNS,
                             )
                     }
                     row {
@@ -645,6 +662,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                                 "Mixin kits with schemaVersion \"3\": tools, files, environment and network access for the sandbox. " +
                                     "A new kit at the end is added to a running sandbox unless it asks for new permissions; removing, reordering or editing an installed kit needs a new sandbox. " +
                                     "<a href=\"$SBX_KIT_DOCS_URL\">Docker kit docs</a>",
+                                maxLineLength = SANDBOX_HELP_COLUMNS,
                                 action =
                                     HyperlinkEventAction { event ->
                                         val href = event.url?.toString() ?: event.description
@@ -658,6 +676,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 cell(checkSetupButton)
                     .comment(
                         "Checks that the running sandbox reaches models.opencode.ai, using the saved settings; does not test provider sign-in.",
+                        maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row { cell(setupCheckResultLabel) }
@@ -711,7 +730,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 row { cell(diagnosticsLabel) }
                 row {
                     cell(restartServerButton).gap(RightGap.SMALL)
-                    cell(viewServerLogButton).gap(RightGap.SMALL)
+                    cell(viewServerLogButton)
+                }
+                row {
                     cell(upgradeOpenCodeButton).gap(RightGap.SMALL)
                     cell(resetSandboxButton)
                 }
@@ -1479,7 +1500,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 .withDescription("Files and folders the sandbox may use besides the project.")
                 .withShowHiddenFiles(true)
                 .apply { isForcedToUseIdeaFileChooser = true }
-        return chooseFiles(descriptor, start).map(::portablePath)
+        return chooseFiles(descriptor, start ?: workspace?.let(Path::of)).map(::portablePath)
     }
 
     private fun addMountsFromChooser() {
@@ -1511,15 +1532,15 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             else SbxCli.isKitArchive(kit)
                         if (!usable) {
                             throw ConfigurationException(
-                                "${file.name} is not a kit. Choose a folder that holds " +
-                                    "spec.yaml, that spec.yaml, or a kit .zip file.",
+                                "${file.name} is not a kit. Choose a kit folder, its spec.yaml or " +
+                                    "spec.yml, or a kit ZIP file.",
                             )
                         }
                     }
                 }
             }
             .withTitle("Select Kit")
-            .withDescription("A kit folder (the one that holds spec.yaml) or a kit .zip file.")
+            .withDescription("Choose a kit folder, its spec.yaml or spec.yml, or a kit ZIP file.")
             .withShowHiddenFiles(true)
             .apply { isForcedToUseIdeaFileChooser = true }
 
@@ -1899,6 +1920,8 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         /** plugin.xml `projectConfigurable` id. */
         const val ID = "opencode.web.panel.project.settings"
         const val PROJECT_SETTINGS_DISPLAY_NAME = "This Project"
+        // The Settings tree and nested groups take width before these comments can wrap.
+        private const val SANDBOX_HELP_COLUMNS = 60
         private const val SBX_KIT_DOCS_URL = "https://docs.docker.com/ai/sandboxes/customize/"
         private const val OPENCODE_IMAGE_TAGS_PAGE = "https://hub.docker.com/r/sbx/opencode/tags"
     }

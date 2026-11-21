@@ -9,10 +9,10 @@
 - **Mounts** and **Kits** in the project settings are added through a chooser.
   **+** offers a file or folder for a mount, and for a kit a folder or `.zip`
   file, a typed registry or Git reference, or the project's extra-network kit.
-  A chosen `spec.yaml` stands for its kit folder, and a folder without one is
-  refused in the chooser. Chosen paths are written relative to the project, or
-  with `~` under your home folder, so the shared `opencode-sbx.yaml` also works
-  on a colleague's computer.
+  A chosen `spec.yaml` or `spec.yml` stands for its kit folder, and a folder
+  without either is refused in the chooser. Chosen paths are written relative
+  to the project, or with `~` under your home folder, so the shared
+  `opencode-sbx.yaml` also works on a colleague's computer.
 - **Extra-Network Kit for This Project…** replaces **Create Extra-Network Kit
   Template**. Set the hosts in an editor inside Settings, then **Save and Add**
   to write the file and add it to the form. Cancel does neither.
@@ -25,7 +25,8 @@
 - The sandbox **Working directory** has a folder chooser limited to the
   project.
 - The choosers for the OpenCode directory and the OpenCode and `sbx`
-  executables show hidden folders such as `~/.opencode/bin`.
+  executables show hidden folders such as `~/.opencode/bin`. Cancel keeps the
+  current Auto or Custom mode.
 
 ### Fixed
 

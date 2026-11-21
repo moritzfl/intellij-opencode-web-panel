@@ -77,6 +77,8 @@ class SbxPathCellsTest {
             assertEquals("Picking a path ends the edit", 1, stopped)
             field.text = "C:\\kits\\tools"
             assertEquals("C:/kits/tools", editor.cellEditorValue)
+            field.text = "~/kits/tools"
+            assertEquals("~/kits/tools", editor.cellEditorValue)
         }
     }
 

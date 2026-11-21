@@ -31,7 +31,7 @@ internal class SbxBrowsePathCellEditor(
         TextFieldWithBrowseButton().apply {
             (textField as? JBTextField)?.emptyText?.text = placeholder
             addActionListener {
-                val chosen = browse(text) ?: return@addActionListener
+                val chosen = browse(textField.text) ?: return@addActionListener
                 text = chosen
                 stopCellEditing()
             }
@@ -56,7 +56,8 @@ internal class SbxBrowsePathCellEditor(
         return pathField
     }
 
-    override fun getCellEditorValue(): Any = SbxCli.posixPath(pathField.text)
+    // TextFieldWithBrowseButton.getText expands ~, which makes the shared spec machine-specific.
+    override fun getCellEditorValue(): Any = SbxCli.posixPath(pathField.textField.text)
 }
 
 /** What a look at the disk said about a path cell. */
