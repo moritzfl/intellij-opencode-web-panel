@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.12.0] - 2026-11-21
+
 ### Added
 
 - Opt in under **Server → Startup and Logs** to saving missed file links and
@@ -18,22 +20,20 @@
 - Copy server and navigation log paths or reveal them in the system file
   manager from Settings. The project Settings page uses the same actions for
   its server log instead of **View Server Log**.
-- **Mounts** and **Kits** in the project settings are added through a chooser.
-  **+** offers a file or folder for a mount, and for a kit a folder or `.zip`
-  file, a typed registry or Git reference, or the project's extra-network kit.
-  A chosen `spec.yaml` or `spec.yml` stands for its kit folder, and a folder
-  without either is refused in the chooser. Chosen paths are written relative
-  to the project, or with `~` under your home folder, so the shared
-  `opencode-sbx.yaml` also works on a colleague's computer.
+- Add **Mounts** from a file or folder picker, or type the path. Add **Kits**
+  by picking a kit folder, its `spec.yaml` or `spec.yml`, or a ZIP file. You
+  can still enter a registry or Git reference. Picked paths are saved relative
+  to the project or with `~` under your home folder when possible, so the
+  shared `opencode-sbx.yaml` can work on a colleague's computer.
 - **Extra-Network Kit for This Project…** replaces **Create Extra-Network Kit
   Template**. Set the hosts in an editor inside Settings, then **Save and Add**
   to write the file and add it to the form. Cancel does neither.
   **Edit spec.yaml** opens a local kit's descriptor without leaving Settings.
   An existing network kit opens as-is; **Restore Template** brings the
   template back.
-- The mount and kit tables show what each entry is, and mark a path missing on
-  this computer or a kit folder without `spec.yaml` with the reason beside it.
-  A click selects a row and a double click edits it; long paths keep both ends.
+- Mount and kit tables flag missing paths and kit folders without a descriptor.
+  Long paths keep both ends, and the tables stay readable in narrower Settings
+  windows. Click to select a row or double-click to edit it.
 - The sandbox **Working directory** has a folder chooser limited to the
   project.
 - The choosers for the OpenCode directory and the OpenCode and `sbx`
@@ -1422,7 +1422,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.11.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.12.0...HEAD
+[2.12.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.11.0...2.12.0
 [2.11.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.10.0...2.11.0
 [2.10.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.9.1...2.10.0
 [2.9.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.9.0...2.9.1
