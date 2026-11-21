@@ -144,6 +144,39 @@ class SbxPathCellsTest {
     }
 
     @Test
+    fun addingFromTheTemplateOnlyWritesOnSaveAndDoesNotReplaceAnExistingKit() {
+        val spec = temp.root.toPath().resolve("network-kit/spec.yaml")
+        val template = "schemaVersion: \"3\"\nkind: mixin\n"
+        SwingUtilities.invokeAndWait {
+            fun dialog() =
+                SbxKitSpecDialog(
+                    ProjectManager.getInstance().defaultProject,
+                    JPanel(),
+                    spec,
+                    "network-kit/spec.yaml",
+                    template,
+                    adding = true,
+                )
+            dialog().doCancelAction()
+            assertFalse(Files.exists(spec.parent))
+            val pending = dialog()
+            val alternate = spec.resolveSibling("spec.yml")
+            Files.createDirectories(alternate.parent)
+            Files.writeString(alternate, "# written elsewhere")
+            pending.performOKAction()
+            assertFalse(pending.isOK)
+            assertFalse(Files.exists(spec))
+            assertEquals("# written elsewhere", Files.readString(alternate))
+            pending.doCancelAction()
+            Files.delete(alternate)
+            val saved = dialog()
+            saved.performOKAction()
+            assertTrue(saved.isOK)
+            assertEquals(template, Files.readString(spec))
+        }
+    }
+
+    @Test
     fun theKitDialogSavesItsTextAndCanRestoreTheTemplate() {
         val spec = temp.newFolder("network-kit").toPath().resolve("spec.yaml")
         Files.writeString(spec, "schemaVersion: \"3\"\n# - example.com\n")

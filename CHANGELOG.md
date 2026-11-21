@@ -14,11 +14,11 @@
   with `~` under your home folder, so the shared `opencode-sbx.yaml` also works
   on a colleague's computer.
 - **Extra-Network Kit for This Project…** replaces **Create Extra-Network Kit
-  Template**. It writes the template when there is none, adds the kit, and
-  opens its `spec.yaml` in an editor inside Settings, so the hosts can be
-  chosen before Apply installs the kit. **Edit spec.yaml** opens any local kit
-  folder the same way. An existing kit is no longer replaced; **Restore
-  Template** in the editor brings the template back.
+  Template**. Set the hosts in an editor inside Settings, then **Save and Add**
+  to write the file and add it to the form. Cancel does neither.
+  **Edit spec.yaml** opens a local kit's descriptor without leaving Settings.
+  An existing network kit opens as-is; **Restore Template** brings the
+  template back.
 - The mount and kit tables show what each entry is, and mark a path missing on
   this computer or a kit folder without `spec.yaml` with the reason beside it.
   A click selects a row and a double click edits it; long paths keep both ends.

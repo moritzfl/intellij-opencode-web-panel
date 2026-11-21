@@ -21,6 +21,7 @@ import java.awt.event.ActionEvent
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import javax.swing.AbstractAction
 import javax.swing.Action
 import javax.swing.JComponent
@@ -36,7 +37,17 @@ internal object SbxKitSpecFile {
         return open ?: StringUtil.convertLineSeparators(Files.readString(path))
     }
 
-    fun write(project: Project?, path: Path, text: String) {
+    fun write(project: Project?, path: Path, text: String, create: Boolean = false) {
+        if (create) {
+            // Don't replace a descriptor that appeared while this dialog was open.
+            val existing = SbxCli.localKitSpecFile(path.parent)
+            check(existing == null) {
+                "${existing?.fileName} already exists. Reopen the kit to edit it."
+            }
+            Files.createDirectories(path.parent)
+            Files.writeString(path, text, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            return
+        }
         val document = unsavedDocument(path)
         if (document != null) {
             // An editor tab holds unsaved edits of this file: change its document, or the tab
@@ -85,10 +96,15 @@ internal class SbxKitSpecDialog(
     private val shownPath: String,
     /** Offered as Restore Template for the kit the plugin writes itself. */
     private val template: String? = null,
+    private val adding: Boolean = false,
 ) : DialogWrapper(parent, true) {
+    private val create = adding && template != null && Files.notExists(specFile)
     private val editor =
         EditorTextField(
-                EditorFactory.getInstance().createDocument(SbxKitSpecFile.read(specFile)),
+                EditorFactory.getInstance()
+                    .createDocument(
+                        if (create) checkNotNull(template) else SbxKitSpecFile.read(specFile),
+                    ),
                 project,
                 fileType(specFile),
                 false,
@@ -98,16 +114,18 @@ internal class SbxKitSpecDialog(
                 setFontInheritedFromLAF(false)
                 addSettingsProvider { editor ->
                     editor.setVerticalScrollbarVisible(true)
-                    editor.setHorizontalScrollbarVisible(true)
+                    editor.setHorizontalScrollbarVisible(false)
                     editor.settings.isLineNumbersShown = true
-                    editor.settings.isUseSoftWraps = false
+                    editor.settings.isUseSoftWraps = true
                 }
                 preferredSize = JBUI.size(760, 460)
             }
 
     init {
-        title = "Edit Kit: ${specFile.parent?.fileName ?: specFile.fileName}"
-        setOKButtonText("Save")
+        title =
+            if (adding) "Add Extra-Network Kit"
+            else "Edit Kit: ${specFile.parent?.fileName ?: specFile.fileName}"
+        setOKButtonText(if (adding) "Save and Add" else "Save")
         init()
     }
 
@@ -147,7 +165,7 @@ internal class SbxKitSpecDialog(
         }
 
     override fun doOKAction() {
-        runCatching { SbxKitSpecFile.write(project, specFile, editor.text) }
+        runCatching { SbxKitSpecFile.write(project, specFile, editor.text, create) }
             .onFailure { error ->
                 setErrorText(
                     "Could not save ${specFile.fileName}: ${error.message ?: error.javaClass.simpleName}",

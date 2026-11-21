@@ -287,7 +287,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         JBCheckBox("Let OpenCode in the sandbox use IntelliJ's MCP server")
     /** Tests replace these: they cannot show a chooser or a dialog. */
     internal var chooseFiles: (FileChooserDescriptor, Path?) -> List<Path> = ::chooseWithIde
-    internal var editKitSpec: (Path, String?) -> Unit = { spec, template ->
+    internal var editKitSpec: (Path, String?, Boolean) -> Boolean = { spec, template, adding ->
         panel?.let { parent ->
             // Reading the file can fail (not UTF-8, removed meanwhile): say so, do not throw.
             runCatching {
@@ -297,18 +297,20 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                         spec,
                         portablePath(spec).removePrefix("./"),
                         template,
+                        adding,
                     )
-                    .show()
+                    .showAndGet()
             }
-                .onFailure { error ->
+                .getOrElse { error ->
                     Messages.showErrorDialog(
                         parent,
                         "${SbxCli.posixPath(spec.toString())}: " +
                             (error.message ?: error.javaClass.simpleName),
                         "Cannot Edit Kit",
                     )
+                    false
                 }
-        }
+        } ?: false
     }
     private val hostPathEditor =
         SbxBrowsePathCellEditor("~/folder, /path or \${NAME:-fallback}/path") { current ->
@@ -1550,9 +1552,8 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     }
 
     /**
-     * Adds the project's extra-network kit, writing its commented template first when there is
-     * none, and opens it for editing: Settings is modal, so this is the moment to choose the hosts
-     * before Apply installs the kit.
+     * Opens the project's extra-network kit or its template. Only Save and Add writes the file and
+     * adds the kit to the form, so Cancel leaves both alone.
      */
     private fun addNetworkKit() {
         val workspace =
@@ -1566,20 +1567,11 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     return
                 }
         // Either descriptor name counts: a template beside spec.yml would take its place.
-        val spec =
-            SbxLaunchSpec.networkKitSpecPath(workspace).parent?.let(SbxCli::localKitSpecFile)
-                ?: runCatching { SbxLaunchSpec.writeNetworkKitTemplate(workspace) }
-                    .getOrElse { error ->
-                        Messages.showErrorDialog(
-                            panel ?: kitTable,
-                            error.message ?: error::class.java.simpleName,
-                            "Could Not Write the Extra-Network Kit",
-                        )
-                        return
-                    }
+        val target = SbxLaunchSpec.networkKitSpecPath(workspace)
+        val existing = SbxCli.localKitSpecFile(target.parent)
+        if (!editKitSpec(existing ?: target, SbxCli.networkKitTemplateYaml(), true)) return
+        if (existing == null) SbxLaunchSpec.refreshIdeFiles(workspace)
         selectOrAddKit(SbxCli.networkKitRef())
-        editKitSpec(spec, SbxCli.networkKitTemplateYaml())
-        kitChecks.clear()
     }
 
     private fun editSelectedKitSpec() {
@@ -1597,7 +1589,8 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     return
                 }
         val network = SbxCli.posixPath(ref) == SbxCli.networkKitRef()
-        editKitSpec(spec, if (network) SbxCli.networkKitTemplateYaml() else null)
+        if (!editKitSpec(spec, if (network) SbxCli.networkKitTemplateYaml() else null, false))
+            return
         kitChecks.clear()
         kitTable.repaint()
     }

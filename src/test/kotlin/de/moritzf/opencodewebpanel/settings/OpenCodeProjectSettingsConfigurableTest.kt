@@ -777,16 +777,41 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
-    fun theExtraNetworkKitIsWrittenOnceAddedAndOpenedForEditing() {
-        SwingUtilities.invokeAndWait {
+    fun theExtraNetworkKitIsWrittenAndAddedOnlyAfterSave() {
+        ApplicationManager.getApplication().invokeAndWait {
             configurable.createComponent()
-            val edited = ArrayList<Pair<Path, String?>>()
-            configurable.editKitSpec = { spec, template -> edited += spec to template }
+            val edited = ArrayList<Triple<Path, String?, Boolean>>()
+            var accept = false
+            configurable.editKitSpec = { spec, template, adding ->
+                edited += Triple(spec, template, adding)
+                if (accept && !Files.exists(spec)) {
+                    SbxKitSpecFile.write(project, spec, checkNotNull(template), create = true)
+                }
+                accept
+            }
             val spec = SbxLaunchSpec.networkKitSpecPath(project.basePath!!)
+            val folder =
+                LocalFileSystem.getInstance()
+                    .refreshAndFindFileByNioFile(Path.of(project.basePath!!))!!
+            folder.children
+            call("addNetworkKit")
+            assertFalse("Cancel must not create the directory", Files.exists(spec.parent))
+            assertTrue("Cancel must not add the kit to the form", kitRefs().isEmpty())
+
+            edited.clear()
+            accept = true
             call("addNetworkKit")
             assertEquals(SbxCli.networkKitTemplateYaml(), Files.readString(spec))
             assertEquals(listOf(SbxCli.networkKitRef()), kitRefs())
-            assertEquals(listOf(spec to SbxCli.networkKitTemplateYaml()), edited)
+            assertEquals(listOf(Triple(spec, SbxCli.networkKitTemplateYaml(), true)), edited)
+            PlatformTestUtil.waitWithEventsDispatching(
+                "The IDE never saw the new kit descriptor",
+                {
+                    folder.findFileByRelativePath("opencode-sbx/opencode-network-kit/spec.yaml") !=
+                        null
+                },
+                10,
+            )
 
             Files.writeString(spec, "edited")
             call("addNetworkKit")
@@ -798,6 +823,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             call("editSelectedKitSpec")
             assertEquals("Edit spec.yaml opens the selected local kit", 3, edited.size)
             assertEquals(spec, edited.last().first)
+            assertFalse(edited.last().third)
 
             // sbx also reads spec.yml; a template written beside it would take its place.
             val other = Files.move(spec, spec.resolveSibling("spec.yml"))
