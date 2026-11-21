@@ -81,14 +81,22 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           await promo.addInitScript(({ tip, script }) => {
             const key = 'opencode.global.dat:tips.queue';
             window.__nativeTipRead = Storage.prototype.getItem;
-            if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({
-              current: tip, shownAt: Date.now(), dismissed: [], dismissedAt: 0,
-            }));
+            if (!localStorage.getItem(key)) {
+              const now = Date.now();
+              localStorage.setItem(key, JSON.stringify({
+                current: tip, shownAt: now, dismissed: [], dismissedAt: 0, firstSeen: now,
+              }));
+            }
             const previous = window.setTimeout;
             window.setTimeout = function(fn, ms) {
               return previous.apply(this, [fn, ms === 120000 ? 0 : ms, ...Array.prototype.slice.call(arguments, 2)]);
             };
-            if (sessionStorage.getItem('hide-tips-test') === 'on') (0, eval)(script);
+            if (sessionStorage.getItem('hide-tips-test') === 'on') {
+              // The native page can normalize history (e.g. firstSeen) while it shuts down.
+              // Compare against what was on disk immediately before installing the patch.
+              window.__tipHistoryBeforePatch = localStorage.getItem(key);
+              (0, eval)(script);
+            }
           }, { tip, script: snippets.promotions });
           await promo.goto(origin);
           const card = promo.locator('[data-sonner-toast]').filter({
@@ -96,7 +104,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           });
           await card.waitFor({ state: 'visible', timeout: 30000 });
           const title = await card.locator('[data-title]').textContent();
-          const original = await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue'));
           await promo.evaluate(() => sessionStorage.setItem('hide-tips-test', 'on'));
           await promo.reload();
           await promo.locator('[data-component="home-session-search"]').waitFor();
@@ -110,6 +117,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
             sessionStorage.setItem(key, 'session-only');
             const result = {
               view,
+              beforePatch: window.__tipHistoryBeforePatch,
               original: window.__nativeTipRead.call(localStorage, key),
               other: localStorage.getItem('promo-control'),
               session: sessionStorage.getItem(key),
@@ -120,7 +128,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           });
           assert(checks.view.current === '' && checks.view.shownAt === Number.MAX_SAFE_INTEGER,
             'Promotional queue was not snoozed');
-          assert(checks.original === original, 'Promotion suppression overwrote saved history');
+          assert(checks.beforePatch && checks.original === checks.beforePatch,
+            'Promotion suppression overwrote saved history');
           assert(checks.other === 'kept' && checks.removed && checks.session === 'session-only',
             'Promotion suppression intercepted unrelated storage');
           // Queue startup has fired; allow its live location/MCP bootstrap and rendering to settle.
@@ -271,7 +280,9 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const sidePaneAdd = page.locator('[data-slot="session-side-pane"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])');
     if (await sidePaneAdd.count()) {
       await sidePaneAdd.first().click();
-      await page.locator('[role="tabpanel"] button:has(use[href="#opencode-v2-icon-file-tree"])').first().click();
+      // Open file uses the folder icon in 2.3.2; file-tree is the older launcher icon.
+      const fileLauncher = '[role="tabpanel"]:visible button:has(use:is([href="#opencode-v2-icon-file-tree"], [href="#opencode-v2-icon-folder"]))';
+      await page.locator(fileLauncher).first().click();
     } else {
       await page.locator('[data-slot="session-review-content"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])').first().click();
     }
