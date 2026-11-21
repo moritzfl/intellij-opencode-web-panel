@@ -142,8 +142,12 @@ internal class OpenCodeIdeNavigation(
                 }
                 .finishOnUiThread(ModalityState.defaultModalityState()) { target ->
                     if (target == null) {
-                        if (requestGeneration == codeReferenceRequestGeneration.get()) {
-                            recordMiss?.invoke()
+                        if (recordMiss != null) {
+                            ApplicationManager.getApplication().executeOnPooledThread {
+                                if (requestGeneration == codeReferenceRequestGeneration.get()) {
+                                    recordMiss()
+                                }
+                            }
                         }
                         return@finishOnUiThread
                     }

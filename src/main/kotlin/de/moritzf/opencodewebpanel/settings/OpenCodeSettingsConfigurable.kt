@@ -137,12 +137,14 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val noProxyRadioButton = JBRadioButton("No proxy")
     // Settings search indexes labels, not comments: labels carry the words people search for.
     private val enableServerLogsCheckBox = JBCheckBox("Write server logs to disk")
+    private val serverLogPathButtons = OpenCodeLogPathButtons.server()
     private val openFileLinksInIdeCheckBox = JBCheckBox("Open file links in the IDE")
     private val openExternalLinksInBrowserCheckBox =
         JBCheckBox("Open web links in the system browser")
     private val enableCodeNavigationCheckBox =
         JBCheckBox("Also open file, class, and code references in chat")
     private val logNavigationMissesCheckBox = JBCheckBox("Log navigation misses locally")
+    private val navigationLogPathButtons = OpenCodeLogPathButtons.navigation()
     private val openDiffsInIdeCheckBox =
         JBCheckBox("Open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click")
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
@@ -243,12 +245,6 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 { enableCodeNavigation },
                 { value -> enableCodeNavigation = value },
                 OpenCodeUiSetting.CODE_NAVIGATION,
-            ),
-            CheckBoxSettingBinding(
-                logNavigationMissesCheckBox,
-                OpenCodeSettingsTab.PANEL,
-                { logNavigationMisses },
-                { value -> logNavigationMisses = value },
             ),
             CheckBoxSettingBinding(
                 openDiffsInIdeCheckBox,
@@ -393,6 +389,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 { enableServerLogs },
                 { value -> enableServerLogs = value },
             ),
+            CheckBoxSettingBinding(
+                logNavigationMissesCheckBox,
+                OpenCodeSettingsTab.SERVER,
+                { logNavigationMisses },
+                { value -> logNavigationMisses = value },
+            ),
         )
 
     override fun getDisplayName(): String = "OpenCode Web Panel"
@@ -484,6 +486,16 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(enableServerLogsCheckBox)
                         .comment("In the IDE log directory; old logs are removed automatically.")
+                    cell(serverLogPathButtons.copyButton)
+                    cell(serverLogPathButtons.revealButton)
+                }
+                row {
+                    cell(logNavigationMissesCheckBox)
+                        .comment(
+                            "Keeps the latest 100 misses in a per-project file in the IDE log directory.",
+                        )
+                    cell(navigationLogPathButtons.copyButton)
+                    cell(navigationLogPathButtons.revealButton)
                 }
             }
             group("Updates") {
@@ -593,12 +605,6 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         .comment("Local file links and changed-file buttons open in the editor.")
                 }
                 indent { row { cell(enableCodeNavigationCheckBox) } }
-                row {
-                    cell(logNavigationMissesCheckBox)
-                        .comment(
-                            "Keeps missed references, project paths, OS, runtime, and OpenCode version in memory until the project closes.",
-                        )
-                }
                 row {
                     cell(openDiffsInIdeCheckBox)
                         .comment(

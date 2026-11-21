@@ -1,18 +1,31 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.ide.DataManager
+import com.intellij.ide.impl.HeadlessDataManager
+import com.intellij.mock.MockProject
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.DataSink
+import com.intellij.openapi.actionSystem.UiDataProvider
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeLogPaths
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.StringSelection
 import javax.swing.AbstractButton
+import javax.swing.JTabbedPane
 import javax.swing.SwingUtilities
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -119,6 +132,7 @@ class OpenCodeSettingsConfigurableTest {
         settings.hidePromotionalTips = false
         settings.warnForeignSession = true
         settings.enableServerLogs = false
+        settings.logNavigationMisses = true
         settings.uiZoomPercent = 150
         SwingUtilities.invokeAndWait {
             open()
@@ -137,6 +151,7 @@ class OpenCodeSettingsConfigurableTest {
                 "Server tab options keep their value",
                 field<AbstractButton>("enableServerLogsCheckBox").isSelected,
             )
+            assertTrue(field<AbstractButton>("logNavigationMissesCheckBox").isSelected)
             assertTrue("Restored values wait for Apply", configurable.isModified)
         }
     }
@@ -162,6 +177,58 @@ class OpenCodeSettingsConfigurableTest {
                 OpenCodeSettingsTab.entries.map { it.title },
                 (0 until tabs.tabCount).map { tabs.getTitleAt(it) },
             )
+        }
+    }
+
+    @Test
+    fun copyAndRevealButtonsForBothLogsAreOnTheServerTab() {
+        SwingUtilities.invokeAndWait {
+            open()
+            val tabs = field<JTabbedPane>("panel")
+            val server = tabs.getComponentAt(OpenCodeSettingsTab.SERVER.ordinal)
+            for (name in listOf("serverLogPathButtons", "navigationLogPathButtons")) {
+                val buttons = field<OpenCodeLogPathButtons>(name)
+                assertTrue(SwingUtilities.isDescendingFrom(buttons.copyButton, server))
+                assertTrue(SwingUtilities.isDescendingFrom(buttons.revealButton, server))
+            }
+        }
+    }
+
+    @Test
+    fun navigationCopyUsesTheProjectFromSettingsContextEvenBeforeTheFirstMiss() {
+        val project =
+            object : MockProject(null, disposable.disposable) {
+                override fun getBasePath(): String = temp.root.absolutePath
+            }
+        ApplicationManager.getApplication().invokeAndWait {
+            open()
+            HeadlessDataManager.fallbackToProductionDataManager(disposable.disposable)
+            UiDataProvider.wrapComponent(
+                field<JTabbedPane>("panel"),
+                object : UiDataProvider {
+                    override fun uiDataSnapshot(sink: DataSink) {
+                        sink[CommonDataKeys.PROJECT] = project
+                    }
+                },
+            )
+            val clipboard = CopyPasteManager.getInstance()
+            val previous = clipboard.contents
+            val button = field<OpenCodeLogPathButtons>("navigationLogPathButtons").copyButton
+            assertSame(
+                project,
+                CommonDataKeys.PROJECT.getData(DataManager.getInstance().getDataContext(button)),
+            )
+            try {
+                button.doClick(0)
+                val expected = checkNotNull(OpenCodeLogPaths.navigationFile(project)).toString()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Settings did not copy the project's navigation log path",
+                    { clipboard.getContents<String>(DataFlavor.stringFlavor) == expected },
+                    5,
+                )
+            } finally {
+                clipboard.setContents(previous ?: StringSelection(""))
+            }
         }
     }
 

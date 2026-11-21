@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.server
 
-import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.diagnostic.thisLogger
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.io.IOException
@@ -14,7 +13,7 @@ import java.time.Instant
 import java.util.Comparator
 
 internal class OpenCodeServerLogBuffer(
-    private val logDir: Path = defaultLogDir(),
+    private val logDir: Path = OpenCodeLogPaths.serverDirectory(),
     private val maxLogFiles: Int = 20,
     private val maxLogAge: Duration = Duration.ofDays(7),
     private val maxLogFileBytes: Long = DEFAULT_MAX_LOG_FILE_BYTES,
@@ -199,10 +198,6 @@ internal class OpenCodeServerLogBuffer(
         private const val TAIL_MAX_BYTES = 64 * 1024
         private const val DEFAULT_MAX_LOG_FILE_BYTES = 50L * 1024 * 1024
         private const val MAX_NAME_COLLISION_RETRIES = 9
-
-        private fun defaultLogDir(): Path {
-            return Path.of(PathManager.getLogPath(), "opencode-web-panel", "server")
-        }
 
         /**
          * Best-effort read of the last [maxLines] lines of [file], limited to the trailing

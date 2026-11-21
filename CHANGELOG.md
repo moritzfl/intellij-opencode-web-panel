@@ -6,14 +6,18 @@
 
 ### Added
 
-- Opt in to a local log of missed file links and code references, with both
-  absolute project paths, IDE OS, runtime, and OpenCode version. **Navigation
-  Misses…** in the panel gear menu can verify a public GitHub or GitLab
-  repository link, run a search-only analysis on demand, and open the private
-  email contact or public GitHub issue form for reports you choose to share.
+- Opt in under **Server → Startup and Logs** to saving missed file links and
+  code references to a per-project log, with both absolute paths, IDE OS,
+  runtime, and OpenCode version. **Navigation Misses…** in the panel gear menu
+  can verify a public GitHub or GitLab repository link, analyze a selected
+  entry from disk on demand, and open the private email contact or public
+  GitHub issue form.
 
 ### Changed
 
+- Copy server and navigation log paths or reveal them in the system file
+  manager from Settings. The project Settings page uses the same actions for
+  its server log instead of **View Server Log**.
 - **Mounts** and **Kits** in the project settings are added through a chooser.
   **+** offers a file or folder for a mount, and for a kit a folder or `.zip`
   file, a typed registry or Git reference, or the project's extra-network kit.

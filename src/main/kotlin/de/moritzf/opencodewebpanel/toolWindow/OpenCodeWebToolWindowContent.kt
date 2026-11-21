@@ -45,6 +45,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
 import de.moritzf.opencodewebpanel.features.OpenCodeInterruptedSessionRecovery
 import de.moritzf.opencodewebpanel.features.OpenCodeLocalStorageBridge
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
+import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodePermissionAutoResponder
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
@@ -91,6 +92,7 @@ import java.awt.Cursor
 import java.awt.datatransfer.StringSelection
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -1889,7 +1891,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     }
 
-    fun analyzeNavigationMiss(miss: OpenCodeNavigationMiss) {
+    fun analyzeNavigationMiss(selection: OpenCodeNavigationMiss) {
         if (isContentDisposed() || startingNavigationAnalysis) return
         if (!TrustedProjects.isProjectTrusted(project)) {
             showNavigationAnalysisMessage("Navigation analysis requires a trusted IDE project.")
@@ -1900,7 +1902,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             showNavigationAnalysisMessage("Start this project's OpenCode server, then try again.")
             return
         }
-        val directory = miss.openCodeDirectory ?: return
+        val directory = selection.openCodeDirectory ?: return
         val serverDirectory =
             OpenCodeHostPaths.serverDirectory(serverManager.backendId, directory) ?: return
         fun stillCurrent(): Boolean =
@@ -1911,18 +1913,30 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 OpenCodeServerProtocol.isSameFilesystemPath(directory, openCodeProjectDirectory())
 
         startingNavigationAnalysis = true
+        val log = OpenCodeNavigationMissLog.getInstance(project)
         ApplicationManager.getApplication().executeOnPooledThread {
-            val result =
+            val savedMiss =
+                try {
+                    log.readForAnalysis(selection)
+                } catch (_: IOException) {
+                    null
+                }
+            val result = savedMiss?.let {
                 OpenCodeServerProtocol.startNavigationAnalysis(
                     connection,
                     serverDirectory,
-                    miss.analysisPrompt(),
+                    it.analysisPrompt(),
                     ::stillCurrent,
                 )
+            }
             ApplicationManager.getApplication().invokeLater {
                 startingNavigationAnalysis = false
                 if (isContentDisposed() || project.isDisposed) return@invokeLater
                 when (result) {
+                    null ->
+                        showNavigationAnalysisMessage(
+                            "The saved log entry could not be read or has changed. Reopen Navigation Misses and select it again.",
+                        )
                     is OpenCodeNavigationAnalysisResult.Started -> {
                         if (connection.sameProcess(serverManager.getConnection())) {
                             loadProjectPageAt(connection.url, result.sessionID)

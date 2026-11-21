@@ -9,6 +9,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
 import com.intellij.ui.CollectionListModel
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
@@ -22,6 +23,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import java.awt.Component
 import java.awt.event.ActionEvent
+import java.io.IOException
 import javax.swing.Action
 import javax.swing.DefaultListCellRenderer
 import javax.swing.JComponent
@@ -39,17 +41,23 @@ internal class OpenCodeNavigationMissesAction :
         e.presentation.isEnabledAndVisible =
             project != null &&
                 (OpenCodeSettingsState.getInstance().logNavigationMisses ||
-                    project
-                        .getServiceIfCreated(OpenCodeNavigationMissLog::class.java)
-                        ?.snapshot()
-                        ?.isNotEmpty() == true)
+                    OpenCodeNavigationMissLog.getInstance(project).hasLogFile())
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val controller = project.getServiceIfCreated(OpenCodePanelController::class.java) ?: return
-        OpenCodeNavigationMissesDialog(project, OpenCodeNavigationMissLog.getInstance(project)) {
-                miss ->
+        val log = OpenCodeNavigationMissLog.getInstance(project)
+        val entries =
+            withLogProgress(project, "Reading Navigation Log", log::snapshot)?.getOrElse {
+                Messages.showErrorDialog(
+                    project,
+                    "Could not read the navigation log.\n${log.file}",
+                    "Navigation Misses",
+                )
+                return
+            } ?: return
+        OpenCodeNavigationMissesDialog(project, log, entries) { miss ->
                 controller.content()?.analyzeNavigationMiss(miss)
             }
             .show()
@@ -61,9 +69,10 @@ internal class OpenCodeNavigationMissesAction :
 private class OpenCodeNavigationMissesDialog(
     private val project: Project,
     private val log: OpenCodeNavigationMissLog,
+    entries: List<OpenCodeNavigationMiss>,
     private val runAnalysis: (OpenCodeNavigationMiss) -> Unit,
 ) : DialogWrapper(project) {
-    private val model = CollectionListModel(log.snapshot().toMutableList())
+    private val model = CollectionListModel(entries.toMutableList())
     private val misses =
         JBList(model).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
@@ -104,7 +113,10 @@ private class OpenCodeNavigationMissesDialog(
     private val clearAction =
         object : DialogWrapperAction("Clear Log") {
             override fun doAction(e: ActionEvent?) {
-                log.clear()
+                withLogProgress(project, "Clearing Navigation Log", log::clear)?.getOrElse {
+                    repositoryStatus.text = "Could not delete the navigation log file."
+                    return
+                } ?: return
                 model.removeAll()
                 updateSelection()
             }
@@ -132,21 +144,14 @@ private class OpenCodeNavigationMissesDialog(
                     repositoryStatus.text = "Checking a repository requires a trusted project."
                     return
                 }
-                var url: String? = null
-                val completed =
-                    try {
-                        ProgressManager.getInstance()
-                            .runProcessWithProgressSynchronously(
-                                { url = miss.verifyPublicRepository() },
-                                "Checking Public Repository",
-                                true,
-                                project,
-                            )
-                    } catch (_: ProcessCanceledException) {
-                        return
-                    }
-                if (!completed) return
-                val updated = url?.let { log.attachPublicRepository(miss, it) }
+                val checked =
+                    withLogProgress(project, "Checking Public Repository") {
+                        miss.verifyPublicRepository()?.let { log.attachPublicRepository(miss, it) }
+                    } ?: return
+                val updated = checked.getOrElse {
+                    repositoryStatus.text = "Could not update the navigation log file."
+                    return
+                }
                 if (updated == null) {
                     repositoryStatus.text = "No public in-project repository could be verified."
                     return
@@ -186,7 +191,7 @@ private class OpenCodeNavigationMissesDialog(
     override fun createLeftSideActions(): Array<Action> = arrayOf(contactAction, publicIssueAction)
 
     override fun createCenterPanel(): JComponent = panel {
-        row { label("Select a local miss to investigate in a new OpenCode conversation.") }
+        row { label("Select a saved log entry to investigate in a new OpenCode conversation.") }
         row { cell(JBScrollPane(misses)).align(AlignX.FILL) }
         row { cell(JBScrollPane(details)).align(AlignX.FILL) }
         row {
@@ -221,4 +226,28 @@ private class OpenCodeNavigationMissesDialog(
         setOKActionEnabled(miss?.openCodeDirectory != null)
         clearAction.isEnabled = !model.isEmpty
     }
+}
+
+private fun <T> withLogProgress(project: Project, title: String, work: () -> T): Result<T>? {
+    var result: Result<T>? = null
+    val completed =
+        try {
+            ProgressManager.getInstance()
+                .runProcessWithProgressSynchronously(
+                    {
+                        result =
+                            try {
+                                Result.success(work())
+                            } catch (error: IOException) {
+                                Result.failure(error)
+                            }
+                    },
+                    title,
+                    true,
+                    project,
+                )
+        } catch (_: ProcessCanceledException) {
+            false
+        }
+    return if (completed) result else null
 }

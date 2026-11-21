@@ -361,6 +361,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 clickMarkdown(browser, "a", "Logging off")
                 app.invokeAndWait {}
                 assertTrue(log.snapshot().isEmpty())
+                val logFile = checkNotNull(log.file)
+                assertFalse(Files.exists(logFile))
                 app.invokeAndWait {
                     val form = OpenCodeSettingsConfigurable()
                     try {
@@ -382,6 +384,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 await("unresolved file reaching the local log") { log.snapshot().size == 1 }
                 clickMarkdown(browser, "code", "sample.Widget")
                 await("unresolved class reaching the local log") { log.snapshot().size == 2 }
+                val diskLog = OpenCodeNavigationMissLog(logFile)
+                assertTrue(Files.isRegularFile(logFile))
+                assertEquals(log.snapshot(), diskLog.snapshot())
                 assertEquals(
                     listOf("sample.Widget", "src/MissingFile.kt"),
                     log.snapshot().map { it.reference },
@@ -492,6 +497,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     clickDialogAction(dialog, "Close")
                 }
                 assertTrue(log.snapshot().isEmpty())
+                assertFalse(Files.exists(logFile))
                 println(
                     "Navigation diagnostics smoke passed: $runtime, OpenCode ${connection.version}",
                 )

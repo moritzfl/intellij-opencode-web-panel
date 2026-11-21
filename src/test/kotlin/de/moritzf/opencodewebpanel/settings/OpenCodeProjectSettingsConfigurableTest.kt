@@ -113,6 +113,18 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun projectServerLogControlsAreAvailableBeforeTheFirstStart() {
+        SwingUtilities.invokeAndWait {
+            val panel = configurable.createComponent()
+            val buttons = field<OpenCodeLogPathButtons>("serverLogPathButtons")
+            for (button in listOf(buttons.copyButton, buttons.revealButton)) {
+                assertTrue(SwingUtilities.isDescendingFrom(button, panel))
+                assertTrue(button.isEnabled)
+            }
+        }
+    }
+
+    @Test
     fun runtimeSwitchStopsPreviousBackendAndPublishesRestartInBothDirections() {
         ApplicationManager.getApplication().invokeAndWait {
             val native = registry.backendFor(project) as SharedOpenCodeServerManager

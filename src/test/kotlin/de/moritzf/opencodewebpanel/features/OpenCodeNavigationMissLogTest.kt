@@ -1,20 +1,28 @@
 package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import java.nio.file.Files
 import java.nio.file.Path
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeNavigationMissLogTest {
+    @get:Rule val temp = TemporaryFolder()
     private val home = Path.of(System.getProperty("user.home")).toAbsolutePath()
     private val ide = home.resolve("ide project").toString()
     private val openCode = home.resolve("monorepo").resolve("app").toString()
 
+    private fun logPath() = temp.root.toPath().resolve("navigation").resolve("project.jsonl")
+
     @Test
     fun offByDefaultAndLocalRecordIncludesBothAbsoluteDirectoriesAndEnvironment() {
-        val log = OpenCodeNavigationMissLog()
+        val path = logPath()
+        val log = OpenCodeNavigationMissLog(path)
         val state = OpenCodeSettingsState()
         assertFalse(state.logNavigationMisses)
         log.record(
@@ -27,6 +35,7 @@ class OpenCodeNavigationMissLogTest {
             state.logNavigationMisses,
         )
         assertTrue(log.snapshot().isEmpty())
+        assertFalse(Files.exists(path.parent))
 
         state.loadState(OpenCodeSettingsState().apply { logNavigationMisses = true })
         log.record(
@@ -38,7 +47,9 @@ class OpenCodeNavigationMissLogTest {
             "2.3.2",
             state.logNavigationMisses,
         )
-        val miss = log.snapshot().single()
+        assertTrue(Files.readString(path).contains(""""runtime":"Docker Sandbox""""))
+        val reopened = OpenCodeNavigationMissLog(path)
+        val miss = reopened.snapshot().single()
         assertEquals(ide, miss.ideDirectory)
         assertEquals(openCode, miss.openCodeDirectory)
         assertEquals(
@@ -48,7 +59,7 @@ class OpenCodeNavigationMissLogTest {
         assertTrue(miss.details().contains("pkg.Foo"))
         assertTrue(miss.details().contains("Runtime: Docker Sandbox"))
         assertTrue(miss.details().contains("OpenCode version: 2.3.2"))
-        val prompt = miss.analysisPrompt()
+        val prompt = checkNotNull(reopened.readForAnalysis(miss)).analysisPrompt()
         assertTrue(prompt.contains(""""ideProjectDirectory":"~/ide project""""))
         assertTrue(prompt.contains(""""openCodeProjectDirectory":"~/monorepo/app""""))
         assertTrue(prompt.contains(""""runtime":"Docker Sandbox""""))
@@ -58,7 +69,7 @@ class OpenCodeNavigationMissLogTest {
 
     @Test
     fun runtimeAndVersionChangesDoNotDeduplicateTheSameReference() {
-        val log = OpenCodeNavigationMissLog()
+        val log = OpenCodeNavigationMissLog(logPath())
         fun record(runtime: String, version: String?) =
             log.record(
                 OpenCodeNavigationMissKind.FILE_LINK,
@@ -80,7 +91,7 @@ class OpenCodeNavigationMissLogTest {
 
     @Test
     fun doesNotRecordExternalLinksOrOpaqueParameters() {
-        val log = OpenCodeNavigationMissLog()
+        val log = OpenCodeNavigationMissLog(logPath())
         fun link(target: String) =
             log.record(
                 OpenCodeNavigationMissKind.FILE_LINK,
@@ -100,7 +111,7 @@ class OpenCodeNavigationMissLogTest {
 
     @Test
     fun boundedNewestFirstAndClearable() {
-        val log = OpenCodeNavigationMissLog()
+        val log = OpenCodeNavigationMissLog(logPath())
         for (number in 1..101) {
             log.record(
                 OpenCodeNavigationMissKind.FILE_LINK,
@@ -122,14 +133,17 @@ class OpenCodeNavigationMissLogTest {
             enabled = true,
         )
         assertEquals((101 downTo 2).map { "file$it.kt" }, log.snapshot().map { it.reference })
-        assertTrue(OpenCodeNavigationMissLog().snapshot().isEmpty())
+        assertTrue(
+            OpenCodeNavigationMissLog(logPath().resolveSibling("other.jsonl")).snapshot().isEmpty(),
+        )
         log.clear()
         assertTrue(log.snapshot().isEmpty())
+        assertFalse(Files.exists(logPath()))
     }
 
     @Test
     fun aVerifiedRepositoryEnrichesOnlyTheRecordedEntry() {
-        val log = OpenCodeNavigationMissLog()
+        val log = OpenCodeNavigationMissLog(logPath())
         log.record(
             OpenCodeNavigationMissKind.FILE_LINK,
             "src/Missing.kt",
@@ -143,10 +157,18 @@ class OpenCodeNavigationMissLogTest {
         assertFalse(miss.analysisPrompt().contains("publicRepository"))
         val link = "https://github.com/org/repo"
         val updated = checkNotNull(log.attachPublicRepository(miss, link))
-        assertEquals(updated, log.snapshot().single())
+        val reopened = OpenCodeNavigationMissLog(logPath())
+        assertEquals(updated, reopened.snapshot().single())
         assertTrue(updated.details().contains("Public repository: $link"))
-        assertTrue(updated.analysisPrompt().contains(link))
+        assertTrue(checkNotNull(reopened.readForAnalysis(updated)).analysisPrompt().contains(link))
+        assertNull(reopened.readForAnalysis(miss))
+        Files.writeString(
+            logPath(),
+            Files.readString(logPath()).replace("src/Missing.kt", "src/Changed.kt"),
+        )
+        assertNull(reopened.readForAnalysis(updated))
         log.clear()
-        assertEquals(null, log.attachPublicRepository(updated, link))
+        assertNull(reopened.readForAnalysis(updated))
+        assertNull(log.attachPublicRepository(updated, link))
     }
 }

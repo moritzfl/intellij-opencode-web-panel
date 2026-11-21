@@ -76,7 +76,6 @@ import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerLifecycleStatusText
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerStatusDetail
-import de.moritzf.opencodewebpanel.ui.OpenCodeServerLogDialog
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
@@ -137,11 +136,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             toolTipText = "Restart OpenCode for this project"
             accessibleContext.accessibleName = "Restart OpenCode server"
         }
-    private val viewServerLogButton =
-        JButton("View Server Log", AllIcons.Actions.Show).apply {
-            toolTipText = "Show this project's OpenCode server output"
-            accessibleContext.accessibleName = "View OpenCode server log"
-        }
+    private val serverLogPathButtons = OpenCodeLogPathButtons.server(project)
     private val upgradeOpenCodeButton =
         JButton("Upgrade OpenCode", AllIcons.Actions.Lightning).apply {
             accessibleContext.accessibleName = "Upgrade OpenCode in sandbox"
@@ -728,15 +723,16 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             group("Server") {
                 row { cell(serverStatusLabel) }
                 row { cell(diagnosticsLabel) }
-                row {
-                    cell(restartServerButton).gap(RightGap.SMALL)
-                    cell(viewServerLogButton)
-                }
+                row { cell(restartServerButton) }
                 row {
                     cell(upgradeOpenCodeButton).gap(RightGap.SMALL)
                     cell(resetSandboxButton)
                 }
                 row { cell(actionsHintLabel) }
+                row {
+                    cell(serverLogPathButtons.copyButton).gap(RightGap.SMALL)
+                    cell(serverLogPathButtons.revealButton)
+                }
                 row { cell(installedHintLabel) }
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
@@ -1051,7 +1047,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             },
         )
         restartServerButton.addActionListener { restartThisProjectServer() }
-        viewServerLogButton.addActionListener { showThisProjectServerLog() }
         upgradeOpenCodeButton.addActionListener { upgradeOpenCodeInSandbox() }
         resetSandboxButton.addActionListener { resetThisProjectSandbox() }
         // Selecting 2.x deselects 1.x before 2.x reads as selected; update on both events.
@@ -1116,16 +1111,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             state == OpenCodeServerLifecycleState.STARTING ||
                 state == OpenCodeServerLifecycleState.RESTARTING
         restartServerButton.isEnabled = !starting
-        // Output of a start arrives after its state change; keep the button usable meanwhile.
-        val logAvailable = starting || OpenCodeServerLogDialog.hasOutput(backend)
-        viewServerLogButton.isEnabled = logAvailable
-        viewServerLogButton.toolTipText =
-            when {
-                logAvailable -> "Show the end of this project's OpenCode server output"
-                !OpenCodeSettingsState.getInstance().enableServerLogs ->
-                    "Nothing to show. Server logs are off (OpenCode Settings, Server tab); the output of a start shows here while it runs."
-                else -> "Nothing to show yet: OpenCode has not written any output."
-            }
         val start =
             state == OpenCodeServerLifecycleState.STOPPED ||
                 state == OpenCodeServerLifecycleState.FAILED
@@ -1268,10 +1253,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     modality,
                 )
         }
-    }
-
-    private fun showThisProjectServerLog() {
-        OpenCodeServerLogDialog.show(panel ?: return, projectBackend())
     }
 
     private fun projectDirectory(): String {
