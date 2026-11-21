@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.ide.AppLifecycleListener
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.ide.ui.LafManagerListener
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
@@ -11,6 +12,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ShowSettingsUtil
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.text.StringUtil
@@ -42,6 +44,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeForeignSessionWarning
 import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
 import de.moritzf.opencodewebpanel.features.OpenCodeInterruptedSessionRecovery
 import de.moritzf.opencodewebpanel.features.OpenCodeLocalStorageBridge
+import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
 import de.moritzf.opencodewebpanel.features.OpenCodePermissionAutoResponder
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
@@ -50,6 +53,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeLifecycleStripModel
+import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysisResult
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryNotice
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
@@ -177,6 +181,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     @Volatile private var pageChannelsAttached = false
     private val browserCursorEpoch = AtomicLong()
     private val serverManager = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+    private var startingNavigationAnalysis = false
     private val ideNavigation =
         OpenCodeIdeNavigation(
             project,
@@ -185,6 +190,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             ::openCodeProjectDirectory,
             this,
             ::openCodeServerDirectory,
+            ::isContentDisposed,
         )
     private val diffNavigation =
         OpenCodeDiffNavigation(
@@ -1881,6 +1887,75 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             serverManager.backendId,
             openCodeProjectDirectory(),
         )
+    }
+
+    fun analyzeNavigationMiss(miss: OpenCodeNavigationMiss) {
+        if (isContentDisposed() || startingNavigationAnalysis) return
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            showNavigationAnalysisMessage("Navigation analysis requires a trusted IDE project.")
+            return
+        }
+        val connection = serverManager.getConnection()
+        if (connection == null) {
+            showNavigationAnalysisMessage("Start this project's OpenCode server, then try again.")
+            return
+        }
+        val directory = miss.openCodeDirectory ?: return
+        val serverDirectory =
+            OpenCodeHostPaths.serverDirectory(serverManager.backendId, directory) ?: return
+        fun stillCurrent(): Boolean =
+            !isContentDisposed() &&
+                !project.isDisposed &&
+                connection.sameProcess(serverManager.getConnection()) &&
+                serverManager === OpenCodeServerBackendRegistry.getInstance().backendFor(project) &&
+                OpenCodeServerProtocol.isSameFilesystemPath(directory, openCodeProjectDirectory())
+
+        startingNavigationAnalysis = true
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result =
+                OpenCodeServerProtocol.startNavigationAnalysis(
+                    connection,
+                    serverDirectory,
+                    miss.analysisPrompt(),
+                    ::stillCurrent,
+                )
+            ApplicationManager.getApplication().invokeLater {
+                startingNavigationAnalysis = false
+                if (isContentDisposed() || project.isDisposed) return@invokeLater
+                when (result) {
+                    is OpenCodeNavigationAnalysisResult.Started -> {
+                        if (connection.sameProcess(serverManager.getConnection())) {
+                            loadProjectPageAt(connection.url, result.sessionID)
+                        }
+                    }
+                    OpenCodeNavigationAnalysisResult.Failure.UNSUPPORTED_SERVER ->
+                        showNavigationAnalysisMessage(
+                            "This OpenCode server does not support navigation analysis.",
+                        )
+                    OpenCodeNavigationAnalysisResult.Failure.SHARING_NOT_DISABLED ->
+                        showNavigationAnalysisMessage(
+                            "For private analysis on this OpenCode version, set \"share\": \"disabled\" " +
+                                "in OpenCode's configuration and restart the server.",
+                        )
+                    OpenCodeNavigationAnalysisResult.Failure.WORKSPACE_CHANGED ->
+                        showNavigationAnalysisMessage(
+                            "The OpenCode server or workspace changed. Pick a miss from the current workspace.",
+                        )
+                    OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED ->
+                        showNavigationAnalysisMessage(
+                            "OpenCode could not confirm a private search-only session. No prompt was sent.",
+                        )
+                    OpenCodeNavigationAnalysisResult.Failure.PROMPT_NOT_CONFIRMED ->
+                        showNavigationAnalysisMessage(
+                            "OpenCode did not confirm the prompt. Check recent conversations before trying again.",
+                        )
+                }
+            }
+        }
+    }
+
+    private fun showNavigationAnalysisMessage(message: String) {
+        Messages.showInfoMessage(project, message, "OpenCode Navigation Analysis")
     }
 
     /** Opens Chromium's built-in DevTools window for this panel's browser (JBCef built-in). */

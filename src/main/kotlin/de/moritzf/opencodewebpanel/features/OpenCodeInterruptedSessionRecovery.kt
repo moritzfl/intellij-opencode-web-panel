@@ -4,6 +4,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
@@ -377,7 +378,8 @@ internal constructor(
                         SESSION_FETCH_LIMIT,
                     )
             ) {
-                is OpenCodeProtocolResult.Success -> return result.value
+                is OpenCodeProtocolResult.Success ->
+                    return result.value.filter { it.title != OpenCodeNavigationAnalysis.TITLE }
                 is OpenCodeProtocolResult.Failure -> logFailure(action, null, result)
             }
             if (attempt + 1 < RESTART_RECOVERY_ATTEMPTS) {

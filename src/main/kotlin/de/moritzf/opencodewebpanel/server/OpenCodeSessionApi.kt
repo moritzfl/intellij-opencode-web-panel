@@ -737,6 +737,7 @@ internal object OpenCodeSessionApi {
                         updated,
                         session.stringMember("parentID")?.takeIf { it.isNotBlank() },
                         sessionDirectory(session),
+                        session.stringMember("title"),
                     ),
                 )
             }

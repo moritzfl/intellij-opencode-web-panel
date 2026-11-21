@@ -15,11 +15,13 @@ import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
+import de.moritzf.opencodewebpanel.server.formatOpenCodeServerRuntimeLabel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicLong
@@ -31,8 +33,10 @@ internal class OpenCodeIdeNavigation(
     private val projectDirectory: () -> String?,
     private val coalesceKey: Any,
     private val serverDirectory: () -> String? = projectDirectory,
+    private val disposed: () -> Boolean = { false },
 ) {
     private val fileLinkRequestGeneration = AtomicLong()
+    private val codeReferenceRequestGeneration = AtomicLong()
 
     fun openFileLinkInIde(href: String?, basePath: String? = null) {
         val payload = OpenCodeServerProtocol.parseOpenFileLinkPayload(href)
@@ -50,6 +54,13 @@ internal class OpenCodeIdeNavigation(
                 )
                 .distinct()
         val requestGeneration = fileLinkRequestGeneration.incrementAndGet()
+        val recordMiss =
+            navigationMissRecorder(
+                OpenCodeNavigationMissKind.FILE_LINK,
+                targetHref,
+                projectBasePath,
+                baseCandidates.firstOrNull(),
+            )
         // Resolution hits the filesystem and may fall back to a bounded project search, so it
         // must not run on the browser callback thread. Neither caller uses the result.
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -59,11 +70,17 @@ internal class OpenCodeIdeNavigation(
                     baseCandidates,
                     guestToHostPrefixes = guestToHostPrefixes(),
                     home = pathHome(),
-                ) ?: return@executeOnPooledThread
+                )
             if (requestGeneration != fileLinkRequestGeneration.get()) return@executeOnPooledThread
-            val virtualFile =
-                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.path)
-                    ?: return@executeOnPooledThread
+            val virtualFile = target?.let {
+                LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it.path)
+            }
+            if (target == null || virtualFile == null) {
+                if (requestGeneration == fileLinkRequestGeneration.get()) {
+                    recordMiss?.invoke()
+                }
+                return@executeOnPooledThread
+            }
             val hintedLine = target.line
             ApplicationManager.getApplication().invokeLater {
                 if (requestGeneration != fileLinkRequestGeneration.get()) return@invokeLater
@@ -94,7 +111,16 @@ internal class OpenCodeIdeNavigation(
         val text = ref?.trim()?.ifBlank { null } ?: return
         val parsed = OpenCodeServerProtocol.parseCodeReference(text) ?: return
         val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(browser.cefBrowser.url)
-        val bases = listOfNotNull(routeBasePath, projectDirectory(), project.basePath).distinct()
+        val projectBasePath = projectDirectory()
+        val bases = listOfNotNull(routeBasePath, projectBasePath, project.basePath).distinct()
+        val requestGeneration = codeReferenceRequestGeneration.incrementAndGet()
+        val recordMiss =
+            navigationMissRecorder(
+                OpenCodeNavigationMissKind.CODE_REFERENCE,
+                text,
+                projectBasePath,
+                bases.firstOrNull(),
+            )
         // Path resolve hits the filesystem and may best-guess an incomplete subpath; keep it
         // off the browser JS-query callback thread.
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -115,11 +141,48 @@ internal class OpenCodeIdeNavigation(
                     virtualFile to (parsed.line ?: memberLine(virtualFile, parsed.memberName))
                 }
                 .finishOnUiThread(ModalityState.defaultModalityState()) { target ->
-                    if (target == null) return@finishOnUiThread
+                    if (target == null) {
+                        if (requestGeneration == codeReferenceRequestGeneration.get()) {
+                            recordMiss?.invoke()
+                        }
+                        return@finishOnUiThread
+                    }
                     navigateToEditor(target.first, target.second, parsed.column)
                 }
+                .expireWith(project)
+                .inSmartMode(project)
                 .coalesceBy(coalesceKey)
                 .submit(AppExecutorUtil.getAppExecutorService())
+        }
+    }
+
+    private fun navigationMissRecorder(
+        kind: OpenCodeNavigationMissKind,
+        target: String?,
+        projectBasePath: String?,
+        referenceBasePath: String?,
+    ): (() -> Unit)? {
+        if (!OpenCodeSettingsState.getInstance().logNavigationMisses) return null
+        val ideBasePath = project.basePath
+        val runtime = formatOpenCodeServerRuntimeLabel(serverManager.backendId)
+        val version = serverManager.getServerVersion()
+        return {
+            if (
+                !project.isDisposed &&
+                    !disposed() &&
+                    OpenCodeSettingsState.getInstance().logNavigationMisses
+            ) {
+                OpenCodeNavigationMissLog.getInstance(project)
+                    .record(
+                        kind,
+                        target,
+                        ideBasePath,
+                        projectBasePath,
+                        runtime,
+                        version,
+                        referenceDirectory = referenceBasePath,
+                    )
+            }
         }
     }
 

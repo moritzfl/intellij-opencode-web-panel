@@ -142,6 +142,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         JBCheckBox("Open web links in the system browser")
     private val enableCodeNavigationCheckBox =
         JBCheckBox("Also open file, class, and code references in chat")
+    private val logNavigationMissesCheckBox = JBCheckBox("Log navigation misses locally")
     private val openDiffsInIdeCheckBox =
         JBCheckBox("Open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click")
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
@@ -242,6 +243,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 { enableCodeNavigation },
                 { value -> enableCodeNavigation = value },
                 OpenCodeUiSetting.CODE_NAVIGATION,
+            ),
+            CheckBoxSettingBinding(
+                logNavigationMissesCheckBox,
+                OpenCodeSettingsTab.PANEL,
+                { logNavigationMisses },
+                { value -> logNavigationMisses = value },
             ),
             CheckBoxSettingBinding(
                 openDiffsInIdeCheckBox,
@@ -586,6 +593,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         .comment("Local file links and changed-file buttons open in the editor.")
                 }
                 indent { row { cell(enableCodeNavigationCheckBox) } }
+                row {
+                    cell(logNavigationMissesCheckBox)
+                        .comment(
+                            "Keeps missed references, project paths, OS, runtime, and OpenCode version in memory until the project closes.",
+                        )
+                }
                 row {
                     cell(openDiffsInIdeCheckBox)
                         .comment(

@@ -134,6 +134,13 @@ Most of these options change OpenCode's page in the panel. If one clashes with a
 - **Notifications and Status**: show OpenCode notifications in the IDE, optionally with Allow and Deny buttons on permission requests; show agent status on the tool window icon; hide prompts to switch to another session or project; warn when a conversation belongs to another folder or workspace (off by default).
 - **Recovery**: continue interrupted conversations after a restart; reconnect after sleep or a network change (OpenCode 1.x); reload the page when part of it fails to load; reload the panel when the embedded browser stops responding.
 
+#### Navigation diagnostics
+
+1. To capture misses, enable **Log navigation misses locally** under **Panel → Navigation and Input**. It is off by default. The last 100 entries stay in memory for the open IDE project, outside the IDE log. Each entry includes the missed file link or code reference, both absolute project paths, OS name and version, runtime (**Host CLI** or **Docker Sandbox**), and the running OpenCode version if known. You can clear the log at any time.
+2. For an in-project miss, **Check Public Repo** optionally adds the repository link to the selected log entry. It checks the `origin` name on GitHub.com or GitLab.com without using Git credentials. Private, internal, and unverified repositories are omitted. Logging itself makes no requests.
+3. Click **Run Analysis** to start a new conversation on the running project server with only file and text search tools allowed. Your configured model receives the log entry, including any verified link, with your home directory shortened to `~` in both project paths. Search results may contain paths and matching source lines. OpenCode saves the conversation. For OpenCode 1.x before 1.19.6, set `"share": "disabled"` in OpenCode config before running analysis.
+4. Copy the report from the OpenCode conversation and review it before sharing. Choose **Private Email Contact** to send it privately, or **Open Public GitHub Issue** to paste it into a public issue on the plugin's repository. The plugin never prefills, emails, or posts the report for you.
+
 ### Docker Sandboxes
 
 - **sbx Executable**: **Auto detect** or a **Custom path**, with the version found. Docker Sandboxes need **sbx 0.51.0** or later.

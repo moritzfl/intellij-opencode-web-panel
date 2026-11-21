@@ -97,6 +97,7 @@ internal fun openCodeGearActions() =
         add(OpenCodeUpgradeSandboxBinaryAction())
         add(OpenCodeOpenDevToolsAction())
         add(OpenCodeViewServerLogAction())
+        add(OpenCodeNavigationMissesAction())
         addSeparator()
         add(OpenCodeOpenProjectSettingsAction())
         add(OpenCodeOpenSettingsAction())

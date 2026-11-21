@@ -16,6 +16,7 @@ internal object OpenCodeHttpTransport {
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
+        followRedirects: Boolean = true,
     ): String? {
         return when (
             val result =
@@ -25,6 +26,7 @@ internal object OpenCodeHttpTransport {
                     connectTimeoutMillis,
                     readTimeoutMillis,
                     maxResponseChars,
+                    followRedirects,
                 )
         ) {
             is OpenCodeProtocolResult.Success -> result.value
@@ -38,6 +40,7 @@ internal object OpenCodeHttpTransport {
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
+        followRedirects: Boolean = true,
     ): OpenCodeProtocolResult<String> {
         return when (
             val result =
@@ -47,6 +50,7 @@ internal object OpenCodeHttpTransport {
                     connectTimeoutMillis,
                     readTimeoutMillis,
                     maxResponseChars,
+                    followRedirects = followRedirects,
                 )
         ) {
             is OpenCodeProtocolResult.Failure -> result
@@ -61,10 +65,12 @@ internal object OpenCodeHttpTransport {
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
         headerName: String? = null,
+        followRedirects: Boolean = true,
     ): OpenCodeProtocolResult<Pair<String, String?>> {
         return try {
             val connection = URI(url).toURL().openConnection() as HttpURLConnection
             try {
+                connection.instanceFollowRedirects = followRedirects
                 connection.connectTimeout = connectTimeoutMillis
                 connection.readTimeout = readTimeoutMillis
                 connection.requestMethod = "GET"
@@ -134,10 +140,41 @@ internal object OpenCodeHttpTransport {
         body: String?,
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
-    ): OpenCodeProtocolResult<Unit> {
+    ): OpenCodeProtocolResult<Unit> =
+        post(url, basicAuthHeader, body, connectTimeoutMillis, readTimeoutMillis) {
+            OpenCodeProtocolResult.Success(Unit)
+        }
+
+    fun httpPostJsonResponse(
+        url: String,
+        basicAuthHeader: String,
+        body: String,
+        connectTimeoutMillis: Int,
+        readTimeoutMillis: Int,
+        maxResponseChars: Int,
+    ): OpenCodeProtocolResult<String> =
+        post(url, basicAuthHeader, body, connectTimeoutMillis, readTimeoutMillis) { connection ->
+            val response =
+                connection.inputStream.bufferedReader().use { readBounded(it, maxResponseChars) }
+            if (response == null) {
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.TOO_LARGE)
+            } else {
+                OpenCodeProtocolResult.Success(response)
+            }
+        }
+
+    private fun <T> post(
+        url: String,
+        basicAuthHeader: String,
+        body: String?,
+        connectTimeoutMillis: Int,
+        readTimeoutMillis: Int,
+        onSuccess: (HttpURLConnection) -> OpenCodeProtocolResult<T>,
+    ): OpenCodeProtocolResult<T> {
         return try {
             val connection = URI(url).toURL().openConnection() as HttpURLConnection
             try {
+                connection.instanceFollowRedirects = false
                 connection.connectTimeout = connectTimeoutMillis
                 connection.readTimeout = readTimeoutMillis
                 connection.requestMethod = "POST"
@@ -153,7 +190,7 @@ internal object OpenCodeHttpTransport {
                 }
                 val status = connection.responseCode
                 if (status in 200..299) {
-                    OpenCodeProtocolResult.Success(Unit)
+                    onSuccess(connection)
                 } else {
                     OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.HTTP, status)
                 }

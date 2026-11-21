@@ -37,6 +37,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
     var openFileLinksInIde: Boolean = true
     var openExternalLinksInBrowser: Boolean = true
     var enableCodeNavigation: Boolean = true
+    @Volatile var logNavigationMisses: Boolean = false
     var openDiffsInIde: Boolean = true
     var enableChatFileDrop: Boolean = true
     var forceCompactLayout: Boolean = true
@@ -87,6 +88,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
         openFileLinksInIde = state.openFileLinksInIde
         openExternalLinksInBrowser = state.openExternalLinksInBrowser
         enableCodeNavigation = state.enableCodeNavigation
+        logNavigationMisses = state.logNavigationMisses
         openDiffsInIde = state.openDiffsInIde
         enableChatFileDrop = state.enableChatFileDrop
         forceCompactLayout = state.forceCompactLayout

@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to a local log of missed file links and code references, with both
+  absolute project paths, IDE OS, runtime, and OpenCode version. **Navigation
+  Misses…** in the panel gear menu can verify a public GitHub or GitLab
+  repository link, run a search-only analysis on demand, and open the private
+  email contact or public GitHub issue form for reports you choose to share.
+
 ### Changed
 
 - **Mounts** and **Kits** in the project settings are added through a chooser.

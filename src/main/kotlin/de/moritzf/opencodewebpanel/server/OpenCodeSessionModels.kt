@@ -32,6 +32,7 @@ internal data class OpenCodeSessionSummary(
     val updatedMillis: Long,
     val parentID: String? = null,
     val directory: String? = null,
+    val title: String? = null,
 )
 
 internal enum class OpenCodePermissionResponse(val jsonValue: String) {

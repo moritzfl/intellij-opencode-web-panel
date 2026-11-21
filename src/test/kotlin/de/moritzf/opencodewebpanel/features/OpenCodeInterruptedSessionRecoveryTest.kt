@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionSummary
@@ -93,6 +94,29 @@ class OpenCodeInterruptedSessionRecoveryTest {
 
         assertEquals(2, harness.listCalls)
         assertEquals(listOf("ses_1"), harness.sent)
+    }
+
+    @Test
+    fun diagnosticConversationIsNotResumedByRestartOrSuspendRecovery() {
+        val harness = Harness()
+        val diagnostics =
+            OpenCodeProtocolResult.Success(
+                listOf(
+                    OpenCodeSessionSummary(
+                        "ses_diag",
+                        1L,
+                        title = OpenCodeNavigationAnalysis.TITLE,
+                    ),
+                ),
+            )
+        harness.sessionResults.add(diagnostics)
+        harness.sessionResults.add(diagnostics)
+        val recovery = harness.recovery()
+        recovery.checkAndContinue()
+        recovery.onResumedFromSuspend(1_000, 60_000)
+        assertEquals(2, harness.listCalls)
+        assertEquals(0, harness.messageCalls)
+        assertEquals(emptyList<String>(), harness.sent)
     }
 
     @Test

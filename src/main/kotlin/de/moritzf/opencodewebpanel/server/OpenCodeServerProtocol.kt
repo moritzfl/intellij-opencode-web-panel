@@ -708,6 +708,21 @@ internal object OpenCodeServerProtocol {
 
     fun isSessionId(value: String): Boolean = OpenCodeApiContract.isSessionId(value)
 
+    internal fun startNavigationAnalysis(
+        connection: OpenCodeServerConnection,
+        directory: String,
+        prompt: String,
+        stillCurrent: () -> Boolean,
+    ): OpenCodeNavigationAnalysisResult =
+        OpenCodeNavigationAnalysis.start(
+            connection,
+            buildBasicAuthHeader(connection.password),
+            directory,
+            prompt,
+            stillCurrent,
+            ::isSameFilesystemPath,
+        )
+
     fun isMessageId(value: String): Boolean = OpenCodeApiContract.isMessageId(value)
 
     fun isPartId(value: String): Boolean = OpenCodeApiContract.isPartId(value)
@@ -754,6 +769,13 @@ internal object OpenCodeServerProtocol {
             fallbackToProjectFileName = pathPart.startsWith("sandbox:", ignoreCase = true),
         )
     }
+
+    /** Path spellings for privacy checks, with no environment expansion or filesystem guesses. */
+    internal fun navigationDiagnosticLinkPaths(href: String): List<Path> =
+        parseFileLink(cleanFileLinkHref(href), environment = emptyMap())
+            ?.paths
+            ?.map { it.path }
+            .orEmpty()
 
     /** Parses one path text; returns null for text that is not a legal path on this platform. */
     private fun spellingOf(text: String, line: Int?, column: Int?): PathSpelling? {
