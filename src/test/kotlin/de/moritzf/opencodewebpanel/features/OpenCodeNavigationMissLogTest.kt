@@ -154,12 +154,12 @@ class OpenCodeNavigationMissLogTest {
             enabled = true,
         )
         val miss = log.snapshot().single()
-        assertFalse(miss.analysisPrompt().contains("publicRepository"))
+        assertFalse(miss.analysisPrompt().contains("\"publicRepository\":"))
         val link = "https://github.com/org/repo"
         val updated = checkNotNull(log.attachPublicRepository(miss, link))
         val reopened = OpenCodeNavigationMissLog(logPath())
         assertEquals(updated, reopened.snapshot().single())
-        assertTrue(updated.details().contains("Public repository: $link"))
+        assertTrue(updated.details().contains("Public project repository: $link"))
         assertTrue(checkNotNull(reopened.readForAnalysis(updated)).analysisPrompt().contains(link))
         assertNull(reopened.readForAnalysis(miss))
         Files.writeString(

@@ -9,9 +9,9 @@
 - Opt in under **Server → Startup and Logs** to saving missed file links and
   code references to a per-project log, with both absolute paths, IDE OS,
   runtime, and OpenCode version. **Navigation Misses…** in the panel gear menu
-  can verify a public GitHub or GitLab repository link, analyze a selected
-  entry from disk on demand, and open the private email contact or public
-  GitHub issue form.
+  can add the affected project's public GitHub or GitLab repository to help
+  reproduce the miss, analyze a selected entry from disk on demand, and open
+  the private email contact or public GitHub issue form.
 
 ### Changed
 

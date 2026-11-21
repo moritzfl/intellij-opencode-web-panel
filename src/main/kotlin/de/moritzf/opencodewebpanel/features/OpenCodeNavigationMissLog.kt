@@ -51,7 +51,8 @@ internal data class OpenCodeNavigationMiss(
         Runtime: $runtime
         OpenCode version: ${openCodeVersion ?: "Unavailable"}
         """
-            .trimIndent() + publicRepositoryUrl?.let { "\nPublic repository: $it" }.orEmpty()
+            .trimIndent() +
+            publicRepositoryUrl?.let { "\nPublic project repository: $it" }.orEmpty()
 
     fun analysisPrompt(): String {
         val evidence =
@@ -71,10 +72,11 @@ internal data class OpenCodeNavigationMiss(
             $evidence
 
             Write a concise report (at most 6 lines): missed reference; IDE OS, runtime, and
-            OpenCode version (if known); both project roots as given (do not expand ~) and the
-            public repository link if provided; verdict
+            OpenCode version (if known); both project roots as given (do not expand ~); verdict
             (found, ambiguous, or not found); verified workspace-relative path:line if available;
-            and a likely reason if supported by evidence.
+            and a likely reason if supported by evidence. If publicRepository is present, include
+            the full URL as the public Git repository of the project where navigation failed,
+            so the maintainer can check it out to try to reproduce the miss.
             Do not quote source or secrets. Do not send or share the report.
             """
             .trimIndent()

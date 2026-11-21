@@ -26,6 +26,7 @@ import java.awt.event.ActionEvent
 import java.io.IOException
 import javax.swing.Action
 import javax.swing.DefaultListCellRenderer
+import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
 import javax.swing.ListSelectionModel
@@ -137,15 +138,16 @@ private class OpenCodeNavigationMissesDialog(
         }
     private val repositoryStatus = JBLabel()
     private val repositoryAction =
-        object : DialogWrapperAction("Check Public Repo") {
+        object : DialogWrapperAction("Add Public Project Repository") {
             override fun doAction(e: ActionEvent?) {
                 val miss = selectedMiss ?: return
                 if (!TrustedProjects.isProjectTrusted(project)) {
-                    repositoryStatus.text = "Checking a repository requires a trusted project."
+                    repositoryStatus.text =
+                        "Checking the Git repository requires a trusted project."
                     return
                 }
                 val checked =
-                    withLogProgress(project, "Checking Public Repository") {
+                    withLogProgress(project, "Checking Project Repository") {
                         miss.verifyPublicRepository()?.let { log.attachPublicRepository(miss, it) }
                     } ?: return
                 val updated = checked.getOrElse {
@@ -153,7 +155,7 @@ private class OpenCodeNavigationMissesDialog(
                     return
                 }
                 if (updated == null) {
-                    repositoryStatus.text = "No public in-project repository could be verified."
+                    repositoryStatus.text = "No public repository could be verified for this miss."
                     return
                 }
                 val row = model.items.indexOf(miss)
@@ -163,6 +165,7 @@ private class OpenCodeNavigationMissesDialog(
                 }
             }
         }
+    private val addRepositoryButton = JButton(repositoryAction)
     private val selectedMiss: OpenCodeNavigationMiss?
         get() = misses.selectedValue
 
@@ -185,8 +188,7 @@ private class OpenCodeNavigationMissesDialog(
         if (isOK) runAnalysis(miss)
     }
 
-    override fun createActions(): Array<Action> =
-        arrayOf(clearAction, repositoryAction, okAction, cancelAction)
+    override fun createActions(): Array<Action> = arrayOf(clearAction, okAction, cancelAction)
 
     override fun createLeftSideActions(): Array<Action> = arrayOf(contactAction, publicIssueAction)
 
@@ -195,20 +197,21 @@ private class OpenCodeNavigationMissesDialog(
         row { cell(JBScrollPane(misses)).align(AlignX.FILL) }
         row { cell(JBScrollPane(details)).align(AlignX.FILL) }
         row {
-            cell(
-                JBLabel(
-                    "<html>Analysis sends the reference, project paths (~ for your home),<br>" +
-                        "OS, runtime, OpenCode version, and any verified public link to your model.<br>" +
-                        "Search results may contain paths and matching source lines. OpenCode saves the conversation.</html>",
-                ),
-            )
-        }
-        row {
-            comment(
-                "Check Public Repo sends only the repo name to its host (GitHub.com or GitLab.com).",
-            )
+            cell(addRepositoryButton)
+                .comment(
+                    "Optional: include the project’s public Git repository so the maintainer can check it out " +
+                        "and try to reproduce the miss. This checks the project’s Git origin on GitHub.com or GitLab.com " +
+                        "and adds the link only if it is public.",
+                )
         }
         row { cell(repositoryStatus) }
+        row {
+            comment(
+                "Run Analysis sends this entry to your configured model, including the project repository " +
+                    "if added. It shortens your home directory to ~ in the two project paths. OpenCode saves " +
+                    "the conversation, and search results may include matching source lines.",
+            )
+        }
         row {
             comment(
                 "Review the report before emailing it privately or pasting it into a public GitHub issue.",
@@ -220,7 +223,9 @@ private class OpenCodeNavigationMissesDialog(
         val miss = selectedMiss
         details.text = miss?.details().orEmpty()
         details.caretPosition = 0
-        repositoryStatus.text = ""
+        repositoryStatus.text =
+            if (miss?.publicRepositoryUrl != null) "Public project repository added to this entry."
+            else ""
         repositoryAction.isEnabled =
             miss?.openCodeDirectory != null && miss.publicRepositoryUrl == null
         setOKActionEnabled(miss?.openCodeDirectory != null)

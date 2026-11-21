@@ -56,6 +56,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Action
+import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JFrame
 import javax.swing.JList
@@ -436,15 +437,21 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val details = (dialogField(dialog, "details") as JTextArea).text
                     assertTrue(
                         details,
-                        details.contains("sample.Widget") &&
+                        details.contains(reference) &&
                             details.contains(runtime) &&
                             details.contains(connection.version!!),
                     )
                     if (publicRepo != null) {
-                        clickDialogAction(dialog, "Check Public Repo")
+                        val button = dialogField(dialog, "addRepositoryButton") as JButton
+                        assertEquals("Add Public Project Repository", button.text)
+                        assertTrue(button.isEnabled)
+                        button.doClick(0)
                         assertEquals(publicRepo, log.snapshot().first().publicRepositoryUrl)
+                        assertFalse(button.isEnabled)
                         assertTrue(
-                            (dialogField(dialog, "details") as JTextArea).text.contains(publicRepo),
+                            (dialogField(dialog, "details") as JTextArea)
+                                .text
+                                .contains("Public project repository: $publicRepo"),
                         )
                     }
                     clickDialogAction(dialog, "Private Email Contact")
