@@ -109,7 +109,7 @@ try {
     await delay(100);
   }
   const env = { ...process.env, OPENCODE_SERVER_PASSWORD: password };
-  process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env }));
+  process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
   process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   await run('./gradlew', ['exportBrowserContract', `-PbrowserContractDirectory=${workspace}`, `-PbrowserContractOrigin=${origin}`, '--console=plain']);
   const snippets = JSON.parse(await readFile(path.join(repo, 'build/browser-contract/snippets.json'), 'utf8'));

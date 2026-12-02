@@ -14,6 +14,7 @@
 # Quoted attribute markers (`"data-file"`) also match the backtick form CLI 2.x minifies to.
 
 set -euo pipefail
+export LC_ALL=C
 
 BASE_URL="${1:-http://127.0.0.1:4096}"
 PASSWORD="${OPENCODE_SERVER_PASSWORD:?set OPENCODE_SERVER_PASSWORD}"
@@ -22,7 +23,7 @@ AUTH="opencode:${PASSWORD}"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
-curl -fsu "$AUTH" "$BASE_URL/" -o "$WORKDIR/index.html"
+curl --connect-timeout 5 --max-time 30 -fsu "$AUTH" "$BASE_URL/" -o "$WORKDIR/index.html"
 
 CLI2X=0
 ASSET_PREFIX="assets"
@@ -31,65 +32,60 @@ if grep -q '/_assets/' "$WORKDIR/index.html"; then
   ASSET_PREFIX="_assets"
 fi
 
-mkdir -p "$WORKDIR/js"
-: > "$WORKDIR/queue"
-index_files=()
-while IFS= read -r asset; do
-  name="${asset##*/}"
-  echo "$name" >> "$WORKDIR/queue"
-  index_files+=("$WORKDIR/js/$name")
-done < <(grep -oE "/?_?assets/[A-Za-z0-9._-]+\.js" "$WORKDIR/index.html" | sort -u)
-if [ ! -s "$WORKDIR/queue" ]; then
-  echo "FAIL: no JS assets found in $BASE_URL/ (auth problem or layout change?)" >&2
-  exit 1
-fi
-
 export AUTH BASE_URL ASSET_PREFIX
-JS_DIR="$WORKDIR/js"
-export JS_DIR
+# Fetch the graph over reused connections. CLI 2.4 has over 2,000 chunks; starting
+# a subprocess or storing a separate file per chunk can exhaust the gate's budget.
+node --input-type=module - "$WORKDIR" > "$WORKDIR/assets.count" <<'JS'
+import { open, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 
-skip_chunk() {
-  case "$1" in
-    alert-*|bip-bop-*|nope-*|yup-*|staplebops-*|mermaid-*) return 0 ;;
-  esac
-  return 1
+const root = process.argv[2];
+const { AUTH, BASE_URL, ASSET_PREFIX } = process.env;
+const authorization = `Basic ${Buffer.from(AUTH).toString('base64')}`;
+const asset = /_?assets\/([A-Za-z0-9._-]+\.js)/g;
+const imports = /(?:from\s*|import\s*\(?\s*)(["'`])\.\/([A-Za-z0-9._-]+\.js)\1/g;
+const lazy = /^(?:route|file|shell|screen|session|command|dialog|incompatible|composer|panel|home|titlebar|new-session|server|select|loader)-/;
+const excluded = /^(?:alert|bip-bop|nope|yup|staplebops|mermaid)-/;
+const entries = new Set(Array.from((await readFile(join(root, 'index.html'), 'utf8')).matchAll(asset), match => match[1]));
+const queued = new Set();
+const queue = [];
+const enqueue = name => {
+  if (queued.has(name) || excluded.test(name)) return;
+  queued.add(name);
+  queue.push(name);
+};
+entries.forEach(enqueue);
+if (!queue.length) throw new Error(`FAIL: no JS assets found in ${BASE_URL}/`);
+
+const bundle = await open(join(root, 'bundle.js'), 'w');
+try {
+  for (let offset = 0; offset < queue.length;) {
+    const names = queue.slice(offset, offset + 16);
+    offset += names.length;
+    const bodies = await Promise.all(names.map(async name => {
+      const url = `${BASE_URL}/${ASSET_PREFIX}/${name}`;
+      const response = await fetch(url, {
+        headers: { authorization }, redirect: 'error', signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`FAIL fetch ${url}: HTTP ${response.status}`);
+      return response.text();
+    }));
+    for (const [index, body] of bodies.entries()) {
+      for (const match of body.matchAll(imports)) enqueue(match[2]);
+      if (entries.has(names[index])) {
+        for (const match of body.matchAll(asset)) {
+          if (lazy.test(match[1])) enqueue(match[1]);
+        }
+      }
+    }
+    await bundle.appendFile(bodies.join('\n') + '\n');
+  }
+} finally {
+  await bundle.close();
 }
-
-first_round=1
-while [ -s "$WORKDIR/queue" ]; do
-  sort -u "$WORKDIR/queue" -o "$WORKDIR/queue.uniq"
-  : > "$WORKDIR/queue"
-  : > "$WORKDIR/this_round"
-  files=()
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    [ -f "$JS_DIR/$name" ] && continue
-    skip_chunk "$name" && continue
-    echo "$name" >> "$WORKDIR/this_round"
-    files+=("$JS_DIR/$name")
-  done < "$WORKDIR/queue.uniq"
-  if [ ! -s "$WORKDIR/this_round" ]; then
-    break
-  fi
-  cat "$WORKDIR/this_round" | xargs -P 8 -I{} sh -c \
-    'curl --connect-timeout 5 --max-time 30 -fsu "$AUTH" "$BASE_URL/$ASSET_PREFIX/$1" -o "$JS_DIR/$1" || { echo "FAIL fetch $ASSET_PREFIX/$1" >&2; exit 1; }' _ '{}'
-  {
-    # 2.0.25 moved Markdown into a statically imported chunk. Only following import(`...`)
-    # misses its DOM markers even though the browser loads them normally. Scan each round in
-    # one grep process: a complete 2.x graph has over a thousand chunks.
-    grep -hoE "(from[[:space:]]*|import[[:space:]]*\\(?[[:space:]]*)[\"'\`]\\./[A-Za-z0-9._-]+\\.js[\"'\`]" "${files[@]}" 2>/dev/null \
-      | sed -E 's#.*\./##; s/.$//' || true
-    if [ "$first_round" = 1 ]; then
-      grep -hoE '_?assets/[A-Za-z0-9._-]+\.js' "${index_files[@]}" 2>/dev/null | sed 's#.*/##' \
-        | grep -E '^(route-|file-|shell-|screen-|session-|command-|dialog-|incompatible-|composer-|panel-|home-|titlebar-|new-session-|server-|select-|loader-)' \
-        || true
-    fi
-  } | sort -u >> "$WORKDIR/queue"
-  first_round=0
-done
-
-ASSET_COUNT="$(find "$JS_DIR" -type f -name '*.js' | wc -l | tr -d ' ')"
-cat "$JS_DIR"/*.js > "$WORKDIR/bundle.js"
+console.log(queue.length);
+JS
+read -r ASSET_COUNT < "$WORKDIR/assets.count"
 
 # Shared markers: present on both 1.18 and CLI 2.x after lazy chunks are included.
 # Generic attrs stay in their compiled quoted form so `data-file` does not match `data-filename`.
