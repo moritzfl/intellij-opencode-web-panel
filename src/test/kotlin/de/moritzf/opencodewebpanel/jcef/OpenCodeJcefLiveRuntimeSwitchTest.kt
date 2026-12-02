@@ -40,6 +40,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeFileDropHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeWaylandClipboard
 import de.moritzf.opencodewebpanel.server.OpenCodeProcessTerminator
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
@@ -1025,8 +1026,21 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     @Test
     fun panelInjectionLifecycleDeliversHeartbeatsAndRemovesDisabledPatches() {
         val origin = origins[0]
-        val protocol =
-            OpenCodeServerProtocol.detectWireProtocol(origin, "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==")
+        val connection =
+            OpenCodeServerProtocol.probeServerConnection(
+                OpenCodeServerConnection(
+                    origin,
+                    "probe-only",
+                    null,
+                    OpenCodeWireProtocol.UNKNOWN,
+                    0,
+                    0,
+                ),
+            )
+        val protocol = connection.wireProtocol
+        if (protocol == OpenCodeWireProtocol.V2_CLI) {
+            assertEquals(workspace, connection.locationDirectory)
+        }
         val settings = OpenCodeSettingsState()
         ApplicationManager.getApplication()
             .replaceService(OpenCodeSettingsState::class.java, settings, disposable.disposable)
@@ -1038,6 +1052,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 when (method.name) {
                     "getServerUrl" -> origin
                     "getWireProtocol" -> protocol
+                    "getConnection" -> connection
                     else -> error("Unexpected injection backend call: ${method.name}")
                 }
             } as OpenCodeServerBackend

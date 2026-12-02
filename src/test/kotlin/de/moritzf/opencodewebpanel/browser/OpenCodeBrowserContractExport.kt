@@ -13,6 +13,12 @@ object OpenCodeBrowserContractExport {
         val snippets =
             mapOf(
                 "seed" to OpenCodeBrowserSnippets.buildOpenProjectScript(directory, origin),
+                "seedProjectIds" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        directory,
+                        origin,
+                        selectLegacyProject = false,
+                    ),
                 "capturePaste" to
                     OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(
                         "paste-contract",

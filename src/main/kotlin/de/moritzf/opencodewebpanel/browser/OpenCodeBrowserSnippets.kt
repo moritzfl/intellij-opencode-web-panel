@@ -27,8 +27,8 @@ internal object OpenCodeBrowserSnippets {
     /**
      * Seeds the opencode SPA's project state for [projectBasePath].
      *
-     * Inject from `onLoadStart` so `lastProject` is set before the SPA bundle reads localStorage.
-     * Session choice is left to OpenCode (tabs / lastProjectSession).
+     * Seed before the SPA reads localStorage. CLI 2.2+ migrates the projects entry into its own
+     * used-project list and ignores the old directory-based `lastProject`.
      *
      * Auto-port loopback origins are reused across IDE projects. OpenCode 2 persists session tabs
      * by origin (`opencode.window.browser.dat:tabs`), so a previous occupant's `ses_` ids reopen as
@@ -37,7 +37,13 @@ internal object OpenCodeBrowserSnippets {
     fun buildOpenProjectScript(
         projectBasePath: String?,
         serverUrl: String? = null,
-    ): String? = OpenCodeStorageScripts.buildOpenProjectScript(projectBasePath, serverUrl)
+        selectLegacyProject: Boolean = true,
+    ): String? =
+        OpenCodeStorageScripts.buildOpenProjectScript(
+            projectBasePath,
+            serverUrl,
+            selectLegacyProject,
+        )
 
     /**
      * User-invoked escape hatch (not an injection feature): wipes the page's localStorage and

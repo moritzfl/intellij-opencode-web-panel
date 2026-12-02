@@ -122,6 +122,7 @@ internal class SbxOpenCodeServerBackend(
     private var authServerUrl: String? = null
     private var authServerPassword: String? = null
     private var serverVersion: String? = null
+    private var locationDirectory: String? = null
     private val warnings = OpenCodeBackendWarnings()
     private var wireProtocol = OpenCodeWireProtocol.UNKNOWN
     private var serverGeneration = 0L
@@ -391,6 +392,7 @@ internal class SbxOpenCodeServerBackend(
                 wireProtocol,
                 serverGeneration,
                 serverGenerationStartedAtMillis,
+                locationDirectory,
             )
         }
 
@@ -1206,7 +1208,7 @@ internal class SbxOpenCodeServerBackend(
                 serverUrl = healthyUrl
                 rememberBrowserAuth(url = healthyUrl)
             }
-            refreshServerVersion()
+            refreshServerConnection()
             // Each version is a different Docker kit; switching an existing VM needs a new one.
             // Adopted VMs keep whatever their owner provisioned.
             val mismatch =
@@ -1740,15 +1742,14 @@ internal class SbxOpenCodeServerBackend(
         )
     }
 
-    private fun refreshServerVersion() {
+    private fun refreshServerConnection() {
         val target = getConnection() ?: return
-        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(target.password)
-        val version = OpenCodeServerProtocol.fetchServerVersion(target.url, auth)
-        val protocol = OpenCodeServerProtocol.detectWireProtocol(target.url, auth)
+        val resolved = OpenCodeServerProtocol.probeServerConnection(target)
         synchronized(lock) {
             if (target.sameProcess(getConnection())) {
-                serverVersion = version
-                wireProtocol = protocol
+                serverVersion = resolved.version
+                wireProtocol = resolved.wireProtocol
+                locationDirectory = resolved.locationDirectory
             }
         }
     }
@@ -1775,6 +1776,7 @@ internal class SbxOpenCodeServerBackend(
             serverUrl = null
             serverPassword = null
             serverVersion = null
+            locationDirectory = null
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
         }
         if (!url.isNullOrBlank() && !password.isNullOrBlank()) {

@@ -40,6 +40,7 @@ internal object OpenCodeApiContract {
     const val STATUS_PATH = "/api/status"
     /** CLI 2.0.8+ renamed [STATUS_PATH] to this. Same `{version,pid,urls}` identity JSON. */
     const val INFO_PATH = "/api/info"
+    const val LOCATION_PATH = "/api/location"
     const val GLOBAL_EVENT_PATH = "/global/event"
     const val CLI_EVENT_PATH = "/api/event"
     const val DISPOSE_PATH = "/global/dispose"

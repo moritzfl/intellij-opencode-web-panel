@@ -6,8 +6,18 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     try { localStorage.setItem('opencode.global.dat:language', JSON.stringify({ locale: 'en' })); } catch (_) {}
   });
   await page.setExtraHTTPHeaders({ Authorization: authorization });
-  const identity = await page.request.get(`${origin}/api/info`, { headers: { Authorization: authorization } });
-  const v2 = (identity.headers()['content-type'] || '').includes('application/json') && identity.ok();
+  const getJson = async path => {
+    const response = await page.request.get(`${origin}${path}`, { headers: { Authorization: authorization } });
+    return response.ok() && response.headers()['content-type']?.includes('application/json')
+      ? response.json() : null;
+  };
+  const health = await getJson('/global/health');
+  const identity = health?.healthy === true ? null : (await getJson('/api/info')) ?? (await getJson('/api/status'));
+  const v2 = Number.isInteger(identity?.pid) && typeof identity?.version === 'string';
+  const version = v2 ? identity.version.match(/(\d+)\.(\d+)\.(\d+)/) : null;
+  const usesProjectIds = version && (Number(version[1]) > 2 || Number(version[2]) >= 2);
+  const seed = usesProjectIds ? snippets.seedProjectIds : snippets.seed;
+  const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
   const response = await page.request.post(v2 ? `${origin}/api/session` : `${origin}/session?directory=${encodeURIComponent(workspace)}`, {
     headers: { Authorization: authorization },
     data: v2 ? { title: 'Browser contract', location: { directory: workspace } } : { title: 'Browser contract' },
@@ -43,7 +53,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     assert(imported.ok(), `Transcript import failed: ${await imported.text()}`);
     session = (await imported.json()).data;
   }
-  await page.addInitScript(snippets.seed);
+  await page.addInitScript(seed);
   await page.setViewportSize({ width: 1500, height: 1000 });
   await page.goto(`${origin}/server/${serverKey}/session/${session.id}`);
   await page.locator('main [contenteditable=true]').waitFor();
@@ -66,7 +76,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await page.evaluate(snippets.nativePaste);
   assert(await page.evaluate(() => window.__pasteResult) === 'native', 'Unavailable clipboard did not request native fallback');
   if (v2) {
-    const version = (await identity.json()).version.match(/(\d+)\.(\d+)\.(\d+)/);
     if (version && (Number(version[1]) > 2 || Number(version[2]) >= 3)) {
       // Exercise the actual promo queue on the real page. Accelerate only its two-minute startup
       // delay; no synthetic cards or translated-text selectors. Both known products must display
@@ -77,7 +86,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         });
         try {
           const promo = await context.newPage();
-          await promo.addInitScript(snippets.seed);
+          await promo.addInitScript(seed);
           await promo.addInitScript(({ tip, script }) => {
             const key = 'opencode.global.dat:tips.queue';
             window.__nativeTipRead = Storage.prototype.getItem;
@@ -163,7 +172,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const preview = home.locator('[data-opencode-intellij-path-preview]');
     await preview.waitFor();
     const previewPath = await preview.locator('[data-slot="detail"]').textContent();
-    const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
     assert(normalizeTempPath(previewPath) === normalizeTempPath(workspace), 'Home hover lost the session directory');
     assert(await preview.locator('[data-slot="title"]').textContent() === session.title, 'Home hover lost the session title');
     const search = home.locator('input[aria-controls="home-session-search-results"]');
@@ -196,7 +204,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       });
       const narrow = await narrowContext.newPage();
       await narrow.addInitScript(countMessageRequests);
-      await narrow.addInitScript(snippets.seed);
+      await narrow.addInitScript(seed);
       if (early) await narrow.addInitScript(snippets.responseModel);
       await narrow.goto(`${origin}/server/${serverKey}/session/${session.id}`);
       await narrow.locator('[data-slot="text-part-meta"]').waitFor({ state: 'attached' });
@@ -407,7 +415,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     window.__chunkCalls = [];
     window.addEventListener('error', event => event.stopImmediatePropagation(), true);
     window.addEventListener('unhandledrejection', event => event.stopImmediatePropagation(), true);
-    ${snippets.seed}
+    ${seed}
     ${snippets.chunks}
   `);
   await broken.route(/\/(?:_?assets)\/(?:new-session|route)-[^/]*\.js/, route => {

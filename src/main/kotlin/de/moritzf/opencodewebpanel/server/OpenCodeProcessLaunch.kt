@@ -104,7 +104,9 @@ internal object OpenCodeProcessLaunch {
             if (autoDetect) {
                 yieldAll(directories.asSequence().map { File(it, sidecar) })
                 yieldAll(
-                    candidates.flatMap { OpenCodeDesktopInstallation.bundledExecutables(it, osName) },
+                    candidates.flatMap {
+                        OpenCodeDesktopInstallation.bundledExecutables(it, osName)
+                    },
                 )
             }
             // An install root can contain a GUI named OpenCode.exe. Look for the sidecar

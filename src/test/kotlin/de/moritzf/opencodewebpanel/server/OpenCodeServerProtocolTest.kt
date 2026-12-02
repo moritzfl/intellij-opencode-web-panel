@@ -1029,7 +1029,7 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun adoptOpenCodeDirectoryPrefersTheServerSpellingOfTheSameFolder() {
+    fun serverDirectoryPrefersTheServerSpellingOfTheSameHostWorkingDirectory() {
         val root = tempDir("opencode-adopt-dir")
         try {
             val target = Files.createDirectory(root.resolve("target"))
@@ -1037,7 +1037,8 @@ class OpenCodeServerProtocolTest {
             if (runCatching { Files.createSymbolicLink(link, target) }.isSuccess) {
                 assertEquals(
                     target.toRealPath().toString(),
-                    OpenCodeServerProtocol.adoptOpenCodeDirectory(
+                    OpenCodeHostPaths.serverDirectory(
+                        OpenCodeServerBackend.NATIVE_ID,
                         link.toString(),
                         target.toRealPath().toString(),
                     ),
@@ -1049,10 +1050,14 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun adoptOpenCodeDirectoryKeepsTheProjectRootWhenTheServerPathIsADifferentFolder() {
+    fun serverDirectoryRetainsTheConfiguredWorkingDirectoryWhenTheServerPathIsDifferent() {
         assertEquals(
-            OpenCodeServerProtocol.canonicalOpenCodeDirectory("/tmp/project"),
-            OpenCodeServerProtocol.adoptOpenCodeDirectory("/tmp/project", "/tmp/project-worktree"),
+            "/tmp/project/app",
+            OpenCodeHostPaths.serverDirectory(
+                OpenCodeServerBackend.NATIVE_ID,
+                "/tmp/project/app",
+                "/tmp/project",
+            ),
         )
     }
 
@@ -2082,6 +2087,32 @@ class OpenCodeServerProtocolTest {
             expectedRequestLine = "GET ${OpenCodeServerProtocol.GLOBAL_HEALTH_PATH} HTTP/1.1",
         ) { url ->
             assertNull(OpenCodeServerProtocol.fetchServerVersion(url, null))
+        }
+    }
+
+    @Test
+    fun fetchServerLocationReadsOnlyTheAuthenticatedDefaultWorkingDirectory() {
+        val auth = OpenCodeServerProtocol.buildBasicAuthHeader("location-test")
+        val body = """{"directory":"/project/app","project":{"id":"test","canonical":"/project"}}"""
+        withSingleRequestHttpServer(
+            body = body,
+            expectedRequestLine = "GET /api/location HTTP/1.1",
+            expectedAuthorization = auth,
+        ) { url ->
+            assertEquals(
+                "/project/app",
+                OpenCodeServerProtocol.fetchServerLocationDirectory(url, auth),
+            )
+        }
+        listOf("<!doctype html>", """{"directory":"relative"}""", """{"directory":5}""").forEach {
+            invalid ->
+            withSingleRequestHttpServer(
+                body = invalid,
+                expectedRequestLine = "GET /api/location HTTP/1.1",
+                expectedAuthorization = auth,
+            ) { url ->
+                assertNull(OpenCodeServerProtocol.fetchServerLocationDirectory(url, auth))
+            }
         }
     }
 

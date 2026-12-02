@@ -331,17 +331,6 @@ internal object OpenCodeServerProtocol {
         return resolved
     }
 
-    /**
-     * Prefer the server's session-directory spelling when it is the same folder as [idePath].
-     * Worktree/sandbox paths are left alone so `lastProject` stays the project root.
-     */
-    fun adoptOpenCodeDirectory(idePath: String?, serverPath: String?): String? {
-        val canonical =
-            canonicalOpenCodeDirectory(idePath) ?: idePath?.trim()?.takeIf { it.isNotBlank() }
-        val server = serverPath?.trim()?.takeIf { it.isNotBlank() } ?: return canonical
-        return if (isSameFilesystemPath(canonical ?: idePath, server)) server else canonical
-    }
-
     private val canonicalDirectoryCache = ConcurrentHashMap<String, String>()
     private val canonicalPathCache = ConcurrentHashMap<String, String>()
 
@@ -1528,6 +1517,38 @@ internal object OpenCodeServerProtocol {
     }
 
     /**
+     * Read the serve process's default location once off the EDT; this also registers the project.
+     */
+    fun probeServerConnection(connection: OpenCodeServerConnection): OpenCodeServerConnection {
+        val auth = buildBasicAuthHeader(connection.password)
+        val version = fetchServerVersion(connection.url, auth)
+        val protocol = detectWireProtocol(connection.url, auth)
+        return connection.copy(
+            version = version,
+            wireProtocol = protocol,
+            locationDirectory =
+                if (protocol == OpenCodeWireProtocol.V2_CLI) {
+                    fetchServerLocationDirectory(connection.url, auth)
+                } else null,
+        )
+    }
+
+    fun fetchServerLocationDirectory(serverUrl: String, basicAuthHeader: String): String? {
+        val result =
+            httpGetResult(
+                buildServerRootUrl(serverUrl) + OpenCodeApiContract.LOCATION_PATH,
+                basicAuthHeader,
+                connectTimeoutMillis = 1_000,
+                readTimeoutMillis = 2_000,
+                maxResponseChars = 64 * 1024,
+                followRedirects = false,
+            )
+        return jsonObject(result)?.stringMember("directory")?.takeIf {
+            looksLikeAbsoluteFilesystemPath(it) && '\u0000' !in it
+        }
+    }
+
+    /**
      * JSON-only wire detect. HTML 200 is not v1 and not CLI 2.x.
      * 1. `/global/health` `{healthy:true}` → [OpenCodeWireProtocol.V1_18]
      * 2. `/api/info` numeric `pid` + string `version` → [OpenCodeWireProtocol.V2_CLI] (CLI 2.0.8+)
@@ -1633,15 +1654,12 @@ internal object OpenCodeServerProtocol {
      * the health endpoint cannot report a normal semantic version.
      */
     fun isOpenCodeVersionUnsupported(version: String?): Boolean {
-        val parsedVersion =
-            version
-                ?.trim()
-                ?.removePrefix("v")
-                ?.removePrefix("V")
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { SemVer.parseFromText(it) } ?: return false
+        val parsedVersion = parseOpenCodeVersion(version) ?: return false
         return parsedVersion < minimumSupportedOpenCodeVersion
     }
+
+    fun parseOpenCodeVersion(version: String?): SemVer? =
+        version?.trim()?.removePrefix("v")?.removePrefix("V")?.let(SemVer::parseFromText)
 
     fun disposeServer(
         serverUrl: String,

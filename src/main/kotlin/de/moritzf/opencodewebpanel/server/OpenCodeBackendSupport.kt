@@ -10,6 +10,7 @@ data class OpenCodeServerConnection(
     val wireProtocol: OpenCodeWireProtocol,
     val generation: Long,
     val startedAtMillis: Long,
+    val locationDirectory: String? = null,
 ) {
     fun sameProcess(other: OpenCodeServerConnection?): Boolean =
         other != null &&

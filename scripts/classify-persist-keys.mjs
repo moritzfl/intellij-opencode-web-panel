@@ -16,6 +16,9 @@ const classified = new Set([
   'global:layout',
   'global:layout.scoped',
   'global:model',
+  'global:navigation.list-snapshot',
+  'global:navigation.pins',
+  'global:navigation.recent-view',
   'global:new-session.provider-tip',
   'global:new-session.workspace-tip',
   'global:open.app',
@@ -37,9 +40,12 @@ const classified = new Set([
   'global:voice.panel',
   'global:workspace-onboarding',
   'window:tabs',
+  'window:tabs.autoGroups',
   'window:tabs.closed',
+  'window:tabs.groups',
   'window:tabs.info',
   'window:tabs.panes',
+  'window:tabs.panes.shared',
   'window:tabs.recent',
 ]);
 

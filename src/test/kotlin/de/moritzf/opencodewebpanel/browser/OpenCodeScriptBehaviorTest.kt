@@ -20,16 +20,24 @@ class OpenCodeScriptBehaviorTest {
                         "C:/Work/Repo",
                         "http://127.0.0.1:4096",
                     ),
+                "seedProjectIds" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "C:/Work/Repo",
+                        "http://127.0.0.1:4096",
+                        selectLegacyProject = false,
+                    ),
             ),
             """
             const key = 'opencode.global.dat:server';
             const layout = 'opencode.global.dat:layout.page';
+            const tabs = ['tabs', 'tabs.panes.shared', 'tabs.groups', 'tabs.autoGroups']
+              .map(key => 'opencode.window.browser.dat:' + key);
             localStorage.setItem(key, JSON.stringify({ projects: { local: [
               { worktree: 'c:\\work\\repo', expanded: false, extra: 42 },
               { worktree: 'C:/WORK/REPO/' }, { worktree: '/other' }
             ] }, lastProject: { remote: '/remote' }, unknown: 'kept' }));
             localStorage.setItem(layout, JSON.stringify({ lastProjectSession: { sessionID: 'ses_keep' } }));
-            localStorage.setItem('opencode.window.browser.dat:tabs', 'foreign tabs');
+            for (const key of tabs) localStorage.setItem(key, 'foreign tabs');
             eval(scripts.seed);
             const seeded = JSON.parse(localStorage.getItem(key));
             assert.deepEqual(seeded.projects.local, [
@@ -38,14 +46,20 @@ class OpenCodeScriptBehaviorTest {
             assert.equal(seeded.lastProject.local, 'C:/Work/Repo');
             assert.equal(seeded.lastProject.remote, '/remote');
             assert.equal(seeded.unknown, 'kept');
-            assert.equal(localStorage.getItem('opencode.window.browser.dat:tabs'), null);
+            for (const key of tabs) assert.equal(localStorage.getItem(key), null);
             assert.equal(JSON.parse(localStorage.getItem(layout)).lastProjectSession.sessionID, 'ses_keep');
-            localStorage.setItem('opencode.window.browser.dat:tabs', 'current tabs');
+            for (const key of tabs) localStorage.setItem(key, 'current tabs');
             eval(scripts.seed);
-            assert.equal(localStorage.getItem('opencode.window.browser.dat:tabs'), 'current tabs');
+            for (const key of tabs) assert.equal(localStorage.getItem(key), 'current tabs');
             localStorage.setItem(key, '[]');
             eval(scripts.seed);
             assert.equal(localStorage.getItem(key), '[]');
+            localStorage.setItem(key, JSON.stringify({ lastProjectID: { local: 'other' } }));
+            eval(scripts.seedProjectIds);
+            assert.deepEqual(JSON.parse(localStorage.getItem(key)), {
+              lastProjectID: { local: 'other' },
+              projects: { local: [{ worktree: 'C:/Work/Repo', expanded: true }] },
+            });
             window.location.origin = 'http://127.0.0.1:9999';
             localStorage.clear();
             eval(scripts.seed);

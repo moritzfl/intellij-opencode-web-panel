@@ -9,10 +9,19 @@ internal object OpenCodeHostPaths {
         }
     }
 
-    fun serverDirectory(backendId: String, hostDirectory: String?): String? {
+    fun serverDirectory(
+        backendId: String,
+        hostDirectory: String?,
+        locationDirectory: String? = null,
+    ): String? {
         val directory = hostDirectory?.takeIf { it.isNotBlank() } ?: return null
-        return if (OpenCodeServerBackend.isNative(backendId)) directory
-        else SbxCli.guestBindPath(directory)
+        val mapped =
+            if (OpenCodeServerBackend.isNative(backendId)) directory
+            else SbxCli.guestBindPath(directory)
+        // Use the server's spelling only for the configured working directory. The project root
+        // can differ, e.g. when serve runs in a subdirectory or linked worktree.
+        return locationDirectory?.takeIf { OpenCodeServerProtocol.isSameFilesystemPath(mapped, it) }
+            ?: mapped
     }
 
     fun guestToHostPrefixes(

@@ -1757,10 +1757,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (openProjectScriptScheduled) return
 
         val serverUrl = serverManager.getServerUrl() ?: return
-        val projectDirectory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return
+        val script = injections.buildOpenProjectSeed(serverUrl) ?: return
         openProjectScriptScheduled = true
-        val script =
-            OpenCodeBrowserSnippets.buildOpenProjectScript(projectDirectory, serverUrl) ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         scriptScheduler.schedule(script, rootUrl) {
             if (!isBrowserOnOpenCodeServerPage(serverUrl)) return@schedule false
@@ -1890,6 +1888,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return OpenCodeHostPaths.serverDirectory(
             serverManager.backendId,
             openCodeProjectDirectory(),
+            serverManager.getConnection()?.locationDirectory,
         )
     }
 

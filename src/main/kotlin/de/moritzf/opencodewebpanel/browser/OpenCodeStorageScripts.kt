@@ -9,6 +9,7 @@ internal object OpenCodeStorageScripts {
     fun buildOpenProjectScript(
         projectBasePath: String?,
         serverUrl: String? = null,
+        selectLegacyProject: Boolean = true,
     ): String? {
         if (projectBasePath.isNullOrBlank()) return null
         val directory = escapeJavaScript(projectBasePath)
@@ -22,6 +23,16 @@ internal object OpenCodeStorageScripts {
                     guard
                 }
                 .orEmpty()
+        @Language("JavaScript")
+        val legacySelection =
+            if (selectLegacyProject) {
+                """
+                state.lastProject = state.lastProject && typeof state.lastProject === 'object' && !Array.isArray(state.lastProject)
+                  ? state.lastProject : {};
+                state.lastProject[scope] = directory;
+                """
+                    .trimIndent()
+            } else ""
         @Language("JavaScript")
         val script =
             $$"""
@@ -46,8 +57,11 @@ internal object OpenCodeStorageScripts {
                     'opencode.window.browser.dat:tabs',
                     'opencode.window.browser.dat:tabs.recent',
                     'opencode.window.browser.dat:tabs.info',
-                    'opencode.window.browser.dat:tabs.closed',
-                    'opencode.window.browser.dat:tabs.panes',
+                     'opencode.window.browser.dat:tabs.closed',
+                     'opencode.window.browser.dat:tabs.panes',
+                     'opencode.window.browser.dat:tabs.panes.shared',
+                     'opencode.window.browser.dat:tabs.groups',
+                     'opencode.window.browser.dat:tabs.autoGroups',
                   ];
                   for (const key of staleKeys) window.localStorage.removeItem(key);
                 }
@@ -68,8 +82,6 @@ internal object OpenCodeStorageScripts {
                   const state = isPlainObject ? parsed : {};
                   state.projects = state.projects && typeof state.projects === 'object' && !Array.isArray(state.projects)
                     ? state.projects : {};
-                  state.lastProject = state.lastProject && typeof state.lastProject === 'object' && !Array.isArray(state.lastProject)
-                    ? state.lastProject : {};
                   const projects = Array.isArray(state.projects[scope]) ? state.projects[scope] : [];
                   let found = false;
                   const nextProjects = [];
@@ -87,7 +99,7 @@ internal object OpenCodeStorageScripts {
                   }
                   if (!found) nextProjects.unshift({ worktree: directory, expanded: true });
                   state.projects[scope] = nextProjects;
-                  state.lastProject[scope] = directory;
+                  $$legacySelection
                   const nextRaw = JSON.stringify(state);
                   if (nextRaw !== raw) window.localStorage.setItem(storageKey, nextRaw);
                 }

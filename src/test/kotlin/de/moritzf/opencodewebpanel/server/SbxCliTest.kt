@@ -323,6 +323,18 @@ class SbxCliTest {
             OpenCodeHostPaths.serverDirectory("sbx:example", host),
         )
         assertEquals(host, OpenCodeHostPaths.serverDirectory(OpenCodeServerBackend.NATIVE_ID, host))
+        assertEquals(
+            "/c/work/sample-repo/app",
+            OpenCodeHostPaths.serverDirectory("sbx:example", host, "/c/work/sample-repo"),
+        )
+        assertEquals(
+            "c:/WORK/sample-repo/app",
+            OpenCodeHostPaths.serverDirectory(
+                OpenCodeServerBackend.NATIVE_ID,
+                host,
+                "c:/WORK/sample-repo/app",
+            ),
+        )
     }
 
     @Test

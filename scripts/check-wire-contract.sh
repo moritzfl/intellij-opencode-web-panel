@@ -38,68 +38,80 @@ if [ "$PROTOCOL" = "v2" ]; then
     exit 1
   fi
   curl -fsu "$AUTH" "$BASE_URL/openapi.json" -o "$WORKDIR/doc.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/location" -o "$WORKDIR/location.json"
   curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
   curl -fsu "$AUTH" "$BASE_URL/api/permission/request" -o "$WORKDIR/permission.json"
   curl -fsu "$AUTH" "$BASE_URL/api/form" -o "$WORKDIR/form.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs-diff.json"
-  python3 - "$WORKDIR" "$IDENTITY" <<'PY'
-import copy, json, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-identity = sys.argv[2]
-doc = json.loads((root / "doc.json").read_text())
-status = json.loads((root / "status.json").read_text())
-failures = []
-ops = {
-    (identity, "get"): None,
-    ("/api/event", "get"): None,
-    ("/api/session", "get"): None,
-    ("/api/session", "post"): None,
-    ("/api/session/active", "get"): None,
-    ("/api/session/{sessionID}", "get"): None,
-    ("/api/session/{sessionID}/message", "get"): None,
-    ("/api/session/{sessionID}/message/{messageID}", "get"): None,
-    ("/api/model", "get"): None,
-    ("/api/session/{sessionID}/diff", "get"): None,
-    ("/api/vcs/diff", "get"): None,
-    ("/api/session/{sessionID}/prompt", "post"): None,
-    ("/api/permission/request", "get"): None,
-    ("/api/session/{sessionID}/permission/{requestID}/reply", "post"): None,
+  node --input-type=module - "$WORKDIR" "$IDENTITY" <<'JS'
+import { readFileSync } from 'node:fs';
+import { join, posix, win32 } from 'node:path';
+
+const [, , root, identity] = process.argv;
+const load = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
+const doc = load('doc');
+const operations = [
+  [identity, 'get'],
+  ['/api/location', 'get', 'location.get'],
+  ['/api/event', 'get'],
+  ['/api/session', 'get'],
+  ['/api/session', 'post'],
+  ['/api/session/active', 'get'],
+  ['/api/session/{sessionID}', 'get'],
+  ['/api/session/{sessionID}/message', 'get'],
+  ['/api/session/{sessionID}/message/{messageID}', 'get'],
+  ['/api/model', 'get'],
+  ['/api/session/{sessionID}/diff', 'get'],
+  ['/api/vcs/diff', 'get'],
+  ['/api/session/{sessionID}/prompt', 'post'],
+  ['/api/permission/request', 'get'],
+  ['/api/session/{sessionID}/permission/{requestID}/reply', 'post'],
+];
+function operationFailures(candidate) {
+  const failures = [];
+  for (const [path, method, id] of operations) {
+    const name = `${method.toUpperCase()} ${path}`;
+    const operation = candidate.paths?.[path]?.[method];
+    if (!operation) failures.push(`missing ${name}`);
+    else if (operation.deprecated === true) failures.push(`${name}: deprecated`);
+    else if (id && operation.operationId !== id) failures.push(`${name}: operationId=${operation.operationId}`);
+  }
+  return failures;
 }
-def operation_failures(candidate):
-    result = []
-    for path, method in ops:
-        operation = (candidate.get("paths") or {}).get(path, {}).get(method)
-        if not operation:
-            result.append(f"missing {method.upper()} {path}")
-        elif operation.get("deprecated") is True:
-            result.append(f"{method.upper()} {path}: deprecated")
-    return result
-failures.extend(operation_failures(doc))
-for path, method in ops:
-    mutated = copy.deepcopy(doc)
-    mutated.get("paths", {}).get(path, {}).pop(method, None)
-    if f"missing {method.upper()} {path}" not in operation_failures(mutated):
-        failures.append(f"checker self-test did not reject missing {method.upper()} {path}")
-if not isinstance(status.get("pid"), int) or not isinstance(status.get("version"), str):
-    failures.append(f"{identity} shape changed")
-active = json.loads((root / "active.json").read_text())
-if not isinstance(active, dict) or not isinstance(active.get("data"), dict):
-    failures.append("/api/session/active envelope changed")
-perm = json.loads((root / "permission.json").read_text())
-if not isinstance(perm, dict) or not isinstance(perm.get("data"), list):
-    failures.append("/api/permission/request envelope changed")
-form = json.loads((root / "form.json").read_text())
-if not isinstance(form, dict) or not isinstance(form.get("data"), list):
-    failures.append("/api/form envelope changed")
-vcs_diff = json.loads((root / "vcs-diff.json").read_text())
-if not isinstance(vcs_diff, dict) or not isinstance(vcs_diff.get("data"), list):
-    failures.append("/api/vcs/diff envelope changed")
-if failures:
-    for f in failures:
-        print(f"FAIL: {f}", file=sys.stderr)
-    raise SystemExit(1)
-print(f"OK: CLI 2.x {len(ops)} operations, 5 live response roots; OpenCode {status['version']}")
-PY
+const failures = operationFailures(doc);
+for (const [path, method] of operations) {
+  const mutated = structuredClone(doc);
+  delete mutated.paths?.[path]?.[method];
+  const name = `${method.toUpperCase()} ${path}`;
+  if (!operationFailures(mutated).includes(`missing ${name}`)) {
+    failures.push(`checker self-test did not reject missing ${name}`);
+  }
+}
+const status = load('status');
+if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
+  failures.push(`${identity} shape changed`);
+}
+const directory = load('location')?.directory;
+if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsolute(directory) || win32.isAbsolute(directory))) {
+  failures.push('/api/location did not return an absolute directory');
+}
+const active = load('active')?.data;
+if (!active || typeof active !== 'object' || Array.isArray(active)) {
+  failures.push('/api/session/active envelope changed');
+}
+for (const [name, path] of [
+  ['permission', '/api/permission/request'],
+  ['form', '/api/form'],
+  ['vcs-diff', '/api/vcs/diff'],
+]) {
+  if (!Array.isArray(load(name)?.data)) failures.push(`${path} envelope changed`);
+}
+if (failures.length) {
+  for (const failure of failures) console.error(`FAIL: ${failure}`);
+  process.exit(1);
+}
+console.log(`OK: CLI 2.x ${operations.length} operations, 6 live response roots; OpenCode ${status.version}`);
+JS
   exit 0
 fi
 

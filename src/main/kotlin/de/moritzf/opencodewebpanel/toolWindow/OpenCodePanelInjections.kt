@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.ui.jcef.JBCefBrowser
+import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptScheduler
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
@@ -51,22 +52,23 @@ internal class OpenCodePanelInjections(
         var scheduled = false
     }
 
-    private val openProjectSeedFeature =
-        EarlyInjectedFeature(
-            buildScript = { serverUrl ->
-                openCodeServerDirectory()
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { projectDirectory ->
-                        // Bind this panel's directory before the SPA reads shared localStorage.
-                        // OpenCode owns session selection; this seed never navigates or overwrites
-                        // its lastProjectSession pointer.
-                        OpenCodeBrowserSnippets.buildOpenProjectScript(
-                            projectDirectory,
-                            serverUrl,
-                        )
-                    }
-            },
+    private val openProjectSeedFeature = EarlyInjectedFeature(buildScript = ::buildOpenProjectSeed)
+
+    fun buildOpenProjectSeed(serverUrl: String): String? {
+        val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
+        val connection = serverManager.getConnection()?.takeIf { it.url == serverUrl }
+        val usesProjectIds =
+            connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
+                OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
+                    it >= PROJECT_ID_STORAGE_VERSION
+                } == true
+        return OpenCodeBrowserSnippets.buildOpenProjectScript(
+            directory,
+            serverUrl,
+            selectLegacyProject = !usesProjectIds,
         )
+    }
+
     val compactLayoutFeature =
         EarlyInjectedFeature(
             enabledInSettings = { OpenCodeSettingsState.getInstance().forceCompactLayout },
@@ -346,4 +348,8 @@ internal class OpenCodePanelInjections(
 
     private fun isBrowserOnOpenCodeServerPage(serverUrl: String): Boolean =
         OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, browser.cefBrowser.url)
+
+    companion object {
+        private val PROJECT_ID_STORAGE_VERSION = requireNotNull(SemVer.parseFromText("2.2.0"))
+    }
 }

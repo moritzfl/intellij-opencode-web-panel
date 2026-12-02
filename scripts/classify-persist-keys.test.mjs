@@ -65,6 +65,15 @@ test('classifies 1.19.6 major-update prompt state', () => {
     { status: 0, output: '', count: '2 0' });
 });
 
+test('classifies 2.4.3 navigation and tab-group state', () => {
+  const globals = ['home.servers', 'navigation.list-snapshot', 'navigation.pins', 'navigation.recent-view'];
+  const windows = ['tabs.panes.shared', 'tabs.groups', 'tabs.autoGroups'];
+  assert.deepEqual(classify([
+    ...globals.map(key => `p.global(${JSON.stringify(key)})`),
+    ...windows.map(key => `p.window(${JSON.stringify(key)})`),
+  ].join(';')), { status: 0, output: '', count: '7 0' });
+});
+
 test('handles large embedded data without quadratic identifier retries', () => {
   assert.deepEqual(classify(`const asset="${'a'.repeat(2 * 1024 * 1024)}";p.global("home.servers")`),
     { status: 0, output: '', count: '1 0' });
