@@ -174,25 +174,26 @@ internal object OpenCodeBrowserSnippets {
         OpenCodeAppearanceScripts.buildHidePromotionalTipsScript(enabled)
 
     /**
-     * Shortens OpenCode's session-tab path popover (Kobalte `openDelay` 2000ms) to
+     * Shortens OpenCode 1.x's session-tab path popover (Kobalte `openDelay` 2000ms) to
      * [PATH_HOVER_PREVIEW_DELAY_MILLIS], and adds the same styled preview on home project rows and
      * home session rows so a session's git worktree is visible before it is opened.
      *
-     * Tab delay: Kobalte schedules `window.setTimeout(..., 2000)` when the pointer enters
+     * Tab delay on 1.x: Kobalte schedules `window.setTimeout(..., 2000)` when the pointer enters
      * `[data-component="session-tab-popover-trigger"]`. The clamp applies only to two-argument
      * 2000ms timers scheduled within a short window of such a pointerenter, so unrelated page
-     * timers with the same 2000ms delay (copy-state reset, typewriter cursor) are untouched; the
-     * skip-window path uses 0 and is left alone. Home project rows do not put the worktree in the
-     * DOM. 1.18 maps row order onto `opencode.global.dat:server` `projects` and skips when
-     * project-row counts do not match. Session rows are not that list: a session directory can be a
-     * linked worktree of the selected project. The preview reads `data-session-id` (or a search
-     * row's `data-key`) and the directory captured from the SPA's own `GET /api/session` / `GET
-     * /session` responses (`location.directory`, else `directory`). It does not open its own
-     * requests. Ambiguous rows show nothing rather than the project root. The preview mirrors the
-     * session-tab popover: owning project label (matched like OpenCode's `projectForSession` —
-     * `worktree`/`sandboxes`, then `projectID` — so a linked-worktree session keeps its parent
-     * project's name), session title, then the session's full directory path. The overlay reuses
-     * OpenCode's `session-tab-popover` slots so it picks up the page CSS. CLI 2.x compact titlebar:
+     * timers with the same 2000ms delay (copy-state reset, typewriter cursor) are untouched. CLI
+     * 2.x already opens its cold preview after 750ms and warm previews immediately. Home project
+     * rows do not put the worktree in the DOM. 1.18 maps row order onto
+     * `opencode.global.dat:server` `projects` and skips when project-row counts do not match.
+     * Session rows are not that list: a session directory can be a linked worktree of the selected
+     * project. The preview reads `data-session-id` (or a search row's `data-key`) and the directory
+     * captured from the SPA's own `GET /api/session` / `GET /session` responses
+     * (`location.directory`, else `directory`). It does not open its own requests. Ambiguous rows
+     * show nothing rather than the project root. The preview mirrors the session-tab popover:
+     * owning project label (matched like OpenCode's `projectForSession` — `worktree`/`sandboxes`,
+     * then `projectID` — so a linked-worktree session keeps its parent project's name), session
+     * title, then the session's full directory path. The overlay reuses OpenCode's
+     * `session-tab-popover` slots so it picks up the page CSS. CLI 2.x compact titlebar:
      * `[data-slot="mobile-tabs-trigger"]` shows the current session's title but has no hover
      * preview of its own. Hovering it shows the current route session's preview; the session is
      * read from the `/server/.../session/<ses_>` route and the SPA-captured session fetches, so a
@@ -202,8 +203,14 @@ internal object OpenCodeBrowserSnippets {
      * same preview — placed above the row when the drawer sits at the viewport bottom. Must be
      * removable by reload (safeguard); the builder returns null when disabled.
      */
-    fun buildPathHoverPreviewScript(enabled: Boolean): String? =
-        OpenCodePathHoverScripts.buildPathHoverPreviewScript(enabled)
+    fun buildPathHoverPreviewScript(
+        enabled: Boolean,
+        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.UNKNOWN,
+    ): String? =
+        OpenCodePathHoverScripts.buildPathHoverPreviewScript(
+            enabled,
+            clampTabPreviewDelay = wireProtocol != OpenCodeWireProtocol.V2_CLI,
+        )
 
     /**
      * Signals the IDE that the page raised a failed lazy-chunk import — the error OpenCode's own

@@ -6,10 +6,10 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.PATH_HOV
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodePathHoverScripts {
-    fun buildPathHoverPreviewScript(enabled: Boolean): String? {
+    fun buildPathHoverPreviewScript(enabled: Boolean, clampTabPreviewDelay: Boolean): String? {
         if (!enabled) return null
-        val tabDelay = OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS
         val previewDelay = PATH_HOVER_PREVIEW_DELAY_MILLIS
+        val tabDelayPatch = if (clampTabPreviewDelay) legacyTabDelayPatch() else ""
         @Language("JavaScript")
         val script =
             """
@@ -144,8 +144,7 @@ internal object OpenCodePathHoverScripts {
               if (typeof globalThis === 'object' && globalThis.fetch === nativeFetch) {
                 globalThis.fetch = window.fetch;
               }
-              const TAB_DELAY = $tabDelay;
-              const PREVIEW_DELAY = $previewDelay;
+               const PREVIEW_DELAY = $previewDelay;
               const TAB_TRIGGER = '[data-component="session-tab-popover-trigger"]';
               const PROJECT_ROW = '[data-component="home-project-row"]';
               const SESSION_ROW = '[data-component="home-session-row"]';
@@ -161,37 +160,8 @@ internal object OpenCodePathHoverScripts {
               const HOVER_ROW = PROJECT_ROW + ', ' + SESSION_ROW + ', ' + SEARCH_ROW + ', ' + MOBILE_TABS_TRIGGER + ', ' + MOBILE_DRAWER_TAB;
               const nativeSetTimeout = window.setTimeout.bind(window);
               const nativeClearTimeout = window.clearTimeout.bind(window);
-              // Kobalte schedules its hover open-delay synchronously inside the trigger's
-              // pointerenter handler; clamping any 2000ms timer while a trigger happens to be
-              // hovered would also clamp unrelated page timers (copy-state reset, typewriter
-              // cursor). Only timers scheduled within this window of a trigger pointerenter
-              // are Kobalte's open-delay.
-              const ENTER_CLAMP_WINDOW_MILLIS = 100;
-              let tabTriggerEnteredAt = -1;
-              document.addEventListener('pointerenter', (event) => {
-                const target = event.target;
-                if (target && target.closest && target.closest(TAB_TRIGGER)) {
-                  tabTriggerEnteredAt = Date.now();
-                }
-              }, true);
-              if (typeof window.setTimeout === 'function') {
-                window.setTimeout = function(handler, timeout) {
-                  let delay = timeout;
-                  if (delay === TAB_DELAY && arguments.length === 2) {
-                    try {
-                      if (tabTriggerEnteredAt >= 0 &&
-                          Date.now() - tabTriggerEnteredAt <= ENTER_CLAMP_WINDOW_MILLIS &&
-                          document.querySelector(TAB_TRIGGER + ':hover')) {
-                        delay = PREVIEW_DELAY;
-                      }
-                    } catch (_) {}
-                  }
-                  const rest = [handler, delay];
-                  for (let index = 2; index < arguments.length; index += 1) rest.push(arguments[index]);
-                  return nativeSetTimeout.apply(window, rest);
-                };
-              }
-              $DECODE_ROUTE_DIRECTORY_JS
+               $tabDelayPatch
+               $DECODE_ROUTE_DIRECTORY_JS
               const prettyPath = (worktree) => {
                 if (typeof worktree !== 'string' || !worktree) return '';
                 let next = worktree.replace(/\\/g, '/');
@@ -588,4 +558,30 @@ internal object OpenCodePathHoverScripts {
         """
         return script.trimIndent()
     }
+
+    @Language("JavaScript")
+    private fun legacyTabDelayPatch(): String =
+        """
+        // Kobalte schedules the open delay during pointerenter. Clamp only that timer, not
+        // unrelated two-second timers running while a tab happens to be hovered.
+        let tabTriggerEnteredAt = -1;
+        document.addEventListener('pointerenter', (event) => {
+          const target = event.target;
+          if (target && target.closest && target.closest(TAB_TRIGGER)) {
+            tabTriggerEnteredAt = Date.now();
+          }
+        }, true);
+        window.setTimeout = function(handler, timeout) {
+          if (timeout === $OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS && arguments.length === 2) {
+            try {
+              if (tabTriggerEnteredAt >= 0 && Date.now() - tabTriggerEnteredAt <= 100 &&
+                  document.querySelector(TAB_TRIGGER + ':hover')) {
+                return nativeSetTimeout(handler, PREVIEW_DELAY);
+              }
+            } catch (_) {}
+          }
+          return nativeSetTimeout.apply(window, arguments);
+        };
+        """
+            .trimIndent()
 }

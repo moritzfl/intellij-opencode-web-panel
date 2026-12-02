@@ -156,7 +156,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val hidePromotionalTipsCheckBox =
         JBCheckBox("Hide promotional tips for Browse, Voice, and other tools (OpenCode 2)")
     private val fasterPathHoverPreviewCheckBox =
-        JBCheckBox("Show path previews on tabs, projects, and sessions faster")
+        JBCheckBox("Enhance path previews on Home and tabs")
     private val syncThemeWithIdeCheckBox =
         JBCheckBox("Match OpenCode's color scheme (dark/light) to the IDE theme")
     private val suppressProjectSwitchPromptsCheckBox =
@@ -584,9 +584,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
                 row {
                     cell(fasterPathHoverPreviewCheckBox)
-                        .comment(
-                            "After 250 ms instead of OpenCode's 2 s, also on Home rows, so projects with the same name stay distinguishable.",
-                        )
+                        .comment("Adds Home and compact previews and speeds up OpenCode 1.x tabs.")
                 }
                 row {
                     cell(syncThemeWithIdeCheckBox)

@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -21,5 +23,19 @@ class OpenCodePathHoverScriptsTest {
         assertTrue(script.contains("home-session-row"))
         assertTrue(script.contains("home-session-search"))
         assertTrue(script.contains("data-session-id"))
+        assertTrue(script.contains("window.setTimeout = "))
+    }
+
+    @Test
+    fun cliTwoKeepsNativeTabTimersAndStillOverlaysHomeAndCompactRows() {
+        val script =
+            OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                enabled = true,
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+            )!!
+
+        assertFalse(script.contains("window.setTimeout = "))
+        assertTrue(script.contains("home-session-row"))
+        assertTrue(script.contains("mobile-tabs-trigger"))
     }
 }

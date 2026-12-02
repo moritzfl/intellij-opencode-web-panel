@@ -149,8 +149,13 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     }
     const home = await page.context().newPage();
     await home.setExtraHTTPHeaders({ Authorization: authorization });
-    await home.addInitScript(snippets.pathHover);
+    await home.addInitScript(`
+      const originalTimeout = window.setTimeout;
+      ${snippets.pathHover}
+      window.__pathHoverKeptNativeTimer = window.setTimeout === originalTimeout;
+    `);
     await home.goto(origin);
+    assert(await home.evaluate(() => window.__pathHoverKeptNativeTimer), 'CLI 2 hover changed the global timer');
     // Some Home generations keep the session id on an ancestor, others render only its title.
     // The fixture title is unique and owned by this test, independent of translated UI labels.
     const sessionRow = home.locator('[data-component="home-session-row"]').filter({ hasText: session.title });

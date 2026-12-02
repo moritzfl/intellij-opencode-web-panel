@@ -95,7 +95,12 @@ internal class OpenCodePanelInjections(
     val pathHoverPreviewFeature =
         EarlyInjectedFeature(
             enabledInSettings = { OpenCodeSettingsState.getInstance().fasterPathHoverPreview },
-            buildScript = { OpenCodeBrowserSnippets.buildPathHoverPreviewScript(enabled = true) },
+            buildScript = {
+                OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                    enabled = true,
+                    wireProtocol = serverManager.getWireProtocol(),
+                )
+            },
         )
     val responseModelLabelFeature =
         EarlyInjectedFeature(

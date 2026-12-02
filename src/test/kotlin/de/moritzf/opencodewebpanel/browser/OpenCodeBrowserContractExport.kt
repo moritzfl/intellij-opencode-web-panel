@@ -61,7 +61,11 @@ object OpenCodeBrowserContractExport {
                     ),
                 "watchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(enabled = true),
-                "pathHover" to OpenCodeBrowserSnippets.buildPathHoverPreviewScript(enabled = true),
+                "pathHover" to
+                    OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                        enabled = true,
+                        wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                    ),
                 "compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true),
                 "promotions" to
                     OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true),
