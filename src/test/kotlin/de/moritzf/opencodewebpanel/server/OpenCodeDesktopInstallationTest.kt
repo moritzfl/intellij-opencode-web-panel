@@ -84,6 +84,38 @@ class OpenCodeDesktopInstallationTest {
     }
 
     @Test
+    fun windowsFindsSharedElectronAndTauriInstallationsWithoutAStagedCopy() {
+        val os = "Windows 11"
+        val environment = mapOf("USERPROFILE" to temp.root.path)
+        val electron =
+            executable("AppData/Local/Programs/@opencodedesktop/resources/opencode-cli.exe")
+        assertEquals(electron.path, detect(directories(os, "amd64", environment), os))
+
+        assertTrue(electron.delete())
+        val tauri = executable("AppData/Local/OpenCode/opencode-cli.exe")
+        val launcher = executable("AppData/Local/OpenCode/OpenCode.exe")
+        executable("AppData/Local/OpenCode/uninstall.exe")
+        assertEquals(tauri.path, detect(directories(os, "amd64", environment), os))
+        assertEquals(tauri.canonicalPath, detect(emptyList(), os, launcher.path))
+
+        assertTrue(tauri.delete())
+        assertNull(detect(emptyList(), os, launcher.path))
+    }
+
+    @Test
+    fun windowsReadsSidecarsFromRegisteredInstallationsOnOtherDrives() {
+        val os = "Windows 11"
+        val registered = temp.root.resolve("Another drive/Benutzér/OpenCode")
+        val sidecar = executable("Another drive/Benutzér/OpenCode/resources/opencode-cli.exe")
+        val settings = mapOf("USERPROFILE" to temp.root.path)
+        val directories =
+            OpenCodeDesktopInstallation.executableDirectories(settings, os, "arm64") {
+                listOf(temp.root.resolve("Old missing location"), registered)
+            }
+        assertEquals(sidecar.path, detect(directories, os))
+    }
+
+    @Test
     fun standaloneCliWinsEvenWhenDesktopIsEarlierOnPath() {
         for (os in listOf("Windows 11", "Mac OS X", "Linux")) {
             val desktop =
@@ -141,6 +173,27 @@ class OpenCodeDesktopInstallationTest {
     }
 
     @Test
+    fun betaUsesItsOwnBundleAndArchitectureSpecificCache() {
+        val mac = executable("Applications/OpenCode Beta.app/Contents/Resources/opencode-cli")
+        val launcher = executable("Applications/OpenCode Beta.app/Contents/MacOS/OpenCode Beta")
+        assertEquals(mac.path, detect(directories("Mac OS X"), "Mac OS X"))
+        assertEquals(mac.canonicalPath, detect(emptyList(), "Mac OS X", launcher.path))
+
+        val root = ".config/ai.opencode.desktop.beta/cli"
+        val linux = executable("$root/2.10.0-beta.1-arm64/opencode-cli")
+        executable("$root/2.11.0-beta.1-x64/opencode-cli")
+        assertEquals(linux.path, detect(directories("Linux"), "Linux"))
+
+        val windows =
+            executable("AppData/Local/Programs/ai.opencode.desktop.beta/resources/opencode-cli.exe")
+        val environment = mapOf("USERPROFILE" to temp.root.path)
+        assertEquals(
+            windows.path,
+            detect(directories("Windows 11", "arm64", environment), "Windows 11"),
+        )
+    }
+
+    @Test
     fun customMacAppResolvesItsBundledCliWithoutOpeningTheGui() {
         val bundled = executable("Custom Location/OpenCode.app/Contents/Resources/opencode-cli")
         val app = bundled.parentFile.parentFile.parentFile
@@ -170,7 +223,7 @@ class OpenCodeDesktopInstallationTest {
         val windowsCli = executable("Windows/resources/opencode-cli.exe")
         assertEquals(windowsCli.canonicalPath, detect(emptyList(), "Windows 11", windowsGui.path))
         val linuxCli = executable("Linux/resources/opencode-cli")
-        for (name in listOf("ai.opencode", "ai.opencode.desktop")) {
+        for (name in listOf("ai.opencode", "ai.opencode.desktop", "opencode-desktop")) {
             val linuxGui = executable("Linux/$name")
             assertEquals(linuxCli.canonicalPath, detect(emptyList(), "Linux", linuxGui.path))
         }
@@ -189,6 +242,17 @@ class OpenCodeDesktopInstallationTest {
             cli.canonicalPath,
             OpenCodeServerProtocol.resolveExecutableForLaunch(link.path, path = ""),
         )
+    }
+
+    @Test
+    fun linuxTauriSidecarIsBesideTheLauncherAndAppImageIsNeverProbed() {
+        val launcher = executable("usr/bin/OpenCode")
+        val sidecar = executable("usr/bin/opencode-cli")
+        assertEquals(sidecar.canonicalPath, detect(emptyList(), "Linux", launcher.path))
+
+        val image = executable("Downloads/opencode-desktop-linux-arm64.AppImage")
+        assertNull(detect(emptyList(), "Linux", image.path))
+        assertTrue(OpenCodeDesktopInstallation.isLauncher(image))
     }
 
     @Test
@@ -275,22 +339,16 @@ class OpenCodeDesktopInstallationTest {
     }
 
     @Test
-    fun resolvePathIncludesDesktopLocationsAfterStandaloneLocations() {
+    fun resolvePathDoesNotAddDesktopInstallationsToTheChildEnvironment() {
         val path =
             OpenCodeProcessLaunch.resolvePath(
                     currentPath = "/first",
                     environment = mapOf("HOME" to temp.root.path),
-                    osName = "Mac OS X",
-                    osArch = "aarch64",
                 )
                 .split(File.pathSeparator)
         assertEquals("/first", path.first())
-        assertTrue(
-            path.indexOf(temp.root.resolve(".opencode/bin").path) <
-                path.indexOf(
-                    temp.root.resolve("Applications/OpenCode.app/Contents/Resources").path,
-                ),
-        )
+        assertTrue(path.contains(temp.root.resolve(".opencode/bin").path))
+        assertFalse(path.any { it.contains("OpenCode.app") })
         assertEquals(
             "/only",
             OpenCodeServerProtocol.resolvePath("/only", additionalPaths = emptyList()),

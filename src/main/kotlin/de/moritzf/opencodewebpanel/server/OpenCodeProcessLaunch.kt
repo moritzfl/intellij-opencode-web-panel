@@ -31,9 +31,7 @@ internal object OpenCodeProcessLaunch {
     fun createProcessBuilder(
         projectBasePath: String?,
         password: String,
-        port: String,
-        executable: String,
-        path: String,
+        path: String?,
         command: List<String>,
         httpProxy: IdeHttpProxy?,
         stripInheritedProxy: Boolean,
@@ -44,7 +42,7 @@ internal object OpenCodeProcessLaunch {
             processBuilder.directory(File(projectBasePath))
         }
 
-        processBuilder.environment()["PATH"] = path
+        processBuilder.environment()["PATH"] = path ?: resolvePath()
         processBuilder.environment()["OPENCODE_SERVER_PASSWORD"] = password
         if (stripInheritedProxy) {
             OpenCodeProcessProxyEnvironment.strip(processBuilder.environment())
@@ -58,17 +56,9 @@ internal object OpenCodeProcessLaunch {
         currentPath: String = System.getenv("PATH").orEmpty(),
         additionalPaths: List<String>? = null,
         environment: Map<String, String> = System.getenv(),
-        osName: String = System.getProperty("os.name").orEmpty(),
-        osArch: String = System.getProperty("os.arch").orEmpty(),
     ): String {
         return (currentPath.split(File.pathSeparator) +
-                (additionalPaths
-                    ?: (commonExecutablePaths(environment) +
-                        OpenCodeDesktopInstallation.executableDirectories(
-                            environment,
-                            osName,
-                            osArch,
-                        ))))
+                (additionalPaths ?: commonExecutablePaths(environment)))
             .filter { it.isNotBlank() }
             .distinct()
             .joinToString(File.pathSeparator)
@@ -76,7 +66,7 @@ internal object OpenCodeProcessLaunch {
 
     fun detectExecutablePath(
         executable: String = OpenCodeSettingsState.DEFAULT_EXECUTABLE,
-        path: String = resolvePath(),
+        path: String? = null,
         pathSeparator: String = File.pathSeparator,
         osName: String = System.getProperty("os.name").orEmpty(),
     ): String? {
@@ -92,7 +82,7 @@ internal object OpenCodeProcessLaunch {
             return commandFile.takeIf { it.isRunnableCommand() }?.absolutePath
         }
 
-        val directories = path.split(pathSeparator).filter { it.isNotBlank() }
+        val directories = (path ?: resolvePath()).split(pathSeparator).filter { it.isNotBlank() }
         val candidates =
             directories.asSequence().flatMap { directory ->
                 candidateExecutableNames(command, osName).asSequence().map { File(directory, it) }
@@ -104,31 +94,47 @@ internal object OpenCodeProcessLaunch {
             ?.let {
                 return it.absolutePath
             }
-        if (!command.equals(OpenCodeSettingsState.DEFAULT_EXECUTABLE, ignoreCase = true)) {
-            return null
+        val sidecar = OpenCodeDesktopInstallation.executableName(osName)
+        val autoDetect = command.equals(OpenCodeSettingsState.DEFAULT_EXECUTABLE, ignoreCase = true)
+        val namedSidecar =
+            command.equals(sidecar, ignoreCase = true) ||
+                command.equals(sidecar.removeSuffix(".exe"), ignoreCase = true)
+        if (!autoDetect && !(path == null && namedSidecar)) return null
+        return sequence {
+            if (autoDetect) {
+                yieldAll(directories.asSequence().map { File(it, sidecar) })
+                yieldAll(
+                    candidates.flatMap { OpenCodeDesktopInstallation.bundledExecutables(it, osName) },
+                )
+            }
+            // An install root can contain a GUI named OpenCode.exe. Look for the sidecar
+            // directly instead of adding Desktop directories to child processes' PATHs.
+            if (path == null) {
+                val installations =
+                    OpenCodeDesktopInstallation.executableDirectories(
+                        System.getenv(),
+                        osName,
+                        System.getProperty("os.arch").orEmpty(),
+                    )
+                yieldAll(installations.asSequence().map { File(it, sidecar) })
+            }
         }
-        return (directories.asSequence().map {
-                File(it, OpenCodeDesktopInstallation.executableName(osName))
-            } +
-                candidates.flatMap {
-                    OpenCodeDesktopInstallation.bundledExecutables(it, osName).asSequence()
-                })
             .firstOrNull { it.isRunnableCommand() }
             ?.absolutePath
     }
 
     fun resolveExecutableForLaunch(
         executable: String = OpenCodeSettingsState.DEFAULT_EXECUTABLE,
-        path: String = resolvePath(),
+        path: String? = null,
     ): String {
         detectExecutablePath(executable, path)?.let {
             return it
         }
-        val command = executable.ifBlank { OpenCodeSettingsState.DEFAULT_EXECUTABLE }
+        val command = executable.trim().ifBlank { OpenCodeSettingsState.DEFAULT_EXECUTABLE }
         val candidates =
             if (command.contains('/') || command.contains('\\')) listOf(File(command))
             else
-                path
+                (path ?: resolvePath())
                     .split(File.pathSeparator)
                     .filter { it.isNotBlank() }
                     .flatMap { directory ->

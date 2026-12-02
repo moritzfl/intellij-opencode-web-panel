@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Host CLI auto-detect finds OpenCode Desktop sidecars in older and custom
+  Windows installer locations and in Beta bundles and caches on Windows,
+  macOS and Linux ([#24](https://github.com/moritzfl/intellij-opencode-web-panel/issues/24)).
+
 ## [2.12.0] - 2026-11-21
 
 ### Added

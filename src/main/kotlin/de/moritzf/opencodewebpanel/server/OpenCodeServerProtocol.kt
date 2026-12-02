@@ -1458,7 +1458,7 @@ internal object OpenCodeServerProtocol {
         password: String,
         port: String = DYNAMIC_PORT,
         executable: String = DEFAULT_EXECUTABLE,
-        path: String = resolvePath(),
+        path: String? = null,
         command: List<String> =
             buildOpenCodeCommand(port, resolveExecutableForLaunch(executable, path)),
         httpProxy: IdeHttpProxy? = null,
@@ -1467,8 +1467,6 @@ internal object OpenCodeServerProtocol {
         OpenCodeProcessLaunch.createProcessBuilder(
             projectBasePath,
             password,
-            port,
-            executable,
             path,
             command,
             httpProxy,
@@ -1698,14 +1696,14 @@ internal object OpenCodeServerProtocol {
 
     fun detectExecutablePath(
         executable: String = DEFAULT_EXECUTABLE,
-        path: String = resolvePath(),
+        path: String? = null,
         pathSeparator: String = File.pathSeparator,
         osName: String = System.getProperty("os.name").orEmpty(),
     ): String? = OpenCodeProcessLaunch.detectExecutablePath(executable, path, pathSeparator, osName)
 
     fun resolveExecutableForLaunch(
         executable: String = DEFAULT_EXECUTABLE,
-        path: String = resolvePath(),
+        path: String? = null,
     ): String = OpenCodeProcessLaunch.resolveExecutableForLaunch(executable, path)
 
     fun toCefZoomLevel(percent: Int): Double {
