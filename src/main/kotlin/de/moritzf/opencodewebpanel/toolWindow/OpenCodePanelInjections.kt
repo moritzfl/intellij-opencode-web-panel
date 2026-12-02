@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
-import com.intellij.ide.ui.LafManager
 import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptScheduler
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
@@ -41,9 +40,9 @@ internal class OpenCodePanelInjections(
      * A UI-behavior enhancement that must run before the SPA bundle executes. Registered with
      * Chromium document-start before navigation, then injected again from `onLoadStart` (and
      * retried on the early delay series) in case document-start was unavailable. Builders are
-     * re-invoked on every attempt so scripts can embed current state (e.g. the IDE theme); they
-     * must be idempotent in-page. Instances share one scheduling routine ([injectEarlyFeature]) and
-     * one reset point so per-feature flag drift is impossible.
+     * re-invoked on every attempt so scripts can embed current state. They must be idempotent
+     * in-page. Instances share one scheduling routine ([injectEarlyFeature]) and one reset point so
+     * per-feature flag drift is impossible.
      */
     class EarlyInjectedFeature(
         val enabledInSettings: () -> Boolean = { true },
@@ -68,20 +67,10 @@ internal class OpenCodePanelInjections(
                     }
             },
         )
-    val matchMediaPatchFeature =
+    val compactLayoutFeature =
         EarlyInjectedFeature(
-            enabledInSettings = {
-                val settings = OpenCodeSettingsState.getInstance()
-                settings.syncThemeWithIde || settings.forceCompactLayout
-            },
-            buildScript = {
-                val settings = OpenCodeSettingsState.getInstance()
-                OpenCodeBrowserSnippets.buildMatchMediaPatchScript(
-                    compact = settings.forceCompactLayout,
-                    theme = settings.syncThemeWithIde,
-                    dark = isIdeDarkTheme(),
-                )
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().forceCompactLayout },
+            buildScript = { OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true) },
         )
     private val compactHomeLayoutFeature =
         EarlyInjectedFeature(
@@ -146,7 +135,7 @@ internal class OpenCodePanelInjections(
     val earlyInjectedFeatures =
         listOf(
             openProjectSeedFeature,
-            matchMediaPatchFeature,
+            compactLayoutFeature,
             compactHomeLayoutFeature,
             hideWebsiteButtonFeature,
             hidePromotionalTipsFeature,
@@ -329,38 +318,6 @@ internal class OpenCodePanelInjections(
                 if (decision.markScheduled) feature.scheduled = true
             }
         }
-    }
-
-    fun scheduleIdeThemeSyncScript() {
-        if (!matchMediaPatchFeature.enabledInSettings()) return
-        val serverUrl = serverManager.getServerUrl() ?: return
-        scriptScheduler.scheduleAction(
-            shouldRun = {
-                matchMediaPatchFeature.enabledInSettings() &&
-                    isBrowserOnOpenCodeServerPage(serverUrl)
-            },
-            action = { executeIdeThemeSyncScript(serverUrl) },
-        )
-    }
-
-    fun executeIdeThemeSyncScript(serverUrl: String): Boolean {
-        val settings = OpenCodeSettingsState.getInstance()
-        val script =
-            OpenCodeBrowserSnippets.buildMatchMediaPatchScript(
-                compact = settings.forceCompactLayout,
-                theme = settings.syncThemeWithIde,
-                dark = isIdeDarkTheme(),
-            ) ?: return false
-        browser.cefBrowser.executeJavaScript(
-            script,
-            OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
-            0,
-        )
-        return true
-    }
-
-    private fun isIdeDarkTheme(): Boolean {
-        return LafManager.getInstance().currentUIThemeLookAndFeel?.isDark == true
     }
 
     fun documentStartScript(serverUrl: String): String = buildString {

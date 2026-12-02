@@ -86,9 +86,6 @@ internal object OpenCodeBrowserSnippets {
     fun buildCompactHomeLayoutScript(enabled: Boolean): String? =
         OpenCodeAppearanceScripts.buildCompactHomeLayoutScript(enabled)
 
-    fun buildMatchMediaPatchScript(compact: Boolean, theme: Boolean, dark: Boolean): String? =
-        OpenCodeAppearanceScripts.buildMatchMediaPatchScript(compact, theme, dark)
-
     /**
      * OpenCode 2.x drops the agent and model from a response's info line below 768px (`session-ui`
      * `AssistantTextContent`), so the compact panel cannot show which model answered — for example
@@ -207,9 +204,6 @@ internal object OpenCodeBrowserSnippets {
      */
     fun buildPathHoverPreviewScript(enabled: Boolean): String? =
         OpenCodePathHoverScripts.buildPathHoverPreviewScript(enabled)
-
-    fun buildIdeThemeSyncScript(enabled: Boolean, dark: Boolean): String? =
-        OpenCodeAppearanceScripts.buildIdeThemeSyncScript(enabled, dark)
 
     /**
      * Signals the IDE that the page raised a failed lazy-chunk import — the error OpenCode's own

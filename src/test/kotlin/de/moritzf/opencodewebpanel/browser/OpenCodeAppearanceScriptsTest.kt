@@ -9,32 +9,6 @@ import org.junit.Test
 /** Builder safeguards and external contracts; DOM behavior lives in scripts/browser-contract.js. */
 class OpenCodeAppearanceScriptsTest {
     @Test
-    fun buildMatchMediaPatchScriptIsMissingWhenBothDisabled() {
-        assertNull(
-            OpenCodeBrowserSnippets.buildMatchMediaPatchScript(
-                compact = false,
-                theme = false,
-                dark = true,
-            ),
-        )
-    }
-
-    @Test
-    fun buildMatchMediaPatchScriptCombinesCompactAndThemeInOneWrapper() {
-        val script =
-            OpenCodeBrowserSnippets.buildMatchMediaPatchScript(
-                compact = true,
-                theme = true,
-                dark = true,
-            )!!
-
-        assertEquals(1, Regex("window\\.matchMedia = ").findAll(script).count())
-        assertTrue(script.contains("(min-width:768px)"))
-        assertTrue(script.contains("THEME_KEY"))
-        assertTrue(script.contains("window.__opencodeIntellijOrigMatchMedia"))
-    }
-
-    @Test
     fun buildCompactLayoutScriptIsMissingWhenDisabled() {
         assertNull(OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = false))
     }
@@ -52,6 +26,7 @@ class OpenCodeAppearanceScriptsTest {
         assertTrue(script.contains("replace(/\\s+/g, '')"))
         assertTrue(script.contains("stub(q, false)"))
         assertTrue(script.contains("stub(q, true)"))
+        assertFalse(script.contains("prefers-color-scheme"))
         // No Tailwind class overrides — layout is driven only by the media-query stub.
         assertFalse(script.contains("opencode-intellij-compact-layout"))
         assertFalse(script.contains("md\\\\:flex-row"))
@@ -134,46 +109,6 @@ class OpenCodeAppearanceScriptsTest {
         assertTrue(OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent("question.rejected"))
         assertFalse(OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent("session.status"))
         assertFalse(OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent("session.created"))
-    }
-
-    @Test
-    fun buildCompactLayoutScriptIsIdempotent() {
-        val script = OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true)!!
-
-        assertTrue(script.contains("window.__opencodeIntellijMatchMediaInstalled"))
-    }
-
-    @Test
-    fun buildIdeThemeSyncScriptIsMissingWhenDisabled() {
-        assertNull(OpenCodeBrowserSnippets.buildIdeThemeSyncScript(enabled = false, dark = true))
-    }
-
-    @Test
-    fun buildIdeThemeSyncScriptPatchesMatchMediaForPrefersColorScheme() {
-        val darkScript =
-            OpenCodeBrowserSnippets.buildIdeThemeSyncScript(enabled = true, dark = true)!!
-        val lightScript =
-            OpenCodeBrowserSnippets.buildIdeThemeSyncScript(enabled = true, dark = false)!!
-
-        assertTrue(darkScript.contains("(prefers-color-scheme: dark)"))
-        assertTrue(darkScript.contains("const dark = true"))
-        assertTrue(lightScript.contains("const dark = false"))
-        assertTrue(darkScript.contains("window.__opencodeIntellijMatchMediaInstalled"))
-        assertTrue(darkScript.contains("const THEME_KEY = '(prefers-color-scheme:dark)'"))
-        assertTrue(darkScript.contains("replace(/\\s+/g, '').toLowerCase()"))
-        assertTrue(darkScript.contains("theme && key === THEME_KEY"))
-        assertTrue(darkScript.contains("matches: dark"))
-        assertFalse(darkScript.contains("window.localStorage.setItem"))
-        assertFalse(darkScript.contains("StorageEvent"))
-    }
-
-    @Test
-    fun buildIdeThemeSyncScriptDispatchesChangeEventOnUpdate() {
-        val script = OpenCodeBrowserSnippets.buildIdeThemeSyncScript(enabled = true, dark = true)!!
-
-        assertTrue(script.contains("MediaQueryListEvent('change'"))
-        assertTrue(script.contains("window.__opencodeIntellijThemeMql"))
-        assertTrue(script.contains("window.__opencodeIntellijThemeDark !== dark"))
     }
 
     @Test

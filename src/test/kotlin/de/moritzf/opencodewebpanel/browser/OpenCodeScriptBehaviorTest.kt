@@ -92,32 +92,21 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
-    fun mediaPatchIsIdempotentAndKeepsNativeQueriesAndThemeListenersWorking() {
+    fun compactPatchIsIdempotentAndKeepsNativeQueriesWorking() {
         runJavaScript(
-            mapOf(
-                "dark" to OpenCodeBrowserSnippets.buildMatchMediaPatchScript(true, true, true),
-                "light" to OpenCodeBrowserSnippets.buildMatchMediaPatchScript(true, true, false),
-            ),
+            mapOf("compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true)),
             """
             const nativeQueries = [];
             window.matchMedia = media => { nativeQueries.push(media); return { media, matches: 'native' }; };
-            global.MediaQueryListEvent = class { constructor(type, init) { this.type = type; Object.assign(this, init); } };
-            eval(scripts.dark);
+            eval(scripts.compact);
             const wrapped = window.matchMedia;
             assert.equal(window.matchMedia('(min-width: 768px)').matches, false);
             assert.equal(window.matchMedia('(max-width: 767px)').matches, true);
             assert.equal(window.matchMedia('(prefers-reduced-motion: reduce)').matches, 'native');
-            assert.deepEqual(nativeQueries, ['(prefers-reduced-motion: reduce)']);
-            const theme = window.matchMedia('(prefers-color-scheme: dark)');
-            const changes = [];
-            theme.addEventListener('change', event => changes.push(event.matches));
-            eval(scripts.dark);
+            assert.equal(window.matchMedia('(prefers-color-scheme: dark)').matches, 'native');
+            assert.deepEqual(nativeQueries, ['(prefers-reduced-motion: reduce)', '(prefers-color-scheme: dark)']);
+            eval(scripts.compact);
             assert.equal(window.matchMedia, wrapped);
-            assert.deepEqual(changes, []);
-            eval(scripts.light);
-            assert.equal(window.matchMedia, wrapped);
-            assert.equal(theme.matches, false);
-            assert.deepEqual(changes, [false]);
             """,
         )
     }

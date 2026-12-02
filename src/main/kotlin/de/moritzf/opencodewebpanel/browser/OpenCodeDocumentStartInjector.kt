@@ -32,6 +32,8 @@ internal class OpenCodeDocumentStartInjector(
     private var operationTail = CompletableFuture.completedFuture(Unit)
     private var installedIdentifier: String? = null
     private var installedSource: String? = null
+    private var requestedDark: Boolean? = null
+    private var colorSchemeUpdate = CompletableFuture.completedFuture(true)
 
     init {
         browser.jbCefClient.addLoadHandler(
@@ -81,10 +83,40 @@ internal class OpenCodeDocumentStartInjector(
 
     fun hasInstalledScript(): Boolean = synchronized(lock) { installedIdentifier != null }
 
-    /** Chromium already exists; do not load about:blank just to register document-start. */
-    fun markRendererReady() {
-        synchronized(lock) { bootstrapStarted = true }
-        documentReady.complete(Unit)
+    /** Let the page's System theme follow Chromium's real media query; null restores the OS. */
+    fun setColorScheme(dark: Boolean?): CompletableFuture<Boolean> =
+        synchronized(lock) {
+            // Coalesce identical updates, but allow a retry after the target was unavailable.
+            if (requestedDark == dark && colorSchemeUpdate.getNow(true)) return colorSchemeUpdate
+            requestedDark = dark
+            // Serialize the requests, including clearing an override still waiting for the target.
+            colorSchemeUpdate = colorSchemeUpdate.thenCompose {
+                documentReady.thenCompose { emulateColorScheme(dark) }
+            }
+            colorSchemeUpdate
+        }
+
+    private fun emulateColorScheme(dark: Boolean?): CompletableFuture<Boolean> {
+        val features =
+            if (dark == null) "[]"
+            else {
+                val value = if (dark) "dark" else "light"
+                """[{"name":"prefers-color-scheme","value":"$value"}]"""
+            }
+        return try {
+            val devTools = client() ?: return CompletableFuture.completedFuture(false)
+            devTools
+                .executeDevToolsMethod("Emulation.setEmulatedMedia", """{"features":$features}""")
+                .orTimeout(1, TimeUnit.SECONDS)
+                .handle { _, error ->
+                    if (error != null)
+                        thisLogger().debug("Could not emulate OpenCode color scheme", error)
+                    error == null
+                }
+        } catch (e: Exception) {
+            thisLogger().debug("Could not emulate OpenCode color scheme", e)
+            CompletableFuture.completedFuture(false)
+        }
     }
 
     private fun hasDocument(cefBrowser: CefBrowser?): Boolean {

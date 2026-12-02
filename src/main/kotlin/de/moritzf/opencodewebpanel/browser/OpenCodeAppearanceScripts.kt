@@ -40,10 +40,6 @@ internal object OpenCodeAppearanceScripts {
         }
     }
 
-    fun buildCompactLayoutScript(enabled: Boolean): String? {
-        return buildMatchMediaPatchScript(compact = enabled, theme = false, dark = false)
-    }
-
     fun buildCompactHomeLayoutScript(enabled: Boolean): String? {
         if (!enabled) return null
         @Language("JavaScript")
@@ -278,64 +274,25 @@ internal object OpenCodeAppearanceScripts {
         return script.trimIndent()
     }
 
-    fun buildMatchMediaPatchScript(compact: Boolean, theme: Boolean, dark: Boolean): String? {
-        if (!compact && !theme) return null
-        val compactLiteral = compact.toString()
-        val themeLiteral = theme.toString()
-        val darkLiteral = dark.toString()
+    fun buildCompactLayoutScript(enabled: Boolean): String? {
+        if (!enabled) return null
         @Language("JavaScript")
         val script =
             """
             (() => {
-              const compact = $compactLiteral;
-              const theme = $themeLiteral;
-              const dark = $darkLiteral;
+              if (window.__opencodeIntellijCompactInstalled || typeof window.matchMedia !== 'function') return;
+              const original = window.matchMedia.bind(window);
               const WIDE_KEY = '(min-width:768px)';
               const NARROW_KEY = '(max-width:767px)';
-              const THEME_KEY = '(prefers-color-scheme:dark)';
-              const THEME_MEDIA = '(prefers-color-scheme: dark)';
               const keyOf = (q) => String(q || '').replace(/\s+/g, '').toLowerCase();
-              if (window.__opencodeIntellijMatchMediaInstalled && theme && window.__opencodeIntellijThemeMql) {
-                if (window.__opencodeIntellijThemeDark !== dark) {
-                  window.__opencodeIntellijThemeDark = dark;
-                  window.__opencodeIntellijThemeMql.matches = dark;
-                  window.__opencodeIntellijThemeMql.dispatchEvent(new MediaQueryListEvent('change', { matches: dark, media: THEME_MEDIA }));
-                }
-                return;
-              }
-              window.__opencodeIntellijMatchMediaInstalled = true;
-              window.__opencodeIntellijCompactInstalled = compact;
-              window.__opencodeIntellijThemeInstalled = theme;
-              const orig = window.__opencodeIntellijOrigMatchMedia || window.matchMedia.bind(window);
-              window.__opencodeIntellijOrigMatchMedia = orig;
               const stub = (media, matches) => ({ matches, media, onchange: null, addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false });
-              let themeMql = null;
-              if (theme) {
-                window.__opencodeIntellijThemeDark = dark;
-                themeMql = {
-                  matches: dark,
-                  media: THEME_MEDIA,
-                  onchange: null,
-                  __listeners: new Set(),
-                  addEventListener(type, listener) { if (type === 'change' && typeof listener === 'function') this.__listeners.add(listener); },
-                  removeEventListener(type, listener) { if (type === 'change') this.__listeners.delete(listener); },
-                  addListener(listener) { if (typeof listener === 'function') this.__listeners.add(listener); },
-                  removeListener(listener) { this.__listeners.delete(listener); },
-                  dispatchEvent(event) {
-                    if (typeof this.onchange === 'function') this.onchange.call(this, event);
-                    for (const listener of this.__listeners) { try { listener.call(this, event); } catch (_) {} }
-                    return true;
-                  },
-                };
-                window.__opencodeIntellijThemeMql = themeMql;
-              }
               window.matchMedia = (q) => {
                 const key = keyOf(q);
-                if (compact && key === WIDE_KEY) return stub(q, false);
-                if (compact && key === NARROW_KEY) return stub(q, true);
-                if (theme && key === THEME_KEY) return themeMql;
-                return orig(q);
+                if (key === WIDE_KEY) return stub(q, false);
+                if (key === NARROW_KEY) return stub(q, true);
+                return original(q);
               };
+              window.__opencodeIntellijCompactInstalled = true;
             })();
         """
         return script.trimIndent()
@@ -460,10 +417,6 @@ internal object OpenCodeAppearanceScripts {
             })();
         """
         return script.trimIndent()
-    }
-
-    fun buildIdeThemeSyncScript(enabled: Boolean, dark: Boolean): String? {
-        return buildMatchMediaPatchScript(compact = false, theme = enabled, dark = dark)
     }
 
     fun buildCursorMirrorScript(enabled: Boolean, cursorCallback: String?): String? {

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Theme sync follows the IDE's light or dark theme through Chromium's **System**
+  color scheme. Turning sync off restores the OS color scheme without reloading
+  the chat.
+
 ### Fixed
 
 - Host CLI auto-detect finds OpenCode Desktop sidecars in older and custom

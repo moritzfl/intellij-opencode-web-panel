@@ -86,12 +86,6 @@ class OpenCodeInjectedScriptSyntaxTest {
                         listOf(dropped),
                         textPlain = listOf("file:$hostile", "line\n$hostile"),
                     ),
-                "matchMedia" to
-                    OpenCodeBrowserSnippets.buildMatchMediaPatchScript(
-                        compact = true,
-                        theme = true,
-                        dark = true,
-                    ),
                 "compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true),
                 "compactHome" to
                     OpenCodeBrowserSnippets.buildCompactHomeLayoutScript(enabled = true),
@@ -116,8 +110,6 @@ class OpenCodeInjectedScriptSyntaxTest {
                         heartbeatCallback = callback,
                     ),
                 "raster" to OpenCodeBrowserSnippets.buildViewportRasterNudgeScript(),
-                "theme" to
-                    OpenCodeBrowserSnippets.buildIdeThemeSyncScript(enabled = true, dark = true),
                 "projectSwitch" to
                     OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(
                         enabled = true,

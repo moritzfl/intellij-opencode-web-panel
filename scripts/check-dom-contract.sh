@@ -126,7 +126,6 @@ MARKERS_COMMON=(
   'bubble-5'
   '(min-width: 768px)'
   '(max-width: 767px)'
-  'prefers-color-scheme: dark'
   'tab.new'
   'mod+t'
   'mod+n'

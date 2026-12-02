@@ -1134,7 +1134,11 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             OpenCodeJcefTestHelper.show(browser, "Panel injection lifecycle", disposable.disposable)
         }
         val documentStart = OpenCodeDocumentStartInjector(browser)
-        documentStart.installAndWait(injections.documentStartScript(origin), 20_000)
+        val darkQuery = "matchMedia('(prefers-color-scheme: dark)').matches"
+        val source = injections.documentStartScript(origin) + "\nwindow.__initialDark = $darkQuery;"
+        assertTrue(documentStart.installAndWait(source, 20_000))
+        val systemDark = evaluate(browser, darkQuery).toBooleanStrict()
+        assertTrue(documentStart.setColorScheme(!systemDark).get(5, TimeUnit.SECONDS))
         OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, "$origin/") {
             page.begin("$origin/")
             browser.loadURL("$origin/")
@@ -1144,6 +1148,34 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         }
         assertTrue(page.loadSucceeded)
         assertEquals("true", evaluate(browser, "!window.matchMedia('(min-width: 768px)').matches"))
+        assertEquals((!systemDark).toString(), evaluate(browser, "window.__initialDark"))
+        assertEquals(
+            "true",
+            evaluate(
+                browser,
+                "matchMedia('(prefers-color-scheme: dark)') instanceof MediaQueryList",
+            ),
+        )
+        val themeRevision = page.documentRevision
+        val systemScheme = if (systemDark) "dark" else "light"
+        val overriddenScheme = if (systemDark) "light" else "dark"
+        fun awaitScheme(scheme: String) {
+            OpenCodeJcefTestHelper.awaitCondition("OpenCode's System color scheme: $scheme") {
+                evaluate(browser, "document.documentElement.dataset.colorScheme") == scheme
+            }
+        }
+        awaitScheme(overriddenScheme)
+        assertTrue(documentStart.setColorScheme(systemDark).get(5, TimeUnit.SECONDS))
+        awaitScheme(systemScheme)
+        assertTrue(documentStart.setColorScheme(!systemDark).get(5, TimeUnit.SECONDS))
+        awaitScheme(overriddenScheme)
+        assertTrue(documentStart.setColorScheme(null).get(5, TimeUnit.SECONDS))
+        awaitScheme(systemScheme)
+        assertEquals(
+            "Theme changes must not reload the document",
+            themeRevision,
+            page.documentRevision,
+        )
         if (protocol == OpenCodeWireProtocol.V2_CLI) {
             assertEquals(
                 "true",

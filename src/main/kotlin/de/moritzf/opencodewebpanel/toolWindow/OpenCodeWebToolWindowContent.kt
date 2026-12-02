@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.ide.AppLifecycleListener
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.ide.ui.LafManager
 import com.intellij.ide.ui.LafManagerListener
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
@@ -478,12 +479,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         openProjectAlarm.cancelAllRequests()
                         openProjectScriptScheduled = false
                         localStorageBridge.restore(frame.url)
-                        // Seed lastProject (first early feature) before the SPA bundle reads
-                        // localStorage — the shared browser profile otherwise keeps the previous
-                        // IDE
-                        // project's workspace.
+                        // Seed the project's entry before the SPA reads shared browser state.
                         injections.earlyInjectedFeatures.forEach(injections::injectEarlyFeature)
                         localStorageBridge.installSync(frame.url)
+                    } else if (serverUrl != null && frameUrl != "about:blank") {
+                        documentStartInjector.setColorScheme(null)
                     }
                 }
             }
@@ -523,7 +523,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     scheduleOpenProjectScript()
                     localStorageBridge.installSync(completedUrl)
                     injections.injectedFeatures.forEach(injections::scheduleFeatureScript)
-                    injections.scheduleIdeThemeSyncScript()
+                    syncBrowserColorScheme()
                     scheduleFlushPendingChatInput()
                     interruptedSessionRecovery.checkAndContinue()
                     prepareDisplayedSessionLineage(completedUrl)
@@ -783,7 +783,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     )
                             }
                             OpenCodeUiSetting.PATH_HOVER_PREVIEW -> applyPathHoverPreview()
-                            OpenCodeUiSetting.IDE_THEME_SYNC -> applyIdeThemeSync(enabled)
+                            OpenCodeUiSetting.IDE_THEME_SYNC -> applyIdeThemeSync()
                             OpenCodeUiSetting.PROJECT_SWITCH_PROMPT_SUPPRESSION ->
                                 injections.applyFeature(
                                     injections.projectSwitchPromptSuppressionFeature,
@@ -825,7 +825,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 LafManagerListener {
                     applyHostLook()
                     if (OpenCodeSettingsState.getInstance().syncThemeWithIde) {
-                        applyIdeThemeSync(enabled = true)
+                        applyIdeThemeSync()
                     }
                 },
             )
@@ -1552,6 +1552,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 CompletableFuture.completedFuture(false)
             }
         install
+            .thenCombine(syncBrowserColorScheme()) { installed, _ -> installed }
             .applyToEither(timeout) { it }
             .whenComplete { installed, error ->
                 if (error != null) {
@@ -1601,7 +1602,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!cefBrowserCreated) {
             browser.createImmediately()
             cefBrowserCreated = true
-            documentStartInjector.markRendererReady()
         }
     }
 
@@ -1612,8 +1612,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 "jcef prepare replacement queries=${allJsQueries().count { it.isAvailable }}/${allJsQueries().size}",
             )
         return createOpenCodeBrowserBeforeReplacement(browser).thenApply {
-            documentStartInjector.markRendererReady()
-            thisLogger().info("jcef replacement renderer ready url=${safeBrowserUrl()}")
+            thisLogger().info("jcef replacement browser created url=${safeBrowserUrl()}")
         }
     }
 
@@ -1840,17 +1839,20 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         apply(browser.component)
     }
 
-    private fun applyIdeThemeSync(enabled: Boolean) {
+    private fun applyIdeThemeSync() {
+        if (isContentDisposed()) return
         val serverUrl = serverManager.getServerUrl() ?: return
-        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, browser.cefBrowser.url)) return
-        injections.matchMediaPatchFeature.scheduled = false
-        if (!enabled) {
-            reloadForEarlyFeatureToggle(injections.matchMediaPatchFeature)
-            return
+        if (pageLifecycle.loadInProgress || isBrowserOnOpenCodeServerPage(serverUrl)) {
+            syncBrowserColorScheme()
         }
-        installDocumentStartScripts(serverUrl)
-        if (injections.executeIdeThemeSyncScript(serverUrl))
-            injections.matchMediaPatchFeature.scheduled = true
+    }
+
+    private fun syncBrowserColorScheme(): CompletableFuture<Boolean> {
+        val dark =
+            if (OpenCodeSettingsState.getInstance().syncThemeWithIde) {
+                LafManager.getInstance().currentUIThemeLookAndFeel?.isDark == true
+            } else null
+        return documentStartInjector.setColorScheme(dark)
     }
 
     /** Code navigation piggybacks on file-link navigation, so a toggle here re-applies both. */
@@ -2018,7 +2020,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     private fun applyCompactLayout() {
         // Reload rebuilds all early scripts: both the media-query patch and V2 Home stylesheet.
-        reloadForEarlyFeatureToggle(injections.matchMediaPatchFeature)
+        reloadForEarlyFeatureToggle(injections.compactLayoutFeature)
     }
 
     private fun applyResponseModelLabel() {
