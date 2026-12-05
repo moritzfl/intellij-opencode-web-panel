@@ -5,7 +5,10 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -84,7 +87,7 @@ internal class OpenCodeIdeNavigation(
             val hintedLine = target.line
             ApplicationManager.getApplication().invokeLater {
                 if (requestGeneration != fileLinkRequestGeneration.get()) return@invokeLater
-                navigateToEditor(virtualFile, hintedLine, target.column)
+                navigateToEditor(virtualFile, hintedLine, target.column, target.endLine)
             }
             if (hintedLine != null || partID.isNullOrBlank()) return@executeOnPooledThread
             val line =
@@ -96,7 +99,7 @@ internal class OpenCodeIdeNavigation(
                     .getOrNull() ?: return@executeOnPooledThread
             ApplicationManager.getApplication().invokeLater {
                 if (requestGeneration != fileLinkRequestGeneration.get()) return@invokeLater
-                navigateToEditor(virtualFile, line, target.column)
+                navigateToEditor(virtualFile, line, target.column, target.endLine)
             }
         }
     }
@@ -128,7 +131,7 @@ internal class OpenCodeIdeNavigation(
             if (directVirtualFile != null) {
                 val line = parsed.line ?: memberLine(directVirtualFile, parsed.memberName)
                 ApplicationManager.getApplication().invokeLater {
-                    navigateToEditor(directVirtualFile, line, parsed.column)
+                    navigateToEditor(directVirtualFile, line, parsed.column, parsed.endLine)
                 }
                 return@executeOnPooledThread
             }
@@ -151,7 +154,7 @@ internal class OpenCodeIdeNavigation(
                         }
                         return@finishOnUiThread
                     }
-                    navigateToEditor(target.first, target.second, parsed.column)
+                    navigateToEditor(target.first, target.second, parsed.column, parsed.endLine)
                 }
                 .expireWith(project)
                 .inSmartMode(project)
@@ -211,15 +214,44 @@ internal class OpenCodeIdeNavigation(
         return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }
     }
 
-    private fun navigateToEditor(virtualFile: VirtualFile, line: Int?, column: Int?) {
+    private fun navigateToEditor(
+        virtualFile: VirtualFile,
+        line: Int?,
+        column: Int?,
+        endLine: Int? = null,
+    ) {
         if (project.isDisposed) return
         try {
             OpenFileDescriptor(project, virtualFile, line ?: -1, column ?: -1).navigate(true)
+            selectLineRange(virtualFile, line, endLine)
         } catch (e: ProcessCanceledException) {
             throw e
         } catch (e: ClassCastException) {
             thisLogger().warn("Could not open ${virtualFile.path} in the IDE", e)
         }
+    }
+
+    /**
+     * A `path:12-34` reference selects the whole range; a single line keeps the caret where
+     * [OpenFileDescriptor] put it. Guarded by the document's real line count so a stale range
+     * cannot throw.
+     */
+    private fun selectLineRange(virtualFile: VirtualFile, line: Int?, endLine: Int?) {
+        if (line == null || endLine == null || endLine <= line || line < 0) return
+        val manager = FileEditorManager.getInstance(project)
+        val editor =
+            (manager.getSelectedEditor(virtualFile) as? TextEditor)?.editor
+                ?: manager.selectedTextEditor?.takeIf { candidate ->
+                    FileDocumentManager.getInstance().getFile(candidate.document) == virtualFile
+                }
+                ?: return
+        val document = editor.document
+        if (line >= document.lineCount) return
+        if (endLine >= document.lineCount) return
+        val start = document.getLineStartOffset(line)
+        val end = document.getLineEndOffset(endLine)
+        editor.selectionModel.setSelection(start, end)
+        editor.caretModel.moveToOffset(start)
     }
 
     private fun resolveCodeReferencePath(

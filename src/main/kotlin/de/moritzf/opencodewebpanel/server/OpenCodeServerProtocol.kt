@@ -282,6 +282,7 @@ internal object OpenCodeServerProtocol {
             path,
             spelling.line?.coerceAtLeast(0),
             spelling.column?.coerceAtLeast(0),
+            spelling.endLine?.coerceAtLeast(0),
         )
     }
 
@@ -456,7 +457,10 @@ internal object OpenCodeServerProtocol {
                 .matchEntire(value)
         if (python != null) return "${python.groupValues[1]}:${python.groupValues[2]}"
         val parenFile =
-            Regex("""\(([^()\s]+?\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?::\d+)?)?)\)$""").find(value)
+            Regex(
+                    """\(([^()\s]+?\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?)?)\)$""",
+                )
+                .find(value)
         if (parenFile != null) {
             val inner = parenFile.groupValues[1]
             val ext = inner.substringBefore(':').substringAfterLast('.').lowercase(Locale.ROOT)
@@ -473,7 +477,11 @@ internal object OpenCodeServerProtocol {
             normalizeNavigablePath(ref).ifBlank {
                 return null
             }
-        val (pathPart, line, column) = splitPathAndLocation(text)
+        val location = splitPathAndLocationWithRange(text)
+        val pathPart = location.path
+        val line = location.line
+        val endLine = location.endLine
+        val column = location.column
         if (pathPart.isBlank()) return null
         val call = TYPE_MEMBER_CALL.matchEntire(pathPart)
         val bare = if (call == null) TYPE_MEMBER_BARE.matchEntire(pathPart) else null
@@ -510,6 +518,7 @@ internal object OpenCodeServerProtocol {
             fileName = fileName,
             extension = extension,
             line = line,
+            endLine = endLine,
             column = column,
             hasPath = hasPath,
             memberName = memberFromCall ?: memberFromBare,
@@ -525,6 +534,8 @@ internal object OpenCodeServerProtocol {
         val column: Int? = null,
         val hasPath: Boolean,
         val memberName: String? = null,
+        /** 0-based last line of a `path:12-34` range, when the reference names one. */
+        val endLine: Int? = null,
     )
 
     internal fun findMemberLineIndex(source: String, member: String): Int? {
@@ -734,10 +745,11 @@ internal object OpenCodeServerProtocol {
         val query = withoutFragment.substringAfter('?', missingDelimiterValue = "")
         val decodedPaths =
             decodeFileLinkPaths(pathPart, environment).takeIf { it.isNotEmpty() } ?: return null
-        val fragmentLineColumn = parseLineColumn(fragment)
+        val fragmentLocation = parseLineColumn(fragment)
         val queryLine = parseQueryLine(query)
-        val explicitLine = fragmentLineColumn?.first ?: queryLine
-        val explicitColumn = fragmentLineColumn?.second
+        val explicitLine = fragmentLocation?.first ?: queryLine
+        val explicitColumn = fragmentLocation?.second
+        val explicitEndLine = fragmentLocation?.third
         // Each spelling carries the position that applies when *it* is the one found on disk, so
         // a `src/Main.kt:42` reference can be probed both stripped (a line reference, by far the
         // common case) and whole (a file whose name really ends in `:42`) without the line number
@@ -747,8 +759,8 @@ internal object OpenCodeServerProtocol {
                 .flatMap { text ->
                     val trailing = if (explicitLine == null) parseTrailingLineColumn(text) else null
                     listOfNotNull(
-                        trailing?.let { spellingOf(it.first, it.second, it.third) },
-                        spellingOf(text, explicitLine, explicitColumn),
+                        trailing?.let { spellingOf(it.path, it.line, it.column, it.endLine) },
+                        spellingOf(text, explicitLine, explicitColumn, explicitEndLine),
                     )
                 }
                 .distinctBy { it.text }
@@ -767,9 +779,14 @@ internal object OpenCodeServerProtocol {
             .orEmpty()
 
     /** Parses one path text; returns null for text that is not a legal path on this platform. */
-    private fun spellingOf(text: String, line: Int?, column: Int?): PathSpelling? {
+    private fun spellingOf(
+        text: String,
+        line: Int?,
+        column: Int?,
+        endLine: Int? = null,
+    ): PathSpelling? {
         val path = runCatching { Path.of(text).normalize() }.getOrNull() ?: return null
-        return PathSpelling(text, path, line, column)
+        return PathSpelling(text, path, line, column, endLine)
     }
 
     /**
@@ -919,7 +936,7 @@ internal object OpenCodeServerProtocol {
         return parsed.paths
             .flatMap { spelling ->
                 fileLinkPathAliases(spelling.text, guestToHostPrefixes, home).mapNotNull { alias ->
-                    spellingOf(alias, spelling.line, spelling.column)
+                    spellingOf(alias, spelling.line, spelling.column, spelling.endLine)
                 }
             }
             .distinctBy { it.text }
@@ -1048,11 +1065,16 @@ internal object OpenCodeServerProtocol {
             .distinct()
     }
 
-    private fun parseLineColumn(fragment: String): Pair<Int?, Int?>? {
-        val match = Regex("^L?(\\d+)(?::(\\d+))?(?:-.+)?$").find(fragment) ?: return null
-        return Pair(
-            match.groupValues[1].toIntOrNull()?.minus(1),
-            match.groupValues.getOrNull(2)?.toIntOrNull()?.minus(1),
+    /** Fragment locator `L42`, `L42:5`, `L42-L57`. Line, column and end are 0-based. */
+    private fun parseLineColumn(fragment: String): Triple<Int?, Int?, Int?>? {
+        val match =
+            Regex("^L?(\\d+)(?::(\\d+))?(?:[-\u2013\u2014]L?(\\d+))?$").find(fragment)
+                ?: return null
+        val groups = match.groupValues
+        return Triple(
+            groups[1].toIntOrNull()?.minus(1),
+            groups[2].toIntOrNull()?.minus(1),
+            groups[3].toIntOrNull()?.minus(1),
         )
     }
 
@@ -1075,29 +1097,48 @@ internal object OpenCodeServerProtocol {
      */
     private val CODE_REF_LOCATOR =
         Regex(
-            """(?::(\d+):(\d+)|:L?(\d+)-L?(\d+)|:L?(\d+)|#L?(\d+)(?:-L?\d+)?|\(L?(\d+)\s*,\s*L?(\d+)\)|\(L?(\d+)\))$""",
+            // A range separator may be a hyphen, en dash or em dash: models and review tools write
+            // `Foo.java:99-109`, `Foo.java:99–109` and `Foo.java:99—109` interchangeably.
+            """(?::(\d+):(\d+)|:L?(\d+)[-\u2013\u2014]L?(\d+)|:L?(\d+)|#L?(\d+)(?:[-\u2013\u2014]L?(\d+))?|\(L?(\d+)\s*,\s*L?(\d+)\)|\(L?(\d+)\))$""",
             RegexOption.IGNORE_CASE,
         )
 
     internal fun splitPathAndLocation(text: String): Triple<String, Int?, Int?> {
-        val match = CODE_REF_LOCATOR.find(text) ?: return Triple(text, null, null)
+        val location = splitPathAndLocationWithRange(text)
+        return Triple(location.path, location.line, location.column)
+    }
+
+    /** A trailing `path:line[-end]` locator. Start [line] and [endLine] are 0-based. */
+    internal data class PathLocation(
+        val path: String,
+        val line: Int?,
+        val endLine: Int? = null,
+        val column: Int? = null,
+    )
+
+    internal fun splitPathAndLocationWithRange(text: String): PathLocation {
+        val match = CODE_REF_LOCATOR.find(text) ?: return PathLocation(text, null)
         val path = text.take(match.range.first)
-        if (path.isBlank()) return Triple(text, null, null)
+        if (path.isBlank()) return PathLocation(text, null)
         val groups = match.groupValues
         val line =
-            listOf(groups[1], groups[3], groups[5], groups[6], groups[7], groups[9])
+            listOf(groups[1], groups[3], groups[5], groups[6], groups[8], groups[10])
+                .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
+                ?.minus(1)
+        val endLine =
+            listOf(groups[4], groups[7])
                 .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
                 ?.minus(1)
         val column =
-            listOf(groups[2], groups[8])
+            listOf(groups[2], groups[9])
                 .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
                 ?.minus(1)
-        return Triple(path, line, column)
+        return PathLocation(path, line, endLine, column)
     }
 
-    private fun parseTrailingLineColumn(path: String): Triple<String, Int?, Int?>? {
-        val split = splitPathAndLocation(path)
-        if (split.first == path) return null
+    private fun parseTrailingLineColumn(path: String): PathLocation? {
+        val split = splitPathAndLocationWithRange(path)
+        if (split.path == path) return null
         return split
     }
 
@@ -1298,7 +1339,13 @@ internal object OpenCodeServerProtocol {
         return base.equals(referenced, ignoreCase = !caseSensitive)
     }
 
-    data class FileLinkTarget(val path: Path, val line: Int?, val column: Int?)
+    data class FileLinkTarget(
+        val path: Path,
+        val line: Int?,
+        val column: Int?,
+        /** 0-based last line of a `path#L12-L34` range, when the link names one. */
+        val endLine: Int? = null,
+    )
 
     data class OpenFileLinkPayload(
         val href: String,
@@ -1322,6 +1369,7 @@ internal object OpenCodeServerProtocol {
         val path: Path,
         val line: Int?,
         val column: Int?,
+        val endLine: Int? = null,
     )
 
     private data class ParsedFileLink(

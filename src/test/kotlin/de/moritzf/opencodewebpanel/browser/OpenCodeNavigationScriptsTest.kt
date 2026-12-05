@@ -135,6 +135,8 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("data-inline-code-kind"))
         assertTrue(script.contains("bash-pre"))
         assertTrue(script.contains("tool-output"))
+        // En/em dash ranges are as common as hyphen ranges in model and review output.
+        assertTrue(script.contains("[-\\u2013\\u2014]"))
         assertTrue(script.contains("window.intellijOpenCodeRef(ref)"))
     }
 

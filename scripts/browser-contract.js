@@ -44,7 +44,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
                 metadata: { files: [{ file: 'src/Main.kt', additions: 1, deletions: 1, status: 'modified',
                   patch: '--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-fun main() = Unit\n+fun main() = println("fixture")\n' }] },
               },
-            }, { type: 'text', text: 'Fixture complete. See `src/Main.kt`:L1 and `Dockerfile`.' }],
+            }, { type: 'text', text: 'Fixture complete. See `src/Main.kt`:L1, `Dockerfile` and `example/Tool.java`:99–109.' }],
           },
           { id: 'msg_contract_idle', type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
         ],
@@ -245,6 +245,9 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     assert(await page.evaluate(() => window.__codeCalls.at(-1)) === 'src/Main.kt:L1', 'Inline code navigation lost its adjacent locator');
     await page.locator('[data-component="markdown"] code').filter({ hasText: /^Dockerfile$/ }).click();
     assert(await page.evaluate(() => window.__codeCalls.at(-1)) === 'Dockerfile', 'Extensionless inline path was ignored');
+    await page.locator('[data-component="markdown"] code').filter({ hasText: /^example\/Tool\.java$/ }).click();
+    assert(await page.evaluate(() => window.__codeCalls.at(-1)) === 'example/Tool.java:99–109',
+      'En dash line range was dropped from an inline path');
     const group = page.locator('[data-component="context-tool-group-trigger"]').first();
     if (await group.count()) await group.click();
     const icon = page.locator('[data-slot="opencode-intellij-open-file"]').first();

@@ -155,11 +155,13 @@ internal object OpenCodeNavigationScripts {
             (() => {
               if (window.__opencodeIntellijCodeNavInstalled) return;
               window.__opencodeIntellijCodeNavInstalled = true;
-              const hasExtension = /\.[a-zA-Z][a-zA-Z0-9]{0,8}(?::L?\d+(?:-L?\d+)?|:\d+:\d+|#L?\d+(?:-L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?$/i;
-              const hasPathLocator = /[\\/].*(?::L?\d+(?:-L?\d+)?|:\d+:\d+|#L?\d+(?:-L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))$/i;
-              const fileLocWithDir = /(?:[A-Za-z]:)?(?:[^\s<>"'`()]+[\/\\])+[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:-L?\d+)?|:\d+:\d+|#L?\d+(?:-L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?/i;
-              const fileLocBare = /[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:-L?\d+)?|:\d+:\d+|#L?\d+(?:-L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
-              const locatorAtStart = /^\s*(:L?\d+(?:-L?\d+)?|:\d+:\d+|#L?\d+(?:-L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
+              // A range separator may be a hyphen, en dash or em dash: models and review tools
+              // write `Foo.java:99-109`, `Foo.java:99–109` and `Foo.java:99—109`.
+              const hasExtension = /\.[a-zA-Z][a-zA-Z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?$/i;
+              const hasPathLocator = /[\\/].*(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))$/i;
+              const fileLocWithDir = /(?:[A-Za-z]:)?(?:[^\s<>"'`()]+[\/\\])+[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?/i;
+              const fileLocBare = /[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
+              const locatorAtStart = /^\s*(:L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
               // A bare filename in prose has no locator. Restrict it to known extensions so
               // dotted identifiers and domains do not steal clicks.
               const bareFileName = /^[^\s\/\\().:]+\.(?:kt|kts|java|ts|tsx|js|jsx|py|xml|xsd|xsl|xslt|wsdl|yml|yaml|json|md|sql|properties|gradle)(?=$|[),;!?])/i;
@@ -430,7 +432,7 @@ internal object OpenCodeNavigationScripts {
               };
               const lastSegmentLooksLikeFile = (value) => {
                 const path = String(value || '').split('?')[0].split('#')[0].replace(/[\\/]+$/, '');
-                const last = (path.split(/[\\/]/).filter(Boolean).pop() || '').replace(/:\d+(?::\d+)?$/, '');
+                const last = (path.split(/[\\/]/).filter(Boolean).pop() || '').replace(/:L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?$/, '');
                 return /\.[a-zA-Z0-9]{1,8}$/.test(last);
               };
               const isLocalFileLink = (href) => {

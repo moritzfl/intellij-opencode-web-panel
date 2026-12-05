@@ -148,6 +148,29 @@ class OpenCodePathAndMemberMatchingTest {
     }
 
     @Test
+    fun resolveFileLinkCarriesLineRanges() {
+        withTree("src/Main.kt") { root ->
+            fun target(href: String) =
+                OpenCodeServerProtocol.resolveFileLink(href, root.toString(), null)!!
+
+            val hash = target("src/Main.kt#L42-L57")
+            assertEquals(root.file("src/Main.kt"), hash.path)
+            assertEquals(41, hash.line)
+            assertEquals(56, hash.endLine)
+
+            val colon = target("src/Main.kt:42-57")
+            assertEquals(41, colon.line)
+            assertEquals(56, colon.endLine)
+
+            val enDash = target("src/Main.kt:42–57")
+            assertEquals(41, enDash.line)
+            assertEquals(56, enDash.endLine)
+
+            assertNull(target("src/Main.kt:42").endLine)
+        }
+    }
+
+    @Test
     fun resolveFileLinkDoesNotTreatADifferentExtensionAsTheSameFile() {
         withTree("src/Main.java") { root ->
             assertNull(OpenCodeServerProtocol.resolveFileLink("src/Main.kt", root.toString(), null))
@@ -757,11 +780,28 @@ class OpenCodePathAndMemberMatchingTest {
         val githubRange = loc("src/main.ts#L42-L57")
         assertEquals("src/main.ts", githubRange.path)
         assertEquals(41, githubRange.line)
+        assertEquals(56, githubRange.endLine)
 
         val lRange = loc("Foo.java:L123-1234")
         assertEquals("Foo.java", lRange.path)
         assertEquals("java", lRange.extension)
         assertEquals(122, lRange.line)
+        assertEquals(1233, lRange.endLine)
+
+        // Models and review tools also write an en dash or em dash for the range.
+        val enDash =
+            loc(
+                "example-core/src/main/java/com/example/tools/ExecuteExternalProgram.java:99–109",
+            )
+        assertEquals(
+            "example-core/src/main/java/com/example/tools/ExecuteExternalProgram.java",
+            enDash.path,
+        )
+        assertEquals(98, enDash.line)
+        assertEquals(108, enDash.endLine)
+        assertEquals(108, loc("Foo.java:99—109").endLine)
+        assertNull(colon.endLine)
+        assertNull(github.endLine)
 
         val vs = loc("src/main.ts(42)")
         assertEquals("src/main.ts", vs.path)

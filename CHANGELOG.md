@@ -21,6 +21,10 @@
 
 ### Fixed
 
+- A file or code reference that names a line range (`Foo.java:99–109`,
+  `Foo.java#L99-L109`) opens the file with that range selected. Hyphen, en
+  dash and em dash separators are accepted, including references in review
+  text that point at existing files rather than a diff.
 - Host CLI auto-detect finds OpenCode Desktop sidecars in older and custom
   Windows installer locations and in Beta bundles and caches on Windows,
   macOS and Linux ([#24](https://github.com/moritzfl/intellij-opencode-web-panel/issues/24)).
