@@ -21,6 +21,9 @@ import org.cef.browser.CefFrame
 internal const val OPEN_CODE_ZOOM_IN_ACTION_ID = "OpenCodeWebPanel.ZoomIn"
 internal const val OPEN_CODE_ZOOM_OUT_ACTION_ID = "OpenCodeWebPanel.ZoomOut"
 internal const val OPEN_CODE_RESET_ZOOM_ACTION_ID = "OpenCodeWebPanel.ResetZoom"
+/** Reserved in plugin.xml so the shortcut is remappable in the IDE Keymap. */
+internal const val OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID =
+    "OpenCodeWebPanel.ToggleAutoAcceptPermissions"
 
 internal enum class OpenCodeBrowserCommand(
     val intellijActionID: String,
@@ -73,6 +76,14 @@ internal enum class OpenCodeBrowserCommand(
         "OpenCodeWebPanel.CancelOrStop",
         newLayoutBindings = listOf(OpenCodeCommandBinding(null, "escape")),
     ),
+    // CLI 2.x only: OpenCode's own toggle, so the panel never keeps a second state. No classic
+    // binding; 1.x answers from the JVM instead of dispatching into the page. The IDE-side default
+    // is Cmd+Alt+Shift+S (plugin.xml): OpenCode's own Cmd+Shift+A is IntelliJ's Search Everywhere.
+    TOGGLE_AUTO_ACCEPT(
+        OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID,
+        newLayoutBindings = listOf(OpenCodeCommandBinding("permissions.autoaccept", "mod+shift+a")),
+        classicBindings = emptyList(),
+    ),
 }
 
 internal data class OpenCodeCommandBinding(val commandID: String?, val defaultKeybind: String)
@@ -91,6 +102,11 @@ internal class OpenCodeBrowserShortcutHandler(
     private val serverManager: OpenCodeServerBackend,
     private val parentDisposable: Disposable,
     private val paste: () -> Unit,
+    /**
+     * Runs the panel's single Auto-Accept Permissions action. The gear toggle and this shortcut
+     * share it, so both always show the same enabled state.
+     */
+    private val toggleAutoAccept: () -> Unit,
 ) {
     fun install() {
         // JBCefBrowser already installs these native edit actions on macOS. Mirror that support on
@@ -126,6 +142,12 @@ internal class OpenCodeBrowserShortcutHandler(
         registerZoomAction(OPEN_CODE_RESET_ZOOM_ACTION_ID) {
             OpenCodeZoom.apply { OpenCodeSettingsState.DEFAULT_UI_ZOOM_PERCENT }
         }
+        registerShortcut(
+            OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID,
+            object : DumbAwareAction() {
+                override fun actionPerformed(e: AnActionEvent) = toggleAutoAccept()
+            },
+        )
     }
 
     private fun registerEditAction(actionID: String, operation: (CefFrame) -> Unit) {

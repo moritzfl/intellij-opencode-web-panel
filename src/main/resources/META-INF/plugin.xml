@@ -100,6 +100,13 @@
                     description="Close the active OpenCode popup or stop the current response">
                 <keyboard-shortcut keymap="$default" first-keystroke="ESCAPE"/>
             </action>
+            <action id="OpenCodeWebPanel.ToggleAutoAcceptPermissions"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Auto-Accept Permissions"
+                    description="Toggle auto-accepting permission prompts in the OpenCode panel">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt shift S"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt shift S" replace-all="true"/>
+            </action>
             <action id="OpenCodeWebPanel.ZoomIn"
                     class="com.intellij.openapi.actionSystem.EmptyAction"
                     text="OpenCode: Zoom In"

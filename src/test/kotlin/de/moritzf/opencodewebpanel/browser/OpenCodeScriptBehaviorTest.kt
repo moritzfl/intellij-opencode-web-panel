@@ -5,6 +5,7 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -101,6 +102,122 @@ class OpenCodeScriptBehaviorTest {
             localStorage.setItem('settings.v3', 'x'.repeat(131073));
             flushTimers();
             assert.equal('settings.v3' in reports.pop(), false);
+            """,
+        )
+    }
+
+    @Test
+    fun autoAcceptStateReadsTheProjectOverrideAndReportsChanges() {
+        runJavaScript(
+            mapOf(
+                "state" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                        "window.states.push(state)",
+                        projectID = "proj_1",
+                    )!!,
+            ),
+            """
+            window.states = [];
+            const settings = permissions => JSON.stringify({ general: {}, permissions });
+            const last = () => window.states.at(-1);
+            eval(scripts.state);
+            assert.equal(last(), '0');
+            localStorage.setItem('settings.v3', settings({ autoApprove: true }));
+            eval(scripts.state);
+            // Each report reads the live value; the receiver keeps only the latest state.
+            assert.equal(last(), '1');
+            localStorage.setItem('settings.v3', settings({
+              autoApprove: false, autoApproveProjects: { 'local\u0000proj_1': true },
+            }));
+            eval(scripts.state);
+            assert.equal(last(), '1');
+            // A different project's override never leaks into this one.
+            localStorage.setItem('settings.v3', settings({
+              autoApproveProjects: { 'local\u0000proj_2': true },
+            }));
+            eval(scripts.state);
+            assert.equal(last(), '0');
+            // Persisted writes are reported without a second script evaluation.
+            flushTimers();
+            const before = window.states.length;
+            localStorage.setItem('settings.v3', settings({ autoApprove: true }));
+            assert.ok(window.states.length > before);
+            assert.equal(last(), '1');
+            // Unrelated persisted keys do not trigger a report.
+            const reports = window.states.length;
+            localStorage.setItem('opencode-theme-id', 'dark');
+            localStorage.setItem('opencode.global.dat:language', '{"locale":"en"}');
+            assert.equal(window.states.length, reports);
+            // Unreadable settings send nothing, so a parse error can never flip the toggle.
+            const readable = window.states.length;
+            localStorage.setItem('settings.v3', 'not json');
+            assert.equal(window.states.length, readable);
+            assert.equal(last(), '1');
+            """,
+        )
+        assertNull(OpenCodeBrowserSnippets.buildAutoAcceptStateScript(null))
+    }
+
+    @Test
+    fun nativeAutoAcceptStaysOnItsOriginalPanel() {
+        val snapshot =
+            Gson()
+                .toJson(
+                    mapOf(
+                        "settings.v3" to
+                            """{"general":{"locale":"de"},"permissions":{"autoApprove":true,"autoApproveProjects":{"local\u0000project":true}}}""",
+                    ),
+                )
+        runJavaScript(
+            mapOf(
+                "restore" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(snapshot),
+                "sync" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "reports.push(JSON.parse(payload))",
+                    ),
+                "seed" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "/work/project",
+                        backendId = "native:project",
+                    ),
+                "otherBackend" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "/work/project",
+                        backendId = "sbx:project",
+                    ),
+                "otherDirectory" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "/work/other",
+                        backendId = "sbx:project",
+                    ),
+            ),
+            """
+            const key = 'settings.v3';
+            const reports = [];
+            const general = { locale: 'de' };
+            const permissions = {
+              autoApprove: true,
+              autoApproveProjects: { ['http://127.0.0.1:1234\u0000project']: true },
+            };
+            const native = JSON.stringify({ general, permissions });
+            eval(scripts.restore);
+            assert.deepEqual(JSON.parse(localStorage.getItem(key)), { general });
+
+            eval(scripts.seed);
+            localStorage.setItem(key, native);
+            eval(scripts.seed);
+            eval(scripts.restore);
+            eval(scripts.sync);
+            assert.equal(localStorage.getItem(key), native);
+            assert.deepEqual(JSON.parse(reports.pop()[key]), { general });
+
+            eval(scripts.otherBackend);
+            assert.deepEqual(JSON.parse(localStorage.getItem(key)), { general });
+            localStorage.removeItem('opencode-intellij-permission-owner'); // Profile from before owner markers.
+            localStorage.setItem(key, native);
+            eval(scripts.otherDirectory);
+            assert.deepEqual(JSON.parse(localStorage.getItem(key)), { general });
             """,
         )
     }

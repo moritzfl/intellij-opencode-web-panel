@@ -13,8 +13,24 @@ class OpenCodeBrowserShortcutHandlerTest {
         OpenCodeBrowserCommand.entries.forEach { command ->
             val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
             assertTrue(command.name, keybinds.newLayout.isNotEmpty())
-            assertTrue(command.name, keybinds.classic.isNotEmpty())
+            assertTrue(
+                "classic binding for ${command.name}",
+                keybinds.classic.isNotEmpty() || command.classicBindings.isEmpty(),
+            )
         }
+    }
+
+    @Test
+    fun autoAcceptUsesOpenCodesNativeToggleAndOnlyForItsLayout() {
+        val keybinds =
+            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                null,
+            )
+
+        // 1.x has no such page command: its toggle is answered from the JVM instead.
+        assertEquals(listOf("mod+shift+a"), keybinds.newLayout)
+        assertTrue(keybinds.classic.isEmpty())
     }
 
     @Test

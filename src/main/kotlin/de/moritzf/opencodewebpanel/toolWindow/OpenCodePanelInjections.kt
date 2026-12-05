@@ -66,6 +66,9 @@ internal class OpenCodePanelInjections(
             directory,
             serverUrl,
             selectLegacyProject = !usesProjectIds,
+            backendId =
+                if (connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI) serverManager.backendId
+                else null,
         )
     }
 

@@ -320,6 +320,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             backend,
                             disposable.disposable,
                             pasteHandler::paste,
+                            {},
                         )
                         .install()
                     menu = OpenCodeBrowserContextMenuHandler(pasteHandler::paste)
@@ -1053,6 +1054,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     "getServerUrl" -> origin
                     "getWireProtocol" -> protocol
                     "getConnection" -> connection
+                    "getBackendId" -> OpenCodeServerBackend.NATIVE_ID
                     else -> error("Unexpected injection backend call: ${method.name}")
                 }
             } as OpenCodeServerBackend

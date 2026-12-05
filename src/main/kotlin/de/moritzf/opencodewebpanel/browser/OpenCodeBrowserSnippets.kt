@@ -32,17 +32,21 @@ internal object OpenCodeBrowserSnippets {
      *
      * Auto-port loopback origins are reused across IDE projects. OpenCode 2 persists session tabs
      * by origin (`opencode.window.browser.dat:tabs`), so a previous occupant's `ses_` ids reopen as
-     * "This session cannot be found". Drop those tabs when this origin's project worktree changes.
+     * "This session cannot be found". Drop stale tabs when the origin's directory changes. Pass
+     * [backendId] for CLI 2.x to also isolate native auto-accept choices across origin
+     * reassignments.
      */
     fun buildOpenProjectScript(
         projectBasePath: String?,
         serverUrl: String? = null,
         selectLegacyProject: Boolean = true,
+        backendId: String? = null,
     ): String? =
         OpenCodeStorageScripts.buildOpenProjectScript(
             projectBasePath,
             serverUrl,
             selectLegacyProject,
+            backendId,
         )
 
     /**
@@ -59,6 +63,10 @@ internal object OpenCodeBrowserSnippets {
 
     fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? =
         OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(openStorageCallback)
+
+    /** Reports OpenCode 2's native auto-accept state; see [buildAutoAcceptStateScript]. */
+    fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? =
+        OpenCodeStorageScripts.buildAutoAcceptStateScript(stateCallback, projectID)
 
     /** Dispatches a remapped IntelliJ action through OpenCode's current page-local command map. */
     fun buildShortcutDispatchScript(

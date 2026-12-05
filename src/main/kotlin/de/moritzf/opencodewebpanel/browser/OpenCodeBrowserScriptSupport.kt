@@ -105,8 +105,8 @@ internal object OpenCodeBrowserScriptSupport {
      * OpenCode localStorage keys mirrored into the IDE-side settings store.
      *
      * Isolated serve processes (one per IDE project) do not share sessions, so only user
-     * settings/prefs are restored: `settings.v3`, theme, language, and model favorites. Tabs,
-     * layout, home.servers, workspace, and notification lists stay with the live origin.
+     * settings/prefs are restored: `settings.v3` without permissions, theme, language, and model
+     * favorites. Permissions, tabs, layout, workspace, and notification lists stay with the origin.
      */
     @Language("JavaScript")
     val PERSISTED_STORAGE_KEY_FILTER_JS =

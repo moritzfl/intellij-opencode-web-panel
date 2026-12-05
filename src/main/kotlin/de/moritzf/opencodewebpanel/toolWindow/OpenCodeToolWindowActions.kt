@@ -8,6 +8,7 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.PlatformDataKeys
 import com.intellij.openapi.actionSystem.ToggleAction
+import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
@@ -532,13 +533,14 @@ internal class OpenCodeReloadPageAction :
 }
 
 /**
- * Gear-menu bridge for OpenCode's broken web auto-accept. Scoped to the displayed conversation and
- * its subagents; state is in-memory only.
+ * The panel's single auto-accept toggle, shared by the gear menu and the IDE shortcut. OpenCode 1.x
+ * answers from the JVM for the displayed conversation and its subagents; OpenCode 2 runs its own
+ * native toggle, and the checkbox mirrors the state its page reports.
  */
 internal class OpenCodeAutoAcceptPermissionsAction :
     ToggleAction(
         "Auto-Accept Permissions",
-        "Auto-allow tool prompts in this conversation. Not saved.",
+        "Auto-allow tool prompts.",
         null,
     ),
     DumbAware {
@@ -547,18 +549,19 @@ internal class OpenCodeAutoAcceptPermissionsAction :
     }
 
     override fun setSelected(e: AnActionEvent, state: Boolean) {
-        openCodePanelContent(e)?.setPermissionAutoAcceptEnabled(state)
+        openCodePanelContent(e)?.togglePermissionAutoAccept()
     }
 
     override fun update(e: AnActionEvent) {
         super.update(e)
         val content = openCodePanelContent(e)
+        e.presentation.isVisible = content != null
         e.presentation.isEnabled = content?.canTogglePermissionAutoAccept() == true
         e.presentation.description =
-            if (content?.isPermissionAutoAcceptEnabled() == true) {
+            if (Toggleable.isSelected(e.presentation)) {
                 "Auto-allow is on. Click to ask again."
             } else {
-                "Auto-allow tool prompts in this conversation."
+                "Auto-allow tool prompts."
             }
     }
 

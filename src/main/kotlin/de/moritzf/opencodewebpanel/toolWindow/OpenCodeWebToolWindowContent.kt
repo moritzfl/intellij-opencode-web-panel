@@ -175,6 +175,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private lateinit var openFileLinkQuery: OpenCodeJsQuery
     private lateinit var openCodeReferenceQuery: OpenCodeJsQuery
     private lateinit var openCodeLocalStorageQuery: OpenCodeJsQuery
+    private lateinit var autoAcceptStateQuery: OpenCodeJsQuery
     private lateinit var openExternalLinkQuery: OpenCodeJsQuery
     private lateinit var browserCursorQuery: OpenCodeJsQuery
     private lateinit var openDiffQuery: OpenCodeJsQuery
@@ -227,46 +228,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val permissionAutoResponder =
         OpenCodePermissionAutoResponder(
             ::openCodeServerDirectory,
-            serverManager::getServerUrl,
-            serverManager::getServerPassword,
-            loadSession = { url, auth, directory, sessionID ->
-                OpenCodeServerProtocol.fetchSessionInfo(
-                    url,
-                    auth,
-                    directory,
-                    sessionID,
-                    wireProtocol = serverManager.getWireProtocol(),
-                )
-            },
-            loadChildren = { url, auth, directory, sessionID ->
-                OpenCodeServerProtocol.fetchSessionChildren(
-                    url,
-                    auth,
-                    directory,
-                    sessionID,
-                    wireProtocol = serverManager.getWireProtocol(),
-                )
-            },
-            loadPending = { url, auth, directory ->
-                OpenCodeServerProtocol.fetchPendingRequestsResult(
-                    url,
-                    auth,
-                    OpenCodeServerProtocol.PERMISSION_LIST_PATH,
-                    directory,
-                    wireProtocol = serverManager.getWireProtocol(),
-                )
-            },
-            reply = { url, auth, directory, sessionID, requestID, response ->
-                OpenCodeServerProtocol.replyToPermission(
-                    url,
-                    auth,
-                    directory,
-                    sessionID,
-                    requestID,
-                    response,
-                    wireProtocol = serverManager.getWireProtocol(),
-                )
-            },
+            serverManager::getConnection,
             backendId = { serverManager.backendId },
         )
     private var foreignSessionNotification: Notification? = null
@@ -303,6 +265,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val panelRecoveryAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     @Suppress("UnstableApiUsage")
     private val repaintAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    private val nativeAutoAcceptAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private val scriptScheduler = OpenCodeBrowserScriptScheduler(project, browser, openProjectAlarm)
     private val repaintScheduler = OpenCodeBrowserScriptScheduler(project, browser, repaintAlarm)
     private val browserFocusSync =
@@ -359,6 +322,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             chunkLoadErrorQuery,
             chatInputResultQuery,
             rendererHeartbeatQuery,
+            autoAcceptStateQuery,
         )
     }
 
@@ -526,7 +490,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     syncBrowserColorScheme()
                     scheduleFlushPendingChatInput()
                     interruptedSessionRecovery.checkAndContinue()
-                    prepareDisplayedSessionLineage(completedUrl)
+                    onDisplayedSessionChanged(completedUrl)
                 }
             }
 
@@ -593,7 +557,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         thisLogger().info("jcef onAddressChange url=$url")
                         pageLifecycle.addressChanged()
                         systemNotifications.browserAddressChanged()
-                        prepareDisplayedSessionLineage(url)
+                        onDisplayedSessionChanged(url)
                         scheduleBrowserRepaintNudges()
                         ApplicationManager.getApplication().invokeLater {
                             if (!isContentDisposed()) dismissPageOpeningStatus(url)
@@ -858,6 +822,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         openFileLinkQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openCodeReferenceQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openCodeLocalStorageQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
+        autoAcceptStateQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openExternalLinkQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         browserCursorQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openDiffQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
@@ -937,6 +902,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             localStorageBridge.sync(snapshot)
             null
         }
+        autoAcceptStateQuery.addHandler { state ->
+            ApplicationManager.getApplication().invokeLater {
+                if (!isContentDisposed()) nativeAutoAcceptState = state == "1"
+            }
+            null
+        }
         val fileDropHandler =
             OpenCodeFileDropHandler(
                 project,
@@ -948,7 +919,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 this,
             )
         fileDropHandler.install()
-        OpenCodeBrowserShortcutHandler(browser, serverManager, this, fileDropHandler::paste)
+        OpenCodeBrowserShortcutHandler(
+                browser,
+                serverManager,
+                this,
+                fileDropHandler::paste,
+                ::togglePermissionAutoAccept,
+            )
             .install()
         browser.jbCefClient.addContextMenuHandler(
             OpenCodeBrowserContextMenuHandler(
@@ -2189,10 +2166,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     internal fun openCodeServerUrl(): String? = serverManager.getServerUrl()
 
-    internal fun displayedSessionID(): String? {
-        return OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url)
-    }
-
     internal fun backendId(): String = serverManager.backendId
 
     private fun panelBackendIsStale(): Boolean {
@@ -2200,14 +2173,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             serverManager.backendId
     }
 
-    /**
-     * Resolves the displayed session's lineage as soon as its route appears (full load or SPA
-     * navigation), so the Auto-Accept Permissions gear action reflects an inherited parent enable
-     * on the first menu open instead of only after the menu's own update kicked the async fetch.
-     * Safe to call from CEF handler threads:
-     * [prepareSession][OpenCodePermissionAutoResponder.prepareSession] only touches concurrent maps
-     * and hops to a pooled thread for the REST walk.
-     */
     private fun loadDisplayedSession(sessionID: String): OpenCodeSessionInfo? {
         val serverUrl = serverManager.getServerUrl() ?: return null
         val directory = openCodeServerDirectory() ?: return null
@@ -2281,34 +2246,98 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         host.component.repaint()
     }
 
-    private fun prepareDisplayedSessionLineage(url: String?) {
+    private fun onDisplayedSessionChanged(url: String?) {
         val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(url)
-        sessionID?.let(permissionAutoResponder::prepareSession)
+        // Prepare the legacy gear action's inherited state before the menu opens.
+        if (OpenCodeServerProtocol.isOpenCodeServerPage(serverManager.getServerUrl(), url)) {
+            sessionID?.let(permissionAutoResponder::prepareSession)
+        }
+        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
+            scheduleNativeAutoAcceptRefresh()
+        }
         foreignSessionWarning.onDisplayedSessionChanged(sessionID)
+    }
+
+    private fun scheduleNativeAutoAcceptRefresh() {
+        addAlarmRequest(nativeAutoAcceptAlarm, 0) { refreshNativeAutoAcceptState() }
+    }
+
+    /**
+     * One user-facing toggle for both OpenCode generations. OpenCode 1.x answers here from the JVM;
+     * OpenCode 2 runs its own `permissions.autoaccept` command, so the panel never keeps a second
+     * state and stays in sync with the web app.
+     */
+    internal fun togglePermissionAutoAccept() {
+        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
+            dispatchOpenCodeCommand(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT)
+        } else {
+            setPermissionAutoAcceptEnabled(!isPermissionAutoAcceptEnabled())
+        }
+    }
+
+    /** Latest state OpenCode 2's page reported for the displayed conversation's project. */
+    @Volatile private var nativeAutoAcceptState: Boolean = false
+
+    private fun refreshNativeAutoAcceptState() {
+        if (serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI) return
+        val serverUrl = serverManager.getServerUrl() ?: return
+        val script =
+            OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                autoAcceptStateQuery.inject("state"),
+                projectID = displayedSessionProjectID(),
+            ) ?: return
+        browser.cefBrowser.executeJavaScript(
+            script,
+            OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
+            0,
+        )
+    }
+
+    private fun displayedSessionProjectID(): String? {
+        val sessionID = displayedPermissionAutoAcceptSessionID() ?: return null
+        return runCatching {
+            OpenCodeServerProtocol.fetchSessionInfo(
+                    serverManager.getServerUrl() ?: return null,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(
+                        serverManager.getServerPassword() ?: return null,
+                    ),
+                    openCodeServerDirectory() ?: return null,
+                    sessionID,
+                    wireProtocol = serverManager.getWireProtocol(),
+                )
+                ?.projectID
+        }
+            .getOrNull()
+    }
+
+    private fun displayedPermissionAutoAcceptSessionID(): String? {
+        val url = currentPageUrl()
+        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverManager.getServerUrl(), url))
+            return null
+        return OpenCodeServerProtocol.sessionIdFromUrl(url)
     }
 
     /** Session-scoped and includes subagent children through their parent lineage. */
     internal fun isPermissionAutoAcceptEnabled(): Boolean {
-        val sessionID = displayedSessionID() ?: return false
+        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
+            refreshNativeAutoAcceptState()
+            return nativeAutoAcceptState
+        }
+        val sessionID = displayedPermissionAutoAcceptSessionID() ?: return false
         permissionAutoResponder.prepareSession(sessionID)
         return permissionAutoResponder.isEffectivelyEnabled(sessionID)
     }
 
     internal fun setPermissionAutoAcceptEnabled(enabled: Boolean) {
-        displayedSessionID()?.let { permissionAutoResponder.setEffectivelyEnabled(it, enabled) }
+        displayedPermissionAutoAcceptSessionID()?.let {
+            permissionAutoResponder.setEffectivelyEnabled(it, enabled)
+        }
     }
 
-    internal fun canTogglePermissionAutoAccept(): Boolean {
-        // Enabled whenever a session is displayed. Toggling is valid without a resolved
-        // lineage: a session's own override wins over any inherited one, and the lineage is
-        // prepared proactively on navigation so the check state reflects parent enables.
-        // Gating on isLineagePrepared blocked the action until the menu's own update had
-        // triggered (and a round-trip had finished) the async lineage fetch — the menu had
-        // to be opened twice.
-        val sessionID = displayedSessionID() ?: return false
-        permissionAutoResponder.prepareSession(sessionID)
-        return true
-    }
+    // A session's own override wins even if its parent lineage is still loading.
+    internal fun canTogglePermissionAutoAccept(): Boolean =
+        displayedPermissionAutoAcceptSessionID() != null ||
+            serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
 
     private fun isContentDisposed(): Boolean {
         return disposed || host.isDisposed
@@ -2331,6 +2360,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         pageLoadWatchdogAlarm.cancelAllRequests()
         panelRecoveryAlarm.cancelAllRequests()
         repaintAlarm.cancelAllRequests()
+        nativeAutoAcceptAlarm.cancelAllRequests()
         systemNotifications.dispose()
         if (isApplicationShutdownInProgress()) return
         Disposer.dispose(browser)

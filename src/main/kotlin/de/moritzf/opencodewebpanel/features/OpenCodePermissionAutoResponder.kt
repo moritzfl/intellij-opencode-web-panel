@@ -9,8 +9,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodePendingRequestSummary
 import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.stringMember
 import java.util.concurrent.ConcurrentHashMap
@@ -18,7 +20,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Transient bridge for OpenCode's broken web auto-accept control.
+ * Transient auto-accept bridge for OpenCode 1.x. OpenCode 2 handles auto-accept in its web app.
  *
  * OpenCode's SPA still keys auto-accept as `base64(directory)/session` (and the classic settings
  * toggle reads `params.dir`), but 1.18's default routes are directoryless
@@ -33,8 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal class OpenCodePermissionAutoResponder(
     private val projectDirectory: () -> String?,
-    private val serverUrl: () -> String?,
-    private val serverPassword: () -> String?,
+    private val serverConnection: () -> OpenCodeServerConnection?,
     private val executeAsync: (Runnable) -> Unit = { task ->
         ApplicationManager.getApplication().executeOnPooledThread(task)
     },
@@ -118,11 +119,13 @@ internal class OpenCodePermissionAutoResponder(
     private val lineageInFlight = ConcurrentHashMap.newKeySet<String>()
     private val prepareFailures = ConcurrentHashMap<String, Int>()
 
+    fun isAvailable(): Boolean = legacyConnection() != null
+
     fun isSessionEnabled(sessionID: String): Boolean = sessionAutoAccept[sessionID] == true
 
     /** True when [sessionID] itself or one of its ancestors is enabled. */
     fun isEffectivelyEnabled(sessionID: String): Boolean {
-        if (!OpenCodeServerProtocol.isSessionId(sessionID)) return false
+        if (!isAvailable() || !OpenCodeServerProtocol.isSessionId(sessionID)) return false
         return effectiveOverride(sessionID) == true
     }
 
@@ -133,9 +136,9 @@ internal class OpenCodePermissionAutoResponder(
      * state.
      */
     fun prepareSession(sessionID: String) {
+        val connection = legacyConnection() ?: return
         if (
-            disposed.get() ||
-                !OpenCodeServerProtocol.isSessionId(sessionID) ||
+            !OpenCodeServerProtocol.isSessionId(sessionID) ||
                 preparedLineages.contains(sessionID) ||
                 (prepareFailures[sessionID] ?: 0) > MAX_RETRIES ||
                 !lineageInFlight.add(sessionID)
@@ -150,16 +153,19 @@ internal class OpenCodePermissionAutoResponder(
         executeAsync(
             Runnable {
                 try {
-                    if (isCurrentDirectory(directory) && resolveLineage(directory, sessionID)) {
+                    if (!isCurrentDirectory(directory, connection)) return@Runnable
+                    val resolved = resolveLineage(directory, sessionID, connection)
+                    if (!isCurrentDirectory(directory, connection)) return@Runnable
+                    if (resolved) {
                         prepareFailures.remove(sessionID)
                         preparedLineages.add(sessionID)
-                    } else if (!disposed.get()) {
+                    } else {
                         val failures = prepareFailures.merge(sessionID, 1, Int::plus) ?: 1
                         if (failures <= MAX_RETRIES) {
-                            scheduleAsync(
-                                RETRY_DELAY_MILLIS * failures,
-                                Runnable { prepareSession(sessionID) },
-                            )
+                            scheduleRetry(failures - 1) {
+                                if (isCurrentDirectory(directory, connection))
+                                    prepareSession(sessionID)
+                            }
                         }
                     }
                 } finally {
@@ -177,30 +183,32 @@ internal class OpenCodePermissionAutoResponder(
     }
 
     fun setSessionEnabled(sessionID: String, value: Boolean) {
-        if (disposed.get() || !OpenCodeServerProtocol.isSessionId(sessionID)) return
+        val connection = legacyConnection() ?: return
+        if (!OpenCodeServerProtocol.isSessionId(sessionID)) return
         if (sessionAutoAccept.put(sessionID, value) == value) return
         if (!value) {
             inFlight.removeIf { key -> key.startsWith("$sessionID:") }
             return
         }
-        seedPendingRequests(onlySessionID = sessionID)
+        seedPendingRequests(connection, onlySessionID = sessionID)
     }
 
     override fun connected(backendId: String) {
-        if (backendId != this.backendId()) return
-        if (!disposed.get() && hasEnabledSession()) seedPendingRequests()
+        if (backendId != this.backendId() || !hasEnabledSession()) return
+        val connection = legacyConnection() ?: return
+        seedPendingRequests(connection)
     }
 
     override fun eventReceived(event: OpenCodeGlobalEvent) {
-        if (disposed.get()) return
         if (event.backendId != backendId()) return
+        if (event.type != "session.created" && event.type != "permission.asked") return
+        val connection = legacyConnection() ?: return
         val directory = projectDirectory() ?: return
         if (!OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)) return
         if (event.type == "session.created") {
-            rememberCreated(event)
+            rememberCreated(event, connection)
             return
         }
-        if (event.type != "permission.asked") return
         val request =
             OpenCodePendingRequestSummary(
                 id =
@@ -212,61 +220,69 @@ internal class OpenCodePermissionAutoResponder(
                         .stringMember("sessionID")
                         ?.takeIf(OpenCodeServerProtocol::isSessionId) ?: return,
             )
-        considerRequest(event.directory, request, attempt = 0)
+        considerRequest(event.directory, request, connection, attempt = 0)
     }
 
     private fun considerRequest(
         directory: String,
         request: OpenCodePendingRequestSummary,
+        connection: OpenCodeServerConnection,
         attempt: Int,
     ) {
         if (effectiveOverride(request.sessionID) == true) {
-            enqueueReply(directory, request, attempt = 0)
+            enqueueReply(directory, request, connection, attempt = 0)
             return
         }
         if (!hasEnabledSession()) return
         // Parent may not be cached yet (subagent). Resolve lineage, then retry.
         executeAsync(
             Runnable {
-                if (!isCurrentDirectory(directory)) return@Runnable
-                val resolved = resolveLineage(directory, request.sessionID)
+                if (!isCurrentDirectory(directory, connection)) return@Runnable
+                val resolved = resolveLineage(directory, request.sessionID, connection)
+                if (!isCurrentDirectory(directory, connection)) return@Runnable
                 if (resolved) {
                     preparedLineages.add(request.sessionID)
                 }
-                if (!isCurrentDirectory(directory)) return@Runnable
                 if (effectiveOverride(request.sessionID) == true) {
-                    enqueueReply(directory, request, attempt = 0)
+                    enqueueReply(directory, request, connection, attempt = 0)
                     return@Runnable
                 }
-                if (!resolved && attempt < MAX_RETRIES && isCurrentDirectory(directory)) {
-                    scheduleRetry(attempt) { considerRequest(directory, request, attempt + 1) }
+                if (!resolved && attempt < MAX_RETRIES) {
+                    scheduleRetry(attempt) {
+                        considerRequest(directory, request, connection, attempt + 1)
+                    }
                 }
             },
         )
     }
 
-    private fun seedPendingRequests(onlySessionID: String? = null, attempt: Int = 0) {
+    private fun seedPendingRequests(
+        connection: OpenCodeServerConnection,
+        onlySessionID: String? = null,
+        attempt: Int = 0,
+    ) {
         val directory = projectDirectory()?.takeIf(String::isNotBlank) ?: return
         executeAsync(
             Runnable {
-                if (!hasEnabledTarget(onlySessionID) || !isCurrentDirectory(directory))
+                if (!hasEnabledTarget(onlySessionID) || !isCurrentDirectory(directory, connection))
                     return@Runnable
-                prefetchChildLineage(directory, onlySessionID)
-                if (!hasEnabledTarget(onlySessionID) || !isCurrentDirectory(directory))
+                prefetchChildLineage(directory, connection, onlySessionID)
+                if (!hasEnabledTarget(onlySessionID) || !isCurrentDirectory(directory, connection))
                     return@Runnable
-                val url = serverUrl() ?: return@Runnable
-                val password = serverPassword() ?: return@Runnable
-                val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(password)
+                val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
                 val requests =
-                    (loadPending(url, authHeader, directory) as? OpenCodeProtocolResult.Success)
+                    (loadPending(connection.url, authHeader, directory)
+                            as? OpenCodeProtocolResult.Success)
                         ?.value
+                if (!isCurrentDirectory(directory, connection)) return@Runnable
                 if (requests == null) {
                     if (attempt < MAX_RETRIES && hasEnabledTarget(onlySessionID)) {
-                        scheduleRetry(attempt) { seedPendingRequests(onlySessionID, attempt + 1) }
+                        scheduleRetry(attempt) {
+                            seedPendingRequests(connection, onlySessionID, attempt + 1)
+                        }
                     }
                     return@Runnable
                 }
-                if (!isCurrentDirectory(directory)) return@Runnable
                 // Resolve unknown lineages so a parent enable covers already-pending children.
                 var unresolvedLineage = false
                 if (hasEnabledSession()) {
@@ -276,7 +292,7 @@ internal class OpenCodePermissionAutoResponder(
                         .forEach { sessionID ->
                             if (
                                 effectiveOverride(sessionID) != true &&
-                                    resolveLineage(directory, sessionID)
+                                    resolveLineage(directory, sessionID, connection)
                             ) {
                                 preparedLineages.add(sessionID)
                             } else if (
@@ -287,14 +303,16 @@ internal class OpenCodePermissionAutoResponder(
                             }
                         }
                 }
-                if (!isCurrentDirectory(directory)) return@Runnable
+                if (!isCurrentDirectory(directory, connection)) return@Runnable
                 requests
                     .asSequence()
                     .filter { onlySessionID == null || effectiveOverride(it.sessionID) == true }
                     .filter { effectiveOverride(it.sessionID) == true }
-                    .forEach { enqueueReply(directory, it, attempt = 0) }
+                    .forEach { enqueueReply(directory, it, connection, attempt = 0) }
                 if (unresolvedLineage && attempt < MAX_RETRIES && hasEnabledTarget(onlySessionID)) {
-                    scheduleRetry(attempt) { seedPendingRequests(onlySessionID, attempt + 1) }
+                    scheduleRetry(attempt) {
+                        seedPendingRequests(connection, onlySessionID, attempt + 1)
+                    }
                 }
             },
         )
@@ -303,13 +321,14 @@ internal class OpenCodePermissionAutoResponder(
     private fun enqueueReply(
         directory: String,
         request: OpenCodePendingRequestSummary,
+        connection: OpenCodeServerConnection,
         attempt: Int,
     ) {
         val inFlightKey = "${request.sessionID}:${request.id}"
         if (
             !OpenCodeServerProtocol.isPermissionId(request.id) ||
                 !OpenCodeServerProtocol.isSessionId(request.sessionID) ||
-                !isCurrentForRequest(directory, request.sessionID) ||
+                !isCurrentForRequest(directory, request.sessionID, connection) ||
                 !inFlight.add(inFlightKey)
         ) {
             return
@@ -318,14 +337,12 @@ internal class OpenCodePermissionAutoResponder(
             Runnable {
                 var shouldRetry = false
                 try {
-                    if (!isCurrentForRequest(directory, request.sessionID)) return@Runnable
-                    val url = serverUrl() ?: return@Runnable
-                    val password = serverPassword() ?: return@Runnable
-                    if (!isCurrentForRequest(directory, request.sessionID)) return@Runnable
+                    if (!isCurrentForRequest(directory, request.sessionID, connection))
+                        return@Runnable
                     val accepted =
                         reply(
-                            url,
-                            OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                            connection.url,
+                            OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                             directory,
                             request.sessionID,
                             request.id,
@@ -342,8 +359,10 @@ internal class OpenCodePermissionAutoResponder(
                 } finally {
                     inFlight.remove(inFlightKey)
                 }
-                if (shouldRetry && isCurrentForRequest(directory, request.sessionID)) {
-                    scheduleRetry(attempt) { enqueueReply(directory, request, attempt + 1) }
+                if (shouldRetry && isCurrentForRequest(directory, request.sessionID, connection)) {
+                    scheduleRetry(attempt) {
+                        enqueueReply(directory, request, connection, attempt + 1)
+                    }
                 }
             },
         )
@@ -368,24 +387,27 @@ internal class OpenCodePermissionAutoResponder(
     }
 
     /** Returns true only when the complete chain reaches a root or a previously resolved root. */
-    private fun resolveLineage(directory: String, sessionID: String): Boolean {
+    private fun resolveLineage(
+        directory: String,
+        sessionID: String,
+        connection: OpenCodeServerConnection,
+    ): Boolean {
         var current: String? = sessionID
         val seen = mutableSetOf<String>()
         while (current != null && seen.add(current)) {
+            if (!isCurrentDirectory(directory, connection)) return false
             if (resolvedSessions.contains(current)) {
                 current = parentBySession[current]
                 continue
             }
-            val url = serverUrl() ?: return false
-            val password = serverPassword() ?: return false
             val info =
                 loadSession(
-                    url,
-                    OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                    connection.url,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                     directory,
                     current,
                 )
-            if (info == null) {
+            if (info == null || !isCurrentDirectory(directory, connection)) {
                 // Don't mark resolved on failure — a later attempt may succeed.
                 return false
             }
@@ -405,7 +427,7 @@ internal class OpenCodePermissionAutoResponder(
         resolvedSessions.add(sessionID)
     }
 
-    private fun rememberCreated(event: OpenCodeGlobalEvent) {
+    private fun rememberCreated(event: OpenCodeGlobalEvent, connection: OpenCodeServerConnection) {
         val info = event.properties.objectMember("info") ?: return
         val id =
             info.stringMember("id")?.takeIf(OpenCodeServerProtocol::isSessionId)
@@ -416,11 +438,15 @@ internal class OpenCodePermissionAutoResponder(
         val parentID = info.stringMember("parentID")?.takeIf(OpenCodeServerProtocol::isSessionId)
         rememberSession(id, parentID)
         if (effectiveOverride(id) == true) {
-            seedPendingRequests()
+            seedPendingRequests(connection)
         }
     }
 
-    private fun prefetchChildLineage(directory: String, onlySessionID: String?) {
+    private fun prefetchChildLineage(
+        directory: String,
+        connection: OpenCodeServerConnection,
+        onlySessionID: String?,
+    ) {
         val roots =
             if (onlySessionID != null) {
                 listOf(onlySessionID)
@@ -429,30 +455,35 @@ internal class OpenCodePermissionAutoResponder(
             }
         val seen = mutableSetOf<String>()
         for (root in roots) {
-            walkChildren(directory, root, seen, depth = 0)
+            walkChildren(directory, root, connection, seen, depth = 0)
         }
     }
 
     private fun walkChildren(
         directory: String,
         sessionID: String,
+        connection: OpenCodeServerConnection,
         seen: MutableSet<String>,
         depth: Int,
     ) {
-        if (disposed.get() || depth > MAX_CHILD_DEPTH || !seen.add(sessionID)) return
-        val url = serverUrl() ?: return
-        val password = serverPassword() ?: return
+        if (
+            depth > MAX_CHILD_DEPTH ||
+                !seen.add(sessionID) ||
+                !isCurrentDirectory(directory, connection)
+        )
+            return
         val children =
             loadChildren(
-                url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                connection.url,
+                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                 directory,
                 sessionID,
             )
+        if (!isCurrentDirectory(directory, connection)) return
         for (child in children) {
             if (!OpenCodeServerProtocol.isSessionId(child.id)) continue
             rememberSession(child.id, child.parentID ?: sessionID)
-            walkChildren(directory, child.id, seen, depth + 1)
+            walkChildren(directory, child.id, connection, seen, depth + 1)
         }
     }
 
@@ -475,13 +506,28 @@ internal class OpenCodePermissionAutoResponder(
 
     private fun hasEnabledSession(): Boolean = sessionAutoAccept.containsValue(true)
 
-    private fun isCurrentDirectory(directory: String): Boolean {
-        return !disposed.get() &&
+    private fun legacyConnection(): OpenCodeServerConnection? {
+        if (disposed.get()) return null
+        return serverConnection()?.takeIf {
+            it.wireProtocol == OpenCodeWireProtocol.V1_18 ||
+                it.wireProtocol == OpenCodeWireProtocol.V1_18_EMBEDDED_V2
+        }
+    }
+
+    private fun isCurrentDirectory(
+        directory: String,
+        connection: OpenCodeServerConnection,
+    ): Boolean {
+        return connection.sameProcess(legacyConnection()) &&
             OpenCodeServerProtocol.isSameFilesystemPath(projectDirectory(), directory)
     }
 
-    private fun isCurrentForRequest(directory: String, sessionID: String): Boolean {
-        if (!isCurrentDirectory(directory)) return false
+    private fun isCurrentForRequest(
+        directory: String,
+        sessionID: String,
+        connection: OpenCodeServerConnection,
+    ): Boolean {
+        if (!isCurrentDirectory(directory, connection)) return false
         return effectiveOverride(sessionID) == true
     }
 }

@@ -6,10 +6,39 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodeStorageScripts {
+    @Language("JavaScript")
+    private val PERMISSION_SETTINGS_JS =
+        """
+        const settingsKey = 'settings.v3';
+        const withoutPermissionSettings = (value) => {
+          try {
+            const settings = JSON.parse(value);
+            if (settings && Object.hasOwn(settings, 'permissions')) {
+              delete settings.permissions;
+              return JSON.stringify(settings);
+            }
+          } catch (_) {}
+          return value;
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    private val STORAGE_MIRROR_JS =
+        """
+        $PERSISTED_STORAGE_KEY_FILTER_JS
+        $PERMISSION_SETTINGS_JS
+        const mirrorValue = (key, value) => rewriteLoopbackServerRefs(
+          key === settingsKey ? withoutPermissionSettings(value) : value
+        );
+        """
+            .trimIndent()
+
     fun buildOpenProjectScript(
         projectBasePath: String?,
         serverUrl: String? = null,
         selectLegacyProject: Boolean = true,
+        backendId: String? = null,
     ): String? {
         if (projectBasePath.isNullOrBlank()) return null
         val directory = escapeJavaScript(projectBasePath)
@@ -34,6 +63,31 @@ internal object OpenCodeStorageScripts {
                     .trimIndent()
             } else ""
         @Language("JavaScript")
+        val permissionOwnerSeed =
+            backendId
+                ?.let {
+                    val backend = escapeJavaScript(it)
+                    """
+                $PERMISSION_SETTINGS_JS
+                const ownerKey = 'opencode-intellij-permission-owner';
+                const owner = JSON.stringify({ backend: '$backend', directory });
+                const rawOwner = window.localStorage.getItem(ownerKey);
+                let previousOwner;
+                try { previousOwner = JSON.parse(rawOwner); } catch (_) {}
+                const differentOwner = rawOwner !== null &&
+                  (previousOwner?.backend !== '$backend' || !sameWorktree(previousOwner?.directory, directory));
+                if (differentOwner || (previous !== null && !sameWorktree(previous, directory))) {
+                  const current = window.localStorage.getItem(settingsKey);
+                  const cleared = withoutPermissionSettings(current);
+                  if (cleared !== current) window.localStorage.setItem(settingsKey, cleared);
+                }
+                if (rawOwner !== owner) window.localStorage.setItem(ownerKey, owner);
+                """
+                        .trimIndent()
+                }
+                .orEmpty()
+        val differentOwnerCheck = if (backendId == null) "" else " || differentOwner"
+        @Language("JavaScript")
         val script =
             $$"""
             (() => {
@@ -52,16 +106,17 @@ internal object OpenCodeStorageScripts {
               const markerKey = 'opencode-intellij-project';
               try {
                 const previous = window.localStorage.getItem(markerKey);
-                if (!previous || !sameWorktree(previous, directory)) {
+                $$permissionOwnerSeed
+                if (!previous || !sameWorktree(previous, directory)$$differentOwnerCheck) {
                   const staleKeys = [
                     'opencode.window.browser.dat:tabs',
                     'opencode.window.browser.dat:tabs.recent',
                     'opencode.window.browser.dat:tabs.info',
-                     'opencode.window.browser.dat:tabs.closed',
-                     'opencode.window.browser.dat:tabs.panes',
-                     'opencode.window.browser.dat:tabs.panes.shared',
-                     'opencode.window.browser.dat:tabs.groups',
-                     'opencode.window.browser.dat:tabs.autoGroups',
+                    'opencode.window.browser.dat:tabs.closed',
+                    'opencode.window.browser.dat:tabs.panes',
+                    'opencode.window.browser.dat:tabs.panes.shared',
+                    'opencode.window.browser.dat:tabs.groups',
+                    'opencode.window.browser.dat:tabs.autoGroups',
                   ];
                   for (const key of staleKeys) window.localStorage.removeItem(key);
                 }
@@ -113,6 +168,68 @@ internal object OpenCodeStorageScripts {
         return script.trimIndent()
     }
 
+    /**
+     * Reports OpenCode 2's native auto-accept state to the JVM so the panel's toggle mirrors it.
+     *
+     * OpenCode keys the default and per-project overrides in `settings.v3` under `permissions`
+     * (project keys are `<scope>\0<projectID>`). Only the default is readable without knowing the
+     * session's project ID, which is the state shown on Home and on builds before 2.2. A
+     * conversation's own project override is resolved JVM-side from [projectID] when present.
+     */
+    fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? {
+        if (stateCallback == null) return null
+        val project = projectID?.let { "'${escapeJavaScript(it)}'" } ?: "undefined"
+        // The JS-query expression reads its argument from a page variable named `state`.
+        val callback = stateCallback
+        @Language("JavaScript")
+        val script =
+            """
+            (() => {
+              if (window.__opencodeIntellijAutoAcceptStateInstalled) {
+                window.__opencodeIntellijAutoAcceptStateReport();
+                return;
+              }
+              window.__opencodeIntellijAutoAcceptStateInstalled = true;
+              const scope = 'local';
+              const projectID = $project;
+              const read = () => {
+                try {
+                  const raw = window.localStorage.getItem('settings.v3');
+                  const settings = raw ? JSON.parse(raw) : undefined;
+                  const permissions = settings?.permissions;
+                  const enabled = projectID
+                    ? permissions?.autoApproveProjects?.[scope + '\u0000' + projectID] ?? permissions?.autoApprove
+                    : permissions?.autoApprove;
+                  return enabled === true ? '1' : '0';
+                } catch (_) {
+                  return '';
+                }
+              };
+              const report = () => {
+                const state = read();
+                if (!state) return;
+                try { $callback; } catch (_) {}
+              };
+              window.__opencodeIntellijAutoAcceptStateReport = report;
+              // `persisted` writes settings.v3 through a debounced setter, so observe storage
+              // events and re-read on each report rather than patching any SPA internals.
+              window.addEventListener('storage', (event) => {
+                if (event.key === 'settings.v3' || event.key === null) report();
+              });
+              const send = Storage.prototype.setItem;
+              Storage.prototype.setItem = function(key, value) {
+                const result = send.apply(this, arguments);
+                try {
+                  if (this === window.localStorage && key === 'settings.v3') report();
+                } catch (_) {}
+                return result;
+              };
+              report();
+            })();
+        """
+        return script.trimIndent()
+    }
+
     fun buildClearOpenCodeWebStateScript(): String {
         @Language("JavaScript")
         val script =
@@ -134,14 +251,14 @@ internal object OpenCodeStorageScripts {
             """
             (() => {
               const raw = '$payload';
-              $PERSISTED_STORAGE_KEY_FILTER_JS
+              $STORAGE_MIRROR_JS
               try {
                 const snapshot = JSON.parse(raw);
                 if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return;
                 for (const [key, value] of Object.entries(snapshot)) {
                   if (!shouldPersistKey(key) || typeof value !== 'string') continue;
                   if (window.localStorage.getItem(key) === null) {
-                    window.localStorage.setItem(key, rewriteLoopbackServerRefs(value));
+                    window.localStorage.setItem(key, mirrorValue(key, value));
                   }
                 }
                 // Port-auto relaunches (and localhost↔127.0.0.1 flips) leave stale server keys
@@ -149,7 +266,8 @@ internal object OpenCodeStorageScripts {
                 const existingKeys = [];
                 for (let index = 0; index < window.localStorage.length; index += 1) {
                   const key = window.localStorage.key(index);
-                  if (shouldPersistKey(key)) existingKeys.push(key);
+                  // The live settings.v3 can contain server-scoped auto-accept overrides.
+                  if (key !== settingsKey && shouldPersistKey(key)) existingKeys.push(key);
                 }
                 for (const key of existingKeys) {
                   const current = window.localStorage.getItem(key);
@@ -173,7 +291,7 @@ internal object OpenCodeStorageScripts {
         val script =
             """
             (() => {
-              $PERSISTED_STORAGE_KEY_FILTER_JS
+              $STORAGE_MIRROR_JS
               // Bound each mirrored value so a single oversized entry (e.g. a huge cached theme
               // CSS) cannot bloat the IDE-side settings store.
               const MAX_VALUE_CHARS = 131072;
@@ -184,7 +302,7 @@ internal object OpenCodeStorageScripts {
                   if (!shouldPersistKey(key)) continue;
                   const value = window.localStorage.getItem(key);
                   if (typeof value === 'string' && value.length <= MAX_VALUE_CHARS) {
-                    entries[key] = rewriteLoopbackServerRefs(value);
+                    entries[key] = mirrorValue(key, value);
                   }
                 }
                 return entries;

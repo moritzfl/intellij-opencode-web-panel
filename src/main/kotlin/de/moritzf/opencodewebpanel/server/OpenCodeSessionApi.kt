@@ -156,6 +156,7 @@ internal object OpenCodeSessionApi {
             parentID = session.stringMember("parentID")?.takeIf { it.isNotBlank() },
             id = id,
             directory = sessionDirectory(session),
+            projectID = session.stringMember("projectID")?.takeIf { it.isNotBlank() },
         )
     }
 

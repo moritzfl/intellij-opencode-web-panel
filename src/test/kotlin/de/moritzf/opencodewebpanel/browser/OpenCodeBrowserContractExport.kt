@@ -2,6 +2,8 @@ package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.GsonBuilder
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserShortcutHandler
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -10,6 +12,17 @@ object OpenCodeBrowserContractExport {
     @JvmStatic
     fun main(args: Array<String>) {
         val (directory, origin, output) = args
+        /**
+         * The plugin's real dispatch script for one command, using the production keybind
+         * resolution (so an audit can never drift from what ships).
+         */
+        fun dispatch(command: OpenCodeBrowserCommand): String? {
+            val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
+            return OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+                keybinds.newLayout,
+                keybinds.classic,
+            )
+        }
         val snippets =
             mapOf(
                 "seed" to OpenCodeBrowserSnippets.buildOpenProjectScript(directory, origin),
@@ -18,6 +31,7 @@ object OpenCodeBrowserContractExport {
                         directory,
                         origin,
                         selectLegacyProject = false,
+                        backendId = "native:browser-contract",
                     ),
                 "capturePaste" to
                     OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(
@@ -81,6 +95,20 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                    ),
+                "toggleAutoAcceptDispatch" to
+                    OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+                        OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+                                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                                null,
+                            )
+                            .newLayout,
+                        emptyList(),
+                    ),
+                "autoAcceptState" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                        "window.__states.push(state)",
+                        projectID = "FIXTURE_PROJECT_ID",
                     ),
             )
         val target = Path.of(output)

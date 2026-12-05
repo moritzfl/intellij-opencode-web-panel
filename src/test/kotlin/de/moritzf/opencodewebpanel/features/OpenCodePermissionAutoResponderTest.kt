@@ -6,7 +6,9 @@ import de.moritzf.opencodewebpanel.server.OpenCodePendingRequestSummary
 import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.ArrayDeque
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,6 +16,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenCodePermissionAutoResponderTest {
+
+    private val legacyConnection =
+        OpenCodeServerConnection(
+            "http://127.0.0.1:4096",
+            "password",
+            "1.19.6",
+            OpenCodeWireProtocol.V1_18,
+            generation = 1,
+            startedAtMillis = 1,
+        )
 
     private data class Reply(
         val directory: String,
@@ -43,6 +55,34 @@ class OpenCodePermissionAutoResponderTest {
             ),
             fixture.replies,
         )
+    }
+
+    @Test
+    fun nativeAutoAcceptDisablesLegacyWorkEvenAfterAQueuedReply() {
+        var connection = legacyConnection
+        val fixture = fixture(connection = { connection })
+        fixture.responder.setSessionEnabled("ses_a", true)
+        fixture.drain()
+        fixture.responder.eventReceived(permissionEvent("/tmp/project", "ses_a", "per_queued"))
+        assertEquals(1, fixture.tasks.size)
+
+        connection =
+            connection.copy(
+                version = "2.4.4",
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                generation = 2,
+            )
+        assertFalse(fixture.responder.isAvailable())
+        assertFalse(fixture.responder.isEffectivelyEnabled("ses_a"))
+        fixture.responder.prepareSession("ses_b")
+        fixture.responder.setSessionEnabled("ses_b", true)
+        fixture.responder.connected(OpenCodeServerBackend.NATIVE_ID)
+        fixture.responder.eventReceived(permissionEvent("/tmp/project", "ses_a", "per_native"))
+        assertFalse(fixture.responder.isSessionEnabled("ses_b"))
+        assertEquals(1, fixture.tasks.size)
+
+        fixture.drain()
+        assertTrue(fixture.replies.isEmpty())
     }
 
     @Test
@@ -297,8 +337,7 @@ class OpenCodePermissionAutoResponderTest {
         val responder =
             OpenCodePermissionAutoResponder(
                 projectDirectory = { "/tmp/project" },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "password" },
+                serverConnection = { legacyConnection },
                 executeAsync = tasks::addLast,
                 scheduleAsync = { _, _ -> },
                 loadPending = { _, _, _ -> OpenCodeProtocolResult.Success(emptyList()) },
@@ -540,6 +579,7 @@ class OpenCodePermissionAutoResponderTest {
         sessionFailures: Int = 0,
         replyFailures: Int = 0,
         failedSessions: Set<String> = emptySet(),
+        connection: () -> OpenCodeServerConnection? = { legacyConnection },
     ): Fixture {
         val tasks = ArrayDeque<Runnable>()
         val replies = mutableListOf<Reply>()
@@ -549,8 +589,7 @@ class OpenCodePermissionAutoResponderTest {
         val responder =
             OpenCodePermissionAutoResponder(
                 projectDirectory = { "/tmp/project" },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "password" },
+                serverConnection = connection,
                 executeAsync = tasks::addLast,
                 scheduleAsync = { _, task -> tasks.addLast(task) },
                 loadPending = { _, _, _ ->
