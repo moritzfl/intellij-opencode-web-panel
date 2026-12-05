@@ -74,6 +74,11 @@ test('classifies 2.4.3 navigation and tab-group state', () => {
   ].join(';')), { status: 0, output: '', count: '7 0' });
 });
 
+test('classifies 2.4.5 open-session navigation state', () => {
+  assert.deepEqual(classify('p.global("home.servers");p.global("navigation.open-sessions")'),
+    { status: 0, output: '', count: '2 0' });
+});
+
 test('handles large embedded data without quadratic identifier retries', () => {
   assert.deepEqual(classify(`const asset="${'a'.repeat(2 * 1024 * 1024)}";p.global("home.servers")`),
     { status: 0, output: '', count: '1 0' });

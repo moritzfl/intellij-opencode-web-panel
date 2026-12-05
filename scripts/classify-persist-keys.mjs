@@ -18,6 +18,7 @@ const classified = new Set([
   'global:model',
   'global:navigation.groups',
   'global:navigation.list-snapshot',
+  'global:navigation.open-sessions',
   'global:navigation.pins',
   'global:navigation.recent-view',
   'global:new-session.provider-tip',
