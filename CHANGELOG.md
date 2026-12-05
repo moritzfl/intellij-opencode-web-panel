@@ -9,6 +9,15 @@
 - Theme sync follows the IDE's light or dark theme through Chromium's **System**
   color scheme. Turning sync off restores the OS color scheme without reloading
   the chat.
+- **Auto-Accept Permissions** has a shortcut
+  (<kbd>Cmd+Option+Shift+S</kbd> / <kbd>Ctrl+Alt+Shift+S</kbd>). On OpenCode 2
+  it runs OpenCode's own auto-accept command for the conversation's project,
+  and the checkbox follows OpenCode's current setting. On OpenCode 1.x it
+  toggles the existing conversation-scoped auto-accept.
+- OpenCode 2's review panel, jump-to-message, session search, open-file and
+  settings commands are available as IDE actions (Keymap → OpenCode), with
+  defaults chosen not to collide with IntelliJ's own shortcuts. They stay
+  hidden on OpenCode 1.x, which does not have those commands.
 
 ### Fixed
 

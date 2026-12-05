@@ -92,6 +92,39 @@ The tool window title bar and editor toolbar offer quick controls (also availabl
 - **Restart Server** - Stop and restart this project's OpenCode server, and recreate the embedded browser in its current host. Recovers a stuck or crashed panel. Also on **OpenCode Web Panel | This Project**, where it reads **Start Server** while the server is stopped.
 - The gear menu additionally offers **Reset Zoom**, **View Server Log**, and **OpenCode Web Panel Settings**.
 
+### Auto-Accept Permissions
+
+**Auto-Accept Permissions** is in the panel gear menu and has a shortcut
+(<kbd>Cmd+Option+Shift+S</kbd> / <kbd>Ctrl+Alt+Shift+S</kbd>, remappable under
+**Keymap → OpenCode**).
+
+On OpenCode 2 the toggle and the shortcut run OpenCode's own **Auto-accept
+permissions for this project** command, so the checkbox always shows
+OpenCode's current setting for the conversation's project and follows changes
+made in OpenCode's settings or command palette. OpenCode stores this choice
+with the panel's browser origin; a new server port may require enabling it
+again. IntelliJ can still notify you about requests awaiting a manual
+decision.
+
+On OpenCode 1.x the toggle applies to the open conversation and its
+subagents until the panel is closed or replaced.
+
+### OpenCode 2 Navigation Shortcuts
+
+OpenCode 2 commands are also available as IDE actions on the panel, each
+remappable under **Keymap → OpenCode**. They only fire while the panel has
+focus, so they leave the same chords alone in editors and other tool windows.
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Toggle Review Panel | <kbd>Cmd+Option+H</kbd> | <kbd>Ctrl+Alt+H</kbd> |
+| Jump to Message | <kbd>Cmd+Option+I</kbd> | <kbd>Ctrl+Alt+I</kbd> |
+| Search Sessions | <kbd>Cmd+Option+1</kbd> | <kbd>Ctrl+Alt+1</kbd> |
+| Open File | <kbd>Cmd+Option+2</kbd> | <kbd>Ctrl+Alt+2</kbd> |
+| Open Settings | <kbd>Cmd+Option+,</kbd> | <kbd>Ctrl+Alt+,</kbd> |
+
+OpenCode 1.x has none of these commands, so the actions stay hidden there.
+
 ### OpenCode in the Editor
 
 Choose **Move to Editor** from the panel title bar or gear menu. The editor tab can move between splits and IDE windows like other tabs; each project keeps one live OpenCode panel. Closing the tab returns that panel to the tool window without stopping the server. Choose **Move to Tool Window** to return and show it immediately.
