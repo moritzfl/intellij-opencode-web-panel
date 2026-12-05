@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.13.0] - 2026-12-05
+
 ### Changed
 
 - Theme sync follows the IDE's light or dark theme through Chromium's **System**
@@ -1447,7 +1449,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.12.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.13.0...HEAD
+[2.13.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.12.0...2.13.0
 [2.12.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.11.0...2.12.0
 [2.11.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.10.0...2.11.0
 [2.10.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.9.1...2.10.0
