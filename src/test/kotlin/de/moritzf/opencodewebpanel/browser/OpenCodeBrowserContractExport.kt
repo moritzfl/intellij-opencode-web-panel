@@ -110,6 +110,14 @@ object OpenCodeBrowserContractExport {
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
                     ),
+                // Real generated dispatch scripts for the shortcut audit (one per candidate).
+                "dispatchSettings" to dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS),
+                "dispatchSearch" to dispatch(OpenCodeBrowserCommand.SEARCH_SESSIONS),
+                "dispatchReview" to dispatch(OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL),
+                "dispatchJump" to dispatch(OpenCodeBrowserCommand.JUMP_TO_MESSAGE),
+                "dispatchOpenFile" to dispatch(OpenCodeBrowserCommand.OPEN_FILE),
+                "dispatchNewTab" to dispatch(OpenCodeBrowserCommand.NEW_SESSION),
+                "dispatchCloseTab" to dispatch(OpenCodeBrowserCommand.CLOSE_TAB),
             )
         val target = Path.of(output)
         Files.createDirectories(target.parent)

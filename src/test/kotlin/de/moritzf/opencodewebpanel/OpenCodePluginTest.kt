@@ -213,7 +213,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         val pluginXml = javaClass.classLoader.getResource("META-INF/plugin.xml")!!.readText()
         assertEquals(
             "Mac shortcut declarations must replace inherited Ctrl variants",
-            12,
+            17,
             Regex("""keymap="Mac OS X"[^>]*replace-all="true"""").findAll(pluginXml).count(),
         )
         val actionIDs =
@@ -223,6 +223,11 @@ class OpenCodePluginTest : BasePlatformTestCase() {
                     OPEN_CODE_ZOOM_OUT_ACTION_ID,
                     OPEN_CODE_RESET_ZOOM_ACTION_ID,
                     OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID,
+                    "OpenCodeWebPanel.ToggleReviewPanel",
+                    "OpenCodeWebPanel.JumpToMessage",
+                    "OpenCodeWebPanel.SearchSessions",
+                    "OpenCodeWebPanel.OpenFile",
+                    "OpenCodeWebPanel.OpenSettings",
                 )
 
         actionIDs.forEach { actionID ->
@@ -249,6 +254,11 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         val ideSideDefaults =
             listOf(
                 Triple(OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID, KeyEvent.VK_S, alt or shift),
+                Triple("OpenCodeWebPanel.ToggleReviewPanel", KeyEvent.VK_H, alt),
+                Triple("OpenCodeWebPanel.JumpToMessage", KeyEvent.VK_I, alt),
+                Triple("OpenCodeWebPanel.SearchSessions", KeyEvent.VK_1, alt),
+                Triple("OpenCodeWebPanel.OpenFile", KeyEvent.VK_2, alt),
+                Triple("OpenCodeWebPanel.OpenSettings", KeyEvent.VK_COMMA, alt),
             )
         ideSideDefaults.forEach { (actionID, key, extra) ->
             assertTrue(

@@ -84,6 +84,39 @@ internal enum class OpenCodeBrowserCommand(
         newLayoutBindings = listOf(OpenCodeCommandBinding("permissions.autoaccept", "mod+shift+a")),
         classicBindings = emptyList(),
     ),
+    // CLI 2.x navigation. The page-side chord is OpenCode's own default (overridden by the user's
+    // OpenCode keybind like every other command here). Each IDE-side default lives in plugin.xml
+    // and was chosen to be free in IntelliJ's live keymap; only commands verified on a real
+    // OpenCode 2 page are listed. tab.reopenClosed is deliberately absent: it has two owners
+    // (side pane vs. tab) and did not reopen a tab when dispatched, and bottom.toggle only
+    // exists once the bottom pane has content.
+    TOGGLE_REVIEW_PANEL(
+        "OpenCodeWebPanel.ToggleReviewPanel",
+        newLayoutBindings = listOf(OpenCodeCommandBinding("review.toggle", "mod+shift+r")),
+        classicBindings = emptyList(),
+    ),
+    JUMP_TO_MESSAGE(
+        "OpenCodeWebPanel.JumpToMessage",
+        newLayoutBindings = listOf(OpenCodeCommandBinding("session.jumpToMessage", "mod+alt+g")),
+        classicBindings = emptyList(),
+        composerOnly = true,
+    ),
+    SEARCH_SESSIONS(
+        "OpenCodeWebPanel.SearchSessions",
+        newLayoutBindings = listOf(OpenCodeCommandBinding("sessions.search", "mod+shift+f")),
+        classicBindings = emptyList(),
+    ),
+    OPEN_FILE(
+        "OpenCodeWebPanel.OpenFile",
+        newLayoutBindings = listOf(OpenCodeCommandBinding("file.open", "mod+p")),
+        classicBindings = emptyList(),
+        composerOnly = true,
+    ),
+    OPEN_SETTINGS(
+        "OpenCodeWebPanel.OpenSettings",
+        newLayoutBindings = listOf(OpenCodeCommandBinding("settings.open", "mod+comma")),
+        classicBindings = emptyList(),
+    ),
 }
 
 internal data class OpenCodeCommandBinding(val commandID: String?, val defaultKeybind: String)

@@ -34,6 +34,43 @@ class OpenCodeBrowserShortcutHandlerTest {
     }
 
     @Test
+    fun navigationCommandsForwardOpenCodesOwnChordsOnlyToItsLayout() {
+        // Each entry is the OpenCode command's own default chord, forwarded only to the CLI 2.x
+        // layout; OpenCode 1.x has none of these commands.
+        val expected =
+            mapOf(
+                OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL to "mod+shift+r",
+                OpenCodeBrowserCommand.JUMP_TO_MESSAGE to "mod+alt+g",
+                OpenCodeBrowserCommand.SEARCH_SESSIONS to "mod+shift+f",
+                OpenCodeBrowserCommand.OPEN_FILE to "mod+p",
+                OpenCodeBrowserCommand.OPEN_SETTINGS to "mod+comma",
+            )
+
+        expected.forEach { (command, chord) ->
+            val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
+            assertEquals(command.name, listOf(chord), keybinds.newLayout)
+            assertTrue(command.name, keybinds.classic.isEmpty())
+        }
+        // An OpenCode keybind override is honoured, as for every other forwarded command.
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+                OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL,
+                """{"settings.v3":"{\"keybinds\":{\"review.toggle\":\"alt+r\"}}"}""",
+            ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+r"), classic = emptyList()),
+        )
+    }
+
+    @Test
+    fun unverifiedCommandsAreNotForwarded() {
+        // tab.reopenClosed has two owners (side pane vs. tab) and did not reopen a tab when
+        // dispatched; bottom.toggle only exists once the bottom pane has content. Neither is
+        // a reliable shortcut, so neither gets one.
+        val ids = OpenCodeBrowserCommand.entries.map { it.intellijActionID }
+        assertFalse(ids.any { it.contains("ReopenClosedTab") })
+        assertFalse(ids.any { it.contains("BottomPanel") })
+    }
+
+    @Test
     fun newSessionUsesLayoutSpecificOpenCodeCommands() {
         val keybinds =
             OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(

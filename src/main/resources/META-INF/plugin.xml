@@ -107,6 +107,41 @@
                 <keyboard-shortcut keymap="$default" first-keystroke="control alt shift S"/>
                 <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt shift S" replace-all="true"/>
             </action>
+            <action id="OpenCodeWebPanel.ToggleReviewPanel"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Toggle Review Panel"
+                    description="Show or hide the OpenCode review panel for the current conversation">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt H"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt H" replace-all="true"/>
+            </action>
+            <action id="OpenCodeWebPanel.JumpToMessage"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Jump to Message"
+                    description="Jump to a message in the current OpenCode conversation">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt I"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt I" replace-all="true"/>
+            </action>
+            <action id="OpenCodeWebPanel.SearchSessions"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Search Sessions"
+                    description="Search the OpenCode conversations of this project">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt 1"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt 1" replace-all="true"/>
+            </action>
+            <action id="OpenCodeWebPanel.OpenFile"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Open File"
+                    description="Open a file in an OpenCode tab">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt 2"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt 2" replace-all="true"/>
+            </action>
+            <action id="OpenCodeWebPanel.OpenSettings"
+                    class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Open Settings"
+                    description="Open OpenCode's own settings">
+                <keyboard-shortcut keymap="$default" first-keystroke="control alt COMMA"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt COMMA" replace-all="true"/>
+            </action>
             <action id="OpenCodeWebPanel.ZoomIn"
                     class="com.intellij.openapi.actionSystem.EmptyAction"
                     text="OpenCode: Zoom In"
