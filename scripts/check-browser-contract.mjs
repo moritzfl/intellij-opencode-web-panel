@@ -2,6 +2,7 @@
 // Provider-free, isolated real-server browser regression gate. Requires Node and playwright-cli.
 // Usage: node scripts/check-browser-contract.mjs [/path/to/opencode]
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const cli = process.argv[2] || 'opencode';
+const executable = /[/\\]/.test(cli) ? path.resolve(cli) : cli;
 const base = path.join(tmpdir(), 'opencode');
 await mkdir(base, { recursive: true });
 const root = await mkdtemp(path.join(base, 'browser-contract-'));
@@ -20,7 +23,6 @@ const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('bas
 const session = `ocwp-contract-${process.pid}`;
 let server;
 let browserOpened = false;
-let serverLog = '';
 let stallProxy;
 const execFileAsync = promisify(execFile);
 const browser = args => execFileAsync('playwright-cli', ['--session=' + session, ...args], {
@@ -74,6 +76,46 @@ async function run(command, args, options = {}) {
   }
 }
 
+async function startServer(origin) {
+  let serverLog = '';
+  let spawnError;
+  const { port } = new URL(origin);
+  server = spawn(executable, ['serve', '--hostname', '127.0.0.1', '--port', port, '--print-logs'], {
+    cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: process.env.PATH, HOME: path.join(root, 'home'), OPENCODE_TEST_HOME: path.join(root, 'home'),
+      XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'),
+      XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
+    },
+  });
+  server.stdout.on('data', data => { serverLog += data; });
+  server.stderr.on('data', data => { serverLog += data; });
+  server.on('error', error => { spawnError = error; });
+  const deadline = Date.now() + 60_000;
+  let started;
+  while (!(started = serverLog.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1])) {
+    if (spawnError || server.exitCode !== null || server.signalCode !== null || Date.now() > deadline) {
+      throw new Error(`Server startup failed: ${spawnError ?? serverLog}`);
+    }
+    await delay(100);
+  }
+  if (started !== origin) throw new Error(`OpenCode listened on ${started} instead of ${origin}`);
+}
+
+async function stopServer() {
+  if (!server?.pid || server.exitCode !== null || server.signalCode !== null) return;
+  const exited = once(server, 'exit');
+  server.kill('SIGTERM');
+  const kill = setTimeout(() => server.kill('SIGKILL'), 5_000);
+  try {
+    await exited;
+  } finally {
+    clearTimeout(kill);
+  }
+}
+
 try {
   for (const dir of ['workspace/src', 'home', 'config/opencode', 'data', 'cache', 'state']) {
     await mkdir(path.join(root, dir), { recursive: true });
@@ -88,39 +130,34 @@ try {
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nCommitted change.\n');
   await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid', 'commit', '-qam', 'Branch fixture'], { cwd: workspace });
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nChanged.\n\n[Relative file](src/Main.kt)\n\n[Absolute file](/src/Main.kt)\n');
-  server = spawn(process.argv[2] || 'opencode', ['serve', '--hostname', '127.0.0.1', '--port', '0', '--print-logs'], {
-    cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      PATH: process.env.PATH, HOME: path.join(root, 'home'), OPENCODE_TEST_HOME: path.join(root, 'home'),
-      XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'),
-      XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
-      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
-      OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
-    },
-  });
-  server.stdout.on('data', data => { serverLog += data; });
-  server.stderr.on('data', data => { serverLog += data; });
-  let spawnError;
-  server.on('error', error => { spawnError = error; });
-  const deadline = Date.now() + 60_000;
-  let origin;
-  while (!(origin = serverLog.match(/listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1])) {
-    if (spawnError || server.exitCode !== null || Date.now() > deadline) throw new Error(`Server startup failed: ${spawnError ?? serverLog}`);
-    await delay(100);
+  // Export against a reserved origin before starting the server, so Gradle can take a cold build.
+  const listener = createServer().listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const port = String(listener.address().port);
+  const origin = `http://127.0.0.1:${port}`;
+  let snippets;
+  try {
+    await run('./gradlew', ['exportBrowserContract', `-PbrowserContractDirectory=${workspace}`, `-PbrowserContractOrigin=${origin}`, '--console=plain'], { timeout: 420_000 });
+    snippets = JSON.parse(await readFile(path.join(repo, 'build/browser-contract/snippets.json'), 'utf8'));
+  } finally {
+    await new Promise(resolve => listener.close(resolve));
   }
+  await startServer(origin);
   const env = { ...process.env, OPENCODE_SERVER_PASSWORD: password };
   process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
   process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
-  await run('./gradlew', ['exportBrowserContract', `-PbrowserContractDirectory=${workspace}`, `-PbrowserContractOrigin=${origin}`, '--console=plain']);
-  const snippets = JSON.parse(await readFile(path.join(repo, 'build/browser-contract/snippets.json'), 'utf8'));
   const scenario = await readFile(path.join(repo, 'scripts/browser-contract.js'), 'utf8');
   const stallOrigin = await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
   const code = `async (page) => { await (${scenario})(page, ${JSON.stringify({ origin, serverKey, workspace, authorization, snippets, stallOrigin })}); return 'OCWP_BROWSER_CONTRACT_OK'; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
+  // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
+  // process from the same executable and workspace.
+  await stopServer();
   await browser(['open']);
   browserOpened = true;
+  await startServer(origin);
   const { stdout: output } = await browser(['--raw', 'run-code', '--filename', filename]);
   // The CLI can return exit 0 for a failed browser command. Only a completed scenario emits this.
   if (!output.includes('OCWP_BROWSER_CONTRACT_OK')) throw new Error(output || 'Browser scenario did not complete');
@@ -134,12 +171,6 @@ try {
     stallProxy.closeAllConnections();
     await new Promise(resolve => stallProxy.close(resolve));
   }
-  if (server?.pid && server.exitCode === null) {
-    const exited = new Promise(resolve => server.once('exit', resolve));
-    server.kill('SIGTERM');
-    const kill = setTimeout(() => server.kill('SIGKILL'), 5_000);
-    await exited;
-    clearTimeout(kill);
-  }
+  await stopServer();
   await rm(root, { recursive: true, force: true });
 }

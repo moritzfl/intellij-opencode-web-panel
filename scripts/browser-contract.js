@@ -16,6 +16,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   const v2 = Number.isInteger(identity?.pid) && typeof identity?.version === 'string';
   const version = v2 ? identity.version.match(/(\d+)\.(\d+)\.(\d+)/) : null;
   const usesProjectIds = version && (Number(version[1]) > 2 || Number(version[2]) >= 2);
+  const isAtLeast25 = version && (Number(version[1]) > 2 || Number(version[2]) >= 5);
   const seed = usesProjectIds ? snippets.seedProjectIds : snippets.seed;
   const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
   const response = await page.request.post(v2 ? `${origin}/api/session` : `${origin}/session?directory=${encodeURIComponent(workspace)}`, {
@@ -55,7 +56,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   }
   await page.addInitScript(seed);
   await page.setViewportSize({ width: 1500, height: 1000 });
-  await page.goto(`${origin}/server/${serverKey}/session/${session.id}`);
+  await page.goto(`${origin}/server/${serverKey}/session/${session.id}`, { waitUntil: 'domcontentloaded' });
   await page.locator('main [contenteditable=true]').waitFor();
   const composer = page.locator('main [contenteditable=true]').first();
   await composer.evaluate(input => {
@@ -182,6 +183,21 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     assert(await search.inputValue() === 'before NEW after', 'Plain input swallowed synthetic paste');
     await home.evaluate(() => document.execCommand('undo'));
     assert(await search.inputValue() === 'before OLD after', 'Plain input paste lost native undo');
+    if (isAtLeast25) {
+      await search.hover();
+      await preview.waitFor({ state: 'hidden' });
+      const searched = home.waitForResponse(response => {
+        const [route, query] = response.url().split('?');
+        return route === `${origin}/api/session` && query?.split('&').some(param =>
+          decodeURIComponent(param.replace(/\+/g, ' ')) === `search=${session.title}`);
+      });
+      await search.fill(session.title);
+      assert((await searched).ok(), 'Home session search failed on the server');
+      await home.locator('[data-component="home-session-search-row"]').filter({ hasText: session.title }).hover();
+      await preview.waitFor();
+      const resultPath = await preview.locator('[data-slot="detail"]').textContent();
+      assert(normalizeTempPath(resultPath) === normalizeTempPath(workspace), 'Home search hover lost its session directory');
+    }
     await home.close();
 
     // OpenCode 2.x drops agent and model from the response line below 768px; the panel adds them back.
@@ -258,7 +274,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Exercise real file-tree rows and Markdown rendered from a real workspace file.
     // CLI 2.2.5 moved the review panel into the side-pane tab bar: the toggle opens the pane and
     // the Review action creates the tab. Earlier 2.x opens the panel directly.
-    await page.locator('[data-slot="session-review-toggle"]').click();
+    if (isAtLeast25) await page.evaluate(snippets.dispatchReview);
+    else await page.locator('[data-slot="session-review-toggle"]').click();
     await page.waitForTimeout(500);
     if (!(await page.locator('[data-slot="session-review-v2-sidebar"]').count())) {
       const reviewAction = page.locator('[role="tabpanel"] button:has(use[href="#opencode-v2-icon-review"])');
@@ -296,9 +313,9 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const sidePaneAdd = page.locator('[data-slot="session-side-pane"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])');
     if (await sidePaneAdd.count()) {
       await sidePaneAdd.first().click();
-      // Open file uses the folder icon in 2.3.2; file-tree is the older launcher icon.
-      const fileLauncher = '[role="tabpanel"]:visible button:has(use:is([href="#opencode-v2-icon-file-tree"], [href="#opencode-v2-icon-folder"]))';
-      await page.locator(fileLauncher).first().click();
+      // Since 2.4.6 the plus opens a menu; earlier builds open a launcher tab.
+      const fileLauncher = page.locator('[role="tabpanel"]:visible button:has(use:is([href="#opencode-v2-icon-file-tree"], [href="#opencode-v2-icon-folder"]))');
+      await page.getByRole('menuitem', { name: /^Open file\b/ }).or(fileLauncher).first().click();
     } else {
       await page.locator('[data-slot="session-review-content"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])').first().click();
     }
@@ -425,7 +442,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     blockedScripts.push(route.request().url());
     return route.abort();
   });
-  await broken.goto(v2 ? `${origin}/server/${serverKey}/session/${session.id}` : origin);
+  await broken.goto(v2 ? `${origin}/server/${serverKey}/session/${session.id}` : origin, { waitUntil: 'domcontentloaded' });
   if (!v2) await broken.getByRole('button', { name: 'New session', exact: true }).first().click();
   await broken.waitForFunction(() => window.__chunkCalls.length === 1)
     .catch(async () => { throw new Error('Chunk error boundary was not detected; blocked: ' + blockedScripts.join(', ') + '\n' + await broken.locator('body').innerText()); });
@@ -440,7 +457,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await stalled.addInitScript(() => { window.__originalFetch = window.fetch; });
   const watchdog = v2 ? snippets.nativeWatchdog : snippets.watchdog;
   if (watchdog) await stalled.addInitScript(watchdog);
-  await stalled.goto(stallOrigin);
+  await stalled.goto(stallOrigin, { waitUntil: 'domcontentloaded' });
   assert(await stalled.evaluate(() => window.fetch === window.__originalFetch) === v2, 'Wrong protocol owns the fetch watchdog');
   await stalled.waitForFunction(async () => {
     const streams = await fetch('/__contract/streams').then(response => response.json());

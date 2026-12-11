@@ -79,6 +79,11 @@ test('classifies 2.4.5 open-session navigation state', () => {
     { status: 0, output: '', count: '2 0' });
 });
 
+test('classifies OpenCode model presets', () => {
+  assert.deepEqual(classify('p.global("home.servers"); {...p.global("model.presets"), sync: true}'),
+    { status: 0, output: '', count: '2 0' });
+});
+
 test('handles large embedded data without quadratic identifier retries', () => {
   assert.deepEqual(classify(`const asset="${'a'.repeat(2 * 1024 * 1024)}";p.global("home.servers")`),
     { status: 0, output: '', count: '1 0' });

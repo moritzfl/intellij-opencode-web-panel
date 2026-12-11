@@ -16,6 +16,8 @@ const classified = new Set([
   'global:layout',
   'global:layout.scoped',
   'global:model',
+  // OpenCode owns preset definitions (including effort/speed) and the associated notice.
+  'global:model.presets',
   'global:navigation.groups',
   'global:navigation.list-snapshot',
   'global:navigation.open-sessions',
