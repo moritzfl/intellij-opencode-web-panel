@@ -414,9 +414,8 @@ internal object OpenCodeNavigationScripts {
                 if (!fileName) return '';
                 return directory ? directory.replace(/[\\/]?$/, '/') + fileName : fileName;
               };
-              // The redesigned (v2) review panel (default new layout on desktop, i.e. when
-              // forceCompactLayout is off) drops the per-file "open" button for an in-app sidebar
-              // tree + preview. The sidebar rows (button[data-path]) are the SPA's own preview
+              // The v2 desktop review panel replaces the per-file "open" button with a sidebar
+              // tree and preview. The sidebar rows (button[data-path]) are the SPA's own preview
               // navigation, so hijacking them would break it; the safe "open in IDE" surface is the
               // non-interactive preview header file name/path (session-review-v2-file-*).
               const reviewV2FileButtonSelector = '[data-slot="session-review-v2-file-title"]';

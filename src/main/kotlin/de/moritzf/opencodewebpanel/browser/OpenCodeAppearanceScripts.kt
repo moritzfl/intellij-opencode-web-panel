@@ -40,42 +40,38 @@ internal object OpenCodeAppearanceScripts {
         }
     }
 
-    fun buildCompactHomeLayoutScript(enabled: Boolean): String? {
+    fun buildFullWidthLayoutScript(enabled: Boolean): String? {
         if (!enabled) return null
         @Language("JavaScript")
         val script =
             """
             (() => {
-              if (window.__opencodeIntellijCompactHomeLayoutInstalled) return;
-              window.__opencodeIntellijCompactHomeLayoutInstalled = true;
-              const STYLE_ID = 'opencode-intellij-compact-home-layout';
-              // V1 and native desktop Home retain an aside; only widen the sidebar-free compact grid.
-              const CSS = 'div:has(> section [data-component="home-session-search"]):not(:has(> aside))' +
-                ' { max-width: none !important; grid-template-columns: minmax(0, 1fr) !important; }';
-              const ensureStyle = () => {
-                const parent = document.head || document.documentElement;
-                if (!parent) return;
-                let style = document.getElementById(STYLE_ID);
-                if (!style) {
-                  style = document.createElement('style');
-                  style.id = STYLE_ID;
-                  style.textContent = CSS;
+              if (window.__opencodeIntellijFullWidthInstalled) return;
+              const sheet = new CSSStyleSheet();
+              sheet.replaceSync(`
+                /* Timeline, composer and drag target share this cap in recent CLI 2.x. */
+                :root { --container-session: 100% !important; }
+                /* Early 2.x hard-codes the row and dock caps. The draft has its own cap. */
+                [data-message-id][data-timeline-row],
+                [data-component="session-composer-dock"] > div,
+                [data-component="session-preparing"] > div:has([data-component="user-message"]),
+                [data-component="new-session"] div:has(> [data-component="new-session-wordmark"]),
+                div:has(> section [data-component="home-session-search"]) {
+                  max-width: none !important;
                 }
-                if (!style.isConnected) parent.appendChild(style);
-              };
-              ensureStyle();
-              // CSS handles route changes and resizing. Only repair a stylesheet removed with <head>.
-              let ensureQueued = false;
-              const observer = new MutationObserver(() => {
-                if (ensureQueued) return;
-                ensureQueued = true;
-                window.requestAnimationFrame(() => {
-                  ensureQueued = false;
-                  ensureStyle();
-                });
-              });
-              observer.observe(document.documentElement || document, { childList: true, subtree: true });
-              document.addEventListener('DOMContentLoaded', ensureStyle, { once: true });
+                @media (min-width: 64rem) {
+                  /* Span the capped list track and a final auto-sized track. Keep the native projects track. */
+                  div:has(> aside) > section:has([data-component="home-session-search"]) {
+                    grid-column: 2 / span 2;
+                  }
+                  div:has(> section [data-component="home-session-search"]):not(:has(> aside)) {
+                    grid-template-columns: minmax(0, 1fr) !important;
+                  }
+                }
+              `);
+              // Document-owned CSS survives head replacement and disappears on toggle-off reload.
+              document.adoptedStyleSheets.push(sheet);
+              window.__opencodeIntellijFullWidthInstalled = true;
             })();
         """
         return script.trimIndent()

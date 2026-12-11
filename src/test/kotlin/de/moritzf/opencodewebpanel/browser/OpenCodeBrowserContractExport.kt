@@ -86,7 +86,16 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
-                "compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true),
+                "compact" to
+                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                        true,
+                        OpenCodeWireProtocol.V1_18,
+                    ),
+                "fullWidth" to
+                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                        true,
+                        OpenCodeWireProtocol.V2_CLI,
+                    ),
                 "promotions" to
                     OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true),
                 "responseModel" to

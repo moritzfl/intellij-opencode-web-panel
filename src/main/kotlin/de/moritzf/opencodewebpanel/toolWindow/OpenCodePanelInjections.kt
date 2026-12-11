@@ -75,12 +75,12 @@ internal class OpenCodePanelInjections(
     val compactLayoutFeature =
         EarlyInjectedFeature(
             enabledInSettings = { OpenCodeSettingsState.getInstance().forceCompactLayout },
-            buildScript = { OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true) },
-        )
-    private val compactHomeLayoutFeature =
-        EarlyInjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().forceCompactLayout },
-            buildScript = { OpenCodeBrowserSnippets.buildCompactHomeLayoutScript(enabled = true) },
+            buildScript = {
+                OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                    enabled = true,
+                    wireProtocol = serverManager.getWireProtocol(),
+                )
+            },
         )
     val hideWebsiteButtonFeature =
         EarlyInjectedFeature(
@@ -146,7 +146,6 @@ internal class OpenCodePanelInjections(
         listOf(
             openProjectSeedFeature,
             compactLayoutFeature,
-            compactHomeLayoutFeature,
             hideWebsiteButtonFeature,
             hidePromotionalTipsFeature,
             pathHoverPreviewFeature,

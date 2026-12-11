@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,12 +11,25 @@ import org.junit.Test
 class OpenCodeAppearanceScriptsTest {
     @Test
     fun buildCompactLayoutScriptIsMissingWhenDisabled() {
-        assertNull(OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = false))
+        for (protocol in OpenCodeWireProtocol.entries) assertNull(
+            OpenCodeBrowserSnippets.buildCompactLayoutScript(false, protocol),
+        )
+        assertNull(
+            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.UNKNOWN),
+        )
     }
 
     @Test
     fun buildCompactLayoutScriptPatchesMatchMediaOnly() {
-        val script = OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true)!!
+        val script =
+            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.V1_18)!!
+        assertEquals(
+            script,
+            OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                true,
+                OpenCodeWireProtocol.V1_18_EMBEDDED_V2,
+            ),
+        )
 
         assertTrue(script.contains("window.__opencodeIntellijCompactInstalled"))
         assertTrue(script.contains("window.matchMedia = "))

@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.Gson
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -225,7 +226,13 @@ class OpenCodeScriptBehaviorTest {
     @Test
     fun compactPatchIsIdempotentAndKeepsNativeQueriesWorking() {
         runJavaScript(
-            mapOf("compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true)),
+            mapOf(
+                "compact" to
+                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                        true,
+                        OpenCodeWireProtocol.V1_18,
+                    ),
+            ),
             """
             const nativeQueries = [];
             window.matchMedia = media => { nativeQueries.push(media); return { media, matches: 'native' }; };

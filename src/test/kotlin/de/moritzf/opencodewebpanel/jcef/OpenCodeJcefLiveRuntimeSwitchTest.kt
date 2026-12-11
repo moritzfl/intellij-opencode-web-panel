@@ -1197,7 +1197,13 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             beats.get() >= 2
         }
         assertTrue(page.loadSucceeded)
-        assertEquals("true", evaluate(browser, "!window.matchMedia('(min-width: 768px)').matches"))
+        val layoutCheck =
+            if (protocol == OpenCodeWireProtocol.V2_CLI) {
+                "getComputedStyle(document.documentElement).getPropertyValue('--container-session').trim() === '100%' && matchMedia('(min-width: 768px)') instanceof MediaQueryList"
+            } else {
+                "!window.matchMedia('(min-width: 768px)').matches"
+            }
+        assertEquals("true", evaluate(browser, layoutCheck))
         assertEquals((!systemDark).toString(), evaluate(browser, "window.__initialDark"))
         assertEquals(
             "true",

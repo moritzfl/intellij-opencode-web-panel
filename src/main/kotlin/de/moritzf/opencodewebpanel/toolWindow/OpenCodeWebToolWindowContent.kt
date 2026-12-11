@@ -1995,7 +1995,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     private fun applyCompactLayout() {
-        // Reload rebuilds all early scripts: both the media-query patch and V2 Home stylesheet.
+        // Reload removes the current protocol's stylesheet or media-query patch.
         reloadForEarlyFeatureToggle(injections.compactLayoutFeature)
     }
 

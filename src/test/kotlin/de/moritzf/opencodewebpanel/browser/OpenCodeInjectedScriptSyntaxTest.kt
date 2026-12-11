@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -86,9 +87,16 @@ class OpenCodeInjectedScriptSyntaxTest {
                         listOf(dropped),
                         textPlain = listOf("file:$hostile", "line\n$hostile"),
                     ),
-                "compact" to OpenCodeBrowserSnippets.buildCompactLayoutScript(enabled = true),
-                "compactHome" to
-                    OpenCodeBrowserSnippets.buildCompactHomeLayoutScript(enabled = true),
+                "compact" to
+                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                        true,
+                        OpenCodeWireProtocol.V1_18,
+                    ),
+                "fullWidth" to
+                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                        true,
+                        OpenCodeWireProtocol.V2_CLI,
+                    ),
                 "hideWebsite" to
                     OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = true),
                 "promotions" to

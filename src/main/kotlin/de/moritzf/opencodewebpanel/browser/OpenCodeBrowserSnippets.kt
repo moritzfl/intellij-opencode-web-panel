@@ -82,23 +82,18 @@ internal object OpenCodeBrowserSnippets {
         OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
 
     /**
-     * Forces OpenCode's compact (mobile) layout by stubbing the breakpoint media queries the SPA
-     * uses for layout. No CSS class overrides: layout is driven by `createMediaQuery` on
-     * `(min-width: 768px)` / `(max-width: 767px)`, so patching those is enough and stays free of
-     * Tailwind class names that change with redesigns.
-     *
-     * Must run before the SPA bundle initializes media queries (`onLoadStart`).
+     * Uses the available content width in CLI 2.x without changing responsive breakpoints. On 1.18
+     * the same preference selects mobile layout before the SPA reads its media queries.
      */
-    fun buildCompactLayoutScript(enabled: Boolean): String? =
-        OpenCodeAppearanceScripts.buildCompactLayoutScript(enabled)
-
-    /**
-     * V2 Home removes its project sidebar in compact mode, but its CSS still reserves the desktop
-     * grid columns at wide viewport sizes. Let the remaining session list use the whole panel. This
-     * accompanies the compact media-query patch and is removed by the same toggle-off reload.
-     */
-    fun buildCompactHomeLayoutScript(enabled: Boolean): String? =
-        OpenCodeAppearanceScripts.buildCompactHomeLayoutScript(enabled)
+    fun buildCompactLayoutScript(enabled: Boolean, wireProtocol: OpenCodeWireProtocol): String? =
+        when (wireProtocol) {
+            OpenCodeWireProtocol.V2_CLI ->
+                OpenCodeAppearanceScripts.buildFullWidthLayoutScript(enabled)
+            OpenCodeWireProtocol.V1_18,
+            OpenCodeWireProtocol.V1_18_EMBEDDED_V2 ->
+                OpenCodeAppearanceScripts.buildCompactLayoutScript(enabled)
+            OpenCodeWireProtocol.UNKNOWN -> null
+        }
 
     /**
      * OpenCode 2.x drops the agent and model from a response's info line below 768px (`session-ui`

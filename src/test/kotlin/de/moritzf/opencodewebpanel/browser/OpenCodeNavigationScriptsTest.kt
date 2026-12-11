@@ -25,7 +25,7 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
 
-        // The redesigned (v2) review panel — shown on desktop when forceCompactLayout is off —
+        // The redesigned (v2) review panel — shown on desktop —
         // exposes the changed file only through its preview header spans, so the "open in IDE"
         // gesture must resolve the path from there.
         assertTrue(script.contains("reviewV2FileLink(target)"))

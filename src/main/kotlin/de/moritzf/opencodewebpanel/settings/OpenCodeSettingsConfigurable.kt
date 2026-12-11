@@ -149,7 +149,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         JBCheckBox("Open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click")
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
     private val forceCompactLayoutCheckBox =
-        JBCheckBox("Keep the compact (mobile) layout at any panel width")
+        JBCheckBox("Use full-width content (OpenCode 2) or compact layout (OpenCode 1)")
     private val showResponseModelInCompactLayoutCheckBox =
         JBCheckBox("Show agent and model on responses in the compact layout (OpenCode 2)")
     private val hideWebsiteButtonCheckBox = JBCheckBox("Hide OpenCode's floating website button")
@@ -565,7 +565,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(forceCompactLayoutCheckBox)
                         .comment(
-                            "Off: OpenCode switches to its desktop layout and review panel when the panel is wide.",
+                            "OpenCode 2 expands chat and Home to fit the panel. OpenCode 1 keeps the mobile layout at any width.",
                         )
                 }
                 row {

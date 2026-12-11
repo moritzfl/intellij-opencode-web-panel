@@ -59,6 +59,53 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await page.goto(`${origin}/server/${serverKey}/session/${session.id}`, { waitUntil: 'domcontentloaded' });
   await page.locator('main [contenteditable=true]').waitFor();
   const composer = page.locator('main [contenteditable=true]').first();
+  if (v2) {
+    const row = page.locator('[data-timeline-row="AssistantPart"]').first();
+    const dock = page.locator('[data-component="session-composer-dock"] > div').first();
+    const text = page.locator('[data-component="text-part"] [data-component="markdown"]').first();
+    const composerBox = dock.locator('[data-component="composer"]').first();
+    const widths = async () => Promise.all([row, dock].map(locator => locator.evaluate(el => ({
+      width: el.getBoundingClientRect().width, available: el.parentElement.clientWidth,
+    }))));
+    await page.setViewportSize({ width: 2000, height: 1000 });
+    await row.waitFor();
+    const native = await widths();
+    const nativeText = (await text.boundingBox()).width;
+    const nativeComposer = (await composerBox.boundingBox()).width;
+    await page.evaluate(snippets.fullWidth);
+    const expanded = await widths();
+    for (const [i, box] of expanded.entries()) {
+      assert(box.width > native[i].width + 50 && Math.abs(box.width - box.available) <= 2,
+        `Full-width ${i === 0 ? 'timeline' : 'composer'}: ${JSON.stringify({ native: native[i], box })}`);
+    }
+    assert((await text.boundingBox()).width > nativeText + 50, 'Rendered response text stayed capped');
+    assert((await composerBox.boundingBox()).width > nativeComposer + 50, 'Visible composer stayed capped');
+    assert(await page.evaluate(() => matchMedia('(min-width: 768px)').matches &&
+      matchMedia('(min-width: 768px)') instanceof MediaQueryList), 'Wide CLI 2 page lost native breakpoints');
+    await page.setViewportSize({ width: 650, height: 900 });
+    assert(await page.evaluate(() => matchMedia('(max-width: 767px)').matches), 'Narrow breakpoint lost after resize');
+    for (const box of await widths())
+      assert(box.width <= box.available + 2 && box.width <= 650, 'Full-width content overflowed the narrow panel');
+    await page.setViewportSize({ width: 2000, height: 1000 });
+    await page.reload();
+    await row.waitFor();
+    const restored = await widths();
+    assert(restored.every((box, i) => Math.abs(box.width - native[i].width) <= 2), 'Reload did not restore native widths');
+    assert(await page.evaluate(() => !window.__opencodeIntellijFullWidthInstalled), 'Disabled stylesheet survived reload');
+    await page.setViewportSize({ width: 1500, height: 1000 });
+  } else {
+    const legacy = await page.context().newPage();
+    try {
+      await legacy.setExtraHTTPHeaders({ Authorization: authorization });
+      await legacy.setViewportSize({ width: 1500, height: 1000 });
+      await legacy.addInitScript(snippets.compact);
+      await legacy.goto(origin);
+      await legacy.locator('[data-component="home-session-search"]').waitFor();
+      assert(await legacy.evaluate(() => !matchMedia('(min-width: 768px)').matches &&
+        matchMedia('(max-width: 767px)').matches && !window.__opencodeIntellijFullWidthInstalled),
+        'OpenCode 1 lost forced compact layout');
+    } finally { await legacy.close(); }
+  }
   await composer.evaluate(input => {
     input.focus(); document.execCommand('insertText', false, 'before OLD after');
     const range = document.createRange(); range.setStart(input.firstChild, 7); range.setEnd(input.firstChild, 10);
@@ -165,6 +212,18 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       window.__pathHoverKeptNativeTimer = window.setTimeout === originalTimeout;
     `);
     await home.goto(origin);
+    const gridSelector = 'div:has(> section [data-component="home-session-search"])';
+    await home.setViewportSize({ width: 1600, height: 1000 });
+    const homeGrid = home.locator(gridSelector);
+    const list = homeGrid.locator(':scope > section');
+    await list.waitFor();
+    const listWidth = (await list.boundingBox()).width;
+    const sidebar = homeGrid.locator(':scope > aside');
+    const sidebarWidth = await sidebar.count() ? (await sidebar.boundingBox()).width : null;
+    await home.evaluate(snippets.fullWidth);
+    assert((await list.boundingBox()).width > listWidth + 50, 'Home session list stayed capped');
+    const fullSidebarWidth = await sidebar.count() ? (await sidebar.boundingBox()).width : null;
+    assert(fullSidebarWidth === sidebarWidth, 'Full-width Home changed its native project sidebar');
     assert(await home.evaluate(() => window.__pathHoverKeptNativeTimer), 'CLI 2 hover changed the global timer');
     // Some Home generations keep the session id on an ancestor, others render only its title.
     // The fixture title is unique and owned by this test, independent of translated UI labels.

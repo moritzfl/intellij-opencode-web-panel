@@ -175,6 +175,11 @@ MARKERS_V1=(
 # Home rows); the shared session/search rows and 1.18 sidebar `data-session-id` live in COMMON.
 MARKERS_V2=(
   'composer-editor'
+  'session-composer-dock'
+  '"data-timeline-row"'
+  'session-preparing'
+  'user-message'
+  'new-session-wordmark'
   'home-session-project-name'
   'mobile-tabs-trigger'
   'mobile-tab-title'
