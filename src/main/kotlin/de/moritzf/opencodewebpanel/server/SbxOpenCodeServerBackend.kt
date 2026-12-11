@@ -1082,7 +1082,7 @@ internal class SbxOpenCodeServerBackend(
                     )
                     .redirectErrorStream(true)
             processBuilder.environment()["PATH"] = OpenCodeServerProtocol.resolvePath()
-            processBuilder.environment()[SbxCli.OPENCODE_SERVER_PASSWORD_ENV] = password
+            OpenCodeProcessLaunch.setServePassword(processBuilder.environment(), password)
             extraEnv.forEach { (key, value) -> processBuilder.environment()[key] = value }
             processBuilder.directory(java.io.File(canonicalDirectory))
             if (!isCurrentStart(startId)) return

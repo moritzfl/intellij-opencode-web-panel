@@ -702,6 +702,8 @@ class SbxCliTest {
                 "-e",
                 "OPENCODE_SERVER_PASSWORD",
                 "-e",
+                "OPENCODE_PASSWORD",
+                "-e",
                 "OCWP_CONFIG_OVERLAY",
                 "-e",
                 "XDG_CONFIG_HOME",
@@ -711,7 +713,7 @@ class SbxCliTest {
                 "sh",
                 "-c",
             ),
-            command.take(13),
+            command.take(15),
         )
         val script = decodedGuestScript(command)!!
         assertTrue(
@@ -733,6 +735,8 @@ class SbxCliTest {
                 "exec",
                 "-e",
                 "OPENCODE_SERVER_PASSWORD",
+                "-e",
+                "OPENCODE_PASSWORD",
                 "-w",
                 "/tmp/project",
                 "ide-ocwp-abc",

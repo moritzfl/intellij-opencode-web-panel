@@ -12,6 +12,14 @@ import java.nio.file.InvalidPathException
  */
 internal object OpenCodeProcessLaunch {
     private const val HOST = "127.0.0.1"
+    const val LEGACY_PASSWORD_ENV = "OPENCODE_SERVER_PASSWORD"
+    const val PASSWORD_ENV = "OPENCODE_PASSWORD"
+
+    fun setServePassword(environment: MutableMap<String, String>, password: String) {
+        // CLI 2 prefers OPENCODE_PASSWORD even when the legacy variable is set.
+        environment[LEGACY_PASSWORD_ENV] = password
+        environment[PASSWORD_ENV] = password
+    }
 
     fun buildOpenCodeCommand(
         port: String = OpenCodeSettingsState.DYNAMIC_PORT,
@@ -43,7 +51,7 @@ internal object OpenCodeProcessLaunch {
         }
 
         processBuilder.environment()["PATH"] = path ?: resolvePath()
-        processBuilder.environment()["OPENCODE_SERVER_PASSWORD"] = password
+        setServePassword(processBuilder.environment(), password)
         if (stripInheritedProxy) {
             OpenCodeProcessProxyEnvironment.strip(processBuilder.environment())
         } else {

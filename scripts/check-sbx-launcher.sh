@@ -47,7 +47,7 @@ YAML
   export SMOKE_INVENTORY="{\"sandboxes\":[{\"name\":\"ide-ocwp-$name\",\"status\":\"running\",\"workspaces\":[\"$canonical\"]}]}"
   export HOME="$CASE/home" OCWP_CONFIG_DIR="$CASE/config" OCWP_DATA_DIR="$CASE/data"
   export OCWP_SBX="$CASE/bin/sbx"
-  unset BASH_ENV ENV XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_SERVER_PASSWORD SMOKE_LS_FAIL SMOKE_TTY SMOKE_WEB
+  unset BASH_ENV ENV XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD SMOKE_LS_FAIL SMOKE_TTY SMOKE_WEB
   export SMOKE_SBX_VERSION='sbx version v0.53.0 2c62838074'
   export SMOKE_GUEST_VERSION=''
   cat > "$OCWP_SBX" <<'SBX'

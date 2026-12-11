@@ -277,6 +277,8 @@ class SbxLauncherTest {
                 "-e",
                 "OPENCODE_SERVER_PASSWORD",
                 "-e",
+                "OPENCODE_PASSWORD",
+                "-e",
                 "XDG_CONFIG_HOME",
                 "-w",
                 project.toString(),
@@ -600,6 +602,8 @@ class SbxLauncherTest {
                 "exec",
                 "-e",
                 "OPENCODE_SERVER_PASSWORD",
+                "-e",
+                "OPENCODE_PASSWORD",
                 "-w",
                 project.toString(),
                 SbxCli.sandboxName(project.toString()),
@@ -772,12 +776,21 @@ class SbxLauncherTest {
     fun existingSandboxWebFlagStartsServe() {
         val project = directory("project")
         Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
-        val args = runLauncher(launcher(project), project, "--web", serve = true)
+        val args =
+            runLauncher(
+                launcher(project),
+                project,
+                "--web",
+                serve = true,
+                cliPassword = "cli-test-only",
+            )
         assertEquals(
             listOf(
                 "exec",
                 "-e",
                 "OPENCODE_SERVER_PASSWORD",
+                "-e",
+                "OPENCODE_PASSWORD",
                 "-w",
                 project.toString(),
                 SbxCli.sandboxName(project.toString()),
@@ -791,7 +804,14 @@ class SbxLauncherTest {
             ),
             args,
         )
-        assertTrue(Files.exists(temp.root.toPath().resolve("log/health-checked")))
+        val log = temp.root.toPath().resolve("log")
+        assertTrue(Files.exists(log.resolve("health-checked")))
+        assertEquals("cli-test-only\ncli-test-only\n", Files.readString(log.resolve("passwords")))
+        assertEquals(
+            "user = \"opencode:cli-test-only\"\n",
+            Files.readString(log.resolve("curl-config")),
+        )
+        assertFalse(launcherOutput().contains("cli-test-only"))
     }
 
     @Test
@@ -803,6 +823,31 @@ class SbxLauncherTest {
         assertFalse(args.contains("OPENCODE_SERVER_PASSWORD"))
         assertFalse(launcherOutput().contains("Generated OPENCODE_SERVER_PASSWORD"))
         assertTrue(Files.exists(temp.root.toPath().resolve("log/health-checked")))
+    }
+
+    @Test
+    fun openCode2WebGeneratesOnePasswordForServeAndHealthCheck() {
+        val project = directory("project")
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nopenCodeVersion: 2.x\n",
+        )
+        val args =
+            runLauncher(
+                launcher(project),
+                project,
+                "--web",
+                serve = true,
+                serverPassword = null,
+                cliHealth = true,
+            )
+        val log = temp.root.toPath().resolve("log")
+        val (legacy, current) = Files.readAllLines(log.resolve("passwords"))
+        assertTrue(current.matches(Regex("[0-9a-f]{48}")))
+        assertEquals(current, legacy)
+        assertEquals("user = \"opencode:$current\"\n", Files.readString(log.resolve("curl-config")))
+        assertTrue(launcherOutput().contains("temporary web password (user opencode): $current"))
+        assertFalse(args.any { it.contains(current) })
     }
 
     @Test
@@ -1391,6 +1436,7 @@ class SbxLauncherTest {
         resultCommand: String? = null,
         owned: Boolean = false,
         serverPassword: String? = "launcher-test-only",
+        cliPassword: String? = null,
         lsJson: String? = null,
         mergeErrorStream: Boolean = true,
         createExit: Int = 37,
@@ -1439,6 +1485,7 @@ class SbxLauncherTest {
                   create) exit "${'$'}{OCWP_TEST_CREATE_EXIT:-37}" ;;
                   rm) exit "${'$'}OCWP_TEST_REMOVE_EXIT" ;;
                   exec)
+                    printf '%s\n' "${'$'}{OPENCODE_SERVER_PASSWORD:-}" "${'$'}{OPENCODE_PASSWORD:-}" > "${'$'}OCWP_TEST_LOG/passwords"
                     printf '%s' "${'$'}{XDG_CONFIG_HOME:-}" > "${'$'}OCWP_TEST_LOG/config-home"
                     printf '%s' "${'$'}{OPENCODE_AUTH_CONTENT:-}" > "${'$'}OCWP_TEST_LOG/auth-content"
                     printf '%s' "${'$'}{OPENCODE_CONFIG_CONTENT:-}" > "${'$'}OCWP_TEST_LOG/config-content"
@@ -1476,6 +1523,9 @@ class SbxLauncherTest {
                     bin.resolve("curl"),
                     """
                     #!/bin/bash
+                    for arg in "${'$'}@"; do
+                      if [[ "${'$'}arg" == -K ]]; then cat > "${'$'}OCWP_TEST_LOG/curl-config"; break; fi
+                    done
                     url="${'$'}{!#}"
                     echo "${'$'}url" >> "${'$'}OCWP_TEST_LOG/health-paths"
                     if [[ "${'$'}OCWP_TEST_CLI_HEALTH" == true ]]; then
@@ -1540,6 +1590,7 @@ class SbxLauncherTest {
                         )
                     if (serverPassword != null)
                         environment()["OPENCODE_SERVER_PASSWORD"] = serverPassword
+                    if (cliPassword != null) environment()["OPENCODE_PASSWORD"] = cliPassword
                 }
                 .start()
         process.outputStream.use { input -> acpInput?.let { input.write(it.toByteArray()) } }

@@ -100,6 +100,10 @@ class OpenCodeServerProtocolTest {
                 "secret-password",
                 processBuilder.environment()["OPENCODE_SERVER_PASSWORD"],
             )
+            assertEquals(
+                processBuilder.environment()["OPENCODE_SERVER_PASSWORD"],
+                processBuilder.environment()["OPENCODE_PASSWORD"],
+            )
         } finally {
             projectDirectory.toFile().delete()
         }

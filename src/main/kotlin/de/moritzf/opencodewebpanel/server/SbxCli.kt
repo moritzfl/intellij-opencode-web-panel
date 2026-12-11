@@ -126,7 +126,6 @@ internal object SbxCli {
     const val DEFAULT_MEMORY = SbxSettingsValues.DEFAULT_MEMORY
     const val DEFAULT_CPUS = SbxSettingsValues.DEFAULT_CPUS
     const val NAME_PREFIX = "ide-ocwp-"
-    const val OPENCODE_SERVER_PASSWORD_ENV = "OPENCODE_SERVER_PASSWORD"
     const val OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT"
     const val OPENCODE_AUTH_CONTENT_ENV = "OPENCODE_AUTH_CONTENT"
 
@@ -989,9 +988,12 @@ internal object SbxCli {
         workspace: String,
         extraEnvKeys: List<String> = emptyList(),
     ): List<String> {
-        val command = mutableListOf(executable, "exec", "-e", OPENCODE_SERVER_PASSWORD_ENV)
+        val command = mutableListOf(executable, "exec")
         val envKeys =
-            extraEnvKeys.distinct().filter { it.isNotBlank() && it != OPENCODE_SERVER_PASSWORD_ENV }
+            (listOf(OpenCodeProcessLaunch.LEGACY_PASSWORD_ENV, OpenCodeProcessLaunch.PASSWORD_ENV) +
+                    extraEnvKeys)
+                .filter { it.isNotBlank() }
+                .distinct()
         envKeys.forEach { key -> command += listOf("-e", key) }
         command += listOf("-w", guestBindPath(workspace), name)
         if (CONFIG_OVERLAY_ENV in envKeys) {
@@ -1241,7 +1243,8 @@ internal object SbxCli {
 
     fun commandContainsBoundEnvAssignment(command: List<String>): Boolean {
         return command.any { token ->
-            token.startsWith("$OPENCODE_SERVER_PASSWORD_ENV=") ||
+            token.startsWith("${OpenCodeProcessLaunch.LEGACY_PASSWORD_ENV}=") ||
+                token.startsWith("${OpenCodeProcessLaunch.PASSWORD_ENV}=") ||
                 token.startsWith("$OPENCODE_CONFIG_CONTENT_ENV=") ||
                 token.startsWith("$CONFIG_OVERLAY_ENV=") ||
                 token.startsWith("$OPENCODE_AUTH_CONTENT_ENV=")

@@ -17,8 +17,8 @@
 # Default is the TUI; other OpenCode commands and flags pass through unchanged.
 # Web (--web) prints http://127.0.0.1:<port> when healthy.
 # ACP is for editor/agent hosts (stdin/stdout JSON-RPC; no TTY).
-# Optional: export OPENCODE_SERVER_PASSWORD for --web basic auth (user opencode).
-# No password means OpenCode's default unauthenticated serve.
+# Set OPENCODE_PASSWORD (or OPENCODE_SERVER_PASSWORD) for --web basic auth (user opencode).
+# If unset, --web prints a temporary password on 2.x; 1.x runs without auth.
 # Requires Docker Sandboxes (sbx) on PATH, or set OCWP_SBX.
 # Provider credentials belong to sbx secret or a separate OpenCode login in the sandbox.
 #
@@ -813,15 +813,7 @@ if [[ "$RECREATE" -eq 1 ]]; then
 fi
 
 serve_env=()
-PASSWORD="${OPENCODE_SERVER_PASSWORD:-}"
-if [[ "$MODE" == web && -n "$PASSWORD" ]]; then
-  export OPENCODE_SERVER_PASSWORD="$PASSWORD"
-  serve_env+=( -e OPENCODE_SERVER_PASSWORD )
-fi
 HOST_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
-if [[ "$MODE" == command && -n "${OPENCODE_SERVER_PASSWORD:-}" ]]; then
-  serve_env+=( -e OPENCODE_SERVER_PASSWORD )
-fi
 HOST_CONFIG_DIR="${HOST_CONFIG_DIR//\\//}"
 HOST_CONFIG_DIR="$(identity_path "$HOST_CONFIG_DIR")"
 PERSIST_GUEST="/home/agent/.local/share/opencode"
@@ -1063,7 +1055,6 @@ if [[ "$MODE" == web && "$CREATED" -eq 0 && -n "$HOST_PORT" ]]; then
   fi
 fi
 
-CURL_PASSWORD="$(printf '%s' "$PASSWORD" | sed 's/[\\"]/\\&/g')"
 healthy() {
   local url="$1" body
   if [[ -n "$PASSWORD" ]]; then
@@ -1139,6 +1130,7 @@ if [[ ${#OPENCODE_ARGS[@]} -gt 0 ]]; then
 fi
 
 launch=( "$SBX" exec )
+PASSWORD="${OPENCODE_PASSWORD:-${OPENCODE_SERVER_PASSWORD:-}}"
 if [[ "$MODE" == web ]]; then
   # A help/version request exits without listening; do not leave the health poller behind.
   web_info=0
@@ -1148,6 +1140,12 @@ if [[ "$MODE" == web ]]; then
     done
   fi
   if [[ "$web_info" -eq 0 ]]; then
+    if [[ -z "$PASSWORD" && "$OPENCODE_VERSION" == 2.x ]]; then
+      # CLI 2 always requires auth. Use one credential for serve and the host health check.
+      PASSWORD="$(LC_ALL=C od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')"
+      printf 'opencode-sbx: temporary web password (user opencode): %s\n' "$PASSWORD" >&2
+    fi
+    CURL_PASSWORD="$(printf '%s' "$PASSWORD" | sed 's/[\\"]/\\&/g')"
     print_url &
   fi
 elif [[ "$MODE" == cli || "$MODE" == acp ]]; then
@@ -1155,6 +1153,10 @@ elif [[ "$MODE" == cli || "$MODE" == acp ]]; then
   if [[ "$MODE" == cli && -t 3 && -t 4 ]]; then
     launch+=( -t )
   fi
+fi
+if [[ -n "$PASSWORD" && ( "$MODE" == web || "$MODE" == command ) ]]; then
+  export OPENCODE_SERVER_PASSWORD="$PASSWORD" OPENCODE_PASSWORD="$PASSWORD"
+  launch+=( -e OPENCODE_SERVER_PASSWORD -e OPENCODE_PASSWORD )
 fi
 if [[ ${#serve_env[@]} -gt 0 ]]; then
   launch+=( "${serve_env[@]}" )

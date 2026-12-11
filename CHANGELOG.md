@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Host CLI and Docker Sandbox starts use the password configured in the IDE
+  even when `OPENCODE_PASSWORD` is already set in the environment. The
+  standalone sandbox launcher now prints a working URL and temporary password
+  for OpenCode 2 when no password is supplied.
+
 ## [2.13.0] - 2026-12-05
 
 ### Changed

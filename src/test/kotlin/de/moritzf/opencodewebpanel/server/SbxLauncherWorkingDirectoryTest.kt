@@ -331,6 +331,7 @@ class SbxLauncherWorkingDirectoryTest {
                     environment().remove("BASH_ENV")
                     environment().remove("ENV")
                     environment().remove("OPENCODE_SERVER_PASSWORD")
+                    environment().remove("OPENCODE_PASSWORD")
                     val home = temp.root.toPath().resolve("home").toRealPath()
                     environment()["HOME"] = SbxCli.guestBindPath(home.toString())
                     if (sharedConfig != null)

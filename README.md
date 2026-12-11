@@ -245,8 +245,9 @@ credential proxy; OpenCode owns accounts created inside the sandbox.
    project path is resolved against the caller's directory and mapped into the VM.
    Use `--sbx-directory DIR` to select another project's sandbox and `--sbx-help`
    for launcher-only options. Stop the IDE-managed server before starting another
-   server with `--web`; use `acp` for another editor. Export
-   `OPENCODE_SERVER_PASSWORD` yourself for standalone web authentication; the
+   server with `--web`; use `acp` for another editor. Export `OPENCODE_PASSWORD`
+   (or `OPENCODE_SERVER_PASSWORD`) to set the standalone web password. OpenCode
+   2.x gets a temporary password printed by the launcher if neither is set; the
    launcher does not read IntelliJ Password Safe. Reuse the same sandbox and
    persisted data to continue conversations.
 
