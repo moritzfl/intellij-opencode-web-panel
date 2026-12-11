@@ -165,6 +165,10 @@ tasks {
     test {
         if (providers.gradleProperty("jcef").isPresent) {
             include("**/jcef/**")
+            // Track CLI changes when switching compatibility lanes in the same checkout.
+            providers.environmentVariable("OPENCODE_JCEF_EXECUTABLE").orNull?.let {
+                environment("OPENCODE_JCEF_EXECUTABLE", it)
+            }
             // Gradle flattens IDE module loaders. The charts module bundles an incompatible
             // jsvg copy; prefer the platform's patched copy when headful tests render icons.
             classpath =

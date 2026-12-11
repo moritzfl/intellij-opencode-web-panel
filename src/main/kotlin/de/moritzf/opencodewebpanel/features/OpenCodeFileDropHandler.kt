@@ -50,6 +50,9 @@ internal class OpenCodeFileDropHandler(
     private val parentDisposable: Disposable,
     private val waylandClipboardReader: (() -> OpenCodeWaylandClipboard.Result)? =
         if (OpenCodeWaylandClipboard.isWaylandSession()) OpenCodeWaylandClipboard::read else null,
+    private val ideClipboardContents: () -> Transferable? = {
+        CopyPasteManager.getInstance().contents
+    },
 ) {
     private val dropResultQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
     private val preparationExecutor = createOpenCodeDropPreparationExecutor()
@@ -649,7 +652,7 @@ internal class OpenCodeFileDropHandler(
                 .getOrNull()
             if (systemClipboard != null) return listOf(systemClipboard)
         }
-        val ideClipboard = runCatching { CopyPasteManager.getInstance().contents }.getOrNull()
+        val ideClipboard = runCatching(ideClipboardContents).getOrNull()
         if (ideClipboard != null) return listOf(ideClipboard)
         return listOfNotNull(
             runCatching { Toolkit.getDefaultToolkit().systemClipboard.getContents(null) }

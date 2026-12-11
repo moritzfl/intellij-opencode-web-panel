@@ -45,12 +45,14 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
+import de.moritzf.opencodewebpanel.server.isSuccessfulOpenCodeDocumentLoad
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserContextMenuHandler
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserShortcutHandler
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanel
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelInjections
+import java.awt.datatransfer.Clipboard
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.datatransfer.Transferable
@@ -60,6 +62,8 @@ import java.awt.event.KeyEvent
 import java.awt.image.BufferedImage
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -102,6 +106,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     @get:Rule val disposable = DisposableRule()
     @get:Rule val temp = TemporaryFolder()
 
+    private lateinit var executable: String
     private lateinit var origins: List<String>
     private lateinit var workspace: String
     private lateinit var nativeSession: String
@@ -110,12 +115,13 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     @Before
     fun setUp() {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
-        val executable =
+        val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
                 ?: OpenCodeServerProtocol.detectExecutablePath()
-        assumeTrue("Install opencode to run the live JCEF tests", executable != null)
+        assumeTrue("Install opencode to run the live JCEF tests", cli != null)
+        executable = checkNotNull(cli)
         workspace = temp.newFolder("workspace").toPath().toRealPath().toString()
-        origins = listOf(startServer(executable!!, "native"), startServer(executable, "sandbox"))
+        origins = listOf(startServer(executable, "native"), startServer(executable, "sandbox"))
         val v2 =
             OpenCodeServerProtocol.detectWireProtocol(
                 origins[0],
@@ -173,6 +179,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             """{"plugin":[],"mcp":{}}""",
         )
         val log = root.resolve("server.log")
+        // OpenCode 1.x tries 4096 first for --port 0. Keep JCEF's origin unique across fixtures.
+        val port = ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         val process =
             ProcessBuilder(
                     executable,
@@ -180,7 +188,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     "--hostname",
                     "127.0.0.1",
                     "--port",
-                    "0",
+                    port.toString(),
                     "--print-logs",
                 )
                 .directory(Path.of(workspace).toFile())
@@ -244,9 +252,15 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             val parent = Disposer.newDisposable("live runtime browser $index")
             Disposer.register(disposable.disposable, parent)
             val browser =
-                open(origin, OpenCodeServerProtocol.buildServerSessionUrl(origin), parent) {
-                    previous?.let { old -> SwingUtilities.invokeAndWait { Disposer.dispose(old) } }
-                }
+                open(
+                    origin,
+                    OpenCodeServerProtocol.buildServerSessionUrl(origin),
+                    parent,
+                    beforeLoad =
+                        previous?.let { old ->
+                            { SwingUtilities.invokeAndWait { Disposer.dispose(old) } }
+                        },
+                )
             // The region can mount a moment before its text (seen once on CLI 2.3.0); wait for
             // both.
             OpenCodeJcefTestHelper.awaitCondition(
@@ -279,8 +293,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     fun clipboardPasteUsesIdeActionAndContextMenuWithCaretUndoAndImages() {
         val lifetime =
             Disposer.newCheckedDisposable().also { Disposer.register(disposable.disposable, it) }
-        val clipboard = CopyPasteManager.getInstance()
-        val originalClipboard = clipboard.contents
+        // Keep X11 selection ownership and native image encoders out of the IDE-to-composer test.
+        val clipboard = Clipboard("OpenCode paste fixture")
         val settings = OpenCodeSettingsState.getInstance()
         val wasEnabled = settings.enableChatFileDrop
         settings.enableChatFileDrop = true
@@ -312,6 +326,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             { 0L },
                             { lifetime.isDisposed },
                             disposable.disposable,
+                            waylandClipboardReader = null,
+                            ideClipboardContents = { clipboard.getContents(null) },
                         )
                     assertTrue(pasteHandler.isResultChannelAvailable())
                     pasteHandler.install()
@@ -337,8 +353,6 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             ApplicationManager.getApplication().invokeAndWait {
                 val frame = SwingUtilities.getWindowAncestor(browser.component) as JFrame
                 frame.glassPane = IdeGlassPaneImpl(frame.rootPane)
-                browser.browserComponent?.requestFocusInWindow()
-                browser.cefBrowser.setFocus(true)
                 keymap.addShortcut(IdeActions.ACTION_PASTE, remapped)
             }
             val component = browser.browserComponent as? JComponent ?: browser.component
@@ -361,7 +375,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 shortcut: KeyboardShortcut = remapped,
             ) {
                 ApplicationManager.getApplication().invokeAndWait {
-                    clipboard.setContents(value)
+                    clipboard.setContents(value, null)
                     if (viaMenu) {
                         assertTrue(
                             menu.onContextMenuCommand(
@@ -405,7 +419,14 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             fun draft() =
                 evaluate(
                     browser,
-                    "document.querySelector('main [contenteditable=true]').textContent.replace(/\\u200b/g, '')",
+                    """(() => {
+                        const input = document.querySelector('main [contenteditable=true]');
+                        const copy = input.cloneNode(true);
+                        const mentions = copy.querySelectorAll('[data-mention="attachment"]');
+                        mentions.forEach(mention => mention.remove());
+                        const text = copy.textContent.replace(/\u200b/g, '');
+                        return mentions.length ? text.trimEnd() : text;
+                    })()""",
                 )
             // CLI 2.0.32 can render an attachment card instead of an image thumbnail.
             fun attachmentNames() =
@@ -419,17 +440,36 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     )
                     .asJsonArray
                     .map { it.asString }
-            evaluate(
-                browser,
-                """(() => {
-                const input = document.querySelector('main [contenteditable=true]');
-                input.focus(); document.execCommand('insertText', false, 'before OLD after');
-                const range = document.createRange(); range.setStart(input.firstChild, 7); range.setEnd(input.firstChild, 10);
-                const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
-                window.__pasteEvents = 0;
-                input.addEventListener('paste', () => window.__pasteEvents++);
-                return true;
-            })()""",
+            OpenCodeJcefTestHelper.awaitCondition("clipboard composer focused") {
+                evaluate(
+                    browser,
+                    """(() => {
+                        const input = document.querySelector('main [contenteditable=true]');
+                        input.focus();
+                        return document.activeElement === input;
+                    })()""",
+                ) == "true"
+            }
+            assertEquals(
+                "true",
+                evaluate(browser, "document.execCommand('insertText', false, 'before OLD after')"),
+            )
+            OpenCodeJcefTestHelper.awaitCondition("clipboard draft initialized") {
+                draft() == "before OLD after"
+            }
+            assertEquals(
+                "OLD",
+                evaluate(
+                    browser,
+                    """(() => {
+                        const input = document.querySelector('main [contenteditable=true]');
+                        const range = document.createRange(); range.setStart(input.firstChild, 7); range.setEnd(input.firstChild, 10);
+                        const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range);
+                        window.__pasteEvents = 0;
+                        input.addEventListener('paste', () => window.__pasteEvents++);
+                        return selection.toString();
+                    })()""",
+                ),
             )
             paste(StringSelection("NEW"))
             OpenCodeJcefTestHelper.awaitCondition("paste replaces selection once") {
@@ -542,7 +582,6 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         } finally {
             ApplicationManager.getApplication().invokeAndWait {
                 keymap.removeShortcut(IdeActions.ACTION_PASTE, remapped)
-                clipboard.setContents(originalClipboard ?: StringSelection(""))
                 settings.enableChatFileDrop = wasEnabled
             }
         }
@@ -668,7 +707,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 ) == OpenCodeWireProtocol.V2_CLI
             ) {
                 // V2's real Home search is an ordinary input, without a custom paste handler.
-                browser.loadURL(origins[0] + "/")
+                val home = origins[0] + "/"
+                OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, home) { browser.loadURL(home) }
                 val input =
                     "document.querySelector('[data-component=home-session-search] input, input[aria-controls=home-session-search-results]')"
                 OpenCodeJcefTestHelper.awaitCondition("editable Home search") {
@@ -964,46 +1004,39 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
 
     @Test
     fun firstDocumentDeliversRendererHeartbeatsWithoutReload() {
-        val origin = origins[0]
         var previous: Disposable? = null
         repeat(3) { index ->
+            // Test first-document callbacks independently of 1.x stalls after an old page
+            // disconnects.
+            val origin = origins.getOrElse(index) { startServer(executable, "heartbeat-$index") }
             val parent = Disposer.newDisposable("heartbeat browser $index")
             Disposer.register(disposable.disposable, parent)
-            lateinit var browser: JBCefBrowser
-            lateinit var created: CompletableFuture<Unit>
-            val beats = List(10) { java.util.concurrent.atomic.AtomicInteger() }
+            val beats = List(10) { AtomicInteger() }
             lateinit var heartbeats: List<String>
-            SwingUtilities.invokeAndWait {
-                browser = OpenCodeJcefTestHelper.createBrowser(parent)
-                // Match the panel's nine channels plus file-drop result channel. Register all
-                // routers before Chromium creation, including when a sibling is still alive.
-                heartbeats = beats.map { count ->
-                    val query = OpenCodeJsQuery.create(browser)
-                    assertTrue(query.isAvailable)
-                    query.addHandler {
-                        count.incrementAndGet()
-                        null
-                    }
-                    query.inject("visibility")!!
-                }
-                created = createOpenCodeBrowserBeforeReplacement(browser)
-            }
-            created.get(15, TimeUnit.SECONDS)
-            SwingUtilities.invokeAndWait {
-                previous?.let { Disposer.dispose(it) }
-                OpenCodeJcefTestHelper.show(browser, "First document heartbeat $index", parent)
-            }
-            browser.jbCefClient.addRequestHandler(
-                OpenCodeJcefAuthHandler(
+            val browser =
+                open(
                     origin,
-                    "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-                    password = "probe-only",
-                ),
-                browser.cefBrowser,
-            )
-            OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, "$origin/") {
-                browser.loadURL("$origin/")
-            }
+                    "$origin/",
+                    parent,
+                    spareQueryChannels = 0,
+                    onBrowserCreated = { next ->
+                        // Register all ten channels before Chromium creation, while the sibling
+                        // lives.
+                        heartbeats = beats.map { count ->
+                            val query = OpenCodeJsQuery.create(next)
+                            assertTrue(query.isAvailable)
+                            query.addHandler {
+                                count.incrementAndGet()
+                                null
+                            }
+                            query.inject("visibility")!!
+                        }
+                    },
+                    beforeLoad =
+                        previous?.let { old ->
+                            { SwingUtilities.invokeAndWait { Disposer.dispose(old) } }
+                        },
+                )
             val heartbeat =
                 OpenCodeBrowserSnippets.buildRendererHeartbeatScript(
                     true,
@@ -1322,13 +1355,14 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         url: String,
         parent: Disposable = disposable.disposable,
         onBrowserCreated: (JBCefBrowser) -> Unit = {},
-        beforeLoad: () -> Unit = {},
+        spareQueryChannels: Int = 9,
+        beforeLoad: (() -> Unit)? = null,
     ): JBCefBrowser {
         lateinit var browser: JBCefBrowser
         SwingUtilities.invokeAndWait {
             browser = OpenCodeJcefTestHelper.createBrowser(parent)
             onBrowserCreated(browser)
-            repeat(9) {
+            repeat(spareQueryChannels) {
                 assertTrue(
                     "JCEF query channel creation",
                     OpenCodeJsQuery.create(browser).isAvailable,
@@ -1361,22 +1395,33 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     frame: CefFrame?,
                     httpStatusCode: Int,
                 ) {
-                    if (frame?.isMain == true && frame.url.startsWith(origin)) loaded.countDown()
+                    if (
+                        frame?.isMain == true &&
+                            frame.url.startsWith(origin) &&
+                            isSuccessfulOpenCodeDocumentLoad(httpStatusCode)
+                    ) {
+                        loaded.countDown()
+                    }
                 }
             },
             browser.cefBrowser,
         )
-        // Exercise the production readiness barrier before attaching the successor or closing its
-        // predecessor.
-        lateinit var created: CompletableFuture<Unit>
-        SwingUtilities.invokeAndWait { created = createOpenCodeBrowserBeforeReplacement(browser) }
-        created.get(15, TimeUnit.SECONDS)
-        beforeLoad()
-        SwingUtilities.invokeAndWait {
-            OpenCodeJcefTestHelper.show(browser, "Real OpenCode runtime switch", parent)
+        val title = "Real OpenCode runtime switch"
+        if (beforeLoad == null) {
+            // The first browser needs the normal attached-component path and the cold CEF budget.
+            OpenCodeJcefTestHelper.showAndWaitForBrowser(browser, title, parent)
+        } else {
+            // Exercise the production readiness barrier while the predecessor is still alive.
+            lateinit var created: CompletableFuture<Unit>
+            SwingUtilities.invokeAndWait {
+                created = createOpenCodeBrowserBeforeReplacement(browser)
+            }
+            created.get(15, TimeUnit.SECONDS)
+            beforeLoad()
+            SwingUtilities.invokeAndWait { OpenCodeJcefTestHelper.show(browser, title, parent) }
         }
         OpenCodeDocumentStartInjector(browser).installAndWait(seed, 2_000)
-        OpenCodeJcefTestHelper.invokeAndWaitForLatch(loaded, "live OpenCode document") {
+        OpenCodeJcefTestHelper.invokeAndWaitForLatch(loaded, "live OpenCode document at $url") {
             browser.loadURL(url)
         }
         return browser
