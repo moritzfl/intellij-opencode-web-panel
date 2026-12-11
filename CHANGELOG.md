@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- On OpenCode 2, the compact layout setting now expands chat, composer and Home
+  to the available panel width. Desktop tabs, project navigation and review
+  remain available on wide panels. OpenCode 1 keeps its compact layout behavior.
+
 ### Fixed
 
 - Host CLI and Docker Sandbox starts use the password configured in the IDE
