@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Chat navigation keeps line and column numbers in compiler output, formatted
+  paths and Markdown links, including positions OpenCode 2 drops while rendering.
+  Clicking nearby prose or a web URL in a stack trace no longer opens a local file.
+
 ## [2.14.0] - 2026-12-12
 
 ### Changed

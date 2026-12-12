@@ -8,6 +8,13 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodeNavigationScripts {
+    private const val SOURCE_LOCATOR_JS =
+        """
+              const locator = /(?:[:#]L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:[ \t]*,[ \t]*L?\d+)?\))/i.source;
+              const locatorAtStart = new RegExp('^[ \\t]*(' + locator + ')', 'i');
+              const locatorAtEnd = new RegExp(locator + '$', 'i');
+    """
+
     fun buildShortcutDispatchScript(
         newLayoutKeybinds: List<String>,
         classicKeybinds: List<String>,
@@ -157,11 +164,10 @@ internal object OpenCodeNavigationScripts {
               window.__opencodeIntellijCodeNavInstalled = true;
               // A range separator may be a hyphen, en dash or em dash: models and review tools
               // write `Foo.java:99-109`, `Foo.java:99–109` and `Foo.java:99—109`.
-              const hasExtension = /\.[a-zA-Z][a-zA-Z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?$/i;
-              const hasPathLocator = /[\\/].*(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))$/i;
-              const fileLocWithDir = /(?:[A-Za-z]:)?(?:[^\s<>"'`()]+[\/\\])+[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))?/i;
-              const fileLocBare = /[^\s\/\\():]+\.[A-Za-z][A-Za-z0-9]{0,8}(?::L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
-              const locatorAtStart = /^\s*(:L?\d+(?:[-\u2013\u2014]L?\d+)?|:\d+:\d+|#L?\d+(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:\s*,\s*\d+)?\))/i;
+              $$SOURCE_LOCATOR_JS
+              const hasExtension = /\.[a-z][a-z0-9]{0,8}$/i;
+              // Keep the entire path (including drive/root) and match only at token boundaries.
+              const fileToken = /(?:^|[\s<>"'`(\[])((?:[A-Za-z]:[\\/])?[^\s<>"'`()\[\]:#]+?\.[a-z][a-z0-9]{0,8})(?=$|[\s<>"'`():#\],;!?]|\.(?!\w))/gi;
               // A bare filename in prose has no locator. Restrict it to known extensions so
               // dotted identifiers and domains do not steal clicks.
               const bareFileName = /^[^\s\/\\().:]+\.(?:kt|kts|java|ts|tsx|js|jsx|py|xml|xsd|xsl|xslt|wsdl|yml|yaml|json|md|sql|properties|gradle)(?=$|[),;!?])/i;
@@ -179,16 +185,23 @@ internal object OpenCodeNavigationScripts {
                 if (isUrl.test(t)) return false;
                 if (isTypeMember.test(t)) return true;
                 if (isTypeMemberBare.test(t) && !fileExt.test(t)) return true;
-                if (hasExtension.test(t)) return true;
+                const path = t.replace(locatorAtEnd, '');
+                if (hasExtension.test(path)) return true;
                 if (t.includes(' ')) return false;
-                if (hasPathLocator.test(t)) return true;
+                if (path !== t && /[\\/]/.test(path)) return true;
                 if (isPascalCase.test(t)) return true;
                 if (isQualifiedClass.test(t)) return true;
                 if (isSnakeCase.test(t)) return true;
                 return false;
               };
+              const inlineWrapper = (el) => {
+                while (el.parentElement?.matches('strong, em') && el.parentElement.lastChild === el) {
+                  el = el.parentElement;
+                }
+                return el;
+              };
               const adjacentLocator = (el) => {
-                let node = el.nextSibling;
+                let node = inlineWrapper(el).nextSibling;
                 while (node && node.nodeType === Node.TEXT_NODE && !/\S/.test(node.textContent || '')) {
                   node = node.nextSibling;
                 }
@@ -197,7 +210,7 @@ internal object OpenCodeNavigationScripts {
                 return match ? match[1] : '';
               };
               const withAdjacentLocator = (text, el) => {
-                if (!text) return '';
+                if (!text || locatorAtEnd.test(text)) return text;
                 const loc = adjacentLocator(el);
                 return loc ? text + loc : text;
               };
@@ -232,13 +245,14 @@ internal object OpenCodeNavigationScripts {
                     : null;
                   const node = caret && caret.startContainer;
                   if (!node || node.nodeType !== Node.TEXT_NODE) return null;
-                  const prev = skipEmptyText(node.previousSibling);
+                  let prev = skipEmptyText(node.previousSibling);
+                  while (prev?.matches?.('strong, em')) prev = prev.lastChild;
                   if (!prev || prev.nodeName !== 'CODE') return null;
                   const loc = adjacentLocator(prev);
                   if (!loc || !extractRef(prev)) return null;
                   const offset = Math.min(caret.startOffset, (node.textContent || '').length);
                   const lead = (/^\s*/.exec(node.textContent || '') || [''])[0].length;
-                  if (offset < lead || offset > lead + loc.length + 1) return null;
+                  if (offset < lead || offset > lead + loc.length) return null;
                   return prev;
                 } catch (_) {
                   return null;
@@ -267,31 +281,21 @@ internal object OpenCodeNavigationScripts {
                     if (path && !isUrl.test(path)) return path + ':' + python[2];
                   }
                 }
-                const isBreak = (ch) => /[\s<>"'`]/.test(ch);
-                let start = offset;
-                let end = offset;
-                while (start > 0 && !isBreak(text[start - 1])) start -= 1;
-                while (end < text.length && !isBreak(text[end])) end += 1;
-                const token = text.slice(start, end).replace(/:+$/, '');
-                if (isUrl.test(token)) return '';
-                const glueAfter = () => {
-                  const rest = text.slice(end).replace(/^[\s<>"'`]+/, '');
-                  const glued = locatorAtStart.exec(rest);
-                  return glued ? token + glued[1] : token;
-                };
-                const glueBefore = () => {
-                  let prevEnd = start;
-                  while (prevEnd > 0 && isBreak(text[prevEnd - 1])) prevEnd -= 1;
-                  let prevStart = prevEnd;
-                  while (prevStart > 0 && !isBreak(text[prevStart - 1])) prevStart -= 1;
-                  return text.slice(prevStart, prevEnd).replace(/:+$/, '') + token;
-                };
-                const pick = (value) => {
-                  const cleaned = (value || '').replace(/:+$/, '');
-                  return (fileLocWithDir.exec(cleaned) || fileLocBare.exec(cleaned) || bareFileName.exec(cleaned) || [])[0] || '';
-                };
-                const candidate = pick(token) ? token : glueAfter();
-                return pick(candidate) || pick(glueBefore());
+                const lineStart = text.lastIndexOf('\n', offset - 1) + 1;
+                const newline = text.indexOf('\n', offset);
+                const line = text.slice(lineStart, newline < 0 ? text.length : newline);
+                for (const match of line.matchAll(fileToken)) {
+                  const path = match[1];
+                  const end = match.index + match[0].length;
+                  if (offset < lineStart + end - path.length) break;
+                  const suffix = locatorAtStart.exec(line.slice(end).replace(/^`/, ''));
+                  const length = suffix ? suffix[0].length + Number(line[end] === '`') : 0;
+                  if (offset > lineStart + end + length) continue;
+                  if (path.startsWith('//')) return '';
+                  if (suffix) return path + suffix[1];
+                  if (/[\\/]/.test(path) || (!output && bareFileName.test(path))) return path;
+                }
+                return '';
               };
               document.addEventListener('click', (event) => {
                 if (event.defaultPrevented) return;
@@ -348,6 +352,7 @@ internal object OpenCodeNavigationScripts {
             (() => {
               if (window.__opencodeIntellijFileLinksInstalled) return;
               window.__opencodeIntellijFileLinksInstalled = true;
+              $$SOURCE_LOCATOR_JS
               const directory = '$${directory}';
               const explicitProtocol = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
               const supportedFileProtocol = /^(file|sandbox):/i;
@@ -431,7 +436,7 @@ internal object OpenCodeNavigationScripts {
               };
               const lastSegmentLooksLikeFile = (value) => {
                 const path = String(value || '').split('?')[0].split('#')[0].replace(/[\\/]+$/, '');
-                const last = (path.split(/[\\/]/).filter(Boolean).pop() || '').replace(/:L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?$/, '');
+                const last = (path.split(/[\\/]/).filter(Boolean).pop() || '').replace(locatorAtEnd, '');
                 return /\.[a-zA-Z0-9]{1,8}$/.test(last);
               };
               const isLocalFileLink = (href) => {
@@ -576,7 +581,39 @@ internal object OpenCodeNavigationScripts {
                 }
               }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
               visitMatchingElements(document, toolOpenRootSelector, queueInsertToolOpenIcons);
+              // CLI 2 can turn :25:6 into #L25 or strip #L25:6 entirely. Only recover
+              // coordinates, never a new destination, from the clicked assistant message.
+              const originalPosition = async (href, label, session, message) => {
+                const response = await fetch('/api/session/' + session + '/message/' + encodeURIComponent(message), {
+                  signal: AbortSignal.timeout(1000), headers: { accept: 'application/json' },
+                });
+                if (!response.ok) return href;
+                const json = await response.json();
+                const info = json.data || json;
+                if (info.id !== message || info.type !== 'assistant') return href;
+                const path = href.replace(/#L\d+$/i, '');
+                let position;
+                for (const part of info.content || []) {
+                  if (part.type !== 'text') continue;
+                  for (const link of part.text.matchAll(/\[([^\[\]\n]+)\]\(([^()\s]+)\)/g)) {
+                    if (link[1] !== label) continue;
+                    const target = link[2];
+                    const suffix = locatorAtEnd.exec(target)?.[0] || '';
+                    if (decodeURIComponent(target.slice(0, target.length - suffix.length)) !== path) continue;
+                    if (position !== undefined) return href;
+                    position = suffix;
+                  }
+                }
+                if (!position) return href;
+                if (path !== href) {
+                  const column = /^[:#]L?(\d+):(\d+)$/i.exec(position);
+                  if (!column || path + '#L' + column[1] !== href) return href;
+                }
+                return path + position;
+              };
+              let activation = 0;
               const handleFileOpenEvent = (event, changedButtonOnly) => {
+                const current = ++activation;
                 const icon = closestElement(event.target, toolOpenIconSelector);
                 if (icon) {
                   event.preventDefault();
@@ -599,6 +636,22 @@ internal object OpenCodeNavigationScripts {
                 if (!resolved) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
+                const link = resolved.element;
+                if (link?.matches('a[data-local-link]')) {
+                  const href = resolved.href;
+                  const adjacent = locatorAtStart.exec(link.nextSibling?.nodeValue || '');
+                  if (adjacent && !locatorAtEnd.test(href)) return openFileInIde(href + adjacent[1]);
+                  const message = /^([^:]+):text:/.exec(partIdOf(link))?.[1];
+                  const session = /\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname)?.[1];
+                  if (message && session && (!locatorAtEnd.test(href) || /#L\d+$/.test(href))) {
+                    const route = location.pathname;
+                    originalPosition(href, link.textContent, session, message).catch(() => href).then(target => {
+                      if (current === activation && link.isConnected && location.pathname === route &&
+                          link.getAttribute('data-local-link') === href) openFileInIde(target);
+                    });
+                    return;
+                  }
+                }
                 openFileInIde(resolved.href);
               };
               window.addEventListener('pointerdown', (event) => handleFileOpenEvent(event, true), true);

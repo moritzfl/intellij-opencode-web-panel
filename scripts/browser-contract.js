@@ -56,6 +56,98 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   }
   await page.addInitScript(seed);
   await page.setViewportSize({ width: 1500, height: 1000 });
+  if (v2) {
+    // Click individual words in native Markdown, including punctuation outside code spans.
+    // Each case gives the clicked substring and the exact callback (null = leave alone).
+    const conversations = [
+      ['Where did compilation fail?', 'See `src/App.kt`:12:7 and `src/View.tsx`#L24:3.',
+        [['App.kt', 'src/App.kt:12:7'], ['12:7', 'src/App.kt:12:7'], ['View.tsx', 'src/View.tsx#L24:3']]],
+      ['Which frames matter?', '```\nat run (/work/src/app.js:17:9)\nat demo.Test.run(Test.java:42)\n```',
+        [['app.js', '/work/src/app.js:17:9'], ['Test.java', 'Test.java:42']]],
+      ['What did the compiler print?', '```\nC:\\work\\src\\App.cs(15, 8): error\nsrc/lib.rs:32:11: warning\n```',
+        [['App.cs', 'C:\\work\\src\\App.cs(15, 8)'], ['8)', 'C:\\work\\src\\App.cs(15, 8)'], ['lib.rs', 'src/lib.rs:32:11']]],
+      ['Which module?', 'Check (pkg/core/util.py:8), then src/config.test.ts:19.',
+        [['util.py', 'pkg/core/util.py:8'], ['config.test', 'src/config.test.ts:19']]],
+      ['What changed?', 'Review src/main.go (L27) before merging.',
+        [['main.go', 'src/main.go(L27)'], ['L27', 'src/main.go(L27)']]],
+      ['Is it safe?', 'See src/check.kt:13 before proceeding.',
+        [['before', null], ['check.kt', 'src/check.kt:13']]],
+      ['What is the upstream example?', '```\n(https://example.org/src/example.js:18)\n```',
+        [['example.js', null]]],
+      ['Where is the traceback?', '```\nFile "lib/my module.py", line 14, in start\n```',
+        [['module.py', 'lib/my module.py:14']]],
+      ['Which tests?', 'Compare **`spec/a.test.ts`**:L5–L8 with `spec/b.test.ts:9:4`.',
+        [['a.test', 'spec/a.test.ts:L5–L8'], ['L5–L8', 'spec/a.test.ts:L5–L8'], ['b.test', 'spec/b.test.ts:9:4']]],
+      ['What failed in CI?', '```\n`tools/check.py`:7:2\nREADME.md\n```',
+        [['check.py', 'tools/check.py:7:2'], ['7:2', 'tools/check.py:7:2'], ['README.md', null]]],
+      ['Where is the parser?', 'See `/src/My Parser.kt#L8:3` or [src/parser.kt:12].',
+        [['My Parser', '/src/My Parser.kt#L8:3'], ['parser.kt', 'src/parser.kt:12']]],
+      ['Any references?', 'Inspect /app.ts:16 and src/ui/index.vue#L4-L6.',
+        [['app.ts', '/app.ts:16'], ['index.vue', 'src/ui/index.vue#L4-L6']]],
+      ['Can you link the changes?', 'See [first fix](src/Main.kt#L12-L15) and [second fix](docs/My%20Guide.md#L7:4).',
+        [['first fix', 'src/Main.kt#L12-L15'], ['second fix', 'docs/My Guide.md#L7:4']], 'file'],
+      ['Which line?', 'Check [source](/src/App.kt:25:6) and [handler](/src/View.cs(18,3)).',
+        [['source', '/src/App.kt:25:6'], ['handler', '/src/View.cs(18,3)']], 'file'],
+      ['Where to set a breakpoint?', 'In [the entry point](src/Main.kt):42:3.',
+        [['entry point', 'src/Main.kt:42:3']], 'file'],
+      ['Which call site?', 'Compare [call](src/foo.ts:9:2) with [call](src/foo.ts:9:8).',
+        [['call', 'src/foo.ts#L9']], 'file'],
+      ['What if message lookup fails?', 'Try [fallback](src/bar.ts:18:6).',
+        [['fallback', 'src/bar.ts#L18']], 'file'],
+    ];
+    const failures = [];
+    for (const [i, [question, answer, clicks, channel = 'code']] of conversations.entries()) {
+      if (channel === 'file' && !isAtLeast25) continue; // Pin CLI 2.5's local-link normalization.
+      const now = Date.now();
+      const id = session.id + 'nav' + i;
+      const result = await page.request.post(`${origin}/api/experimental/session/import`, {
+        headers: { Authorization: authorization },
+        data: { info: { ...session, id, title: question }, messages: [
+          { id: `msg_nav_user${i}`, type: 'user', text: question, time: { created: now } },
+          { id: `msg_nav_reply${i}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
+            finish: 'stop', time: { created: now + 1, completed: now + 2 }, content: [{ type: 'text', text: answer }] },
+          { id: `msg_nav_idle${i}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
+        ] },
+      });
+      assert(result.ok(), `Navigation import failed: ${await result.text()}`);
+      await page.goto(`${origin}/server/${serverKey}/session/${id}`, { waitUntil: 'domcontentloaded' });
+      const markdown = page.locator('[data-component="text-part"] [data-component="markdown"]').first();
+      await markdown.waitFor();
+      await page.evaluate(snippets.files);
+      await page.evaluate(snippets.code);
+      if (answer.includes('[fallback]')) await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, ...args) => String(url).includes('/message/')
+          ? Promise.reject(new Error('offline')) : fetch(url, ...args);
+      });
+      for (const [word, expected] of clicks) {
+        const point = await markdown.evaluate((root, word) => {
+          window.__codeCalls = [];
+          window.__fileCalls = [];
+          const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {
+            const node = walker.currentNode;
+            const start = node.data.indexOf(word);
+            if (start < 0) continue;
+            const range = document.createRange();
+            range.setStart(node, start);
+            range.setEnd(node, start + word.length);
+            const box = range.getBoundingClientRect();
+            return [box.x + box.width / 2, box.y + box.height / 2];
+          }
+          throw new Error(`Missing ${word} in ${root.innerHTML}`);
+        }, word);
+        await page.mouse.click(...point);
+        if (channel === 'file') await page.waitForFunction(() => window.__fileCalls.length, null, { timeout: 2000 }).catch(() => {});
+        const actual = await page.evaluate(() => [
+          ...window.__codeCalls.map(ref => `code:${ref}`), ...window.__fileCalls.map(call => `file:${call.href}`),
+        ]);
+        if (JSON.stringify(actual) !== JSON.stringify(expected ? [`${channel}:${expected}`] : []))
+          failures.push({ question, word, expected, actual });
+      }
+    }
+    assert(!failures.length, `Navigation failures: ${JSON.stringify(failures)}`);
+  }
   await page.goto(`${origin}/server/${serverKey}/session/${session.id}`, { waitUntil: 'domcontentloaded' });
   await page.locator('main [contenteditable=true]').waitFor();
   const composer = page.locator('main [contenteditable=true]').first();
