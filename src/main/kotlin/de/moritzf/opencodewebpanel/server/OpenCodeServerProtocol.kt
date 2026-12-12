@@ -745,11 +745,11 @@ internal object OpenCodeServerProtocol {
         val query = withoutFragment.substringAfter('?', missingDelimiterValue = "")
         val decodedPaths =
             decodeFileLinkPaths(pathPart, environment).takeIf { it.isNotEmpty() } ?: return null
-        val fragmentLocation = parseLineColumn(fragment)
+        val fragmentLocation = CODE_REF_LOCATOR.matchEntire("#$fragment")?.location(pathPart)
         val queryLine = parseQueryLine(query)
-        val explicitLine = fragmentLocation?.first ?: queryLine
-        val explicitColumn = fragmentLocation?.second
-        val explicitEndLine = fragmentLocation?.third
+        val explicitLine = fragmentLocation?.line ?: queryLine
+        val explicitColumn = fragmentLocation?.column
+        val explicitEndLine = fragmentLocation?.endLine
         // Each spelling carries the position that applies when *it* is the one found on disk, so
         // a `src/Main.kt:42` reference can be probed both stripped (a line reference, by far the
         // common case) and whole (a file whose name really ends in `:42`) without the line number
@@ -1065,19 +1065,6 @@ internal object OpenCodeServerProtocol {
             .distinct()
     }
 
-    /** Fragment locator `L42`, `L42:5`, `L42-L57`. Line, column and end are 0-based. */
-    private fun parseLineColumn(fragment: String): Triple<Int?, Int?, Int?>? {
-        val match =
-            Regex("^L?(\\d+)(?::(\\d+))?(?:[-\u2013\u2014]L?(\\d+))?$").find(fragment)
-                ?: return null
-        val groups = match.groupValues
-        return Triple(
-            groups[1].toIntOrNull()?.minus(1),
-            groups[2].toIntOrNull()?.minus(1),
-            groups[3].toIntOrNull()?.minus(1),
-        )
-    }
-
     private fun parseQueryLine(query: String): Int? {
         if (query.isBlank()) return null
         return query
@@ -1099,7 +1086,7 @@ internal object OpenCodeServerProtocol {
         Regex(
             // A range separator may be a hyphen, en dash or em dash: models and review tools write
             // `Foo.java:99-109`, `Foo.java:99–109` and `Foo.java:99—109` interchangeably.
-            """(?::(\d+):(\d+)|:L?(\d+)[-\u2013\u2014]L?(\d+)|:L?(\d+)|#L?(\d+)(?:[-\u2013\u2014]L?(\d+))?|\(L?(\d+)\s*,\s*L?(\d+)\)|\(L?(\d+)\))$""",
+            """(?:[:#]L?(\d+)(?::(\d+))?(?:[-\u2013\u2014]L?(\d+))?|\(L?(\d+)(?:\s*,\s*L?(\d+))?\))$""",
             RegexOption.IGNORE_CASE,
         )
 
@@ -1120,20 +1107,17 @@ internal object OpenCodeServerProtocol {
         val match = CODE_REF_LOCATOR.find(text) ?: return PathLocation(text, null)
         val path = text.take(match.range.first)
         if (path.isBlank()) return PathLocation(text, null)
-        val groups = match.groupValues
-        val line =
-            listOf(groups[1], groups[3], groups[5], groups[6], groups[8], groups[10])
-                .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
-                ?.minus(1)
-        val endLine =
-            listOf(groups[4], groups[7])
-                .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
-                ?.minus(1)
-        val column =
-            listOf(groups[2], groups[9])
-                .firstNotNullOfOrNull { it.takeIf(String::isNotBlank)?.toIntOrNull() }
-                ?.minus(1)
-        return PathLocation(path, line, endLine, column)
+        return match.location(path.trimEnd())
+    }
+
+    private fun MatchResult.location(path: String): PathLocation {
+        fun index(group: Int) = groups[group]?.value?.toIntOrNull()?.minus(1)
+        return PathLocation(
+            path,
+            line = index(1) ?: index(4),
+            endLine = index(3),
+            column = index(2) ?: index(5),
+        )
     }
 
     private fun parseTrailingLineColumn(path: String): PathLocation? {

@@ -10,6 +10,23 @@ import org.junit.Test
 class OpenCodePathAndMemberMatchingTest {
 
     @Test
+    fun chatAndMarkdownPreserveTheSameSourcePositions() {
+        withTree("src/View.tsx") { root ->
+            for ((suffix, end) in
+                listOf("#L24:3" to null, ":L24:3" to null, "#l24:3-L30" to 29, "(24, 3)" to null)) {
+                val ref = "src/View.tsx$suffix"
+                val code = requireNotNull(OpenCodeServerProtocol.parseCodeReference(ref))
+                val link =
+                    requireNotNull(OpenCodeServerProtocol.resolveFileLink(ref, root.toString()))
+                assertEquals(ref, "src/View.tsx", code.path)
+                assertEquals(ref, root.file(code.path), link.path)
+                assertEquals(ref, listOf(23, 2, end), listOf(code.line, code.column, code.endLine))
+                assertEquals(ref, listOf(23, 2, end), listOf(link.line, link.column, link.endLine))
+            }
+        }
+    }
+
+    @Test
     fun resolveFileLinkMatchesExactRelativeAndRootRelativePaths() {
         withTree("src/Main.kt", "docs/guide.md") { root ->
             assertEquals(
