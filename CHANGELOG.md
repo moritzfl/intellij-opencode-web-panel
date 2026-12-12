@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-12
+
 ### Fixed
 
 - Chat navigation keeps line and column numbers in compiler output, formatted
@@ -1470,7 +1472,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...HEAD
+[2.14.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.0...2.14.1
 [2.14.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.13.0...2.14.0
 [2.13.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.12.0...2.13.0
 [2.12.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.11.0...2.12.0
