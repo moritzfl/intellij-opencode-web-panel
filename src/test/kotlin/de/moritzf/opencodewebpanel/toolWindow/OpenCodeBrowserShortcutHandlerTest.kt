@@ -1,6 +1,10 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -31,6 +35,38 @@ class OpenCodeBrowserShortcutHandlerTest {
         // 1.x has no such page command: its toggle is answered from the JVM instead.
         assertEquals(listOf("mod+shift+a"), keybinds.newLayout)
         assertTrue(keybinds.classic.isEmpty())
+    }
+
+    @Test
+    fun sharedAutoAcceptRequiresTheVerifiedSessionAndCurrentLocation() {
+        val service =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "fixture",
+                "2.0.28",
+                OpenCodeWireProtocol.V2_CLI,
+                2,
+                0,
+                locationDirectory = "/project/nested",
+                projectID = "project",
+                browserUrl = "http://ocwp-a.localhost:4096",
+            )
+        val session = OpenCodeSessionInfo("Test", null, "ses_test", "/project/nested", "project")
+        val verified = OpenCodeAutoAcceptSession(session, service.generation)
+        val url = OpenCodeServerProtocol.buildServerSessionUrl(service.browserUrl, session.id)
+        assertTrue(verified.matchesSharedProject(service, url))
+        assertFalse(verified.matchesSharedProject(service.copy(version = "2.0.17"), url))
+        assertFalse(verified.matchesSharedProject(service.copy(generation = 3), url))
+        assertFalse(
+            verified.matchesSharedProject(service.copy(locationDirectory = "/project"), url),
+        )
+        assertFalse(verified.matchesSharedProject(service.copy(projectID = "other"), url))
+        assertFalse(verified.matchesSharedProject(service, "${service.browserUrl}/new-session"))
+        assertFalse(verified.matchesSharedProject(service, url.replace("ses_test", "ses_other")))
+        assertFalse(verified.matchesSharedProject(service, url.replace("ocwp-a", "ocwp-b")))
+        val global =
+            OpenCodeAutoAcceptSession(session.copy(projectID = "global"), service.generation)
+        assertFalse(global.matchesSharedProject(service.copy(projectID = "global"), url))
     }
 
     @Test

@@ -97,7 +97,10 @@ internal class OpenCodeLifecycleStatusPanel(
         val cancelBefore = cancelButton.isVisible
         lifecycleStatusLabel.text = formatOpenCodeLifecycleStrip(model, nowMillis)
         lifecycleStatusLabel.toolTipText = buildString {
-            append(model.progress?.explanation ?: "OpenCode server: ${model.state.displayLabel}")
+            append(
+                if (model.shared) "Connection to the OpenCode background service"
+                else model.progress?.explanation ?: "OpenCode server: ${model.state.displayLabel}",
+            )
             (model.progress?.elapsedMillis ?: model.elapsedMillis)?.let {
                 append(" Elapsed ${formatElapsedMillis(it)}.")
             }
@@ -111,11 +114,13 @@ internal class OpenCodeLifecycleStatusPanel(
         retryServerButton.isVisible = retryVisible
         retryServerButton.isEnabled = retryVisible
         retryServerButton.text =
-            if (model.cancelled) "Retry" else openCodeServerRetryLabel(model.state)
+            if (model.shared) "Reconnect"
+            else if (model.cancelled) "Retry" else openCodeServerRetryLabel(model.state)
         retryServerButton.icon =
             if (startLabel) AllIcons.Actions.Execute else AllIcons.Actions.Restart
         viewLogButton.isVisible =
-            starting || model.state == OpenCodeServerLifecycleState.FAILED || model.cancelled
+            !model.shared &&
+                (starting || model.state == OpenCodeServerLifecycleState.FAILED || model.cancelled)
         viewLogButton.isEnabled = viewLogButton.isVisible && model.logAvailable
         viewLogButton.toolTipText =
             if (model.logAvailable) "Open the full server log in the editor"

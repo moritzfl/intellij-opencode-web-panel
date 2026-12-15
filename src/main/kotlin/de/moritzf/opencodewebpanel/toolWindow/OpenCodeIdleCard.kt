@@ -126,6 +126,7 @@ internal class OpenCodeIdleCard(
         stage: String? = null,
         progress: OpenCodeStartupProgress? = null,
         logAvailable: Boolean = true,
+        shared: Boolean = false,
     ) {
         val stopped = state == OpenCodeServerLifecycleState.STOPPED
         titleLabel.text =
@@ -173,6 +174,17 @@ internal class OpenCodeIdleCard(
             )
             .forEach { it.isVisible = !stopped }
         progressBar.isIndeterminate = !stopped
+        startButton.text = if (shared) "Connect" else "Start"
+        if (shared) {
+            titleLabel.text =
+                if (stopped) "Disconnected from OpenCode" else "Connecting to OpenCode"
+            explanation.text =
+                if (stopped) "Connect this workspace to the local OpenCode service."
+                else "Checking the service and this project’s working directory."
+            listOf(stageLabel, activityLabel, logTitle, logPane, elapsedLabel, logButton).forEach {
+                it.isVisible = false
+            }
+        }
         startButton.isVisible = stopped
         startButton.isEnabled = stopped
         logButton.isEnabled = logAvailable

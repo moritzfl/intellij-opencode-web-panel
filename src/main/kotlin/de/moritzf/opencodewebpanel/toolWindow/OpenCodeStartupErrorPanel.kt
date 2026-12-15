@@ -182,12 +182,19 @@ internal class OpenCodeStartupErrorPanel(
         onCreateNewSandbox: (() -> Unit)? = null,
         recoveryAction: OpenCodeStartupRecoveryAction? = null,
         applicationSettingsTab: OpenCodeSettingsTab? = null,
+        shared: Boolean = false,
     ) {
         logFile = serverLogFile
         applicationTab = applicationSettingsTab ?: OpenCodeSettingsTab.SERVER
         arrangeActions(applicationSettingsFirst = applicationSettingsTab != null)
         val cancelled = failureMessage?.contains("cancelled", ignoreCase = true) == true
-        titleLabel.text = if (cancelled) "Start cancelled" else "Could not start OpenCode"
+        titleLabel.text =
+            if (shared) "Could not connect to OpenCode"
+            else if (cancelled) "Start cancelled" else "Could not start OpenCode"
+        if (shared) {
+            retryButton.text = "Reconnect"
+            retryButton.toolTipText = "Check the local service again"
+        }
         messageLabel.text =
             (failureMessage ?: failureDetail)?.let(::messageHtml)
                 ?: "OpenCode was started as \u201C$executable\u201D but the server did not become available."
@@ -209,6 +216,12 @@ internal class OpenCodeStartupErrorPanel(
             recoveryButton.text = recoveryAction.label
             recoveryButton.toolTipText = recoveryAction.tooltip
             recoveryButton.addActionListener { recoveryAction.run() }
+        }
+        if (shared) {
+            listOf(viewLogButton, useAutoPortButton, logTitleLabel, logScrollPane).forEach {
+                it.isVisible = false
+            }
+            return
         }
         ApplicationManager.getApplication().executeOnPooledThread {
             val executableFound = runCatching {

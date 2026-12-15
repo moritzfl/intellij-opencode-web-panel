@@ -3,12 +3,23 @@ package de.moritzf.opencodewebpanel.features
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenCodeAgentStatusTrackerTest {
+    private val server =
+        OpenCodeServerConnection(
+            "http://127.0.0.1:4096",
+            "pw",
+            null,
+            OpenCodeWireProtocol.V1_18,
+            1,
+            0,
+        )
 
     private fun properties(json: String): JsonObject = JsonParser.parseString(json).asJsonObject
 
@@ -70,9 +81,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { "/project" },
                 enabled = { true },
                 onStateChanged = { _, _ -> },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "pw" },
-                serverGeneration = { 1L },
+                connection = { server },
             )
         tracker.eventReceived(
             OpenCodeGlobalEvent(
@@ -147,9 +156,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { directory },
                 enabled = { true },
                 onStateChanged = { state, _ -> transitions.add(state) },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "pw" },
-                serverGeneration = { 1L },
+                connection = { server },
                 loadSnapshot = { _, _, requestedDirectory, _ ->
                     if (requestedDirectory == "/project-a") {
                         OpenCodeAgentStatusSnapshot(setOf("ses_a"), emptyList())
@@ -179,9 +186,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { "/project" },
                 enabled = { true },
                 onStateChanged = { state, _ -> transitions.add(state) },
-                serverUrl = { null },
-                serverPassword = { null },
-                serverGeneration = { 1L },
+                connection = { null },
                 backendId = { "owned" },
             )
         val busy =
@@ -214,9 +219,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { directory },
                 enabled = { true },
                 onStateChanged = { state, _ -> transitions.add(state) },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "pw" },
-                serverGeneration = { 1L },
+                connection = { server },
                 loadSnapshot = { _, _, _, _ -> OpenCodeAgentStatusSnapshot(emptySet(), null) },
                 executeAsync = tasks::add,
             )
@@ -256,9 +259,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { directory },
                 enabled = { true },
                 onStateChanged = { state, revision -> callbacks.add(state to revision) },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "pw" },
-                serverGeneration = { 1L },
+                connection = { server },
                 loadSnapshot = { _, _, _, _ ->
                     OpenCodeAgentStatusSnapshot(setOf("ses_1"), emptyList())
                 },
@@ -296,9 +297,7 @@ class OpenCodeAgentStatusTrackerTest {
                 projectDirectory = { "/project" },
                 enabled = { true },
                 onStateChanged = { state, revision -> callbacks.add(state to revision) },
-                serverUrl = { "http://127.0.0.1:4096" },
-                serverPassword = { "pw" },
-                serverGeneration = { 1L },
+                connection = { server },
                 loadSnapshot = { _, _, _, _ ->
                     OpenCodeAgentStatusSnapshot(setOf("ses_1"), emptyList())
                 },

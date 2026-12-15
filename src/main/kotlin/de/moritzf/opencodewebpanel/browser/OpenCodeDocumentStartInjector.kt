@@ -58,7 +58,10 @@ internal class OpenCodeDocumentStartInjector(
             .getOrDefault(false)
     }
 
-    fun installAsync(script: String): CompletableFuture<Boolean> {
+    fun installAsync(
+        script: String,
+        bypassServiceWorker: Boolean = false,
+    ): CompletableFuture<Boolean> {
         return try {
             val source = script.trim()
             val generation = synchronized(lock) { ++requestedGeneration }
@@ -68,7 +71,10 @@ internal class OpenCodeDocumentStartInjector(
                     client() ?: return@thenCompose CompletableFuture.completedFuture(false)
                 synchronized(lock) {
                     val predecessor = operationTail.handle { _, _ -> }
-                    val operation = predecessor.thenCompose {
+                    val ready =
+                        if (bypassServiceWorker) predecessor.thenCompose { bypassWorker(devTools) }
+                        else predecessor
+                    val operation = ready.thenCompose {
                         replaceScript(devTools, source, generation)
                     }
                     operationTail = operation.handle { _, _ -> }
@@ -82,6 +88,23 @@ internal class OpenCodeDocumentStartInjector(
     }
 
     fun hasInstalledScript(): Boolean = synchronized(lock) { installedIdentifier != null }
+
+    // Worker fetches lack the browser-scoped JCEF auth handler on a returning service origin.
+    // A missing CDP method must not block installation of the project seed.
+    private fun bypassWorker(devTools: CefDevToolsClient): CompletableFuture<Unit> =
+        try {
+            devTools
+                .executeDevToolsMethod("Network.setBypassServiceWorker", """{"bypass":true}""")
+                .orTimeout(1, TimeUnit.SECONDS)
+                .handle { _, error ->
+                    if (error != null)
+                        thisLogger().debug("Could not bypass OpenCode service worker", error)
+                    Unit
+                }
+        } catch (e: Exception) {
+            thisLogger().debug("Could not bypass OpenCode service worker", e)
+            CompletableFuture.completedFuture(Unit)
+        }
 
     /** Let the page's System theme follow Chromium's real media query; null restores the OS. */
     fun setColorScheme(dark: Boolean?): CompletableFuture<Boolean> =

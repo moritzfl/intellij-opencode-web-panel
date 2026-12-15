@@ -11,11 +11,12 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import kotlin.jvm.JvmDefaultWithoutCompatibility
 
 internal fun openCodeToolWindowHeading(project: Project?): String {
-    val native =
-        OpenCodeServerBackend.isNative(
-            OpenCodeServerBackendRegistry.getInstance().backendFor(project).backendId,
-        )
-    return if (native) "OpenCode (Host CLI)" else "OpenCode (Sandbox)"
+    val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+    return when {
+        !backend.ownsProcess -> "OpenCode (Shared Service)"
+        OpenCodeServerBackend.isNative(backend.backendId) -> "OpenCode (Host CLI)"
+        else -> "OpenCode (Sandbox)"
+    }
 }
 
 internal fun updateOpenCodeToolWindowHeading(toolWindow: ToolWindow) {

@@ -13,7 +13,9 @@ import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import java.net.URI
 import javax.swing.JComponent
 import org.cef.browser.CefFrame
@@ -24,6 +26,33 @@ internal const val OPEN_CODE_RESET_ZOOM_ACTION_ID = "OpenCodeWebPanel.ResetZoom"
 /** Reserved in plugin.xml so the shortcut is remappable in the IDE Keymap. */
 internal const val OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID =
     "OpenCodeWebPanel.ToggleAutoAcceptPermissions"
+
+/** Older clients, global projects and drafts can change the service-wide permission default. */
+internal class OpenCodeAutoAcceptSession(
+    val info: OpenCodeSessionInfo,
+    private val generation: Long,
+) {
+    fun matchesSharedProject(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean {
+        if (connection == null || connection.generation != generation) return false
+        if (!OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, pageUrl))
+            return false
+        return info.id == OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) &&
+            !info.projectID.isNullOrBlank() &&
+            info.projectID != "global" &&
+            info.projectID == connection.projectID &&
+            OpenCodeServerProtocol.isSameFilesystemPath(
+                info.directory,
+                connection.locationDirectory,
+            ) &&
+            OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
+                it >= MINIMUM
+            } == true
+    }
+
+    companion object {
+        private val MINIMUM = requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion("2.0.28"))
+    }
+}
 
 internal enum class OpenCodeBrowserCommand(
     val intellijActionID: String,
@@ -165,7 +194,10 @@ internal class OpenCodeBrowserShortcutHandler(
             parentDisposable,
         )
 
-        OpenCodeBrowserCommand.entries.forEach(::registerOpenCodeCommand)
+        // Auto-accept has its own handler below, including the shared-service scope check.
+        OpenCodeBrowserCommand.entries
+            .filterNot { it == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT }
+            .forEach(::registerOpenCodeCommand)
         registerZoomAction(OPEN_CODE_ZOOM_IN_ACTION_ID) {
             OpenCodeZoom.apply(OpenCodeZoom::zoomedIn)
         }
@@ -203,7 +235,7 @@ internal class OpenCodeBrowserShortcutHandler(
                 }
 
                 override fun update(e: AnActionEvent) {
-                    val serverUrl = serverManager.getServerUrl()
+                    val serverUrl = serverManager.getBrowserUrl()
                     e.presentation.isEnabled =
                         isCommandAvailable(command, serverUrl, browser.cefBrowser.url)
                 }
@@ -235,10 +267,17 @@ internal class OpenCodeBrowserShortcutHandler(
             browser: JBCefBrowser,
             serverManager: OpenCodeServerBackend,
             command: OpenCodeBrowserCommand,
+            verifiedSession: OpenCodeAutoAcceptSession? = null,
         ) {
-            val serverUrl = serverManager.getServerUrl() ?: return
+            val connection = serverManager.getConnection() ?: return
+            val serverUrl = connection.browserUrl
             val pageUrl = browser.cefBrowser.url
             if (!isCommandAvailable(command, serverUrl, pageUrl)) return
+            // A delayed JCEF script must not turn a project toggle into a global toggle
+            // after navigation to a draft or Home.
+            val scoped =
+                command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT && !serverManager.ownsProcess
+            if (scoped && verifiedSession?.matchesSharedProject(connection, pageUrl) != true) return
             val keybinds =
                 resolveOpenCodeKeybinds(
                     command,
@@ -249,6 +288,7 @@ internal class OpenCodeBrowserShortcutHandler(
                 OpenCodeBrowserSnippets.buildShortcutDispatchScript(
                     keybinds.newLayout,
                     keybinds.classic,
+                    requiredPageUrl = if (scoped) pageUrl else null,
                 ) ?: return
             browser.cefBrowser.executeJavaScript(
                 script,

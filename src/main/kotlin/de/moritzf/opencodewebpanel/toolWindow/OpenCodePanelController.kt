@@ -267,7 +267,7 @@ internal constructor(
     }
 
     /** Keep the predecessor until Chromium acknowledges the successor (especially OOP JCEF). */
-    fun replacePanel() {
+    fun replacePanel(load: Boolean = true) {
         if (isDisposed || pendingReplacement != null) return
         val backendId = OpenCodeServerBackendRegistry.getInstance().backendFor(project).backendId
         val replacement = createPanel() ?: return
@@ -296,14 +296,14 @@ internal constructor(
                         backendId
                 ) {
                     Disposer.dispose(replacement)
-                    replacePanel()
+                    replacePanel(load)
                     return@invokeLater
                 }
                 val previous = panel
                 OpenCodeChatInputService.getInstance(project).requeueInFlight()
                 install(replacement)
                 previous?.let(Disposer::dispose)
-                replacement.checkAndLoadContent()
+                if (load) replacement.checkAndLoadContent()
             }
         }
     }

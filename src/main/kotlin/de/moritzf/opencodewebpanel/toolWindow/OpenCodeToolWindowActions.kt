@@ -163,7 +163,7 @@ internal class OpenCodeUpdateAvailableAction :
             OpenCodeReleaseUpdates.pendingNotice(it, backend?.getServerVersion())
         }
         val sandbox = backend != null && !OpenCodeServerBackend.isNative(backend.backendId)
-        e.presentation.isEnabledAndVisible = notice != null
+        e.presentation.isEnabledAndVisible = notice != null && backend?.ownsProcess == true
         e.presentation.description =
             notice?.let { OpenCodeReleaseUpdates.tooltip(it, sandbox) }
                 ?: "A newer OpenCode release is available"
@@ -174,6 +174,7 @@ internal class OpenCodeUpdateAvailableAction :
 
 internal fun offerOpenCodeUpdate(project: Project, notice: OpenCodeReleaseUpdates.Notice) {
     val backend = openCodeBackend(project)
+    if (!backend.ownsProcess) return
     if (OpenCodeServerBackend.isNative(backend.backendId)) {
         OpenCodeHostUpgradeDialog(project, notice).show()
         return
@@ -477,11 +478,19 @@ internal class OpenCodeRestartServerAction :
     override fun update(e: AnActionEvent) {
         val backend = openCodeBackend(e.project)
         val state = backend.getLifecycleState()
+        e.presentation.text =
+            when {
+                backend.ownsProcess -> "Restart OpenCode Server"
+                state == OpenCodeServerLifecycleState.STOPPED -> "Connect"
+                else -> "Reconnect"
+            }
         e.presentation.isEnabled =
             state != OpenCodeServerLifecycleState.STARTING &&
                 state != OpenCodeServerLifecycleState.RESTARTING
         e.presentation.description =
-            if (OpenCodeServerBackend.isNative(backend.backendId)) {
+            if (!backend.ownsProcess) {
+                "Reconnect to the OpenCode service without interrupting other clients."
+            } else if (OpenCodeServerBackend.isNative(backend.backendId)) {
                 "Restart this project's OpenCode server and recover a stuck panel."
             } else {
                 "Restart OpenCode in this project's sandbox and recover a stuck panel."
@@ -498,15 +507,22 @@ internal class OpenCodeStopServerAction :
         AllIcons.Actions.Suspend,
     ) {
     override fun actionPerformed(e: AnActionEvent) {
-        if (!confirmOpenCodeServerStop(e.project)) return
-        openCodeBackend(e.project).stopServer()
+        val backend = openCodeBackend(e.project)
+        if (backend.ownsProcess && !confirmOpenCodeServerStop(e.project)) return
+        backend.stopServer()
     }
 
     override fun update(e: AnActionEvent) {
-        val state = openCodeBackend(e.project).getLifecycleState()
-        e.presentation.isEnabled = isOpenCodeServerStopEnabled(state)
+        val backend = openCodeBackend(e.project)
+        val state = backend.getLifecycleState()
+        e.presentation.text = if (backend.ownsProcess) "Stop OpenCode Server" else "Disconnect"
+        e.presentation.isEnabled =
+            if (backend.ownsProcess) isOpenCodeServerStopEnabled(state)
+            else state != OpenCodeServerLifecycleState.STOPPED
         e.presentation.description =
-            "Stop this project's OpenCode server. It will not auto-restart."
+            if (backend.ownsProcess)
+                "Stop this project's OpenCode server. It will not auto-restart."
+            else "Disconnect this workspace. The OpenCode service keeps running."
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -557,8 +573,13 @@ internal class OpenCodeAutoAcceptPermissionsAction :
         val content = openCodePanelContent(e)
         e.presentation.isVisible = content != null
         e.presentation.isEnabled = content?.canTogglePermissionAutoAccept() == true
+        val shared = content != null && OpenCodeServerBackend.isSharedService(content.backendId())
+        e.presentation.text =
+            if (shared) "Auto-Accept for OpenCode Project" else "Auto-Accept Permissions"
         e.presentation.description =
-            if (Toggleable.isSelected(e.presentation)) {
+            if (shared) {
+                "OpenCode 2.0.28+ only. Applies to every worktree and folder with the same OpenCode project ID."
+            } else if (Toggleable.isSelected(e.presentation)) {
                 "Auto-allow is on. Click to ask again."
             } else {
                 "Auto-allow tool prompts."
@@ -717,8 +738,9 @@ internal class OpenCodeViewServerLogAction :
     }
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled =
-            e.project != null && openCodeBackend(e.project).getServerLogFile() != null
+        val backend = e.project?.let(::openCodeBackend)
+        e.presentation.isVisible = backend?.ownsProcess == true
+        e.presentation.isEnabled = backend?.getServerLogFile() != null
         e.presentation.description = "Open the server log in the editor."
     }
 

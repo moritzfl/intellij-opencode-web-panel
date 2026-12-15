@@ -45,7 +45,19 @@ internal data class OpenCodeLifecycleStripModel(
     val recovery: OpenCodeRecoveryNotice? = null,
     val progress: OpenCodeStartupProgress? = null,
     val logAvailable: Boolean = true,
+    val shared: Boolean = false,
 )
+
+private fun OpenCodeServerLifecycleState.label(shared: Boolean) =
+    if (!shared) displayLabel
+    else
+        when (this) {
+            OpenCodeServerLifecycleState.STARTING -> "Connecting"
+            OpenCodeServerLifecycleState.RESTARTING -> "Reconnecting"
+            OpenCodeServerLifecycleState.STOPPED -> "Disconnected"
+            OpenCodeServerLifecycleState.RUNNING -> "Connected"
+            OpenCodeServerLifecycleState.FAILED -> "Connection failed"
+        }
 
 internal fun formatElapsedMillis(elapsedMillis: Long): String {
     val totalSeconds = (elapsedMillis / 1000L).coerceAtLeast(0L)
@@ -79,7 +91,7 @@ internal fun formatOpenCodeLifecycleStrip(
         } else {
             model.state
         }
-    val label = if (model.cancelled) "Cancelled" else state.displayLabel
+    val label = if (model.cancelled) "Cancelled" else state.label(model.shared)
     val color =
         if (model.cancelled) OpenCodeServerLifecycleState.STOPPED.colorHex else state.colorHex
     val extra = buildString {
@@ -175,9 +187,10 @@ internal fun formatOpenCodeServerStatusDetail(
 internal fun formatOpenCodeServerLifecycleStatusText(
     state: OpenCodeServerLifecycleState,
     detail: String = "",
+    shared: Boolean = false,
 ): String {
     return "<html><span style=\"color: ${state.colorHex}\">&#9679;</span>&nbsp;" +
-        "OpenCode server: ${state.displayLabel}${StringUtil.escapeXmlEntities(detail)}</html>"
+        "OpenCode server: ${state.label(shared)}${StringUtil.escapeXmlEntities(detail)}</html>"
 }
 
 internal fun isOpenCodeServerLifecycleStatusVisible(state: OpenCodeServerLifecycleState): Boolean {

@@ -5,6 +5,7 @@ import com.intellij.openapi.application.ApplicationManager
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
@@ -103,9 +104,7 @@ internal class OpenCodeAgentStatusTracker(
     private val projectDirectory: () -> String?,
     private val enabled: () -> Boolean,
     private val onStateChanged: (state: String, presentationRevision: Long) -> Unit,
-    private val serverUrl: () -> String?,
-    private val serverPassword: () -> String?,
-    private val serverGeneration: () -> Long,
+    private val connection: () -> OpenCodeServerConnection?,
     private val loadSnapshot:
         ((String, String, String, OpenCodeWireProtocol) -> OpenCodeAgentStatusSnapshot)? =
         null,
@@ -113,7 +112,6 @@ internal class OpenCodeAgentStatusTracker(
         ApplicationManager.getApplication().executeOnPooledThread(task)
     },
     private val backendId: () -> String = { OpenCodeServerBackend.NATIVE_ID },
-    private val wireProtocol: () -> OpenCodeWireProtocol = { OpenCodeWireProtocol.V1_18 },
 ) : OpenCodeGlobalEventListener {
 
     private val lock = Any()
@@ -165,22 +163,20 @@ internal class OpenCodeAgentStatusTracker(
     private fun seed(attempt: Int, epoch: Long) {
         if (!enabled()) return
         val directory = projectDirectory() ?: return
-        val serverUrl = serverUrl() ?: return
-        val password = serverPassword() ?: return
-        val generation = serverGeneration()
-        val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(password)
+        val server = connection() ?: return
+        val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(server.password)
         val revisionAtRequest = synchronized(lock) { stateRevision }
         executeAsync {
             val snapshot =
-                loadSnapshot?.invoke(serverUrl, authHeader, directory, wireProtocol())
+                loadSnapshot?.invoke(server.url, authHeader, directory, server.wireProtocol)
                     ?: loadAgentStatusSnapshot(
-                        serverUrl,
+                        server.url,
                         authHeader,
                         directory,
-                        wireProtocol(),
+                        server.wireProtocol,
                         OpenCodeServerBackend.isSharedService(backendId()),
                     )
-            if (!seedIdentityIsCurrent(epoch, directory, serverUrl, generation)) return@executeAsync
+            if (!seedIdentityIsCurrent(epoch, directory, server)) return@executeAsync
             var retry = false
             val transition =
                 synchronized(lock) {
@@ -202,7 +198,7 @@ internal class OpenCodeAgentStatusTracker(
                 seed(attempt + 1, epoch)
                 return@executeAsync
             }
-            if (seedIdentityIsCurrent(epoch, directory, serverUrl, generation)) {
+            if (seedIdentityIsCurrent(epoch, directory, server)) {
                 transition?.let { onStateChanged(it.state, it.revision) }
             }
         }
@@ -211,10 +207,9 @@ internal class OpenCodeAgentStatusTracker(
     private fun seedIdentityIsCurrent(
         epoch: Long,
         directory: String,
-        url: String,
-        generation: Long,
+        server: OpenCodeServerConnection,
     ): Boolean {
-        if (!enabled() || serverGeneration() != generation || serverUrl() != url) return false
+        if (!enabled() || !server.sameProcess(connection())) return false
         if (!OpenCodeServerProtocol.isSameFilesystemPath(projectDirectory(), directory))
             return false
         return synchronized(lock) { seedEpoch == epoch }
