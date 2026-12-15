@@ -56,7 +56,7 @@ internal class OpenCodePanelInjections(
 
     fun buildOpenProjectSeed(serverUrl: String): String? {
         val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
-        val connection = serverManager.getConnection()?.takeIf { it.url == serverUrl }
+        val connection = serverManager.getConnection()?.takeIf { it.browserUrl == serverUrl }
         val usesProjectIds =
             connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
                 OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
@@ -69,6 +69,8 @@ internal class OpenCodePanelInjections(
             backendId =
                 if (connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI) serverManager.backendId
                 else null,
+            sharedProjectID = connection?.projectID,
+            sharedProjectRoot = connection?.projectRoot,
         )
     }
 
@@ -261,7 +263,7 @@ internal class OpenCodePanelInjections(
     fun injectEarlyFeature(feature: EarlyInjectedFeature) {
         if (feature.scheduled) return
         if (!feature.enabledInSettings()) return
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         val script = feature.buildScript(serverUrl) ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         feature.scheduled = true
@@ -281,7 +283,7 @@ internal class OpenCodePanelInjections(
         if (feature.scheduled) return
         if (!feature.enabledInSettings()) return
 
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         val script = feature.buildScript() ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         feature.scheduled = true
@@ -301,7 +303,7 @@ internal class OpenCodePanelInjections(
      * safeguard contract, never a "disable" script).
      */
     fun applyFeature(feature: InjectedFeature, enabled: Boolean) {
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         val decision =
             OpenCodeInjectedFeaturePolicy.decide(
                 enabled = enabled,

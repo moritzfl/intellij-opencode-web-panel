@@ -17,6 +17,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 
@@ -40,8 +41,7 @@ internal class OpenCodeDiffNavigation(
         val filePath = parts.getOrNull(1)?.trim()?.ifBlank { null }
         val partID = parts.getOrNull(2)?.trim()?.ifBlank { null }
         val vcsMode = parts.getOrNull(3)?.trim()?.ifBlank { null }
-        val serverUrl = serverManager.getServerUrl() ?: return
-        val password = serverManager.getServerPassword() ?: return
+        val connection = serverManager.getConnection() ?: return
         val directory = serverDirectory()?.takeIf { it.isNotBlank() } ?: return
         val sessionID =
             if (vcsMode != null) {
@@ -49,13 +49,10 @@ internal class OpenCodeDiffNavigation(
             } else {
                 OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ?: return
             }
-        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
-
         ApplicationManager.getApplication().executeOnPooledThread {
             val diffs =
                 loadDiffs(
-                    serverUrl,
-                    auth,
+                    connection,
                     directory,
                     sessionID,
                     messageID,
@@ -65,7 +62,11 @@ internal class OpenCodeDiffNavigation(
                 )
                     ?: run {
                         ApplicationManager.getApplication().invokeLater {
-                            if (!project.isDisposed) notifyDiffLoadFailed()
+                            if (
+                                !project.isDisposed &&
+                                    connection.sameProcess(serverManager.getConnection())
+                            )
+                                notifyDiffLoadFailed()
                         }
                         return@executeOnPooledThread
                     }
@@ -78,7 +79,8 @@ internal class OpenCodeDiffNavigation(
                     ?.let(::resolveHighlightFile)
                     ?.takeIf { it.isValid && !it.isDirectory }
             ApplicationManager.getApplication().invokeLater {
-                if (project.isDisposed) return@invokeLater
+                if (project.isDisposed || !connection.sameProcess(serverManager.getConnection()))
+                    return@invokeLater
                 when {
                     requests.isNotEmpty() -> showDiffRequests(requests)
                     untrackedFile != null ->
@@ -90,8 +92,7 @@ internal class OpenCodeDiffNavigation(
     }
 
     private fun loadDiffs(
-        serverUrl: String,
-        auth: String,
+        connection: OpenCodeServerConnection,
         directory: String,
         sessionID: String?,
         messageID: String?,
@@ -99,6 +100,8 @@ internal class OpenCodeDiffNavigation(
         partID: String?,
         vcsMode: String?,
     ): List<OpenCodeSnapshotFileDiff>? {
+        val serverUrl = connection.url
+        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
         if (vcsMode != null) {
             if (filePath == null) return emptyList()
             val result =
@@ -107,7 +110,7 @@ internal class OpenCodeDiffNavigation(
                     auth,
                     directory,
                     vcsMode,
-                    wireProtocol = serverManager.getWireProtocol(),
+                    wireProtocol = connection.wireProtocol,
                 )
             if (result is OpenCodeProtocolResult.Failure) return null
             return selectDiffs((result as OpenCodeProtocolResult.Success).value, filePath)
@@ -121,7 +124,7 @@ internal class OpenCodeDiffNavigation(
                     directory,
                     sessionID,
                     partID,
-                    wireProtocol = serverManager.getWireProtocol(),
+                    wireProtocol = connection.wireProtocol,
                 )
             if (partResult is OpenCodeProtocolResult.Failure) return null
             val change = (partResult as OpenCodeProtocolResult.Success).value
@@ -136,7 +139,7 @@ internal class OpenCodeDiffNavigation(
                     directory,
                     sessionID,
                     messageID,
-                    wireProtocol = serverManager.getWireProtocol(),
+                    wireProtocol = connection.wireProtocol,
                 )
             if (snapshot is OpenCodeProtocolResult.Failure) return null
             return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, hint)
@@ -148,7 +151,7 @@ internal class OpenCodeDiffNavigation(
                 directory,
                 sessionID,
                 messageID,
-                wireProtocol = serverManager.getWireProtocol(),
+                wireProtocol = connection.wireProtocol,
             )
         if (snapshot is OpenCodeProtocolResult.Failure) return null
         return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, filePath)

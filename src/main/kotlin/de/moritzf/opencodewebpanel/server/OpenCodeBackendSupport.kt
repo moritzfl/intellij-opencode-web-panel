@@ -12,6 +12,8 @@ data class OpenCodeServerConnection(
     val startedAtMillis: Long,
     val locationDirectory: String? = null,
     val projectID: String? = null,
+    val projectRoot: String? = null,
+    val browserUrl: String = url,
 ) {
     fun sameProcess(other: OpenCodeServerConnection?): Boolean =
         other != null &&

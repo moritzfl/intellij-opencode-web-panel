@@ -27,12 +27,10 @@ internal class OpenCodeBrowserRequestHandler(
                 frame: CefFrame?,
                 request: CefRequest?,
             ): Boolean {
-                val password =
-                    serverManager.getAuthPassword()
-                        ?: serverManager.getServerPassword()
-                        ?: return false
+                val connection = serverManager.getConnection()
+                val password = connection?.password ?: parkedPassword() ?: return false
                 val requestUrl = request?.url ?: return false
-                val origin = serverManager.getAuthServerUrl() ?: serverManager.getServerUrl()
+                val origin = connection?.browserUrl ?: serverManager.getAuthServerUrl()
                 // Gate on last-known origin+password, not live URL: stop/upgrade nulls
                 // getServerUrl()
                 // while the parked page still retries, which would 401 into Chromium's login
@@ -66,7 +64,7 @@ internal class OpenCodeBrowserRequestHandler(
             if (
                 OpenCodeSettingsState.getInstance().openFileLinksInIde &&
                     OpenCodeServerProtocol.isOpenCodeServerPage(
-                        serverManager.getServerUrl(),
+                        serverManager.getBrowserUrl(),
                         browser?.url,
                     )
             ) {
@@ -84,7 +82,7 @@ internal class OpenCodeBrowserRequestHandler(
         if (
             frame?.isMain == true &&
                 OpenCodeSettingsState.getInstance().openExternalLinksInBrowser &&
-                OpenCodeServerProtocol.externalHttpUrl(requestUrl, serverManager.getServerUrl()) !=
+                OpenCodeServerProtocol.externalHttpUrl(requestUrl, serverManager.getBrowserUrl()) !=
                     null
         ) {
             ideNavigation.openExternalLinkInBrowser(requestUrl)
@@ -115,8 +113,9 @@ internal class OpenCodeBrowserRequestHandler(
         scheme: String?,
         callback: CefAuthCallback?,
     ): Boolean {
-        val password = serverManager.getAuthPassword() ?: serverManager.getServerPassword()
-        val serverUrl = serverManager.getAuthServerUrl() ?: serverManager.getServerUrl()
+        val connection = serverManager.getConnection()
+        val password = connection?.password ?: parkedPassword()
+        val serverUrl = connection?.browserUrl ?: serverManager.getAuthServerUrl()
         val ready = serverManager.isServerReadyForAuth()
         val reply =
             OpenCodeServerProtocol.replyToBasicAuthChallenge(
@@ -143,6 +142,11 @@ internal class OpenCodeBrowserRequestHandler(
             }
         }
     }
+
+    // Shared connections can change both port and token on external restart. Never
+    // combine credentials from one registration with the origin of another.
+    private fun parkedPassword() =
+        if (serverManager.ownsProcess) serverManager.getAuthPassword() else null
 
     override fun onRenderProcessTerminated(
         browser: CefBrowser?,

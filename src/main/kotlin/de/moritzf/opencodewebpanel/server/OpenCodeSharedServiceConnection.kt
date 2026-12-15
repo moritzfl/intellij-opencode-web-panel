@@ -187,6 +187,8 @@ internal class OpenCodeSharedServiceConnection(
                         0,
                         location.directory,
                         location.projectID,
+                        location.projectRoot,
+                        backend.browserOrigin(found.url),
                     )
                 transition(
                     backend,

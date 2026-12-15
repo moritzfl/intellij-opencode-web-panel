@@ -15,7 +15,7 @@ internal class OpenCodeLocalStorageBridge(
     private val syncCallback: () -> String?,
 ) {
     fun restore(frameUrl: String?) {
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return
         val snapshot =
             OpenCodeSettingsState.getInstance().localStorageSnapshot(serverManager.backendId)
@@ -29,7 +29,7 @@ internal class OpenCodeLocalStorageBridge(
     }
 
     fun installSync(frameUrl: String?) {
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return
         val script =
             OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(syncCallback()) ?: return

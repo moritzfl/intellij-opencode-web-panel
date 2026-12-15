@@ -159,15 +159,15 @@ internal object OpenCodeSoundService {
     ): OpenCodeSessionInfo? {
         val serverManager =
             OpenCodeServerBackendRegistry.getInstance().backend(backendId) ?: return null
-        val serverUrl = serverManager.getServerUrl() ?: return null
-        val password = serverManager.getServerPassword() ?: return null
+        val connection = serverManager.getConnection() ?: return null
         return OpenCodeServerProtocol.fetchSessionInfo(
-            serverUrl,
-            OpenCodeServerProtocol.buildBasicAuthHeader(password),
-            directory,
-            sessionID,
-            wireProtocol = serverManager.getWireProtocol(),
-        )
+                connection.url,
+                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+                directory,
+                sessionID,
+                wireProtocol = connection.wireProtocol,
+            )
+            ?.takeIf { connection.sameProcess(serverManager.getConnection()) }
     }
 
     private fun isBusy(backendId: String, sessionID: String): Boolean {

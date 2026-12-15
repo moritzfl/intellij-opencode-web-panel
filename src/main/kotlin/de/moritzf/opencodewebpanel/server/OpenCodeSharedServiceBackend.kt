@@ -84,8 +84,9 @@ internal class OpenCodeSharedServiceBackend(
 
     override fun getServerUrl() = state.connection?.url
 
-    override fun getBrowserUrl() =
-        getServerUrl()?.let { "http://ocwp-$fingerprint.localhost:${URI(it).port}" }
+    internal fun browserOrigin(url: String) = "http://ocwp-$fingerprint.localhost:${URI(url).port}"
+
+    override fun getBrowserUrl() = state.connection?.browserUrl
 
     override fun getServerPassword() = state.connection?.password
 

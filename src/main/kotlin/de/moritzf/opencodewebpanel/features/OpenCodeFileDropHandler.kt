@@ -200,7 +200,7 @@ internal class OpenCodeFileDropHandler(
                     if (!OpenCodeSettingsState.getInstance().enableChatFileDrop) return false
                     if (
                         !OpenCodeServerProtocol.isOpenCodeServerPage(
-                            serverManager.getServerUrl(),
+                            serverManager.getBrowserUrl(),
                             browser.cefBrowser.url,
                         )
                     )
@@ -366,7 +366,7 @@ internal class OpenCodeFileDropHandler(
             OpenCodeSettingsState.getInstance().enableChatFileDrop &&
             dropResultQuery.isAvailable &&
             OpenCodeServerProtocol.isOpenCodeServerPage(
-                serverManager.getServerUrl(),
+                serverManager.getBrowserUrl(),
                 browser.cefBrowser.url,
             )
 
@@ -421,21 +421,23 @@ internal class OpenCodeFileDropHandler(
         )
             return false
         val projectDirectory = openCodeProjectDirectory()
-        val serverUrl = serverManager.getServerUrl() ?: return false
-        val serverGeneration = serverManager.getServerGeneration()
+        val connection = serverManager.getConnection() ?: return false
+        val serverUrl = connection.browserUrl
         val documentRevision = browserDocumentRevision()
         val batchID = "${if (clipboardPaste) "paste" else "drop"}-${nextDropID.incrementAndGet()}"
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         val contextIsCurrent = {
-            !isDisposed() &&
+            val current = serverManager.getConnection()
+            current != null &&
+                !isDisposed() &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
                 dispatchContextMatches(
                     initialDocumentRevision = documentRevision,
                     currentDocumentRevision = browserDocumentRevision(),
-                    initialServerGeneration = serverGeneration,
-                    currentServerGeneration = serverManager.getServerGeneration(),
+                    initialServerGeneration = connection.generation,
+                    currentServerGeneration = current.generation,
                     initialServerUrl = serverUrl,
-                    currentServerUrl = serverManager.getServerUrl(),
+                    currentServerUrl = current.browserUrl,
                     initialDirectory = projectDirectory,
                     currentDirectory = openCodeProjectDirectory(),
                     browserUrl = browser.cefBrowser.url,

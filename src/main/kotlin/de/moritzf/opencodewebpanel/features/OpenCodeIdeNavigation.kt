@@ -105,7 +105,7 @@ internal class OpenCodeIdeNavigation(
     }
 
     fun openExternalLinkInBrowser(href: String?) {
-        val serverUrl = serverManager.getServerUrl() ?: return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         val target = OpenCodeServerProtocol.externalHttpUrl(href, serverUrl) ?: return
         ApplicationManager.getApplication().executeOnPooledThread { BrowserUtil.browse(target) }
     }
@@ -195,20 +195,20 @@ internal class OpenCodeIdeNavigation(
 
     private fun firstChangeLineFromPart(partID: String?, fileHint: String?): Int? {
         if (partID.isNullOrBlank()) return null
-        val serverUrl = serverManager.getServerUrl() ?: return null
-        val password = serverManager.getServerPassword() ?: return null
+        val connection = serverManager.getConnection() ?: return null
         val sessionID =
             OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ?: return null
         val directory = serverDirectory()?.takeIf { it.isNotBlank() } ?: return null
         val result =
             OpenCodeServerProtocol.fetchToolPartChange(
-                serverUrl,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                connection.url,
+                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                 directory,
                 sessionID,
                 partID,
-                wireProtocol = serverManager.getWireProtocol(),
+                wireProtocol = connection.wireProtocol,
             )
+        if (!connection.sameProcess(serverManager.getConnection())) return null
         val change = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
         val diffs = OpenCodeDiffNavigation.resolvePartDiffs(change.diffs, fileHint)
         return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }

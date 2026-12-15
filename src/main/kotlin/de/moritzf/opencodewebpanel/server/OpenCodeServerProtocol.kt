@@ -1568,7 +1568,11 @@ internal object OpenCodeServerProtocol {
     fun fetchServerLocationDirectory(serverUrl: String, basicAuthHeader: String): String? =
         fetchLocation(serverUrl, basicAuthHeader)?.directory
 
-    internal data class ServerLocation(val directory: String, val projectID: String?)
+    internal data class ServerLocation(
+        val directory: String,
+        val projectID: String?,
+        val projectRoot: String?,
+    )
 
     internal fun fetchLocation(
         serverUrl: String,
@@ -1591,7 +1595,12 @@ internal object OpenCodeServerProtocol {
                 looksLikeAbsoluteFilesystemPath(it) && '\u0000' !in it
             } ?: return null
         if (directory != null && !isSameFilesystemPath(resolved, directory)) return null
-        return ServerLocation(resolved, location.objectMember("project")?.stringMember("id"))
+        val project = location.objectMember("project")
+        return ServerLocation(
+            resolved,
+            project?.stringMember("id"),
+            project?.stringMember("canonical"),
+        )
     }
 
     /**
