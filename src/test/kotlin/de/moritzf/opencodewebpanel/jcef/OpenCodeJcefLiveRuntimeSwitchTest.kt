@@ -289,6 +289,23 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         assertTrue(browser.cefBrowser.url.contains("/session/$nativeSession"))
     }
 
+    private fun browserBackend(
+        connection: OpenCodeServerConnection =
+            OpenCodeServerConnection(origins[0], "", null, OpenCodeWireProtocol.UNKNOWN, 1, 0),
+    ) =
+        Proxy.newProxyInstance(
+            OpenCodeServerBackend::class.java.classLoader,
+            arrayOf(OpenCodeServerBackend::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getBrowserUrl" -> connection.browserUrl
+                "getConnection" -> connection
+                "getWireProtocol" -> connection.wireProtocol
+                "getBackendId" -> OpenCodeServerBackend.NATIVE_ID
+                else -> error("Unexpected browser backend call: ${method.name}")
+            }
+        } as OpenCodeServerBackend
+
     @Test
     fun clipboardPasteUsesIdeActionAndContextMenuWithCaretUndoAndImages() {
         val lifetime =
@@ -298,18 +315,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         val settings = OpenCodeSettingsState.getInstance()
         val wasEnabled = settings.enableChatFileDrop
         settings.enableChatFileDrop = true
-        val backend =
-            Proxy.newProxyInstance(
-                OpenCodeServerBackend::class.java.classLoader,
-                arrayOf(OpenCodeServerBackend::class.java),
-            ) { _, method, _ ->
-                when (method.name) {
-                    "getServerUrl" -> origins[0]
-                    "getServerGeneration" -> 1L
-                    "getBackendId" -> "clipboard-test"
-                    else -> error("Unexpected clipboard backend call: ${method.name}")
-                }
-            } as OpenCodeServerBackend
+        val backend = browserBackend()
         lateinit var pasteHandler: OpenCodeFileDropHandler
         lateinit var menu: OpenCodeBrowserContextMenuHandler
         val browser =
@@ -596,17 +602,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         val settings = OpenCodeSettingsState.getInstance()
         val wasEnabled = settings.enableChatFileDrop
         settings.enableChatFileDrop = true
-        val backend =
-            Proxy.newProxyInstance(
-                OpenCodeServerBackend::class.java.classLoader,
-                arrayOf(OpenCodeServerBackend::class.java),
-            ) { _, method, _ ->
-                when (method.name) {
-                    "getServerUrl" -> origins[0]
-                    "getServerGeneration" -> 1L
-                    else -> error("Unexpected clipboard backend call: ${method.name}")
-                }
-            } as OpenCodeServerBackend
+        val backend = browserBackend()
         val reads = AtomicInteger()
         val readOnEdt = AtomicReference(false)
         val result =
@@ -1078,19 +1074,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         val settings = OpenCodeSettingsState()
         ApplicationManager.getApplication()
             .replaceService(OpenCodeSettingsState::class.java, settings, disposable.disposable)
-        val backend =
-            Proxy.newProxyInstance(
-                OpenCodeServerBackend::class.java.classLoader,
-                arrayOf(OpenCodeServerBackend::class.java),
-            ) { _, method, _ ->
-                when (method.name) {
-                    "getServerUrl" -> origin
-                    "getWireProtocol" -> protocol
-                    "getConnection" -> connection
-                    "getBackendId" -> OpenCodeServerBackend.NATIVE_ID
-                    else -> error("Unexpected injection backend call: ${method.name}")
-                }
-            } as OpenCodeServerBackend
+        val backend = browserBackend(connection)
         val page = OpenCodePageLifecycle()
         val beats = AtomicInteger()
         lateinit var browser: JBCefBrowser
