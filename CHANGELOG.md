@@ -4,15 +4,21 @@
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-15
+
 ### Added
 
-- Host CLI projects now share the background service with Desktop and the TUI
-  by default on OpenCode 2.x from 2.0.17. Opening the panel starts the service
-  if needed, unless you turn off automatic startup under **Server → Host CLI**.
-  **Automatic** uses Dedicated Server on older installations or when the service
-  is disabled. You can select either mode explicitly. Docker Sandbox takes
-  precedence. Each workspace keeps its own panel tabs, drafts and IDE
+- Host CLI projects now share the background service with Desktop and the
+  TUI by default on OpenCode 2.0.17 and later 2.x versions. Opening the panel
+  starts the service if needed. Each workspace keeps its own tabs, drafts and IDE
   notifications. Disconnecting or closing the IDE leaves the service running.
+- Under **Server → Host CLI**, you can turn off automatic startup or choose
+  **Dedicated Server** to keep IDE control of the port, password and proxy.
+  **Automatic** uses Dedicated Server on older installations or when the
+  service is disabled. Docker Sandbox projects keep their own server.
+- With **Shared Service**, the IDE's Auto-Accept toggle requires OpenCode
+  2.0.28+ and a conversation in the panel's directory with a non-global
+  project ID. It applies to all worktrees with that ID.
 
 ### Fixed
 
@@ -1488,7 +1494,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...HEAD
+[2.15.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...2.15.0
 [2.14.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.0...2.14.1
 [2.14.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.13.0...2.14.0
 [2.13.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.12.0...2.13.0
