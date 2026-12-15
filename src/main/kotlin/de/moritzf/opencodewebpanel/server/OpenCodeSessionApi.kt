@@ -253,13 +253,12 @@ internal object OpenCodeSessionApi {
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
         }
-        val encodedDirectory = java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         val url =
             buildServerRootUrl(serverUrl) +
                 "/api/vcs/diff?mode=" +
                 normalizedMode +
-                "&directory=" +
-                encodedDirectory
+                "&" +
+                OpenCodeApiContract.locationQuery(directory)
         return when (
             val response =
                 httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
@@ -591,11 +590,10 @@ internal object OpenCodeSessionApi {
             } else {
                 listPath
             }
-        val url =
-            buildServerRootUrl(serverUrl) +
-                path +
-                "?directory=" +
-                java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+        val query =
+            if (path == CLI_PERMISSION_LIST_PATH) OpenCodeApiContract.locationQuery(directory)
+            else "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+        val url = buildServerRootUrl(serverUrl) + path + "?" + query
         return when (
             val response =
                 httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)

@@ -48,6 +48,10 @@ internal object OpenCodeApiContract {
     const val QUESTION_LIST_PATH = "/question"
     const val CLI_PERMISSION_LIST_PATH = "/api/permission/request"
 
+    /** Location middleware ignores the plain `directory` filter used by session.list. */
+    fun locationQuery(directory: String): String =
+        "location%5Bdirectory%5D=" + java.net.URLEncoder.encode(directory, Charsets.UTF_8)
+
     fun buildServerRootUrl(serverUrl: String): String = serverUrl.trimEnd('/')
 
     fun eventPath(protocol: OpenCodeWireProtocol): String? =

@@ -3173,7 +3173,7 @@ class OpenCodeServerProtocolTest {
                 (result as OpenCodeProtocolResult.Success).value.single().file,
             )
             assertTrue(seen.single().contains("mode=working"))
-            assertTrue(seen.single().contains("directory="))
+            assertTrue(seen.single().contains("location%5Bdirectory%5D=%2Fproj"))
         } finally {
             server.stop(0)
         }

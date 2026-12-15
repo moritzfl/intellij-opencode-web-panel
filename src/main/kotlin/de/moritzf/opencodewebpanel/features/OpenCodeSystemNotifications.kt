@@ -316,8 +316,12 @@ internal class OpenCodeSystemNotifications(
                         state: OpenCodeServerLifecycleState,
                         backendId: String,
                     ) {
-                        if (state != OpenCodeServerLifecycleState.RUNNING)
-                            notificationInvalidator.invalidate()
+                        if (state == OpenCodeServerLifecycleState.RUNNING) return
+                        val stale = activeNotifications.removeByKey("backend:$backendId")
+                        if (stale.isNotEmpty())
+                            ApplicationManager.getApplication().invokeLater {
+                                stale.forEach(Notification::expire)
+                            }
                     }
                 },
             )
@@ -336,6 +340,8 @@ internal class OpenCodeSystemNotifications(
         }
 
         private fun handleGlobalEvent(event: OpenCodeGlobalEvent) {
+            if (event.type !in OpenCodeNotificationEventProcessor.RELEVANT_EVENT_TYPES) return
+            if (targetFor(event.directory)?.serverManager?.backendId != event.backendId) return
             eventDispatcher.eventReceived(event)
         }
 
@@ -472,7 +478,12 @@ internal class OpenCodeSystemNotifications(
                     .takeIf { OpenCodeServerProtocol.isOpenCodeRecordId(it) }
                     ?.let { "request:$it" }
             if (requestKey != null && activeNotifications.containsKey(requestKey)) return
-            if (!markRecent(openCodeNotification.id)) return
+            if (
+                !markRecent(
+                    "${target.serverManager.backendId}:${identity.generation}:${openCodeNotification.id}",
+                )
+            )
+                return
             val group =
                 NotificationGroupManager.getInstance()
                     .getNotificationGroup(OpenCodeServerProtocol.NOTIFICATION_GROUP_ID) ?: return
@@ -480,7 +491,10 @@ internal class OpenCodeSystemNotifications(
             val body = notificationText(openCodeNotification.body, 1000)
             val ideNotification =
                 group.createNotification(title, body, NotificationType.INFORMATION)
-            activeNotifications.track(ideNotification)
+            activeNotifications.register(
+                "backend:${target.serverManager.backendId}",
+                ideNotification,
+            )
             ideNotification.whenExpired { activeNotifications.removeItem(ideNotification) }
             if (
                 OpenCodeServerProtocol.isPermissionNotification(openCodeNotification) &&

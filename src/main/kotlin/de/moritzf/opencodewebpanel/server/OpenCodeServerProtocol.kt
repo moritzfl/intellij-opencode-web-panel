@@ -1565,19 +1565,33 @@ internal object OpenCodeServerProtocol {
         )
     }
 
-    fun fetchServerLocationDirectory(serverUrl: String, basicAuthHeader: String): String? {
+    fun fetchServerLocationDirectory(serverUrl: String, basicAuthHeader: String): String? =
+        fetchLocation(serverUrl, basicAuthHeader)?.directory
+
+    internal data class ServerLocation(val directory: String, val projectID: String?)
+
+    internal fun fetchLocation(
+        serverUrl: String,
+        basicAuthHeader: String,
+        directory: String? = null,
+    ): ServerLocation? {
+        val query = directory?.let { "?" + OpenCodeApiContract.locationQuery(it) }.orEmpty()
         val result =
             httpGetResult(
-                buildServerRootUrl(serverUrl) + OpenCodeApiContract.LOCATION_PATH,
+                buildServerRootUrl(serverUrl) + OpenCodeApiContract.LOCATION_PATH + query,
                 basicAuthHeader,
                 connectTimeoutMillis = 1_000,
-                readTimeoutMillis = 2_000,
+                readTimeoutMillis = if (directory == null) 2_000 else 15_000,
                 maxResponseChars = 64 * 1024,
                 followRedirects = false,
             )
-        return jsonObject(result)?.stringMember("directory")?.takeIf {
-            looksLikeAbsoluteFilesystemPath(it) && '\u0000' !in it
-        }
+        val location = jsonObject(result) ?: return null
+        val resolved =
+            location.stringMember("directory")?.takeIf {
+                looksLikeAbsoluteFilesystemPath(it) && '\u0000' !in it
+            } ?: return null
+        if (directory != null && !isSameFilesystemPath(resolved, directory)) return null
+        return ServerLocation(resolved, location.objectMember("project")?.stringMember("id"))
     }
 
     /**
@@ -2026,15 +2040,33 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): Set<String>? =
-        OpenCodeSessionApi.fetchBusySessionIds(
-            serverUrl,
-            basicAuthHeader,
-            directory,
-            connectTimeoutMillis,
-            readTimeoutMillis,
-            wireProtocol,
-        )
+        scopeToLocation: Boolean = false,
+    ): Set<String>? {
+        val active =
+            OpenCodeSessionApi.fetchBusySessionIds(
+                serverUrl,
+                basicAuthHeader,
+                directory,
+                connectTimeoutMillis,
+                readTimeoutMillis,
+                wireProtocol,
+            ) ?: return null
+        if (!scopeToLocation || wireProtocol != OpenCodeWireProtocol.V2_CLI) return active
+        // session.active is server-wide. Never light up a project's badge for another Location.
+        return active.filterTo(mutableSetOf()) { id ->
+            val info =
+                fetchSessionInfo(
+                    serverUrl,
+                    basicAuthHeader,
+                    directory,
+                    id,
+                    connectTimeoutMillis,
+                    readTimeoutMillis,
+                    wireProtocol,
+                )
+            isSameFilesystemPath(directory, info?.directory)
+        }
+    }
 
     fun parseBusySessionIds(json: String): Set<String> =
         OpenCodeSessionApi.parseBusySessionIds(json)

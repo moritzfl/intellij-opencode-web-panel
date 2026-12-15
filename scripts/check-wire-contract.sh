@@ -38,11 +38,12 @@ if [ "$PROTOCOL" = "v2" ]; then
     exit 1
   fi
   curl -fsu "$AUTH" "$BASE_URL/openapi.json" -o "$WORKDIR/doc.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/location" -o "$WORKDIR/location.json"
+  LOCATION="location%5Bdirectory%5D=$ENCODED_DIRECTORY"
+  curl -fsu "$AUTH" "$BASE_URL/api/location?$LOCATION" -o "$WORKDIR/location.json"
   curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/permission/request" -o "$WORKDIR/permission.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/form" -o "$WORKDIR/form.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs-diff.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/permission/request?$LOCATION" -o "$WORKDIR/permission.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/form?$LOCATION" -o "$WORKDIR/form.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
   node --input-type=module - "$WORKDIR" "$IDENTITY" <<'JS'
 import { readFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';

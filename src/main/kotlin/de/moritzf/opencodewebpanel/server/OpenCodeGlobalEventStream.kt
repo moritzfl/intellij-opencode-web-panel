@@ -32,6 +32,7 @@ internal class OpenCodeGlobalEventStream(
     },
     private val reconnectDelayMillis: Long = RECONNECT_DELAY_MILLIS,
     private val readTimeoutMillis: Int = READ_TIMEOUT_MILLIS,
+    private val resolveLocation: ((String, JsonObject) -> String?)? = null,
 ) {
     companion object {
         const val EVENT_PATH = OpenCodeServerProtocol.GLOBAL_EVENT_PATH
@@ -82,7 +83,11 @@ internal class OpenCodeGlobalEventStream(
          * Parses one CLI 2.x `/api/event` payload `{id,type,data,location?}`. Directory-less events
          * (e.g. `server.connected`) use [fallbackDirectory] instead of dropping.
          */
-        fun parseCliEvent(json: String, fallbackDirectory: String?): OpenCodeGlobalEvent? {
+        fun parseCliEvent(
+            json: String,
+            fallbackDirectory: String?,
+            resolveLocation: ((String, JsonObject) -> String?)? = null,
+        ): OpenCodeGlobalEvent? {
             val event =
                 runCatching { JsonParser.parseString(json) }
                     .getOrNull()
@@ -99,6 +104,7 @@ internal class OpenCodeGlobalEventStream(
                     ?: data.objectMember("location")?.stringMember("directory")?.takeIf {
                         it.isNotBlank()
                     }
+                    ?: resolveLocation?.invoke(type, data)
                     ?: fallbackDirectory?.takeIf { it.isNotBlank() }
                     ?: return null
             return OpenCodeGlobalEvent(
@@ -269,6 +275,7 @@ internal class OpenCodeGlobalEventStream(
         newConnection.connectTimeout = CONNECT_TIMEOUT_MILLIS
         newConnection.readTimeout = readTimeoutMillis
         newConnection.requestMethod = "GET"
+        newConnection.instanceFollowRedirects = false
         newConnection.setRequestProperty("Accept", "text/event-stream")
         newConnection.setRequestProperty("Authorization", basicAuthHeader)
         val registered =
@@ -342,7 +349,7 @@ internal class OpenCodeGlobalEventStream(
         val data = sseBlockData(block) ?: return
         val parsed =
             if (wireProtocol == OpenCodeWireProtocol.V2_CLI) {
-                parseCliEvent(data, fallbackDirectory)
+                parseCliEvent(data, fallbackDirectory, resolveLocation)
             } else {
                 parseGlobalEvent(data)
             }

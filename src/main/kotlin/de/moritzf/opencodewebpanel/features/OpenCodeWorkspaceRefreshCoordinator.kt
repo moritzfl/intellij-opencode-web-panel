@@ -50,6 +50,7 @@ internal class OpenCodeWorkspaceRefreshCoordinator(
     }
 
     override fun eventReceived(event: OpenCodeGlobalEvent) {
+        if (event.backendId != backendId()) return
         if (!triggersRefresh(event)) return
         val directory = serverDirectory() ?: return
         if (!OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)) return
