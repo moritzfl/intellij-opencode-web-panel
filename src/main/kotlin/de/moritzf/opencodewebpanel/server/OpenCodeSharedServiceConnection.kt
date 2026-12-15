@@ -7,6 +7,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend.State
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery.Endpoint
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery.Failure
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -31,6 +32,12 @@ internal class OpenCodeSharedServiceConnection(
     private var endpoint: Endpoint? = null
     private var reader: OpenCodeGlobalEventStream? = null
     private var disposed = false
+
+    fun detectSupport(executable: String): CompletableFuture<Boolean> =
+        CompletableFuture.supplyAsync(
+            { runCatching { discovery.supportsAutomaticSharing(executable) }.getOrDefault(false) },
+            worker,
+        )
 
     @Synchronized
     fun attach(

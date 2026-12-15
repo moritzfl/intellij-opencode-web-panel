@@ -2,10 +2,13 @@ package de.moritzf.opencodewebpanel.server
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.project.Project
 import com.intellij.serviceContainer.NonInjectable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Application-wide map from canonical directory to browser origin. Dedicated and sandbox servers
@@ -22,6 +25,7 @@ internal constructor(
     private val nativeBackends = linkedMapOf<String, SharedOpenCodeServerManager>()
     private val serviceBackends = linkedMapOf<String, OpenCodeSharedServiceBackend>()
     private val sbxBackends = linkedMapOf<String, SbxOpenCodeServerBackend>()
+    private val detected = ConcurrentHashMap<String, CompletableFuture<Boolean>>()
 
     companion object {
         fun getInstance(): OpenCodeServerBackendRegistry {
@@ -32,6 +36,43 @@ internal constructor(
 
     fun nativeBackend(): OpenCodeServerBackend {
         return backendForCanonicalDirectory(null)
+    }
+
+    /**
+     * Simultaneous project opens share one probe. A newly selected installation gets a fresh check.
+     */
+    internal fun detectSharedService(executable: String): CompletableFuture<Boolean> =
+        detected.computeIfAbsent(executable, service::detectSupport)
+
+    internal fun hostSelectionApplied() {
+        val settings = OpenCodeSettingsState.getInstance()
+        val active = settings.executablePath().takeIf { settings.useSharedService == null }
+        detected.keys.removeIf { it != active }
+    }
+
+    /** Lookups from actions and listeners never launch a process or wait for a probe. */
+    internal fun usesSharedService(): Boolean {
+        val settings = OpenCodeSettingsState.getInstance()
+        return settings.useSharedService
+            ?: (detected[settings.executablePath()]?.getNow(false) == true)
+    }
+
+    /**
+     * Resolve before constructing a host panel or starting without one. Re-read settings on retry.
+     */
+    internal fun deferHostSelection(project: Project, retry: () -> Unit): Boolean {
+        val settings = OpenCodeSettingsState.getInstance()
+        if (settings.useSharedService != null || project.isDefault) return false
+        val directory =
+            OpenCodeProjectSettingsState.getInstance(project)
+                .effectiveProjectDirectory(project.basePath) ?: return false
+        if (SbxLaunchSpec.usesSandbox(directory)) return false
+        val choice = detectSharedService(settings.executablePath())
+        if (choice.isDone) return false
+        val app = ApplicationManager.getApplication()
+        val modality = ModalityState.defaultModalityState()
+        choice.thenRun { app.invokeLater({ if (!project.isDisposed) retry() }, modality) }
+        return true
     }
 
     fun backendFor(project: Project?): OpenCodeServerBackend {
@@ -59,7 +100,7 @@ internal constructor(
         }
         val key = OpenCodeServerProtocol.filesystemPathKey(directory) ?: directory
         synchronized(lock) {
-            if (OpenCodeSettingsState.getInstance().useSharedService) {
+            if (usesSharedService()) {
                 return serviceBackends.getOrPut(key) {
                     OpenCodeSharedServiceBackend(directory, service)
                 }

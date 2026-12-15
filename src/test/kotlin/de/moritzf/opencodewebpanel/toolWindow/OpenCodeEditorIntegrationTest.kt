@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorManagerKeys
 import com.intellij.openapi.fileEditor.FileEditorProvider
@@ -9,7 +10,9 @@ import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.testFramework.FileEditorManagerTestCase
 import com.intellij.testFramework.LightVirtualFile
+import com.intellij.testFramework.replaceService
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OPEN_CODE_TOOL_WINDOW_ID
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import java.awt.Container
@@ -28,6 +31,12 @@ class OpenCodeEditorIntegrationTest : FileEditorManagerTestCase() {
 
     override fun setUp() {
         super.setUp()
+        ApplicationManager.getApplication()
+            .replaceService(
+                OpenCodeSettingsState::class.java,
+                OpenCodeSettingsState().apply { useSharedService = false },
+                testRootDisposable,
+            )
         controller = OpenCodePanelController(project) { candidate }
         Disposer.register(testRootDisposable, controller)
         controller.ensurePanel()

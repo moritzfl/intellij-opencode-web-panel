@@ -18,6 +18,9 @@ import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeLogPaths
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import javax.swing.AbstractButton
@@ -65,21 +68,73 @@ class OpenCodeSettingsConfigurableTest {
     }
 
     @Test
-    fun sharedServiceIsOptInAndResetRestoresTheSavedHostChoice() {
+    fun automaticHostIsDefaultAndResetRestoresExplicitChoices() {
         SwingUtilities.invokeAndWait {
             open()
+            val automatic = field<AbstractButton>("autoHostRadioButton")
             val shared = field<AbstractButton>("sharedRadioButton")
             val dedicated = field<AbstractButton>("dedicatedRadioButton")
+            assertTrue(automatic.isSelected)
+            assertFalse(configurable.isModified)
+            dedicated.isSelected = true
+            assertTrue(configurable.isModified)
+            configurable.apply()
+            assertEquals(false, settings.useSharedService)
+            automatic.isSelected = true
+            configurable.reset()
             assertTrue(dedicated.isSelected)
             shared.isSelected = true
             assertFalse(dedicated.isSelected)
             assertTrue(configurable.isModified)
             configurable.apply()
-            assertTrue(settings.useSharedService)
+            assertEquals(true, settings.useSharedService)
             dedicated.isSelected = true
             configurable.reset()
             assertTrue(shared.isSelected)
             assertFalse(configurable.isModified)
+        }
+    }
+
+    @Test
+    fun automaticUsesTheSelectedInstallationAndRechecksAfterAnExplicitOverride() {
+        val home = temp.root.toPath()
+        val custom = temp.newFile("opencode").apply { setExecutable(true) }.absolutePath
+        var version = "2.0.17"
+        val discovery =
+            OpenCodeSharedServiceDiscovery(
+                home.resolve("registration"),
+                home.resolve("config"),
+                installedVersion = { path ->
+                    check(!SwingUtilities.isEventDispatchThread())
+                    if (path == custom) version else "1.18.31"
+                },
+            )
+        val registry = OpenCodeServerBackendRegistry(OpenCodeSharedServiceConnection(discovery))
+        ApplicationManager.getApplication()
+            .replaceService(
+                OpenCodeServerBackendRegistry::class.java,
+                registry,
+                disposable.disposable,
+            )
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                open()
+                field<AbstractButton>("customBinaryRadioButton").isSelected = true
+                field<TextFieldWithBrowseButton>("binaryPathField").text = custom
+                configurable.apply()
+                assertFalse(registry.backendForCanonicalDirectory(home.toString()).ownsProcess)
+                assertEquals(null, settings.useSharedService)
+                field<AbstractButton>("dedicatedRadioButton").isSelected = true
+                configurable.apply()
+                assertTrue(registry.backendForCanonicalDirectory(home.toString()).ownsProcess)
+                version = "2.0.16"
+                field<AbstractButton>("autoHostRadioButton").isSelected = true
+                configurable.apply()
+                assertTrue(registry.backendForCanonicalDirectory(home.toString()).ownsProcess)
+                assertEquals(null, settings.useSharedService)
+            }
+        } finally {
+            registry.dispose()
         }
     }
 

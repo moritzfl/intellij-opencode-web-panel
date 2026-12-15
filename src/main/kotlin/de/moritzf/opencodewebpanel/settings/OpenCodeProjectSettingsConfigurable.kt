@@ -801,17 +801,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 "OpenCode project directory must be an existing directory.",
             )
         }
-        if (portControlsPanel.isVisible && selectedPortMode() == OpenCodePortMode.FIXED) {
-            val portText = fixedPortField.text.trim()
-            // Blank stays lenient for compatibility (falls back to the default port); reject only
-            // real garbage.
-            if (
-                portText.isNotEmpty() &&
-                    (portText.toIntOrNull() == null || portText.toInt() !in 1..65535)
-            ) {
-                throw ConfigurationException("Fixed port must be a number between 1 and 65535.")
-            }
-        }
         commitTableEditors()
         // Enter in the directory field can apply before focus-lost loaded the new directory's
         // spec. Never write the previous directory's form into another project's YAML: load the
@@ -824,6 +813,21 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     "The new OpenCode directory has an invalid sandbox spec. Review the message " +
                         "under Runtime and the loaded values, then apply again.",
                 )
+            }
+        }
+        val settings = OpenCodeSettingsState.getInstance()
+        val connecting =
+            !sbxRuntimeRadioButton.isSelected &&
+                resolveHostOnApply(settings.useSharedService, settings.executablePath())
+        if (!connecting && selectedPortMode() == OpenCodePortMode.FIXED) {
+            val portText = fixedPortField.text.trim()
+            // Blank stays lenient for compatibility (falls back to the default port); reject only
+            // real garbage.
+            if (
+                portText.isNotEmpty() &&
+                    (portText.toIntOrNull() == null || portText.toInt() !in 1..65535)
+            ) {
+                throw ConfigurationException("Fixed port must be a number between 1 and 65535.")
             }
         }
         if (sbxRuntimeRadioButton.isSelected) {
@@ -910,7 +914,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     .isExposureAcknowledged(spec.canonicalDirectory, exposure.fingerprint)
         val current = projectBackend()
         val serverState = current.getLifecycleState()
-        val connecting = !spec.useSandbox && OpenCodeSettingsState.getInstance().useSharedService
         if (
             plan.needsConfirmation(serverState, exposureUnacknowledged) &&
                 (!connecting || (current.ownsProcess && serverState.isInterruptible())) &&
@@ -983,6 +986,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             showSpecStatus(SbxLaunchSpec.inspect(loadedSpecDirectory))
             setupCheckResultLabel.text = ""
             updateProjectDirectoryControls()
+            if (hostRuntimeRadioButton.isSelected) detectHostRuntime()
             updateSandboxControls()
             updateServerStatus()
         } finally {
@@ -1054,7 +1058,10 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 }
             },
         )
-        hostRuntimeRadioButton.addItemListener { updateSandboxControls() }
+        hostRuntimeRadioButton.addItemListener {
+            updateSandboxControls()
+            if (!hydrating && hostRuntimeRadioButton.isSelected) detectHostRuntime()
+        }
         sbxRuntimeRadioButton.addItemListener { updateSandboxControls() }
         autoPortRadioButton.addItemListener { updatePortControls() }
         fixedPortRadioButton.addItemListener { updatePortControls() }
@@ -1073,6 +1080,22 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     }
 
     private fun projectBackend() = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+
+    private fun detectHostRuntime() {
+        val app = ApplicationManager.getApplication()
+        if (app.isUnitTestMode || app.isHeadlessEnvironment || panel == null) return
+        val settings = OpenCodeSettingsState.getInstance()
+        if (settings.useSharedService != null) return
+        val choice =
+            OpenCodeServerBackendRegistry.getInstance()
+                .detectSharedService(settings.executablePath())
+        choice.thenRun {
+            app.invokeLater(
+                { if (panel != null && !project.isDisposed) updateServerStatus() },
+                ModalityState.any(),
+            )
+        }
+    }
 
     private fun subscribeToLifecycleChanges() {
         lifecycleConnection?.disconnect()
@@ -1843,7 +1866,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     private fun updatePortControls() {
         portControlsPanel.isVisible =
             sbxRuntimeRadioButton.isSelected ||
-                !OpenCodeSettingsState.getInstance().useSharedService
+                !OpenCodeServerBackendRegistry.getInstance().usesSharedService()
         fixedPortField.isEnabled = fixedPortRadioButton.isSelected
         val portText = fixedPortField.text.trim()
         val invalid =

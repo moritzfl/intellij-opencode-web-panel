@@ -792,6 +792,12 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
 
     @Test
     fun editorTransfersKeepRealComposerDraftAndCallbacksWithoutReload() {
+        ApplicationManager.getApplication()
+            .replaceService(
+                OpenCodeSettingsState::class.java,
+                OpenCodeSettingsState().apply { useSharedService = false },
+                disposable.disposable,
+            )
         lateinit var query: OpenCodeJsQuery
         lateinit var chatQuery: OpenCodeJsQuery
         lateinit var chat: OpenCodeChatInputService

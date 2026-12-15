@@ -1,8 +1,25 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.util.ThrowableComputable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+
+/** Apply can beat the background probe. Confirm the effective change before saving anything. */
+internal fun resolveHostOnApply(shared: Boolean?, executable: String): Boolean {
+    if (shared != null) return shared
+    val choice = OpenCodeServerBackendRegistry.getInstance().detectSharedService(executable)
+    if (choice.isDone) return choice.join()
+    return ProgressManager.getInstance()
+        .runProcessWithProgressSynchronously(
+            ThrowableComputable<Boolean, Exception> { choice.join() },
+            "Checking OpenCode Version",
+            false,
+            null,
+        )
+}
 
 /**
  * Which servers an application-settings Apply restarts: the password reaches every server; an

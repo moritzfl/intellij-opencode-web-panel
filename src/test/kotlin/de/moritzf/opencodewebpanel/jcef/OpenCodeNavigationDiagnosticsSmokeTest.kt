@@ -250,6 +250,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         try {
             val settings =
                 OpenCodeSettingsState().apply {
+                    useSharedService = false
                     if (cli != null) {
                         binaryMode = OpenCodeBinaryMode.CUSTOM.name
                         val config =

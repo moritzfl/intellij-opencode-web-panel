@@ -1,16 +1,24 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.intellij.mock.MockProject
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
+import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.lang.reflect.Proxy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.ClassRule
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeProjectRuntimeTest {
     companion object {
@@ -18,6 +26,69 @@ class OpenCodeProjectRuntimeTest {
     }
 
     @get:Rule val disposable = DisposableRule()
+    @get:Rule val temp = TemporaryFolder()
+
+    @Before
+    fun useExplicitHost() {
+        ApplicationManager.getApplication()
+            .replaceService(
+                OpenCodeSettingsState::class.java,
+                OpenCodeSettingsState().apply { useSharedService = false },
+                disposable.disposable,
+            )
+    }
+
+    @Test
+    fun concurrentStartsShareOneProbeAndRespectALaterOverrideAndProjectClose() {
+        val settings = OpenCodeSettingsState.getInstance()
+        settings.useSharedService = null
+        val probes = AtomicInteger()
+        val release = CountDownLatch(1)
+        val root = temp.root.toPath()
+        val discovery =
+            OpenCodeSharedServiceDiscovery(
+                root.resolve("state"),
+                root.resolve("config"),
+                installedVersion = {
+                    probes.incrementAndGet()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    "2.5.1"
+                },
+            )
+        val registry = OpenCodeServerBackendRegistry(OpenCodeSharedServiceConnection(discovery))
+        val app = ApplicationManager.getApplication()
+        app.replaceService(
+            OpenCodeServerBackendRegistry::class.java,
+            registry,
+            disposable.disposable,
+        )
+        val calls = mutableListOf<String>()
+        val started = CountDownLatch(1)
+        val closing = project()
+        try {
+            app.invokeAndWait {
+                OpenCodeProjectRuntime(closing) { backend { calls += "closed" } }.restart()
+                OpenCodeProjectRuntime(project()) {
+                        backend {
+                            calls += if (registry.usesSharedService()) "shared" else "dedicated"
+                            started.countDown()
+                        }
+                    }
+                    .restart()
+                assertTrue(calls.isEmpty())
+                Disposer.dispose(closing)
+                settings.useSharedService = false
+                registry.hostSelectionApplied()
+            }
+            release.countDown()
+            assertTrue(started.await(10, TimeUnit.SECONDS))
+            app.invokeAndWait { assertEquals(listOf("dedicated"), calls) }
+            assertEquals(1, probes.get())
+        } finally {
+            release.countDown()
+            registry.dispose()
+        }
+    }
 
     @Test
     fun absentPanelUsesCurrentBackendAndConfiguredDirectory() {

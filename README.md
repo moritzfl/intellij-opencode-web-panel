@@ -38,8 +38,8 @@ OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use 
 - **OpenCode where you code** - Use OpenCode beside your editor instead of switching to the terminal, desktop app, or standalone web app.
 - **Official web UI** - The embedded panel loads OpenCode's own web app, so the core experience stays familiar.
 - **Project-aware sessions** - OpenCode starts on the directory configured for the current IDE project.
-- **Shared Service** - Optionally connect Host CLI projects to the same OpenCode 2 background service as Desktop and the TUI.
-- **Optional Docker Sandboxes** - Run OpenCode inside a per-project Docker Sandbox (`sbx`) instead of a host `opencode serve`. Native CLI remains the default.
+- **Shared Service** - On supported OpenCode 2 installations, Host CLI projects use the same background service as Desktop and the TUI by default.
+- **Optional Docker Sandboxes** - Run OpenCode inside a per-project Docker Sandbox (`sbx`) instead of on the host.
 - **IDE file navigation** - Click local file links and code references from chat to open them in the IDE.
 - **Chat file drop and paste** - Drag or paste project files into chat as `@relative/path` references, or attach dropped files.
 - **Send code to chat** - Add files or the current selection to the OpenCode chat from the editor and project view context menus.
@@ -79,18 +79,21 @@ OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use 
 1. Install the OpenCode CLI or OpenCode Desktop 2.2.0 or later.
 2. Open a project in your JetBrains IDE.
 3. Click the **OpenCode** tool window on the right sidebar.
-4. Start using OpenCode in the embedded panel.
+4. If the panel offers **Start OpenCode Service**, click it to start the local background service.
+5. Start using OpenCode in the embedded panel.
 
-By default, the plugin starts a dedicated local server when needed, authenticates the embedded web UI automatically, and opens the configured project directory.
+The panel authenticates the embedded web UI automatically and opens the configured project directory.
 
-### Share a service with Desktop and the TUI
+### Choose how Host CLI projects run
 
-Select **Settings → Tools → OpenCode Web Panel → Server → Host CLI → Shared Service**.
-This applies to all Host CLI projects. Projects set to **Docker Sandbox** keep their own server.
+Under **Settings → Tools → OpenCode Web Panel → Server → Host CLI**, choose a mode
+for all host projects. Projects set to **Docker Sandbox** keep their own server.
 
-- **Dedicated Server** (default, OpenCode 1.18+ and 2.x) runs a separate `opencode serve` process per OpenCode directory. Choose it for process isolation or to control the executable, port, password and proxy in the IDE.
+- **Automatic** (default) selects Shared Service for OpenCode 2.x from **2.0.17**. Older installations, a disabled service or an incompatible registered service use Dedicated Server. The plugin checks the selected executable in the background. If it cannot identify a compatible installation or service, it uses Dedicated Server.
+- **Dedicated Server** (OpenCode 1.18+ and 2.x) runs a separate `opencode serve` process per OpenCode directory. Choose it for process isolation or to control the executable, port, password and proxy in the IDE.
 - **Shared Service** (OpenCode 2.x from **2.0.17**) connects to the [local background service](https://opencode.ai/docs/troubleshooting#check-the-background-service). If none is registered, choose **Start OpenCode Service** or start OpenCode elsewhere. The panel respects a disabled service and reports connection failures without starting a dedicated server.
 
+Once Shared Service is selected, connection or pairing errors stay visible; the panel does not launch a second server.
 Each OpenCode directory keeps its own browser tabs and drafts. The panel uses its configured
 directory for new conversations, project configuration, IDE notifications and
 status. OpenCode Home can still open sessions from other projects. The separate
@@ -176,7 +179,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 
 ### Server
 
-- **Host CLI**: choose **Dedicated Server** (default) or **Shared Service** for all host projects.
+- **Host CLI**: choose **Automatic** (default), **Dedicated Server** or **Shared Service** for all host projects.
 - **OpenCode Executable**: **Auto detect** or a **Custom path**. Auto detect prefers the standalone CLI, then looks for Desktop's bundled `opencode-cli` on Windows, macOS and Linux. The setting shows the executable a start would use and its version, or what is wrong.
   - Desktop detection covers Windows per-user and system installs, macOS `/Applications` and `~/Applications`, Linux `/opt/OpenCode`, and Desktop's versioned user cache. For Linux AppImages or a custom install location, open Desktop once to populate that cache, or select its `opencode-cli` executable manually. On macOS, a custom `OpenCode.app` path also works.
   - The panel uses that binary for Dedicated Server and the explicit **Start OpenCode Service** action. It can attach to an existing service without launching a CLI. Update a bundled CLI by updating Desktop.

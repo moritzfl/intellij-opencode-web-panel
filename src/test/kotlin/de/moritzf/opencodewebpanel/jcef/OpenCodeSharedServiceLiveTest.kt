@@ -12,6 +12,7 @@ import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.jcef.JBCefBrowser
+import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -64,16 +65,12 @@ class OpenCodeSharedServiceLiveTest {
         val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
                 ?: checkNotNull(OpenCodeServerProtocol.detectExecutablePath())
-        val cliVersion =
-            OpenCodeServerProtocol.parseOpenCodeVersion(
-                OpenCodeExecutableProbes.openCode(cli).version,
-            )
         val minimum = OpenCodeSharedServiceDiscovery.MINIMUM_VERSION
         assumeTrue(
             "Requires OpenCode 2.x from $minimum",
-            cliVersion != null &&
-                cliVersion.major == 2 &&
-                cliVersion >= requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion(minimum)),
+            OpenCodeSharedServiceDiscovery.supportsPairing(
+                OpenCodeExecutableProbes.openCode(cli).version,
+            ),
         )
         val root = temp.root.toPath().toRealPath()
         var port = ServerSocket(0).use { it.localPort }
@@ -129,7 +126,8 @@ class OpenCodeSharedServiceLiveTest {
         app.replaceService(
             OpenCodeSettingsState::class.java,
             OpenCodeSettingsState().apply {
-                useSharedService = true
+                binaryMode = OpenCodeBinaryMode.CUSTOM.name
+                binaryPath = cli
                 waitForIntellijMcpServer = false
                 notifyOpenCodeUpdates = false
             },
@@ -185,10 +183,11 @@ class OpenCodeSharedServiceLiveTest {
             OpenCodeJcefTestHelper.evaluateString(browser(project), js)
         try {
             val alpha = open("alpha")
-            val a = registry.backendFor(alpha) as OpenCodeSharedServiceBackend
             OpenCodeJcefTestHelper.awaitCondition("offer explicit start without launching") {
-                a.canStartService
+                (registry.backendFor(alpha) as? OpenCodeSharedServiceBackend)?.canStartService ==
+                    true
             }
+            val a = registry.backendFor(alpha) as OpenCodeSharedServiceBackend
             assertTrue(launched.isEmpty())
             app.invokeAndWait { a.startService(alpha) }
             OpenCodeJcefTestHelper.awaitCondition("alpha connected after explicit start") {

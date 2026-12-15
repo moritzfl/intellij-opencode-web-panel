@@ -12,6 +12,35 @@ class OpenCodeSharedServiceDiscoveryTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
+    fun automaticSharingRequiresPairingSupportAndRespectsDisabledAndOlderServices() {
+        val registration = temp.root.toPath().resolve("registration")
+        val config = temp.root.toPath().resolve("config")
+        var version: String? = "2.0.17"
+        val discovery =
+            OpenCodeSharedServiceDiscovery(registration, config, { version }) {
+                error("Detection must not start a service")
+            }
+        fun automatic(path: String = "opencode") = discovery.supportsAutomaticSharing(path)
+        assertTrue(automatic())
+        for (unsupported in listOf("1.18.31", "2.0.16", "3.0.0", "unknown", null)) {
+            version = unsupported
+            assertFalse(automatic())
+        }
+        Files.writeString(registration, """{"version":"2.5.1"}""")
+        assertTrue("Desktop service without a standalone CLI", automatic())
+        assertFalse("Do not bypass a missing custom executable", automatic("/custom/opencode"))
+        version = "1.19.6"
+        assertFalse(automatic())
+        version = "2.5.1"
+        assertTrue(automatic())
+        Files.writeString(registration, """{"version":"2.0.16"}""")
+        assertFalse(automatic())
+        Files.delete(registration)
+        Files.writeString(config, """{"disabled":true}""")
+        assertFalse(automatic())
+    }
+
+    @Test
     fun discoveryNeverStartsAndRejectsDisabledStaleAndForeignRegistrations() {
         val file = temp.root.toPath().resolve("registration")
         val config = temp.root.toPath().resolve("config")

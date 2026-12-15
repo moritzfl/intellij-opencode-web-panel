@@ -14,6 +14,9 @@ import java.nio.file.Path
 internal class OpenCodeSharedServiceDiscovery(
     private val registration: Path = serviceFile("XDG_STATE_HOME", ".local/state"),
     private val config: Path = serviceFile("XDG_CONFIG_HOME", ".config"),
+    private val installedVersion: (String) -> String? = {
+        OpenCodeExecutableProbes.openCode(it).version
+    },
     private val start: () -> Boolean = {
         val executable =
             OpenCodeServerProtocol.resolveExecutableForLaunch(
@@ -36,6 +39,19 @@ internal class OpenCodeSharedServiceDiscovery(
 
         val auth
             get() = OpenCodeServerProtocol.buildBasicAuthHeader(token)
+    }
+
+    /** Read-only capability check. Authentication and availability are checked on connect. */
+    fun supportsAutomaticSharing(executable: String): Boolean {
+        if (!Files.notExists(config) && read(config)?.get("disabled")?.asBoolean == true)
+            return false
+        val registered =
+            if (Files.notExists(registration)) null else read(registration)?.stringMember("version")
+        if (registered != null && !supportsPairing(registered)) return false
+        val version =
+            installedVersion(executable)
+                ?: registered?.takeIf { executable == OpenCodeSettingsState.DEFAULT_EXECUTABLE }
+        return supportsPairing(version)
     }
 
     fun discover(previous: Endpoint?, startIfMissing: Boolean = false): Endpoint {
@@ -74,10 +90,7 @@ internal class OpenCodeSharedServiceDiscovery(
         val id = record.stringMember("id")?.takeIf { it.isNotBlank() } ?: unavailable()
         val pid = record.get("pid")?.toString()?.toLongOrNull()?.takeIf { it > 0 } ?: unavailable()
         val version = record.stringMember("version") ?: unavailable()
-        if (
-            version.substringBefore('.') != "2" ||
-                OpenCodeServerProtocol.parseOpenCodeVersion(version)?.let { it >= MINIMUM } != true
-        )
+        if (!supportsPairing(version))
             throw Failure(
                 "Shared connections require OpenCode $MINIMUM_VERSION or later in the 2.x series for pairing.",
             )
@@ -149,6 +162,11 @@ internal class OpenCodeSharedServiceDiscovery(
         // 2.0.16 has the service, but lacks both one-time pairing operations.
         const val MINIMUM_VERSION = "2.0.17"
         private val MINIMUM = OpenCodeServerProtocol.parseOpenCodeVersion(MINIMUM_VERSION)!!
+
+        fun supportsPairing(version: String?): Boolean =
+            OpenCodeServerProtocol.parseOpenCodeVersion(version)?.let {
+                it.major == 2 && it >= MINIMUM
+            } == true
 
         private fun serviceFile(variable: String, fallback: String): Path {
             val root =

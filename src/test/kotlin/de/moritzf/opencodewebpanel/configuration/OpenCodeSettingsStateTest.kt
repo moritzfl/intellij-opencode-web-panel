@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.configuration
 
+import com.intellij.util.xmlb.XmlSerializer
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +11,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenCodeSettingsStateTest {
+
+    @Test
+    fun missingHostChoiceStaysAutomaticAndExplicitDedicatedAndSharedSurviveXml() {
+        for (choice in listOf(null, false, true)) {
+            val saved =
+                OpenCodeSettingsState().apply {
+                    binaryPath = "/custom/opencode"
+                    useSharedService = choice
+                }
+            val xml = XmlSerializer.serialize(saved)
+            val loaded = OpenCodeSettingsState()
+            loaded.loadState(XmlSerializer.deserialize(xml, OpenCodeSettingsState::class.java))
+            assertEquals(choice, loaded.useSharedService)
+        }
+    }
 
     @Test
     fun legacyRuntimeModeLoadsAsHost() {

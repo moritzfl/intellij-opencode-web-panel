@@ -55,7 +55,7 @@ class OpenCodeProjectSettingsConfigurableTest {
     @get:Rule val disposable = DisposableRule()
     @get:Rule val temp = TemporaryFolder()
 
-    private val appSettings = OpenCodeSettingsState()
+    private val appSettings = OpenCodeSettingsState().apply { useSharedService = false }
     private val projectSettings =
         OpenCodeProjectSettingsState().apply { portImportedFromApplication = true }
     private val registry = OpenCodeServerBackendRegistry()

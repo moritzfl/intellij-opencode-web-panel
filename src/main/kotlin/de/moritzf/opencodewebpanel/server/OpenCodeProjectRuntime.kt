@@ -49,6 +49,8 @@ internal constructor(
     fun restart() {
         if (project.isDisposed) return
         if (panelRestart.get()?.invoke() == true) return
+        if (OpenCodeServerBackendRegistry.getInstance().deferHostSelection(project, ::restart))
+            return
         backend()
             .restartServer(
                 project,

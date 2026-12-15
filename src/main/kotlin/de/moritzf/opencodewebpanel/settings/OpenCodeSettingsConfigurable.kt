@@ -89,6 +89,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             accessibleContext.accessibleName = "Generate password"
         }
 
+    private val autoHostRadioButton = JBRadioButton("Automatic")
     private val dedicatedRadioButton = JBRadioButton("Dedicated Server")
     private val sharedRadioButton = JBRadioButton("Shared Service (OpenCode 2.0.17+)")
     private val autoBinaryRadioButton = JBRadioButton("Auto detect")
@@ -421,6 +422,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             group("Host CLI") {
                 buttonsGroup {
                     row {
+                        cell(autoHostRadioButton)
+                            .comment(
+                                "Use Shared Service when supported and enabled, otherwise Dedicated Server.",
+                            )
+                    }
+                    row {
                         cell(dedicatedRadioButton)
                             .comment(
                                 "Start a separate OpenCode server for each project (1.x or 2.x).",
@@ -716,7 +723,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         }
         val uiZoomModified =
             uiZoomPercent() != OpenCodeSettingsState.sanitizeUiZoomPercent(settings.uiZoomPercent)
-        return sharedRadioButton.isSelected != settings.useSharedService ||
+        return selectedSharedService() != settings.useSharedService ||
             passwordModified ||
             binaryModeModified ||
             binaryPathModified ||
@@ -730,11 +737,24 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     override fun apply() {
         val settings = OpenCodeSettingsState.getInstance()
         validateChangedExecutables(settings)
-        val switching = settings.useSharedService != sharedRadioButton.isSelected
-        val hostChanged = switching || (!settings.useSharedService && hostLaunchChanged(settings))
+        val selection = selectedSharedService()
+        val registry = OpenCodeServerBackendRegistry.getInstance()
+        val shared = registry.usesSharedService()
+        val nextShared =
+            if (
+                selection != settings.useSharedService ||
+                    openCodeExecutableForLaunch() != settings.executablePath()
+            )
+                resolveHostOnApply(selection, openCodeExecutableForLaunch())
+            else shared
+        val switching = shared != nextShared
+        val hostChanged = switching || (!shared && hostLaunchChanged(settings))
         val sandboxChanged = sandboxLaunchChanged(settings)
         // Before anything is saved, so declining leaves every setting and server unchanged.
-        confirmServerRestart(appRestartScope(passwordEdited(), hostChanged, sandboxChanged))
+        confirmServerRestart(
+            appRestartScope(passwordEdited(), hostChanged, sandboxChanged),
+            nextShared,
+        )
         passwordLoadGeneration.incrementAndGet()
         passwordLoading = false
         val editedPassword = password().takeIf { it != savedPassword }
@@ -760,8 +780,9 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val nextSbxBinaryPath = sbxPath()
         val nextUiZoomPercent = uiZoomPercent()
         settings.binaryMode = nextBinaryMode.name
-        settings.useSharedService = sharedRadioButton.isSelected
         settings.binaryPath = nextBinaryPath
+        settings.useSharedService = selection
+        registry.hostSelectionApplied()
         settings.sbxBinaryMode = nextSbxBinaryMode.name
         settings.sbxBinaryPath = nextSbxBinaryPath
         settings.proxyMode = selectedProxyMode().name
@@ -776,7 +797,6 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         updateUiDependencyControls()
         val scope = appRestartScope(oldPassword != nextPassword, hostChanged, sandboxChanged)
         if (scope != null) {
-            val registry = OpenCodeServerBackendRegistry.getInstance()
             // Restart what was in use; a server the user stopped stays stopped until started.
             val inUse =
                 registry
@@ -823,8 +843,11 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val settings = OpenCodeSettingsState.getInstance()
         resetting = true
         try {
-            sharedRadioButton.isSelected = settings.useSharedService
-            dedicatedRadioButton.isSelected = !settings.useSharedService
+            when (settings.useSharedService) {
+                null -> autoHostRadioButton.isSelected = true
+                true -> sharedRadioButton.isSelected = true
+                false -> dedicatedRadioButton.isSelected = true
+            }
             when (settings.binaryModeValue()) {
                 OpenCodeBinaryMode.AUTO -> autoBinaryRadioButton.isSelected = true
                 OpenCodeBinaryMode.CUSTOM -> customBinaryRadioButton.isSelected = true
@@ -942,7 +965,14 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             OpenCodeSettingsState.DEFAULT_EXECUTABLE
         }
 
-    private fun confirmServerRestart(scope: OpenCodeRestartScope?) {
+    private fun selectedSharedService(): Boolean? =
+        when {
+            sharedRadioButton.isSelected -> true
+            dedicatedRadioButton.isSelected -> false
+            else -> null
+        }
+
+    private fun confirmServerRestart(scope: OpenCodeRestartScope?, nextShared: Boolean) {
         if (scope == null || ApplicationManager.getApplication().isUnitTestMode) return
         val interrupted =
             OpenCodeServerBackendRegistry.getInstance().backends().filter {
@@ -956,7 +986,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 panel,
                 host,
                 interrupted.size - host,
-                sharedRadioButton.isSelected,
+                nextShared,
             )
         ) {
             throw applyCancelled()
@@ -1001,6 +1031,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         if (controlListenersInstalled) return
         controlListenersInstalled = true
         ButtonGroup().apply {
+            add(autoHostRadioButton)
             add(dedicatedRadioButton)
             add(sharedRadioButton)
         }

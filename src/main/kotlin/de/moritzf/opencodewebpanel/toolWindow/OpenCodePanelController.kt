@@ -13,6 +13,7 @@ import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
 import com.intellij.serviceContainer.NonInjectable
 import com.intellij.ui.BadgeIconSupplier
+import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.components.BorderLayoutPanel
 import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusState
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
@@ -211,6 +212,18 @@ internal constructor(
 
     internal fun ensurePanel() {
         if (isDisposed || panel != null || component.componentCount > 0) return
+        val registry = OpenCodeServerBackendRegistry.getInstance()
+        if (
+            registry.deferHostSelection(project) {
+                if (!isDisposed) {
+                    component.removeAll()
+                    ensurePanel()
+                }
+            }
+        ) {
+            component.addToCenter(JBLabel("Checking OpenCode version…", JBLabel.CENTER))
+            return
+        }
         val created = createPanel()
         if (created == null) {
             showFailure()
@@ -269,7 +282,9 @@ internal constructor(
     /** Keep the predecessor until Chromium acknowledges the successor (especially OOP JCEF). */
     fun replacePanel(load: Boolean = true) {
         if (isDisposed || pendingReplacement != null) return
-        val backendId = OpenCodeServerBackendRegistry.getInstance().backendFor(project).backendId
+        val registry = OpenCodeServerBackendRegistry.getInstance()
+        if (registry.deferHostSelection(project) { replacePanel(load) }) return
+        val backendId = registry.backendFor(project).backendId
         val replacement = createPanel() ?: return
         pendingReplacement = replacement
         val readiness = runCatching {

@@ -19,7 +19,8 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
     // Legacy XML fields are retained for loading old settings only. Project YAML owns runtime
     // selection and sandbox provisioning; these values must not seed a new project spec.
     var runtimeMode: String = OpenCodeRuntimeMode.HOST.name
-    @Volatile var useSharedService: Boolean = false
+    // Missing in older settings: select by installation. Both explicit choices must round-trip.
+    @Volatile var useSharedService: Boolean? = null
     var portMode: String = OpenCodePortMode.AUTO.name
     var fixedPort: Int = DEFAULT_FIXED_PORT
     var binaryMode: String = OpenCodeBinaryMode.AUTO.name
