@@ -14,6 +14,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
@@ -96,6 +97,9 @@ internal class OpenCodeProjectSettingsApplier(private val project: Project) {
                         !other.isDisposed &&
                         registry.backendFor(other) === oldBackend
                 }
+        if (plan.backendChanged && oldBackend is OpenCodeSharedServiceBackend) {
+            oldBackend.release(project)
+        }
         plan.applyRuntime(
             leavingSharedBackend = shared,
             stop = oldBackend::stopServer,

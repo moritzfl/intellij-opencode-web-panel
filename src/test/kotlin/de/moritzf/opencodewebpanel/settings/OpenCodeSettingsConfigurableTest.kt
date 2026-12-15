@@ -65,6 +65,25 @@ class OpenCodeSettingsConfigurableTest {
     }
 
     @Test
+    fun sharedServiceIsOptInAndResetRestoresTheSavedHostChoice() {
+        SwingUtilities.invokeAndWait {
+            open()
+            val shared = field<AbstractButton>("sharedRadioButton")
+            val dedicated = field<AbstractButton>("dedicatedRadioButton")
+            assertTrue(dedicated.isSelected)
+            shared.isSelected = true
+            assertFalse(dedicated.isSelected)
+            assertTrue(configurable.isModified)
+            configurable.apply()
+            assertTrue(settings.useSharedService)
+            dedicated.isSelected = true
+            configurable.reset()
+            assertTrue(shared.isSelected)
+            assertFalse(configurable.isModified)
+        }
+    }
+
+    @Test
     fun applyRejectsANewCustomPathThatIsNotAnExecutable() {
         SwingUtilities.invokeAndWait {
             open()

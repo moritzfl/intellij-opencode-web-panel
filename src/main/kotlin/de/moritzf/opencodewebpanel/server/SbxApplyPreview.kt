@@ -25,7 +25,7 @@ internal data class SbxApplyPreview(
     val reloadPage: Boolean
         get() = changes.any { it.reloadPage }
 
-    fun message(): String {
+    fun message(starting: Boolean = false): String {
         val lines = ArrayList<String>()
         lines += "Directory: $directory"
         lines += "Runtime: $runtimeLabel"
@@ -34,8 +34,10 @@ internal data class SbxApplyPreview(
         } else {
             lines += "Changes:"
             changes.forEach { change ->
-                lines +=
-                    "• ${change.summary}" + effectLabel(change.effect)?.let { " — $it" }.orEmpty()
+                val label =
+                    if (starting && change.effect == SbxApplyEffect.RESTART) "starts OpenCode"
+                    else effectLabel(change.effect)
+                lines += "• ${change.summary}" + label?.let { " — $it" }.orEmpty()
             }
         }
         if (historyNote.isNotBlank()) lines += historyNote

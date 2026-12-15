@@ -17,7 +17,8 @@ import java.awt.Component
  */
 internal fun confirmOpenCodeServerRestart(project: Project?): Boolean {
     val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-    if (backend.getLifecycleState() != OpenCodeServerLifecycleState.RUNNING) return true
+    if (!backend.ownsProcess || backend.getLifecycleState() != OpenCodeServerLifecycleState.RUNNING)
+        return true
     return MessageDialogBuilder.yesNo(
             "Restart OpenCode Server",
             "Restarting interrupts OpenCode work in this project only.",
@@ -36,10 +37,23 @@ internal fun confirmOpenCodeServersRestart(
     parent: Component?,
     hostServers: Int,
     sandboxServers: Int,
+    sharedService: Boolean,
 ): Boolean {
-    val message = openCodeServersRestartMessage(hostServers, sandboxServers) ?: return true
-    return MessageDialogBuilder.yesNo("Restart OpenCode Servers", message)
-        .yesText("Apply and Restart")
+    val switching = sharedService && hostServers > 0
+    val message =
+        if (switching) {
+            val sandbox =
+                if (sandboxServers > 0)
+                    " It also restarts Docker Sandbox servers ($sandboxServers)."
+                else ""
+            "Apply stops dedicated servers ($hostServers) and connects open Host CLI panels to the OpenCode service.$sandbox " +
+                "This interrupts work on the affected servers. Conversations are kept."
+        } else openCodeServersRestartMessage(hostServers, sandboxServers) ?: return true
+    return MessageDialogBuilder.yesNo(
+            if (switching) "Switch to Shared Service" else "Restart OpenCode Servers",
+            message,
+        )
+        .yesText(if (switching) "Apply and Switch" else "Apply and Restart")
         .noText("Cancel")
         .icon(Messages.getWarningIcon())
         .ask(parent)

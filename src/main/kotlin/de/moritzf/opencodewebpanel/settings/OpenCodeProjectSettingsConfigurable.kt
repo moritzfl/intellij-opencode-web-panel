@@ -55,6 +55,8 @@ import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
@@ -698,7 +700,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 buttonsGroup {
                     row {
                         cell(hostRuntimeRadioButton)
-                            .comment("Runs the opencode executable on this computer.")
+                            .comment(
+                                "Uses Dedicated Server or Shared Service as selected on the Server tab.",
+                            )
                     }
                     row {
                         cell(sbxRuntimeRadioButton)
@@ -797,7 +801,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 "OpenCode project directory must be an existing directory.",
             )
         }
-        if (selectedPortMode() == OpenCodePortMode.FIXED) {
+        if (portControlsPanel.isVisible && selectedPortMode() == OpenCodePortMode.FIXED) {
             val portText = fixedPortField.text.trim()
             // Blank stays lenient for compatibility (falls back to the default port); reject only
             // real garbage.
@@ -904,18 +908,30 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             !exposure.isEmpty &&
                 !SbxSandboxRecordStore.getInstance()
                     .isExposureAcknowledged(spec.canonicalDirectory, exposure.fingerprint)
-        val serverState = projectBackend().getLifecycleState()
+        val current = projectBackend()
+        val serverState = current.getLifecycleState()
+        val connecting = !spec.useSandbox && OpenCodeSettingsState.getInstance().useSharedService
         if (
             plan.needsConfirmation(serverState, exposureUnacknowledged) &&
+                (!connecting || (current.ownsProcess && serverState.isInterruptible())) &&
                 !ApplicationManager.getApplication().isUnitTestMode
         ) {
             val startsStopped =
                 !plan.recreate &&
                     plan.requiresStop &&
-                    serverState == OpenCodeServerLifecycleState.STOPPED
+                    (!current.ownsProcess || serverState == OpenCodeServerLifecycleState.STOPPED)
             val message =
-                (if (startsStopped) "OpenCode is stopped; Apply starts it.\n\n" else "") +
-                    preview.message() +
+                when {
+                    connecting ->
+                        "Apply stops this project's sandbox server and connects to the OpenCode service for ${spec.canonicalDirectory}."
+                    !current.ownsProcess ->
+                        "Apply disconnects this project. The shared service keeps running.\n\n" +
+                            preview.message(starting = true)
+                    startsStopped ->
+                        "OpenCode is stopped; Apply starts it.\n\n" +
+                            preview.message(starting = true)
+                    else -> preview.message()
+                } +
                     if (exposureUnacknowledged) {
                         "\n\nThe sandbox gets access beyond the project:\n" +
                             exposure.items.joinToString("\n") { "• $it" }
@@ -925,6 +941,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             val (title, confirmText) =
                 when {
                     plan.recreate -> "Recreate Sandbox" to "Recreate Sandbox"
+                    connecting -> "Switch to Shared Service" to "Apply and Connect"
                     startsStopped -> "Start OpenCode" to "Apply and Start"
                     plan.requiresStop && serverState.isInterruptible() ->
                         "Restart OpenCode" to "Apply and Restart"
@@ -1061,6 +1078,19 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         lifecycleConnection?.disconnect()
         lifecycleConnection =
             ApplicationManager.getApplication().messageBus.connect().also { connection ->
+                // A stopped panel has no lifecycle transition when the Host CLI choice changes.
+                connection.subscribe(
+                    OpenCodeSettingsListener.TOPIC,
+                    object : OpenCodeSettingsListener {
+                        override fun serverRestartRequested(
+                            scope: OpenCodeRestartScope,
+                            backendIds: Set<String>?,
+                        ) {
+                            if (scope != OpenCodeRestartScope.SBX && panel != null)
+                                updateServerStatus()
+                        }
+                    },
+                )
                 connection.subscribe(
                     OpenCodeServerLifecycleListener.TOPIC,
                     object : OpenCodeServerLifecycleListener {
@@ -1084,15 +1114,19 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         if (buildingSearchIndex()) return
         val backend = projectBackend()
         val state = backend.getLifecycleState()
+        val connection = backend.getConnection()
         val detail =
             formatOpenCodeServerStatusDetail(
                 state,
-                backend.getServerUrl(),
-                backend.getServerVersion(),
+                connection?.url,
+                connection?.version,
                 backend.backendId,
-                backend.getWireProtocol(),
+                connection?.wireProtocol ?: backend.getWireProtocol(),
             )
-        serverStatusLabel.text = formatOpenCodeServerLifecycleStatusText(state, detail)
+        serverStatusLabel.text =
+            formatOpenCodeServerLifecycleStatusText(state, detail, shared = !backend.ownsProcess)
+        serverLogPathButtons.copyButton.isVisible = backend.ownsProcess
+        serverLogPathButtons.revealButton.isVisible = backend.ownsProcess
         val sbx = backend as? SbxOpenCodeServerBackend
         diagnosticsLabel.text =
             sbx?.diagnostics()
@@ -1115,13 +1149,20 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             state == OpenCodeServerLifecycleState.STOPPED ||
                 state == OpenCodeServerLifecycleState.FAILED
         restartServerButton.apply {
-            text = if (start) "Start Server" else "Restart Server"
+            text =
+                when {
+                    !backend.ownsProcess -> if (start) "Connect" else "Reconnect"
+                    start -> "Start Server"
+                    else -> "Restart Server"
+                }
             icon = if (start) AllIcons.Actions.Execute else AllIcons.Actions.Restart
             toolTipText =
-                if (start) "Start OpenCode for this project"
+                if (!backend.ownsProcess) "Connect this project to the running OpenCode service"
+                else if (start) "Start OpenCode for this project"
                 else "Restart OpenCode for this project"
             accessibleContext.accessibleName =
-                if (start) "Start OpenCode server" else "Restart OpenCode server"
+                if (!backend.ownsProcess) text
+                else if (start) "Start OpenCode server" else "Restart OpenCode server"
         }
         updateSandboxControls()
     }
@@ -1800,6 +1841,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     }
 
     private fun updatePortControls() {
+        portControlsPanel.isVisible =
+            sbxRuntimeRadioButton.isSelected ||
+                !OpenCodeSettingsState.getInstance().useSharedService
         fixedPortField.isEnabled = fixedPortRadioButton.isSelected
         val portText = fixedPortField.text.trim()
         val invalid =

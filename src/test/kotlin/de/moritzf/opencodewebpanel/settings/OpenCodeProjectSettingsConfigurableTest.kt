@@ -125,6 +125,34 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun sandboxOverridesSharedHostAndRestoresPortControls() {
+        appSettings.useSharedService = true
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.reset()
+            configurable.createComponent()
+            val shared = registry.backendFor(project)
+            assertFalse(shared.ownsProcess)
+            assertFalse(shared.offersHostPortControls)
+            assertFalse(field<JComponent>("portControlsPanel").isVisible)
+            assertEquals("Connect", field<AbstractButton>("restartServerButton").text)
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            assertTrue(field<JComponent>("portControlsPanel").isVisible)
+            configurable.apply()
+            val sandbox = registry.backendFor(project)
+            assertTrue(sandbox.ownsProcess)
+            assertTrue(sandbox.offersHostPortControls)
+            assertFalse(
+                de.moritzf.opencodewebpanel.server.OpenCodeServerBackend.isNative(
+                    sandbox.backendId,
+                ),
+            )
+            field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
+            configurable.apply()
+            assertSame(shared, registry.backendFor(project))
+        }
+    }
+
+    @Test
     fun runtimeSwitchStopsPreviousBackendAndPublishesRestartInBothDirections() {
         ApplicationManager.getApplication().invokeAndWait {
             val native = registry.backendFor(project) as SharedOpenCodeServerManager

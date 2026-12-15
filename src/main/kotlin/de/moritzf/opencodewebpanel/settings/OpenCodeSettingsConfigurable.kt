@@ -89,6 +89,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             accessibleContext.accessibleName = "Generate password"
         }
 
+    private val dedicatedRadioButton = JBRadioButton("Dedicated Server")
+    private val sharedRadioButton = JBRadioButton("Shared Service (OpenCode 2.0.17+)")
     private val autoBinaryRadioButton = JBRadioButton("Auto detect")
     private val customBinaryRadioButton = JBRadioButton("Custom path")
     private val autoSbxRadioButton = JBRadioButton("Auto detect")
@@ -416,13 +418,27 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         installControlListenersOnce()
 
         val serverPanel = panel {
-            row {
-                comment(
-                    "Applies to every project; the executable and HTTP Proxy only to projects " +
-                        "on the Host CLI runtime, chosen in each project's " +
-                        "<a href=\"project\">project settings</a>.",
-                    action = HyperlinkEventAction { openProjectSettings() },
-                )
+            group("Host CLI") {
+                buttonsGroup {
+                    row {
+                        cell(dedicatedRadioButton)
+                            .comment(
+                                "Start a separate OpenCode server for each project (1.x or 2.x).",
+                            )
+                    }
+                    row {
+                        cell(sharedRadioButton)
+                            .comment(
+                                "Connect to OpenCode’s local background service with Desktop and the TUI. OpenCode manages its password, proxy and port.",
+                            )
+                    }
+                }
+                row {
+                    comment(
+                        "Applies to all Host CLI projects. Docker Sandbox takes precedence in <a href=\"project\">project settings</a>.",
+                        action = HyperlinkEventAction { openProjectSettings() },
+                    )
+                }
             }
             group("OpenCode Executable") {
                 buttonsGroup {
@@ -449,7 +465,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row { cell(hintLabel) }
                 row {
                     comment(
-                        "Protects every OpenCode server the panel starts, Host CLI and Docker Sandbox. Stored in the IDE's password safe.",
+                        "Protects Dedicated Server and Docker Sandbox. Stored in the IDE's password safe.",
                     )
                 }
             }
@@ -471,7 +487,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
                 row {
                     comment(
-                        "Host CLI only. Docker Sandboxes route traffic through Docker's gateway; " +
+                        "Dedicated Server only. Docker Sandboxes route traffic through Docker's gateway; " +
                             "configure a company proxy in Docker Sandboxes.",
                     )
                 }
@@ -485,7 +501,9 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
                 row {
                     cell(enableServerLogsCheckBox)
-                        .comment("In the IDE log directory; old logs are removed automatically.")
+                        .comment(
+                            "Dedicated Server and Docker Sandbox only. Old logs are removed automatically.",
+                        )
                     cell(serverLogPathButtons.copyButton)
                     cell(serverLogPathButtons.revealButton)
                 }
@@ -647,7 +665,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(autoContinueInterruptedSessionsCheckBox)
                         .comment(
-                            "Sends a continuation prompt to recently active conversations whose last answer was cut off.",
+                            "Continues recently interrupted conversations on Dedicated Server and Docker Sandbox only.",
                         )
                 }
                 row {
@@ -698,7 +716,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         }
         val uiZoomModified =
             uiZoomPercent() != OpenCodeSettingsState.sanitizeUiZoomPercent(settings.uiZoomPercent)
-        return passwordModified ||
+        return sharedRadioButton.isSelected != settings.useSharedService ||
+            passwordModified ||
             binaryModeModified ||
             binaryPathModified ||
             sbxBinaryModeModified ||
@@ -711,7 +730,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     override fun apply() {
         val settings = OpenCodeSettingsState.getInstance()
         validateChangedExecutables(settings)
-        val hostChanged = hostLaunchChanged(settings)
+        val switching = settings.useSharedService != sharedRadioButton.isSelected
+        val hostChanged = switching || (!settings.useSharedService && hostLaunchChanged(settings))
         val sandboxChanged = sandboxLaunchChanged(settings)
         // Before anything is saved, so declining leaves every setting and server unchanged.
         confirmServerRestart(appRestartScope(passwordEdited(), hostChanged, sandboxChanged))
@@ -740,6 +760,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val nextSbxBinaryPath = sbxPath()
         val nextUiZoomPercent = uiZoomPercent()
         settings.binaryMode = nextBinaryMode.name
+        settings.useSharedService = sharedRadioButton.isSelected
         settings.binaryPath = nextBinaryPath
         settings.sbxBinaryMode = nextSbxBinaryMode.name
         settings.sbxBinaryPath = nextSbxBinaryPath
@@ -761,11 +782,14 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 registry
                     .backends()
                     .filter {
-                        scope.covers(it.backendId) &&
+                        (switching || it.ownsProcess) &&
+                            scope.covers(it.backendId) &&
                             it.getLifecycleState() != OpenCodeServerLifecycleState.STOPPED
                     }
                     .mapTo(HashSet()) { it.backendId }
             if (scope != OpenCodeRestartScope.SBX) registry.stopAllNativeBackends()
+            if (switching)
+                registry.backends().filterNot { it.ownsProcess }.forEach { it.stopServer() }
             if (scope != OpenCodeRestartScope.NATIVE) registry.stopAllSbxBackends()
             ApplicationManager.getApplication()
                 .messageBus
@@ -799,6 +823,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val settings = OpenCodeSettingsState.getInstance()
         resetting = true
         try {
+            sharedRadioButton.isSelected = settings.useSharedService
+            dedicatedRadioButton.isSelected = !settings.useSharedService
             when (settings.binaryModeValue()) {
                 OpenCodeBinaryMode.AUTO -> autoBinaryRadioButton.isSelected = true
                 OpenCodeBinaryMode.CUSTOM -> customBinaryRadioButton.isSelected = true
@@ -920,10 +946,19 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         if (scope == null || ApplicationManager.getApplication().isUnitTestMode) return
         val interrupted =
             OpenCodeServerBackendRegistry.getInstance().backends().filter {
-                scope.covers(it.backendId) && it.getLifecycleState().isInterruptible()
+                it.ownsProcess &&
+                    scope.covers(it.backendId) &&
+                    it.getLifecycleState().isInterruptible()
             }
         val host = interrupted.count { OpenCodeServerBackend.isNative(it.backendId) }
-        if (!confirmOpenCodeServersRestart(panel, host, interrupted.size - host)) {
+        if (
+            !confirmOpenCodeServersRestart(
+                panel,
+                host,
+                interrupted.size - host,
+                sharedRadioButton.isSelected,
+            )
+        ) {
             throw applyCancelled()
         }
     }
@@ -965,6 +1000,10 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private fun installControlListenersOnce() {
         if (controlListenersInstalled) return
         controlListenersInstalled = true
+        ButtonGroup().apply {
+            add(dedicatedRadioButton)
+            add(sharedRadioButton)
+        }
         ButtonGroup().apply {
             add(autoBinaryRadioButton)
             add(customBinaryRadioButton)
