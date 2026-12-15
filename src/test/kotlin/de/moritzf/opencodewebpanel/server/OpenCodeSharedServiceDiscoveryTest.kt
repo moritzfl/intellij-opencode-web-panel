@@ -58,12 +58,14 @@ class OpenCodeSharedServiceDiscoveryTest {
             """{"id":"test","pid":123,"version":"2.5.1","url":"$root","password":"registration"}""",
         )
         val discovery = OpenCodeSharedServiceDiscovery(file, file.resolveSibling("config"))
+        val registration = Files.readString(file)
         var pid = 124
+        var version = "2.0.16"
         var pairs = 0
         server.createContext("/") { exchange ->
             val body =
                 when (exchange.requestURI.path) {
-                    "/api/info" -> """{"pid":$pid,"version":"2.5.1"}"""
+                    "/api/info" -> """{"pid":$pid,"version":"$version"}"""
                     "/api/pair" -> {
                         pairs++
                         """{"code":"first_code"}"""
@@ -86,6 +88,14 @@ class OpenCodeSharedServiceDiscoveryTest {
         }
         server.start()
         try {
+            Files.writeString(file, registration.replace("2.5.1", version))
+            val tooOld =
+                assertThrows(OpenCodeSharedServiceDiscovery.Failure::class.java) {
+                    discovery.discover(null)
+                }
+            assertTrue(tooOld.detail.contains("2.0.17"))
+            version = "2.0.17"
+            Files.writeString(file, registration.replace("2.5.1", version))
             assertThrows(OpenCodeSharedServiceDiscovery.Failure::class.java) {
                 discovery.discover(null)
             }

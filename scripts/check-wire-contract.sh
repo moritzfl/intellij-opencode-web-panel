@@ -52,10 +52,11 @@ const [, , root, identity] = process.argv;
 const load = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
 const doc = load('doc');
 const status = load('status');
-const shared = /^2\.(\d+)\./.exec(status?.version);
+const version = /^2\.(\d+)\.(\d+)/.exec(status?.version);
+const shared = version && (Number(version[1]) > 0 || Number(version[2]) >= 17);
 const operations = [
   [identity, 'get'],
-  ...(shared && Number(shared[1]) >= 5 ? [
+  ...(shared ? [
     ['/api/pair', 'post', 'server.pair'],
     ['/auth/connect/{code}', 'get', 'server.connect'],
   ] : []),
@@ -98,7 +99,7 @@ if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
-if (shared && Number(shared[1]) >= 5 && !load('location')?.project?.id) {
+if (shared && !load('location')?.project?.id) {
   failures.push('/api/location did not identify its project');
 }
 if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsolute(directory) || win32.isAbsolute(directory))) {

@@ -50,7 +50,7 @@ internal class OpenCodeSharedServiceDiscovery(
         if (Files.notExists(registration)) {
             if (!startIfMissing)
                 throw Failure(
-                    "No OpenCode background service is registered. Start OpenCode 2.5.1 or later, then reconnect.",
+                    "No OpenCode background service is registered. Start OpenCode $MINIMUM_VERSION or later, then reconnect.",
                     true,
                 )
             if (!start())
@@ -78,7 +78,9 @@ internal class OpenCodeSharedServiceDiscovery(
             version.substringBefore('.') != "2" ||
                 OpenCodeServerProtocol.parseOpenCodeVersion(version)?.let { it >= MINIMUM } != true
         )
-            throw Failure("Shared connections require OpenCode 2.5.1 or later in the 2.x series.")
+            throw Failure(
+                "Shared connections require OpenCode $MINIMUM_VERSION or later in the 2.x series for pairing.",
+            )
 
         fun verified(auth: String): Boolean {
             val info = get(url + OpenCodeApiContract.INFO_PATH, auth) ?: return false
@@ -144,7 +146,9 @@ internal class OpenCodeSharedServiceDiscovery(
         )
 
     companion object {
-        private val MINIMUM = OpenCodeServerProtocol.parseOpenCodeVersion("2.5.1")!!
+        // 2.0.16 has the service, but lacks both one-time pairing operations.
+        const val MINIMUM_VERSION = "2.0.17"
+        private val MINIMUM = OpenCodeServerProtocol.parseOpenCodeVersion(MINIMUM_VERSION)!!
 
         private fun serviceFile(variable: String, fallback: String): Path {
             val root =
