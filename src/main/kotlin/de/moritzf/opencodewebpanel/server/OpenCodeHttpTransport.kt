@@ -74,6 +74,7 @@ internal object OpenCodeHttpTransport {
                 connection.connectTimeout = connectTimeoutMillis
                 connection.readTimeout = readTimeoutMillis
                 connection.requestMethod = "GET"
+                connection.setRequestProperty("Accept", "application/json")
                 if (!basicAuthHeader.isNullOrBlank()) {
                     connection.setRequestProperty("Authorization", basicAuthHeader)
                 }

@@ -15,7 +15,7 @@ internal class OpenCodeProjectRuntime
 internal constructor(
     private val project: Project,
     private val backend: () -> OpenCodeServerBackend,
-) {
+) : Disposable {
     constructor(
         project: Project,
     ) : this(
@@ -24,6 +24,21 @@ internal constructor(
     )
 
     private val panelRestart = AtomicReference<(() -> Boolean)?>(null)
+    private var serviceBinding: OpenCodeSharedServiceBackend? = null
+
+    /** Browser replacement must not detach a project that still uses the service. */
+    @Synchronized
+    fun bindService(target: OpenCodeSharedServiceBackend) {
+        if (serviceBinding === target) return
+        serviceBinding?.release(project)
+        serviceBinding = target
+    }
+
+    @Synchronized
+    override fun dispose() {
+        serviceBinding?.release(project)
+        serviceBinding = null
+    }
 
     /** The stable panel owner binds once; its handler chooses the currently installed browser. */
     fun bindPanelRestart(owner: Disposable, handler: () -> Boolean) {

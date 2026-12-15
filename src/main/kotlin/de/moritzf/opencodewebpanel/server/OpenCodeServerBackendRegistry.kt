@@ -4,6 +4,7 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 
 /**
  * Application-wide map from canonical directory to the OpenCode backend that owns that origin. Host
@@ -13,6 +14,8 @@ class OpenCodeServerBackendRegistry : Disposable {
 
     private val lock = Any()
     private val nativeBackends = linkedMapOf<String, SharedOpenCodeServerManager>()
+    private val serviceBackends = linkedMapOf<String, OpenCodeSharedServiceBackend>()
+    private val service = OpenCodeSharedServiceConnection()
     private val sbxBackends = linkedMapOf<String, SbxOpenCodeServerBackend>()
 
     companion object {
@@ -51,6 +54,11 @@ class OpenCodeServerBackendRegistry : Disposable {
         }
         val key = OpenCodeServerProtocol.filesystemPathKey(directory) ?: directory
         synchronized(lock) {
+            if (OpenCodeSettingsState.getInstance().useSharedService) {
+                return serviceBackends.getOrPut(key) {
+                    OpenCodeSharedServiceBackend(directory, service)
+                }
+            }
             return nativeBackends.getOrPut(key) { SharedOpenCodeServerManager(directory) }
         }
     }
@@ -62,13 +70,14 @@ class OpenCodeServerBackendRegistry : Disposable {
                 ?.let {
                     return it
                 }
-            return sbxBackends.values.firstOrNull { it.backendId == backendId }
+            return serviceBackends.values.firstOrNull { it.backendId == backendId }
+                ?: sbxBackends.values.firstOrNull { it.backendId == backendId }
         }
     }
 
     /** Every backend created so far, in any lifecycle state. */
     fun backends(): List<OpenCodeServerBackend> =
-        synchronized(lock) { nativeBackends.values + sbxBackends.values }
+        synchronized(lock) { nativeBackends.values + sbxBackends.values + serviceBackends.values }
 
     fun stopAllNativeBackends() {
         val backends = synchronized(lock) { nativeBackends.values.toList() }
@@ -85,8 +94,10 @@ class OpenCodeServerBackendRegistry : Disposable {
         val sandboxes: List<SbxOpenCodeServerBackend>
         synchronized(lock) {
             natives = nativeBackends.values.toList().also { nativeBackends.clear() }
+            serviceBackends.clear()
             sandboxes = sbxBackends.values.toList().also { sbxBackends.clear() }
         }
+        service.dispose()
         natives.forEach { it.dispose() }
         sandboxes.forEach { it.dispose() }
     }

@@ -51,8 +51,14 @@ import { join, posix, win32 } from 'node:path';
 const [, , root, identity] = process.argv;
 const load = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
 const doc = load('doc');
+const status = load('status');
+const shared = /^2\.(\d+)\./.exec(status?.version);
 const operations = [
   [identity, 'get'],
+  ...(shared && Number(shared[1]) >= 5 ? [
+    ['/api/pair', 'post', 'server.pair'],
+    ['/auth/connect/{code}', 'get', 'server.connect'],
+  ] : []),
   ['/api/location', 'get', 'location.get'],
   ['/api/event', 'get'],
   ['/api/session', 'get'],
@@ -88,11 +94,13 @@ for (const [path, method] of operations) {
     failures.push(`checker self-test did not reject missing ${name}`);
   }
 }
-const status = load('status');
 if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
+if (shared && Number(shared[1]) >= 5 && !load('location')?.project?.id) {
+  failures.push('/api/location did not identify its project');
+}
 if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsolute(directory) || win32.isAbsolute(directory))) {
   failures.push('/api/location did not return an absolute directory');
 }

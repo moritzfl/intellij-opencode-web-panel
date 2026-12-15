@@ -10,6 +10,9 @@ import java.nio.file.Path
 interface OpenCodeServerBackend {
     val backendId: String
 
+    val ownsProcess: Boolean
+        get() = true
+
     /** Both Host CLI and sandbox backends support Auto/Fixed host ports. */
     val offersHostPortControls: Boolean
         get() = true
@@ -35,6 +38,9 @@ interface OpenCodeServerBackend {
 
     fun getServerUrl(): String?
 
+    /** JCEF may use a project-specific origin. JVM requests always use getServerUrl(). */
+    fun getBrowserUrl(): String? = getServerUrl()
+
     fun getServerPassword(): String?
 
     /** Capture URL, credentials, protocol and generation atomically, or null without a live URL. */
@@ -44,7 +50,7 @@ interface OpenCodeServerBackend {
      * Last origin that may receive Basic auth. Survives stop/restart so a parked JCEF document does
      * not 401 into Chromium's login dialog.
      */
-    fun getAuthServerUrl(): String? = getServerUrl()
+    fun getAuthServerUrl(): String? = getBrowserUrl()
 
     fun getAuthPassword(): String? = getServerPassword()
 
@@ -91,9 +97,15 @@ interface OpenCodeServerBackend {
     companion object {
         const val NATIVE_ID = "native"
         const val NATIVE_ID_PREFIX = "native:"
+        const val SERVICE_ID_PREFIX = "service:"
 
+        fun isSharedService(backendId: String): Boolean = backendId.startsWith(SERVICE_ID_PREFIX)
+
+        /** Host filesystem and executable, including the externally managed service. */
         fun isNative(backendId: String): Boolean {
-            return backendId == NATIVE_ID || backendId.startsWith(NATIVE_ID_PREFIX)
+            return backendId == NATIVE_ID ||
+                backendId.startsWith(NATIVE_ID_PREFIX) ||
+                isSharedService(backendId)
         }
 
         fun nativeBackendId(canonicalDirectory: String): String {

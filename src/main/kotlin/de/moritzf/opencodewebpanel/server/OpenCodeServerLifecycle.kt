@@ -27,6 +27,7 @@ interface OpenCodeServerLifecycleListener {
 }
 
 internal fun formatOpenCodeServerRuntimeLabel(backendId: String): String {
+    if (OpenCodeServerBackend.isSharedService(backendId)) return "Shared Service"
     return if (OpenCodeServerBackend.isNative(backendId)) "Host CLI" else "Docker Sandbox"
 }
 

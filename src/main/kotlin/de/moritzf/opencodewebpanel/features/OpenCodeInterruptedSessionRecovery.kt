@@ -134,7 +134,10 @@ internal constructor(
         projectDirectory: () -> String?,
     ) : this(
         projectDirectory = projectDirectory,
-        enabled = { OpenCodeSettingsState.getInstance().autoContinueInterruptedSessions },
+        enabled = {
+            serverManager.ownsProcess &&
+                OpenCodeSettingsState.getInstance().autoContinueInterruptedSessions
+        },
         isDisposed = { project.isDisposed },
         connection = serverManager::getConnection,
         fetchRecentSessions = { context, maxAgeMillis, limit ->

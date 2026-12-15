@@ -19,6 +19,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
     // Legacy XML fields are retained for loading old settings only. Project YAML owns runtime
     // selection and sandbox provisioning; these values must not seed a new project spec.
     var runtimeMode: String = OpenCodeRuntimeMode.HOST.name
+    @Volatile var useSharedService: Boolean = false
     var portMode: String = OpenCodePortMode.AUTO.name
     var fixedPort: Int = DEFAULT_FIXED_PORT
     var binaryMode: String = OpenCodeBinaryMode.AUTO.name
@@ -84,6 +85,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
         sbxExtraWorkspaces = SbxSettingsValues.normalizeExtraMountText(state.sbxExtraWorkspaces)
         sbxExtraKits = SbxSettingsValues.normalizeLineList(state.sbxExtraKits)
         proxyMode = OpenCodeProxyMode.fromStorageValue(state.proxyMode).name
+        useSharedService = state.useSharedService
         uiZoomPercent = sanitizeUiZoomPercent(state.uiZoomPercent)
         openFileLinksInIde = state.openFileLinksInIde
         openExternalLinksInBrowser = state.openExternalLinksInBrowser

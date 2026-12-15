@@ -107,8 +107,8 @@ internal class OpenCodeAgentStatusTracker(
     private val serverPassword: () -> String?,
     private val serverGeneration: () -> Long,
     private val loadSnapshot:
-        (String, String, String, OpenCodeWireProtocol) -> OpenCodeAgentStatusSnapshot =
-        ::loadAgentStatusSnapshot,
+        ((String, String, String, OpenCodeWireProtocol) -> OpenCodeAgentStatusSnapshot)? =
+        null,
     private val executeAsync: ((() -> Unit) -> Unit) = { task ->
         ApplicationManager.getApplication().executeOnPooledThread(task)
     },
@@ -171,7 +171,15 @@ internal class OpenCodeAgentStatusTracker(
         val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(password)
         val revisionAtRequest = synchronized(lock) { stateRevision }
         executeAsync {
-            val snapshot = loadSnapshot(serverUrl, authHeader, directory, wireProtocol())
+            val snapshot =
+                loadSnapshot?.invoke(serverUrl, authHeader, directory, wireProtocol())
+                    ?: loadAgentStatusSnapshot(
+                        serverUrl,
+                        authHeader,
+                        directory,
+                        wireProtocol(),
+                        OpenCodeServerBackend.isSharedService(backendId()),
+                    )
             if (!seedIdentityIsCurrent(epoch, directory, serverUrl, generation)) return@executeAsync
             var retry = false
             val transition =
@@ -255,6 +263,7 @@ private fun loadAgentStatusSnapshot(
     authHeader: String,
     directory: String,
     wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+    shared: Boolean,
 ): OpenCodeAgentStatusSnapshot {
     val permissions =
         OpenCodeServerProtocol.fetchPendingRequestIds(
@@ -279,6 +288,7 @@ private fun loadAgentStatusSnapshot(
                 authHeader,
                 directory,
                 wireProtocol = wireProtocol,
+                scopeToLocation = shared,
             ),
         // The combined pending snapshot is authoritative only when both endpoint reads succeeded.
         pendingRequestIds =
