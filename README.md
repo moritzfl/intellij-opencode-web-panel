@@ -38,6 +38,7 @@ OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use 
 - **OpenCode where you code** - Use OpenCode beside your editor instead of switching to the terminal, desktop app, or standalone web app.
 - **Official web UI** - The embedded panel loads OpenCode's own web app, so the core experience stays familiar.
 - **Project-aware sessions** - OpenCode starts on the directory configured for the current IDE project.
+- **Shared Service** - Optionally connect Host CLI projects to the same OpenCode 2 background service as Desktop and the TUI.
 - **Optional Docker Sandboxes** - Run OpenCode inside a per-project Docker Sandbox (`sbx`) instead of a host `opencode serve`. Native CLI remains the default.
 - **IDE file navigation** - Click local file links and code references from chat to open them in the IDE.
 - **Chat file drop and paste** - Drag or paste project files into chat as `@relative/path` references, or attach dropped files.
@@ -80,7 +81,26 @@ OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use 
 3. Click the **OpenCode** tool window on the right sidebar.
 4. Start using OpenCode in the embedded panel.
 
-The plugin starts a local OpenCode server when needed, authenticates the embedded web UI automatically, and opens the configured project directory.
+By default, the plugin starts a dedicated local server when needed, authenticates the embedded web UI automatically, and opens the configured project directory.
+
+### Share a service with Desktop and the TUI
+
+Select **Settings → Tools → OpenCode Web Panel → Server → Host CLI → Shared Service**.
+This applies to all Host CLI projects. Projects set to **Docker Sandbox** keep their own server.
+
+- **Dedicated Server** (default, OpenCode 1.18+ and 2.x) runs a separate `opencode serve` process per OpenCode directory. Choose it for process isolation or to control the executable, port, password and proxy in the IDE.
+- **Shared Service** (OpenCode 2.x from **2.0.17**) connects to the [local background service](https://opencode.ai/docs/troubleshooting#check-the-background-service). If none is registered, choose **Start OpenCode Service** or start OpenCode elsewhere. The panel respects a disabled service and reports connection failures without starting a dedicated server.
+
+Each OpenCode directory keeps its own browser tabs and drafts. The panel uses its configured
+directory for new conversations, project configuration, IDE notifications and
+status. OpenCode Home can still open sessions from other projects. The separate
+browser origins do not restrict access to the shared service.
+
+**Disconnect** detaches the workspace. **Reconnect** reconnects the panel, and
+**Reload Page** refreshes just the web UI. Closing a project or the IDE leaves
+the service and other clients running. The panel reconnects after an external
+restart. OpenCode manages the service's port, credentials, proxy, logs and
+updates. The panel does not automatically continue interrupted turns on it.
 
 ## Panel Controls
 
@@ -89,8 +109,8 @@ The tool window title bar and editor toolbar offer quick controls (also availabl
 - **Zoom out / Zoom in** - Scale the embedded OpenCode UI in 10% steps without reloading. Cmd/Ctrl with <kbd>+</kbd>, <kbd>-</kbd>, and <kbd>0</kbd> work inside the panel too.
 - **Reload Page** - Reload the embedded OpenCode UI. The server stays running.
 - **Move to Editor / Move to Tool Window** - Move the live panel without reloading. The current session, draft, and browser state stay intact.
-- **Restart Server** - Stop and restart this project's OpenCode server, and recreate the embedded browser in its current host. Recovers a stuck or crashed panel. Also on **OpenCode Web Panel | This Project**, where it reads **Start Server** while the server is stopped.
-- The gear menu additionally offers **Reset Zoom**, **View Server Log**, and **OpenCode Web Panel Settings**.
+- **Restart Server** - Restart the dedicated or sandbox server and recreate the embedded browser. Shared Service offers **Connect** / **Reconnect** instead.
+- The gear menu additionally offers **Reset Zoom**, **OpenCode Web Panel Settings**, and **View Server Log** for dedicated and sandbox servers.
 
 ### Auto-Accept Permissions
 
@@ -98,13 +118,19 @@ The tool window title bar and editor toolbar offer quick controls (also availabl
 (<kbd>Cmd+Option+Shift+S</kbd> / <kbd>Ctrl+Alt+Shift+S</kbd>, remappable under
 **Keymap → OpenCode**).
 
-On OpenCode 2 the toggle and the shortcut run OpenCode's own **Auto-accept
-permissions for this project** command, so the checkbox always shows
-OpenCode's current setting for the conversation's project and follows changes
-made in OpenCode's settings or command palette. OpenCode stores this choice
+On OpenCode 2 the toggle and shortcut run OpenCode's native command. The
+checkbox follows the web app's permission setting. OpenCode stores this choice
 with the panel's browser origin; a new server port may require enabling it
 again. IntelliJ can still notify you about requests awaiting a manual
 decision.
+
+With **Shared Service**, the IDE enables **Auto-Accept for OpenCode Project**
+only on OpenCode 2.0.28+ in a conversation verified to belong to the panel's
+directory and a non-global project. The setting covers all folders and
+worktrees with that OpenCode project ID. **Global Auto-Accept in OpenCode
+itself can approve requests from other projects on the service**, including
+requests from other clients. Earlier OpenCode 2 versions only have the global
+toggle.
 
 On OpenCode 1.x the toggle applies to the open conversation and its
 subagents until the panel is closed or replaced.
@@ -129,8 +155,9 @@ OpenCode 1.x has none of these commands, so the actions stay hidden there.
 
 Choose **Move to Editor** from the panel title bar or gear menu. The editor tab can move between splits and IDE windows like other tabs; each project keeps one live OpenCode panel. Closing the tab returns that panel to the tool window without stopping the server. Choose **Move to Tool Window** to return and show it immediately.
 
-Closing a project window also leaves its server running until it is explicitly stopped or
-the IDE exits. Server ownership is application-wide, so reopening the project can reuse it.
+Closing a project window leaves its dedicated or sandbox server running until you stop it
+or exit the IDE. Reopening the project can reuse it. With Shared Service, closing the
+project releases its connection and leaves the background service running.
 
 Use **Find Action → Move OpenCode Panel** to toggle between the two hosts. To assign a keyboard shortcut, open **Settings/Preferences → Keymap** and search for **Move OpenCode Panel**. No shortcut is assigned by default.
 
@@ -149,14 +176,15 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 
 ### Server
 
+- **Host CLI**: choose **Dedicated Server** (default) or **Shared Service** for all host projects.
 - **OpenCode Executable**: **Auto detect** or a **Custom path**. Auto detect prefers the standalone CLI, then looks for Desktop's bundled `opencode-cli` on Windows, macOS and Linux. The setting shows the executable a start would use and its version, or what is wrong.
   - Desktop detection covers Windows per-user and system installs, macOS `/Applications` and `~/Applications`, Linux `/opt/OpenCode`, and Desktop's versioned user cache. For Linux AppImages or a custom install location, open Desktop once to populate that cache, or select its `opencode-cli` executable manually. On macOS, a custom `OpenCode.app` path also works.
-  - The panel starts its own server using that binary; Desktop's window does not need to stay open. Update a bundled CLI by updating Desktop, then restart the panel's server.
-- **Authentication**: edit, generate, show, or copy the local server password stored in IntelliJ Password Safe.
-- **HTTP Proxy**: how the Host CLI reaches the network: the IDE HTTP Proxy, environment variables, or no proxy.
+  - The panel uses that binary for Dedicated Server and the explicit **Start OpenCode Service** action. It can attach to an existing service without launching a CLI. Update a bundled CLI by updating Desktop.
+- **Authentication**: edit, generate, show, or copy the dedicated and sandbox server password stored in IntelliJ Password Safe. Shared Service pairs automatically and keeps the client token in memory.
+- **HTTP Proxy**: how Dedicated Server reaches the network: the IDE HTTP Proxy, environment variables, or no proxy.
 - **Startup and Logs**: wait briefly for the IntelliJ MCP server before starting OpenCode; write server logs to disk; opt in to writing a separate navigation log. **Copy … log path** copies the current project's file path, or the log folder if no file path is available. **Reveal in Finder** on macOS, **Reveal in File Explorer** on Windows, or **Reveal in File Manager** on Linux selects the log or opens the nearest existing folder.
-- **Updates**: an optional lightning-bolt action indicates a newer same-major OpenCode release. Click it to upgrade a sandbox or view a copyable Host CLI upgrade command. For a 2.x sandbox it also checks Docker's OpenCode image and offers **Reset Sandbox** when that image is newer.
-- Changing the password, an executable, or the proxy restarts the OpenCode servers that are running or starting; Apply asks first. A stopped server uses the new settings at its next start.
+- **Updates**: an optional lightning-bolt action indicates a newer same-major OpenCode release for Dedicated Server or Docker Sandbox. Click it to upgrade a sandbox or view a copyable Host CLI upgrade command. For a 2.x sandbox it also checks Docker's OpenCode image and offers **Reset Sandbox** when that image is newer.
+- Changing the password, an executable, or the proxy restarts affected dedicated or sandbox servers that are running or starting; Apply asks first. A stopped server uses the new settings at its next start.
 
 ### Panel
 
@@ -165,7 +193,7 @@ Most of these options change OpenCode's page in the panel. If one clashes with a
 - **Appearance**: zoom; use the full available width for chat, composer, and Home in OpenCode 2, or keep the compact (mobile) layout at any width in OpenCode 1. OpenCode 2 keeps its responsive tabs, sidebar, and review panel; turn the option off to restore OpenCode's own content width. Other options show agent and model on narrow responses, hide OpenCode's floating website button, hide promotional tips for Browse, Voice, and other tools (on by default, preserves saved tip history and normal notifications), show path previews faster, match OpenCode's color scheme to the IDE theme, and show the page's mouse cursors.
 - **Navigation and Input**: open file links in the IDE, optionally also file, class, and code references in chat; open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click; open web links in the system browser; drop and paste files into chat, using `@relative/path` for project files.
 - **Notifications and Status**: show OpenCode notifications in the IDE, optionally with Allow and Deny buttons on permission requests; show agent status on the tool window icon; hide prompts to switch to another session or project; warn when a conversation belongs to another folder or workspace (off by default).
-- **Recovery**: continue interrupted conversations after a restart; reconnect after sleep or a network change (OpenCode 1.x); reload the page when part of it fails to load; reload the panel when the embedded browser stops responding.
+- **Recovery**: continue interrupted conversations after a restart (Dedicated Server and Docker Sandbox); reconnect after sleep or a network change (OpenCode 1.x); reload the page when part of it fails to load; reload the panel when the embedded browser stops responding.
 
 ### Navigation diagnostics
 
@@ -186,7 +214,7 @@ Settings for the open project, stored with it. Apply asks before it recreates th
 
 - **OpenCode directory**: **Auto detect** opens the IDE project root; **Custom directory** points OpenCode at another directory, such as a monorepo root or a subproject.
 - **Runtime**: Host CLI or Docker Sandbox, stored in `opencode-sbx/opencode-sbx.yaml` (source of truth; the panel hydrates from it). Choosing Docker Sandbox shows whether this computer has a recent enough `sbx` and a network policy. Apply also writes `opencode-sbx/opencode-sbx.sh`: run it with no arguments for the TUI, `--web` for the published browser server, or `acp` for ACP stdio, without the plugin. On Windows, run the `.sh` from Git Bash.
-- **Server**: this project's status, **Start Server** / **Restart Server**, **Copy server log path** and its adjacent reveal button, and for sandboxes **Upgrade OpenCode** and **Reset Sandbox…**. Let OpenCode select a port automatically, or set a fixed port. Host CLI binds that loopback port; Docker Sandbox republishes VM 4096 to it without recreating the sandbox.
+- **Server**: this project's status and **Connect** / **Reconnect** for Shared Service. Dedicated and sandbox servers offer **Start Server** / **Restart Server**, **Copy server log path**, a reveal button and automatic or fixed ports. Dedicated Server binds that loopback port; Docker Sandbox republishes VM 4096 to it without recreating the sandbox. Sandboxes also offer **Upgrade OpenCode** and **Reset Sandbox…**.
 - During startup/restart, the waiting view explains the current step and streams recent command output. Image downloads and kit installation can take several minutes. Elapsed time belongs to the current attempt, and a quiet step offers log/cancel guidance rather than an estimated countdown. Recent activity is available even with file logging disabled.
 
 #### Docker Sandbox
@@ -300,6 +328,28 @@ and [OpenCode provider accounts](https://opencode.ai/v2/docs/cli/providers).
 
 ## Troubleshooting
 
+**Shared Service cannot connect**
+
+- Run `opencode service status` as the same user as the IDE. Check that the IDE and CLI use the same `XDG_STATE_HOME` and `XDG_CONFIG_HOME` if customized.
+- The panel requires a registered local HTTP loopback service with pairing enabled. After resolving the issue, choose **Reconnect**.
+
+**An OpenCode 2 plugin opens a form that the panel cannot see**
+
+On OpenCode 2.5.1, `ctx.session.form.create()` in a `model.request` hook can
+emit an event without a Location. The web app then misses the form. Posting
+to `/api/session/{sessionID}/form` through `opencode api` works around this.
+The command targets the background service by default. For a dedicated or
+sandbox server, direct it to the process serving the panel. For example,
+inside the sandbox:
+
+```sh
+opencode --server http://127.0.0.1:4096 api post "/api/session/$sessionID/form" --data "$formJson"
+```
+
+Use the running loopback URL for Dedicated Server. Inside the server plugin
+the CLI inherits authentication from the process. A bare `opencode api`
+in the VM may start a second service.
+
 **OpenCode does not start**
 
 - Check that the OpenCode CLI or OpenCode Desktop is installed.
@@ -313,7 +363,7 @@ and [OpenCode provider accounts](https://opencode.ai/v2/docs/cli/providers).
 - With a fixed port, the error view detects port conflicts and offers **Use Automatic Port**.
 - Verify the configured OpenCode project directory exists.
 
-**Provider API calls fail behind a proxy**
+**Provider API calls fail behind a proxy (Dedicated Server)**
 
 - Open <kbd>Settings</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Panel</kbd> and set **HTTP Proxy**.
 - **Use IDE HTTP Proxy** forwards the IDE proxy
@@ -326,7 +376,7 @@ and [OpenCode provider accounts](https://opencode.ai/v2/docs/cli/providers).
 
 **The panel is stuck, blank, or frozen on “Opening the OpenCode page…”**
 
-- Use **Restart Server** in the tool window title bar, gear menu, or **OpenCode Web Panel | This Project** settings (**Start Server** there while the server is stopped). Host CLI and Docker Sandbox restarts are this project only.
+- Use **Reconnect** for Shared Service. For Dedicated Server or Docker Sandbox, use **Restart Server** in the title bar, gear menu, or **OpenCode Web Panel | This Project** settings (**Start Server** while stopped).
 - **Reload Page** reloads the UI without restarting the server; use Restart if that is not enough.
 
 **The embedded UI behaves unexpectedly after an OpenCode update**
@@ -372,7 +422,7 @@ The Gradle formatter is authoritative; `.editorconfig` aligns basic editor inden
 The **OpenCode compatibility** GitHub Actions workflow runs every Monday and supports manual runs.
 It installs the latest stable OpenCode 1.x and 2.x releases and checks DOM markers, API contracts,
 browser behavior, real JCEF callbacks, browser replacement, editor transfers, and IDE clipboard
-delivery. Installed versions are logged on each run; skipped JCEF tests fail the workflow.
+delivery. The 2.x lane also exercises two IDE projects on one isolated service and an external restart. Installed versions are logged on each run; skipped JCEF tests fail the workflow.
 Push and pull-request builds also check DOM, API, and browser behavior against both latest releases
 and a pinned 1.18 baseline. Ordinary
 `check` stays headless; run `./gradlew test -Pjcef` locally with a display and OpenCode installed.

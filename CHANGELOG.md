@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Host CLI projects can share the OpenCode 2.0.17+ background service with
+  Desktop and the TUI. Each workspace keeps its own panel tabs, drafts and IDE
+  notifications. Disconnecting or closing the IDE leaves the service running.
+  Dedicated Server remains the default; Docker Sandbox takes precedence.
+
+### Fixed
+
+- OpenCode 2 uses the configured working directory for Changes and pending
+  permissions. Switching conversations refreshes the IDE's Auto-Accept
+  indicator without blocking the UI.
+
 ## [2.14.1] - 2026-12-12
 
 ### Fixed
