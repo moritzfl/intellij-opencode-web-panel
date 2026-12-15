@@ -1474,6 +1474,9 @@ internal object OpenCodeServerProtocol {
         executable: String = DEFAULT_EXECUTABLE,
     ): List<String> = OpenCodeProcessLaunch.buildOpenCodeCommand(port, executable)
 
+    internal fun sharedServiceProcessBuilder(executable: String): ProcessBuilder =
+        OpenCodeProcessLaunch.sharedServiceProcessBuilder(executable)
+
     fun createProcessBuilder(
         projectBasePath: String?,
         password: String,

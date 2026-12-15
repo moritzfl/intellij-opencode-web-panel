@@ -92,6 +92,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val autoHostRadioButton = JBRadioButton("Automatic")
     private val dedicatedRadioButton = JBRadioButton("Dedicated Server")
     private val sharedRadioButton = JBRadioButton("Shared Service (OpenCode 2.0.17+)")
+    private val autoStartSharedServiceCheckBox =
+        JBCheckBox("Start the shared service automatically when opening the panel")
     private val autoBinaryRadioButton = JBRadioButton("Auto detect")
     private val customBinaryRadioButton = JBRadioButton("Custom path")
     private val autoSbxRadioButton = JBRadioButton("Auto detect")
@@ -381,6 +383,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 { value -> autoContinueInterruptedSessions = value },
             ),
             CheckBoxSettingBinding(
+                autoStartSharedServiceCheckBox,
+                OpenCodeSettingsTab.SERVER,
+                { autoStartSharedService },
+                { value -> autoStartSharedService = value },
+            ),
+            CheckBoxSettingBinding(
                 waitForIntellijMcpServerCheckBox,
                 OpenCodeSettingsTab.SERVER,
                 { waitForIntellijMcpServer },
@@ -439,6 +447,10 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                                 "Connect to OpenCode’s local background service with Desktop and the TUI. OpenCode manages its password, proxy and port.",
                             )
                     }
+                }
+                row {
+                    cell(autoStartSharedServiceCheckBox)
+                        .comment("If off, the panel still connects to a running service.")
                 }
                 row {
                     comment(
@@ -1114,6 +1126,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             updatePasswordHint()
         }
         initSbxPolicyButton.addActionListener { consentToSbxPolicy() }
+        dedicatedRadioButton.addItemListener { updateUiDependencyControls() }
         openFileLinksInIdeCheckBox.addItemListener { updateUiDependencyControls() }
         enableSystemNotificationsCheckBox.addItemListener { updateUiDependencyControls() }
     }
@@ -1509,6 +1522,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     }
 
     private fun updateUiDependencyControls() {
+        autoStartSharedServiceCheckBox.isEnabled = !dedicatedRadioButton.isSelected
         enableCodeNavigationCheckBox.isEnabled = openFileLinksInIdeCheckBox.isSelected
         enablePermissionNotificationActionsCheckBox.isEnabled =
             enableSystemNotificationsCheckBox.isSelected

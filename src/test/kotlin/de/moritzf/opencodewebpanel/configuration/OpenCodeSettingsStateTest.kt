@@ -14,16 +14,19 @@ class OpenCodeSettingsStateTest {
 
     @Test
     fun missingHostChoiceStaysAutomaticAndExplicitDedicatedAndSharedSurviveXml() {
+        assertTrue(OpenCodeSettingsState().autoStartSharedService)
         for (choice in listOf(null, false, true)) {
             val saved =
                 OpenCodeSettingsState().apply {
                     binaryPath = "/custom/opencode"
                     useSharedService = choice
+                    autoStartSharedService = choice == null
                 }
             val xml = XmlSerializer.serialize(saved)
             val loaded = OpenCodeSettingsState()
             loaded.loadState(XmlSerializer.deserialize(xml, OpenCodeSettingsState::class.java))
             assertEquals(choice, loaded.useSharedService)
+            assertEquals(choice == null, loaded.autoStartSharedService)
         }
     }
 

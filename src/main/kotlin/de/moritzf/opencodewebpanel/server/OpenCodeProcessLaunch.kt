@@ -36,6 +36,18 @@ internal object OpenCodeProcessLaunch {
         )
     }
 
+    /**
+     * The same contender as Desktop: OpenCode arbitrates the service port and registration. Unlike
+     * `service start`, this cannot escalate a slow health check into terminating a peer. Keep no
+     * pipes to the IDE and let OpenCode use its own port, environment and password.
+     */
+    fun sharedServiceProcessBuilder(executable: String): ProcessBuilder =
+        ProcessBuilder(resolveExecutableForLaunch(executable), "serve", "--service")
+            .redirectInput(File(if (File.separatorChar == '\\') "NUL" else "/dev/null"))
+            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .apply { environment()["PATH"] = resolvePath() }
+
     fun createProcessBuilder(
         projectBasePath: String?,
         password: String,

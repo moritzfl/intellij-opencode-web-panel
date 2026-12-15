@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.intellij.openapi.project.Project
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection.Start
 import java.net.URI
 import java.security.MessageDigest
 
@@ -40,7 +42,13 @@ internal class OpenCodeSharedServiceBackend(
         callbackActive: () -> Boolean,
         onStarted: () -> Unit,
         onFailed: () -> Unit,
-    ) = connect(project, OpenCodeStartCallback(callbackActive, onStarted, onFailed))
+    ) =
+        connect(
+            project,
+            OpenCodeStartCallback(callbackActive, onStarted, onFailed),
+            start =
+                Start.PANEL.takeIf { OpenCodeSettingsState.getInstance().autoStartSharedService },
+        )
 
     override fun restartServer(
         project: Project,
@@ -56,18 +64,22 @@ internal class OpenCodeSharedServiceBackend(
         )
 
     fun startService(project: Project) {
-        if (canStartService) connect(project, startIfMissing = true)
+        if (canStartService) connect(project, start = Start.MANUAL)
+    }
+
+    fun panelShown() {
+        if (OpenCodeSettingsState.getInstance().autoStartSharedService) service.panelShown(this)
     }
 
     private fun connect(
         project: Project,
         callback: OpenCodeStartCallback? = null,
         reconnect: Boolean = false,
-        startIfMissing: Boolean = false,
+        start: Start? = null,
     ) {
         if (project.isDisposed) return
         OpenCodeProjectRuntime.getInstance(project).bindService(this)
-        service.attach(this, project, callback, reconnect, startIfMissing)
+        service.attach(this, project, callback, reconnect, start)
     }
 
     fun release(project: Project) = service.detach(this, project)

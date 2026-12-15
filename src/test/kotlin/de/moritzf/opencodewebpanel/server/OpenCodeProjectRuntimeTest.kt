@@ -9,6 +9,7 @@ import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -87,6 +88,58 @@ class OpenCodeProjectRuntimeTest {
         } finally {
             release.countDown()
             registry.dispose()
+        }
+    }
+
+    @Test
+    fun concurrentPanelOpensShareOneLaunchAndRecheckOptOutBeforeLaunching() {
+        val settings = OpenCodeSettingsState.getInstance()
+        settings.useSharedService = true
+        val root = temp.root.toPath()
+        for (optOut in listOf(false, true)) {
+            settings.autoStartSharedService = true
+            val launches = AtomicInteger()
+            val probing = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val discovery =
+                OpenCodeSharedServiceDiscovery(
+                    root.resolve("state"),
+                    root.resolve("config"),
+                    {
+                        probing.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                        "2.0.17"
+                    },
+                ) {
+                    launches.incrementAndGet()
+                    throw IOException("Fixture: unavailable executable")
+                }
+            val connection = OpenCodeSharedServiceConnection(discovery)
+            val failed = CountDownLatch(2)
+            fun open(name: String): OpenCodeSharedServiceBackend {
+                val project = project()
+                project.registerService(
+                    OpenCodeProjectRuntime::class.java,
+                    OpenCodeProjectRuntime(project),
+                )
+                val backend =
+                    OpenCodeSharedServiceBackend(root.resolve(name).toString(), connection)
+                backend.ensureStarted(project, null, onStarted = {}, onFailed = failed::countDown)
+                return backend
+            }
+            try {
+                val first = open("first")
+                assertTrue(probing.await(10, TimeUnit.SECONDS))
+                val second = open("second")
+                settings.autoStartSharedService = !optOut
+                resume.countDown()
+                assertTrue(failed.await(10, TimeUnit.SECONDS))
+                assertTrue(first.canStartService && second.canStartService)
+                assertEquals(if (optOut) 0 else 1, launches.get())
+            } finally {
+                resume.countDown()
+                connection.dispose()
+            }
         }
     }
 

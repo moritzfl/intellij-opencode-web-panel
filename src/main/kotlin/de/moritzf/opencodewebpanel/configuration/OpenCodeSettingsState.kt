@@ -21,6 +21,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
     var runtimeMode: String = OpenCodeRuntimeMode.HOST.name
     // Missing in older settings: select by installation. Both explicit choices must round-trip.
     @Volatile var useSharedService: Boolean? = null
+    @Volatile var autoStartSharedService: Boolean = true
     var portMode: String = OpenCodePortMode.AUTO.name
     var fixedPort: Int = DEFAULT_FIXED_PORT
     var binaryMode: String = OpenCodeBinaryMode.AUTO.name
@@ -87,6 +88,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
         sbxExtraKits = SbxSettingsValues.normalizeLineList(state.sbxExtraKits)
         proxyMode = OpenCodeProxyMode.fromStorageValue(state.proxyMode).name
         useSharedService = state.useSharedService
+        autoStartSharedService = state.autoStartSharedService
         uiZoomPercent = sanitizeUiZoomPercent(state.uiZoomPercent)
         openFileLinksInIde = state.openFileLinksInIde
         openExternalLinksInBrowser = state.openExternalLinksInBrowser

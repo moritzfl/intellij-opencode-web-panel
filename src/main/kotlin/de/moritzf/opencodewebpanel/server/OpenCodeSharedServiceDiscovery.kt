@@ -3,28 +3,30 @@ package de.moritzf.opencodewebpanel.server
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import java.io.IOException
+import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 
 /**
- * Mirrors @opencode/client/service's read-only discovery. `opencode api` can start or replace an
- * unresponsive service, even between a successful status check and pairing.
+ * Discover and pair without handing the CLI a running service to manage. Only a cold start spawns a
+ * contender; `opencode api` and `service start` can replace an unresponsive service.
  */
 internal class OpenCodeSharedServiceDiscovery(
     private val registration: Path = serviceFile("XDG_STATE_HOME", ".local/state"),
-    private val config: Path = serviceFile("XDG_CONFIG_HOME", ".config"),
+    private val config: Path =
+        System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
+            Path.of(it, "service.json")
+        } ?: serviceFile("XDG_CONFIG_HOME", ".config"),
     private val installedVersion: (String) -> String? = {
         OpenCodeExecutableProbes.openCode(it).version
     },
-    private val start: () -> Boolean = {
-        val executable =
-            OpenCodeServerProtocol.resolveExecutableForLaunch(
-                OpenCodeSettingsState.getInstance().executablePath(),
-            )
-        SbxProcessRunner.run(listOf(executable, "service", "start"), emptyMap(), 30_000).exitCode ==
-            0
-    },
+    private val launch: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) {
     class Failure(val detail: String, val canStart: Boolean = false) : Exception(detail)
 
@@ -43,7 +45,7 @@ internal class OpenCodeSharedServiceDiscovery(
 
     /** Read-only capability check. Authentication and availability are checked on connect. */
     fun supportsAutomaticSharing(executable: String): Boolean {
-        if (!Files.notExists(config) && read(config)?.get("disabled")?.asBoolean == true)
+        if (!Files.notExists(config) && read(config)?.booleanMember("disabled") == true)
             return false
         val registered =
             if (Files.notExists(registration)) null else read(registration)?.stringMember("version")
@@ -54,27 +56,75 @@ internal class OpenCodeSharedServiceDiscovery(
         return supportsPairing(version)
     }
 
-    fun discover(previous: Endpoint?, startIfMissing: Boolean = false): Endpoint {
-        if (!Files.notExists(config)) {
-            val settings =
-                read(config) ?: throw Failure("Cannot read the OpenCode service configuration.")
-            if (settings.get("disabled")?.asBoolean == true)
+    /** Health checks and reconnects are read-only. Only a start request supplies [startWith]. */
+    fun discover(previous: Endpoint?, startWith: (() -> String?)? = null): Endpoint {
+        val settings = serviceSettings()
+        val record = registrationOrNull()
+        if (record != null)
+            connect(record, previous)?.let {
+                return it
+            }
+        val executable =
+            startWith?.invoke()
+                ?: throw Failure("The OpenCode background service is not running.", canStart = true)
+        if (!supportsPairing(installedVersion(executable)))
+            throw Failure(
+                "Starting the shared service requires an OpenCode 2.x executable from $MINIMUM_VERSION. Check the executable in Settings.",
+            )
+        // Desktop may have won the race during the version probe, or the panel may have closed.
+        if (
+            registrationOrNull() != record ||
+                serviceSettings() != settings ||
+                startWith() != executable
+        )
+            return discover(null)
+        val process =
+            try {
+                launch(OpenCodeServerProtocol.sharedServiceProcessBuilder(executable))
+            } catch (_: IOException) {
                 throw Failure(
-                    "The OpenCode background service is disabled. Choose a dedicated server in Settings or enable the service in OpenCode.",
+                    "Could not launch OpenCode. Check the executable in Settings.",
+                    canStart = true,
                 )
+            }
+        // A launcher can exit before the daemon registers. Never retain or terminate the process.
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+        while (System.nanoTime() < deadline) {
+            val current = read(registration)
+            if (current != null && current != record) return discover(null)
+            if (!process.isAlive && process.exitValue() != 0) break
+            if (startWith() != executable) break
+            Thread.sleep(100)
         }
-        if (Files.notExists(registration)) {
-            if (!startIfMissing)
-                throw Failure(
-                    "No OpenCode background service is registered. Start OpenCode $MINIMUM_VERSION or later, then reconnect.",
-                    true,
-                )
-            if (!start())
-                throw Failure(
-                    "Could not start the OpenCode background service. Check the OpenCode 2 executable in Settings.",
-                )
-        }
-        val record = read(registration) ?: unavailable()
+        throw Failure(
+            "OpenCode did not register its background service. Check the service settings and try again.",
+            canStart = true,
+        )
+    }
+
+    private fun serviceSettings(): JsonObject {
+        if (Files.notExists(config)) return JsonObject()
+        val settings =
+            read(config) ?: throw Failure("Cannot read the OpenCode service configuration.")
+        if (settings.has("disabled") && settings.booleanMember("disabled") == null)
+            throw Failure("Cannot read the OpenCode service configuration.")
+        if (settings.booleanMember("disabled") == true)
+            throw Failure(
+                "The OpenCode background service is disabled. Choose a dedicated server in Settings or enable the service in OpenCode.",
+            )
+        if (
+            settings.has("hostname") &&
+                settings.stringMember("hostname") !in listOf("localhost", "127.0.0.1", "::1")
+        )
+            throw Failure("Shared connections require a local HTTP loopback service.")
+        return settings
+    }
+
+    private fun registrationOrNull(): JsonObject? =
+        if (Files.notExists(registration)) null else read(registration) ?: unavailable()
+
+    /** Only a provably obsolete registration counts as absent. All other failures are terminal. */
+    private fun connect(record: JsonObject, previous: Endpoint?): Endpoint? {
         val uri = URI(record.stringMember("url") ?: unavailable())
         if (
             uri.scheme != "http" ||
@@ -95,6 +145,18 @@ internal class OpenCodeSharedServiceDiscovery(
                 "Shared connections require OpenCode $MINIMUM_VERSION or later in the 2.x series for pairing.",
             )
 
+        val password = record.stringMember("password")?.takeIf { it.isNotBlank() } ?: unavailable()
+        if (ownerGone(pid)) {
+            // After a reboot the port may have been reassigned. Never send it the old credentials.
+            try {
+                Socket(Proxy.NO_PROXY).use {
+                    it.connect(InetSocketAddress(uri.host, uri.port), 1000)
+                }
+            } catch (_: ConnectException) {
+                return null
+            }
+            unavailable()
+        }
         fun verified(auth: String): Boolean {
             val info = get(url + OpenCodeApiContract.INFO_PATH, auth) ?: return false
             return info.get("pid")?.toString() == pid.toString() &&
@@ -112,7 +174,6 @@ internal class OpenCodeSharedServiceDiscovery(
 
         // Only a freshly paired client token reaches JCEF. Never log codes, credentials or
         // responses.
-        val password = record.stringMember("password")?.takeIf { it.isNotBlank() } ?: unavailable()
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
         if (!verified(auth)) unavailable()
         val result =
@@ -135,6 +196,13 @@ internal class OpenCodeSharedServiceDiscovery(
             get("$url/auth/connect/$code", null)?.stringMember("token")?.takeIf { it.isNotBlank() }
                 ?: throw Failure("OpenCode pairing failed. Reconnect to try again.")
         return Endpoint(id, pid, url, version, token).also { if (!verified(it.auth)) unavailable() }
+    }
+
+    private fun ownerGone(pid: Long): Boolean {
+        val process = ProcessHandle.of(pid).orElse(null) ?: return true
+        // PIDs can be reused across boots. Allow for coarse filesystem timestamps.
+        val started = process.info().startInstant().orElse(null) ?: return false
+        return started.isAfter(Files.getLastModifiedTime(registration).toInstant().plusSeconds(2))
     }
 
     private fun get(url: String, auth: String?) =

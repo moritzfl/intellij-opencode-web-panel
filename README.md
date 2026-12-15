@@ -79,8 +79,7 @@ OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use 
 1. Install the OpenCode CLI or OpenCode Desktop 2.2.0 or later.
 2. Open a project in your JetBrains IDE.
 3. Click the **OpenCode** tool window on the right sidebar.
-4. If the panel offers **Start OpenCode Service**, click it to start the local background service.
-5. Start using OpenCode in the embedded panel.
+4. Start using OpenCode in the embedded panel.
 
 The panel authenticates the embedded web UI automatically and opens the configured project directory.
 
@@ -91,9 +90,14 @@ for all host projects. Projects set to **Docker Sandbox** keep their own server.
 
 - **Automatic** (default) selects Shared Service for OpenCode 2.x from **2.0.17**. Older installations, a disabled service or an incompatible registered service use Dedicated Server. The plugin checks the selected executable in the background. If it cannot identify a compatible installation or service, it uses Dedicated Server.
 - **Dedicated Server** (OpenCode 1.18+ and 2.x) runs a separate `opencode serve` process per OpenCode directory. Choose it for process isolation or to control the executable, port, password and proxy in the IDE.
-- **Shared Service** (OpenCode 2.x from **2.0.17**) connects to the [local background service](https://opencode.ai/docs/troubleshooting#check-the-background-service). If none is registered, choose **Start OpenCode Service** or start OpenCode elsewhere. The panel respects a disabled service and reports connection failures without starting a dedicated server.
+- **Shared Service** (OpenCode 2.x from **2.0.17**) connects to the [local background service](https://opencode.ai/docs/troubleshooting#check-the-background-service). OpenCode must have the service enabled.
 
-Once Shared Service is selected, connection or pairing errors stay visible; the panel does not launch a second server.
+Opening the panel starts the shared service if needed, even after a reboot.
+If Desktop, the TUI or another panel already started it, the panel connects to it.
+To start it yourself, clear **Start the shared service automatically when opening the panel**
+under **Server → Host CLI**. The panel then offers **Start OpenCode Service** when the service is absent.
+Connection or pairing errors stay visible; the panel does not replace a running service.
+
 Each OpenCode directory keeps its own browser tabs and drafts. The panel uses its configured
 directory for new conversations, project configuration, IDE notifications and
 status. OpenCode Home can still open sessions from other projects. The separate
@@ -182,7 +186,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 - **Host CLI**: choose **Automatic** (default), **Dedicated Server** or **Shared Service** for all host projects.
 - **OpenCode Executable**: **Auto detect** or a **Custom path**. Auto detect prefers the standalone CLI, then looks for Desktop's bundled `opencode-cli` on Windows, macOS and Linux. The setting shows the executable a start would use and its version, or what is wrong.
   - Desktop detection covers Windows per-user and system installs, macOS `/Applications` and `~/Applications`, Linux `/opt/OpenCode`, and Desktop's versioned user cache. For Linux AppImages or a custom install location, open Desktop once to populate that cache, or select its `opencode-cli` executable manually. On macOS, a custom `OpenCode.app` path also works.
-  - The panel uses that binary for Dedicated Server and the explicit **Start OpenCode Service** action. It can attach to an existing service without launching a CLI. Update a bundled CLI by updating Desktop.
+  - The panel uses that binary to start Dedicated Server or a missing Shared Service. Update a bundled CLI by updating Desktop.
 - **Authentication**: edit, generate, show, or copy the dedicated and sandbox server password stored in IntelliJ Password Safe. Shared Service pairs automatically and keeps the client token in memory.
 - **HTTP Proxy**: how Dedicated Server reaches the network: the IDE HTTP Proxy, environment variables, or no proxy.
 - **Startup and Logs**: wait briefly for the IntelliJ MCP server before starting OpenCode; write server logs to disk; opt in to writing a separate navigation log. **Copy … log path** copies the current project's file path, or the log folder if no file path is available. **Reveal in Finder** on macOS, **Reveal in File Explorer** on Windows, or **Reveal in File Manager** on Linux selects the log or opens the nearest existing folder.
@@ -333,7 +337,7 @@ and [OpenCode provider accounts](https://opencode.ai/v2/docs/cli/providers).
 
 **Shared Service cannot connect**
 
-- Run `opencode service status` as the same user as the IDE. Check that the IDE and CLI use the same `XDG_STATE_HOME` and `XDG_CONFIG_HOME` if customized.
+- Run `opencode service status` as the same user as the IDE. Check that the IDE and CLI use the same `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `OPENCODE_CONFIG_DIR` if customized.
 - The panel requires a registered local HTTP loopback service with pairing enabled. After resolving the issue, choose **Reconnect**.
 
 **An OpenCode 2 plugin opens a form that the panel cannot see**

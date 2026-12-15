@@ -74,9 +74,17 @@ class OpenCodeSettingsConfigurableTest {
             val automatic = field<AbstractButton>("autoHostRadioButton")
             val shared = field<AbstractButton>("sharedRadioButton")
             val dedicated = field<AbstractButton>("dedicatedRadioButton")
+            val autoStart = field<AbstractButton>("autoStartSharedServiceCheckBox")
             assertTrue(automatic.isSelected)
+            assertTrue(autoStart.isSelected)
+            assertTrue(autoStart.isEnabled)
             assertFalse(configurable.isModified)
+            autoStart.isSelected = false
+            assertTrue(configurable.isModified)
+            configurable.apply()
+            assertFalse(settings.autoStartSharedService)
             dedicated.isSelected = true
+            assertFalse(autoStart.isEnabled)
             assertTrue(configurable.isModified)
             configurable.apply()
             assertEquals(false, settings.useSharedService)
@@ -84,13 +92,16 @@ class OpenCodeSettingsConfigurableTest {
             configurable.reset()
             assertTrue(dedicated.isSelected)
             shared.isSelected = true
+            assertTrue(autoStart.isEnabled)
             assertFalse(dedicated.isSelected)
             assertTrue(configurable.isModified)
             configurable.apply()
             assertEquals(true, settings.useSharedService)
             dedicated.isSelected = true
+            autoStart.isSelected = true
             configurable.reset()
             assertTrue(shared.isSelected)
+            assertFalse(autoStart.isSelected)
             assertFalse(configurable.isModified)
         }
     }

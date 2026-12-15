@@ -1081,6 +1081,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         systemNotifications.browserAddressChanged()
     }
 
+    fun onPanelShown() {
+        if (
+            serverManager is OpenCodeSharedServiceBackend &&
+                !isContentDisposed() &&
+                !panelBackendIsStale()
+        )
+            serverManager.panelShown()
+    }
+
     private fun updateLifecycleIndicator(
         state: OpenCodeServerLifecycleState = serverManager.getLifecycleState(),
     ) {
@@ -1300,6 +1309,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     fun reloadOpenCodePage() {
         if (isContentDisposed()) return
         val serverUrl = serverManager.getBrowserUrl()
+        if (serverUrl == null && !serverManager.ownsProcess) return
         if (
             serverUrl == null ||
                 loadedServerRootUrl == null ||

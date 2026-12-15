@@ -91,6 +91,7 @@ internal constructor(
                     component.isShowing
             ) {
                 panel?.onHostChanged()
+                content()?.onPanelShown()
             }
         }
         // One dispatcher for the project's lifetime. Constructing a replacement must not steal

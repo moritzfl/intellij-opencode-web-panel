@@ -79,8 +79,8 @@ class OpenCodeSharedServiceLiveTest {
         Files.createDirectories(config.parent)
         Files.writeString(config, """{"port":$port}""")
         val launched = ConcurrentLinkedQueue<Process>()
-        fun launch() =
-            ProcessBuilder(cli, "serve", "--service", "--port", port.toString())
+        fun launch(builder: ProcessBuilder = ProcessBuilder(cli, "serve", "--service")) =
+            builder
                 .directory(root.toFile())
                 .apply {
                     val env = environment()
@@ -105,17 +105,8 @@ class OpenCodeSharedServiceLiveTest {
         val registry =
             OpenCodeServerBackendRegistry(
                 OpenCodeSharedServiceConnection(
-                    OpenCodeSharedServiceDiscovery(registration, config) {
-                        // Substitute a private foreground process for the daemonizing CLI command.
-                        val service = launch()
-                        OpenCodeJcefTestHelper.awaitCondition("private service registration") {
-                            check(service.isAlive) {
-                                "Install a supported CLI 2.x with serve --service"
-                            }
-                            Files.exists(registration)
-                        }
-                        true
-                    },
+                    // Exercise the production command, isolating only the home and environment.
+                    OpenCodeSharedServiceDiscovery(registration, config, launch = ::launch),
                 ),
             )
         app.replaceService(
@@ -181,22 +172,21 @@ class OpenCodeSharedServiceLiveTest {
         }
         fun evaluate(project: Project, js: String) =
             OpenCodeJcefTestHelper.evaluateString(browser(project), js)
+        fun connected(project: Project): OpenCodeSharedServiceBackend {
+            OpenCodeJcefTestHelper.awaitCondition("shared connection in ${project.name}") {
+                val backend = registry.backendFor(project) as? OpenCodeSharedServiceBackend
+                assertNull(backend?.startFailureMessage())
+                backend?.getConnection() != null
+            }
+            return registry.backendFor(project) as OpenCodeSharedServiceBackend
+        }
         try {
             val alpha = open("alpha")
-            OpenCodeJcefTestHelper.awaitCondition("offer explicit start without launching") {
-                (registry.backendFor(alpha) as? OpenCodeSharedServiceBackend)?.canStartService ==
-                    true
-            }
-            val a = registry.backendFor(alpha) as OpenCodeSharedServiceBackend
-            assertTrue(launched.isEmpty())
-            app.invokeAndWait { a.startService(alpha) }
-            OpenCodeJcefTestHelper.awaitCondition("alpha connected after explicit start") {
-                assertNull(a.startFailureMessage())
-                a.getConnection() != null
-            }
-            var process = launched.single()
             val beta = open("beta")
-            val b = registry.backendFor(beta)
+            val a = connected(alpha)
+            val b = connected(beta)
+            var process = launched.single()
+            assertEquals("http://127.0.0.1:$port", a.getServerUrl())
             for (project in listOf(alpha, beta)) {
                 val backend = registry.backendFor(project)
                 OpenCodeJcefTestHelper.awaitCondition("authenticated draft in ${project.name}") {
@@ -378,6 +368,12 @@ class OpenCodeSharedServiceLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("Disconnect unloaded the web client") {
                 browser(beta).cefBrowser.url.orEmpty().startsWith("data:")
             }
+            app.invokeAndWait {
+                frames.getValue(beta).isVisible = false
+                frames.getValue(beta).isVisible = true
+                OpenCodePanelController.getInstance(beta).content()!!.reloadOpenCodePage()
+                assertEquals(OpenCodeServerLifecycleState.STOPPED, b.getLifecycleState())
+            }
             assertTrue(process.isAlive)
             // Apply publishes an empty set for stopped panels. Replace the browser without
             // launching either runtime, then explicitly connect the new panel.
@@ -403,6 +399,56 @@ class OpenCodeSharedServiceLiveTest {
             close(beta)
             assertNull(b.getConnection())
             assertTrue(process.isAlive)
+            assertEquals(3, launched.size)
+
+            // A hard shutdown leaves the last boot's registration behind.
+            process.destroyForcibly().waitFor()
+            assertTrue(Files.exists(registration))
+            val gamma = open("gamma")
+            val g = connected(gamma)
+            assertEquals("http://127.0.0.1:$port", g.getServerUrl())
+            assertEquals(4, launched.size)
+            app.invokeAndWait { frames.getValue(gamma).isVisible = false }
+            terminate(launched.last())
+            g.verifyServerNow {}
+            OpenCodeJcefTestHelper.awaitCondition("health check does not start the service") {
+                g.canStartService
+            }
+            val rechecked = CountDownLatch(1)
+            g.restartServer(gamma, gamma.basePath, onStarted = {}, onFailed = rechecked::countDown)
+            OpenCodeJcefTestHelper.await(rechecked, "Reconnect stays read-only")
+            assertEquals(4, launched.size)
+            app.invokeAndWait { frames.getValue(gamma).isVisible = true }
+            OpenCodeJcefTestHelper.awaitCondition("reopening the panel starts the service") {
+                g.getConnection() != null
+            }
+            assertEquals(5, launched.size)
+            close(gamma)
+            val cold = launched.last()
+            assertTrue(cold.isAlive)
+
+            // Opt-out still attaches to an existing service. A missing one offers manual start.
+            OpenCodeSettingsState.getInstance().autoStartSharedService = false
+            val delta = open("delta")
+            val d = connected(delta)
+            assertEquals(5, launched.size)
+            terminate(cold)
+            OpenCodeJcefTestHelper.awaitCondition("passive checks offer manual start") {
+                d.canStartService
+            }
+            close(delta)
+            val epsilon = open("epsilon")
+            val e = registry.backendFor(epsilon) as OpenCodeSharedServiceBackend
+            OpenCodeJcefTestHelper.awaitCondition("opted out of starting the service") {
+                e.canStartService
+            }
+            assertEquals(5, launched.size)
+            app.invokeAndWait { e.startService(epsilon) }
+            connected(epsilon)
+            assertEquals(6, launched.size)
+            close(epsilon)
+            registry.dispose()
+            assertTrue(launched.last().isAlive)
         } finally {
             frames.keys.toList().forEach(::close)
             launched.filter(Process::isAlive).forEach(::terminate)

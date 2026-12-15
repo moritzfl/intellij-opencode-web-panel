@@ -7,11 +7,12 @@
 ### Added
 
 - Host CLI projects now share the background service with Desktop and the TUI
-  by default on OpenCode 2.x from 2.0.17. **Automatic** uses Dedicated Server on
-  older installations or when the service is disabled. You can select either
-  mode explicitly. Docker Sandbox takes precedence. Each workspace keeps its
-  own panel tabs, drafts and IDE notifications. Disconnecting or closing the
-  IDE leaves the service running.
+  by default on OpenCode 2.x from 2.0.17. Opening the panel starts the service
+  if needed, unless you turn off automatic startup under **Server → Host CLI**.
+  **Automatic** uses Dedicated Server on older installations or when the service
+  is disabled. You can select either mode explicitly. Docker Sandbox takes
+  precedence. Each workspace keeps its own panel tabs, drafts and IDE
+  notifications. Disconnecting or closing the IDE leaves the service running.
 
 ### Fixed
 

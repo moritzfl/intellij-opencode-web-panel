@@ -25,6 +25,12 @@ internal class OpenCodeSharedServiceConnection(
     private class Binding {
         val projects = mutableSetOf<Project>()
         val callbacks = mutableListOf<OpenCodeStartCallback>()
+        var start: Start? = null
+    }
+
+    enum class Start {
+        PANEL,
+        MANUAL,
     }
 
     private val bindings = mutableMapOf<OpenCodeSharedServiceBackend, Binding>()
@@ -45,7 +51,7 @@ internal class OpenCodeSharedServiceConnection(
         project: Project,
         callback: OpenCodeStartCallback?,
         reconnect: Boolean,
-        startIfMissing: Boolean,
+        start: Start?,
     ) {
         if (disposed || project.isDisposed) return
         val binding = bindings.getOrPut(backend) { Binding() }
@@ -56,24 +62,61 @@ internal class OpenCodeSharedServiceConnection(
             complete(backend, binding)
             return
         }
-        if (
+        val pending =
             state.lifecycle == OpenCodeServerLifecycleState.STARTING ||
                 state.lifecycle == OpenCodeServerLifecycleState.RESTARTING
-        )
-            return
-        transition(
-            backend,
-            State(
-                if (reconnect) OpenCodeServerLifecycleState.RESTARTING
-                else OpenCodeServerLifecycleState.STARTING,
-                state.generation + 1,
-            ),
-        )
-        worker.execute {
-            if (current(backend, binding)) refresh(if (startIfMissing) binding else null)
+        if (!pending) {
+            transition(
+                backend,
+                State(
+                    if (reconnect) OpenCodeServerLifecycleState.RESTARTING
+                    else OpenCodeServerLifecycleState.STARTING,
+                    state.generation + 1,
+                ),
+            )
+        }
+        if (start != null) requestStart(binding, start)
+        else if (!pending) {
+            val attempt = backend.state
+            worker.execute { if (backend.state === attempt) refresh() }
         }
         if (health == null)
             health = worker.scheduleWithFixedDelay({ refresh() }, 8, 8, TimeUnit.SECONDS)
+    }
+
+    /**
+     * Reopening a hidden panel can beat the next health check. Keep its live document if healthy.
+     */
+    @Synchronized
+    fun panelShown(backend: OpenCodeSharedServiceBackend) {
+        val binding = bindings[backend] ?: return // Includes an explicit Disconnect.
+        if (backend.getConnection() != null || backend.canStartService)
+            requestStart(binding, Start.PANEL)
+    }
+
+    private fun requestStart(binding: Binding, start: Start) {
+        if (binding.start != null) {
+            if (start == Start.MANUAL) binding.start = start
+            return
+        }
+        binding.start = start
+        worker.execute {
+            // Another panel may already have completed this request, or closed during its probe.
+            if (synchronized(this) { binding.start != null && binding in bindings.values })
+                refresh(allowStart = true)
+        }
+    }
+
+    @Synchronized
+    private fun requestedExecutable(): String? {
+        val settings = OpenCodeSettingsState.getInstance()
+        val requested =
+            bindings.values.any { binding ->
+                binding.start != null &&
+                    (binding.start == Start.MANUAL || settings.autoStartSharedService) &&
+                    binding.projects.any { !it.isDisposed }
+            }
+        return if (requested) settings.executablePath() else null
     }
 
     @Synchronized
@@ -119,15 +162,15 @@ internal class OpenCodeSharedServiceConnection(
     private fun current(backend: OpenCodeSharedServiceBackend, binding: Binding) =
         bindings[backend] === binding
 
-    private fun refresh(start: Binding? = null) {
+    private fun refresh(allowStart: Boolean = false) {
         val previous =
             synchronized(this) {
-                if (bindings.isEmpty() || (start != null && start !in bindings.values)) return
+                if (bindings.isEmpty()) return
                 endpoint
             }
         val found =
             try {
-                discovery.discover(previous, start != null)
+                discovery.discover(previous, if (allowStart) ::requestedExecutable else null)
             } catch (e: Exception) {
                 val failure =
                     e as? Failure ?: Failure("Could not read the OpenCode service registration.")
@@ -136,13 +179,17 @@ internal class OpenCodeSharedServiceConnection(
                     reader?.stop()
                     reader = null
                     endpoint = null
-                    bindings.forEach { (backend, binding) -> fail(backend, binding, failure) }
+                    bindings.forEach { (backend, binding) ->
+                        // A read-only check already in flight cannot consume a queued panel open.
+                        if (allowStart || binding.start == null) fail(backend, binding, failure)
+                    }
                 }
                 return
             }
         val pending =
             synchronized(this) {
                 if (bindings.isEmpty() || endpoint !== previous) return
+                bindings.values.forEach { it.start = null }
                 if (found !== previous) {
                     reader?.stop()
                     reader = null
@@ -247,6 +294,7 @@ internal class OpenCodeSharedServiceConnection(
             .syncPublisher(OpenCodeGlobalEventListener.TOPIC)
 
     private fun fail(backend: OpenCodeSharedServiceBackend, binding: Binding, failure: Failure) {
+        binding.start = null
         val old = backend.state
         if (old.failure?.detail == failure.detail && binding.callbacks.isEmpty()) return
         transition(
