@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.features
 
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 
 internal data class OpenCodeNotificationServerIdentity(
@@ -9,7 +10,10 @@ internal data class OpenCodeNotificationServerIdentity(
     val serverUrl: String,
     val notificationEpoch: Long,
     val directory: String = "",
-)
+    val backendId: String = OpenCodeServerBackend.NATIVE_ID,
+) {
+    fun key(value: String) = "$backendId/$value"
+}
 
 /** Drops queued or slow notification events when their originating server is no longer current. */
 internal class OpenCodeNotificationEventDispatcher(
@@ -31,6 +35,7 @@ internal class OpenCodeNotificationEventDispatcher(
         if (event.type !in OpenCodeNotificationEventProcessor.RELEVANT_EVENT_TYPES || !enabled())
             return
         val identity = serverIdentity(event.directory) ?: return
+        if (event.backendId != identity.backendId) return
         executeAsync {
             if (!stillCurrent(identity, event.directory)) return@executeAsync
             val outcome = process(event, identity) ?: return@executeAsync
@@ -57,7 +62,7 @@ internal class OpenCodeNotificationOutcomeDispatcher(
             identity: OpenCodeNotificationServerIdentity,
         ) -> Unit,
     private val dismiss: (key: String) -> Unit,
-    private val activeRequestKeys: () -> Set<String> = { emptySet() },
+    private val activeRequestKeys: (prefix: String) -> Set<String> = { emptySet() },
     private val executeOnUi: ((() -> Unit) -> Unit),
 ) {
     fun dispatch(
@@ -70,7 +75,8 @@ internal class OpenCodeNotificationOutcomeDispatcher(
             when (outcome) {
                 is OpenCodeNotificationEventProcessor.Outcome.Notify ->
                     notify(outcome.payload, identity)
-                is OpenCodeNotificationEventProcessor.Outcome.Dismiss -> dismiss(outcome.key)
+                is OpenCodeNotificationEventProcessor.Outcome.Dismiss ->
+                    dismiss(identity.key(outcome.key))
             }
         }
     }
@@ -81,7 +87,8 @@ internal class OpenCodeNotificationOutcomeDispatcher(
     ) {
         executeOnUi {
             if (!enabled() || serverIdentity(identity.directory) != identity) return@executeOnUi
-            (activeRequestKeys() - pendingKeys).forEach(dismiss)
+            (activeRequestKeys(identity.key("request:")) - pendingKeys.map(identity::key).toSet())
+                .forEach(dismiss)
         }
     }
 
@@ -136,52 +143,41 @@ internal class OpenCodePendingNotificationReconciler(
         ) -> Unit,
     private val executeAsync: ((() -> Unit) -> Unit),
 ) {
-    fun reconcile() {
+    fun reconcile(backendId: String? = null) {
         if (!enabled()) return
         executeAsync {
-            var allAuthoritative = true
-            val pending = mutableListOf<OpenCodePendingNotificationRequest>()
-            var keyIdentity: OpenCodeNotificationServerIdentity? = null
             for (directory in directories()) {
-                val identity = serverIdentity(directory)
-                if (identity == null) {
-                    allAuthoritative = false
-                    continue
-                }
-                if (!stillCurrent(identity, directory)) return@executeAsync
+                val identity = serverIdentity(directory) ?: continue
+                if (backendId != null && identity.backendId != backendId) continue
+                if (!enabled()) return@executeAsync
                 val result = load(identity, directory)
-                if (!stillCurrent(identity, directory)) return@executeAsync
-                allAuthoritative = allAuthoritative && result.authoritative
-                pending.addAll(result.requests)
-                if (keyIdentity == null) keyIdentity = identity
-            }
-            if (allAuthoritative) {
-                val identity = keyIdentity
-                if (identity != null && stillCurrent(identity, identity.directory)) {
-                    val pendingKeys = pending.mapTo(mutableSetOf()) { "request:${it.id}" }
+                if (!stillCurrent(identity, directory)) continue
+                // A disconnected or slow sibling is never authoritative for this Location.
+                if (result.authoritative) {
+                    val pendingKeys = result.requests.mapTo(mutableSetOf()) { "request:${it.id}" }
                     reconcileActiveRequestKeys(pendingKeys, identity)
                 }
-            }
-            for (request in pending.distinctBy { it.id }) {
-                val identity = serverIdentity(request.directory) ?: continue
-                if (!stillCurrent(identity, request.directory)) return@executeAsync
-                val properties =
-                    JsonObject().apply {
-                        addProperty("id", request.id)
-                        addProperty("sessionID", request.sessionID)
-                    }
-                val outcome =
-                    process(
-                        OpenCodeGlobalEvent(
-                            directory = request.directory,
-                            type = request.type,
-                            recordId = request.id,
-                            properties = properties,
-                        ),
-                        identity,
-                    ) ?: continue
-                if (!stillCurrent(identity, request.directory)) return@executeAsync
-                dispatch(outcome, identity)
+                for (request in result.requests.distinctBy { it.id }) {
+                    if (!stillCurrent(identity, directory)) break
+                    val properties =
+                        JsonObject().apply {
+                            addProperty("id", request.id)
+                            addProperty("sessionID", request.sessionID)
+                        }
+                    val outcome =
+                        process(
+                            OpenCodeGlobalEvent(
+                                directory = request.directory,
+                                type = request.type,
+                                recordId = request.id,
+                                properties = properties,
+                                backendId = identity.backendId,
+                            ),
+                            identity,
+                        ) ?: continue
+                    if (!stillCurrent(identity, directory)) break
+                    dispatch(outcome, identity)
+                }
             }
         }
     }

@@ -62,7 +62,7 @@ internal class OpenCodeSystemNotifications(
         synchronized(targets) { targets.add(this) }
         ensureGlobalEventSubscription()
         OpenCodeSoundService.ensureInstalled()
-        reconcilePendingRequests()
+        pendingReconciler.reconcile(serverManager.backendId)
         // Interacting with the panel that shows a session dismisses that session's
         // notifications: the user has seen what the notification pointed at. The tool-window
         // and application activation listeners cover the ways the panel can come into view.
@@ -98,7 +98,8 @@ internal class OpenCodeSystemNotifications(
         return object : NotificationAction(title) {
             override fun actionPerformed(e: AnActionEvent, notification: Notification) {
                 notification.expire()
-                replyToPermission(openCodeNotification, response, identity)
+                targetFor(openCodeNotification.directory)
+                    ?.replyToPermission(openCodeNotification, response, identity)
             }
         }
     }
@@ -109,23 +110,22 @@ internal class OpenCodeSystemNotifications(
         identity: OpenCodeNotificationServerIdentity,
     ) {
         if (!isCurrentServer(identity)) return
-        val serverUrl = serverManager.getServerUrl() ?: return
-        val password = serverManager.getServerPassword() ?: return
+        val connection = serverManager.getConnection() ?: return
         ApplicationManager.getApplication().executeOnPooledThread {
             if (!isCurrentServer(identity)) return@executeOnPooledThread
             val accepted =
                 OpenCodeServerProtocol.replyToPermission(
-                    serverUrl,
-                    OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                    connection.url,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                     openCodeNotification.directory,
                     openCodeNotification.sessionID,
                     openCodeNotification.requestID,
                     response,
-                    wireProtocol = serverManager.getWireProtocol(),
+                    wireProtocol = connection.wireProtocol,
                 )
             if (accepted) return@executeOnPooledThread
             ApplicationManager.getApplication().invokeLater {
-                if (project.isDisposed) return@invokeLater
+                if (project.isDisposed || !isCurrentServer(identity)) return@invokeLater
                 NotificationGroupManager.getInstance()
                     .getNotificationGroup(OpenCodeServerProtocol.NOTIFICATION_GROUP_ID)
                     ?.createNotification(
@@ -139,9 +139,12 @@ internal class OpenCodeSystemNotifications(
     }
 
     private fun isCurrentServer(identity: OpenCodeNotificationServerIdentity): Boolean {
-        return serverManager.getLifecycleState() == OpenCodeServerLifecycleState.RUNNING &&
-            serverManager.getServerGeneration() == identity.generation &&
-            serverManager.getServerUrl() == identity.serverUrl &&
+        val connection = serverManager.getConnection() ?: return false
+        return !disposed &&
+            identity.backendId == serverManager.backendId &&
+            serverManager.getLifecycleState() == OpenCodeServerLifecycleState.RUNNING &&
+            connection.generation == identity.generation &&
+            connection.url == identity.serverUrl &&
             notificationEpoch.get() == identity.notificationEpoch
     }
 
@@ -181,7 +184,7 @@ internal class OpenCodeSystemNotifications(
             val sessionID =
                 OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url)
                     ?: return@invokeLater
-            dismissByKey("session:$sessionID")
+            dismissByKeyNow("${serverManager.backendId}/session:$sessionID")
         }
     }
 
@@ -189,8 +192,9 @@ internal class OpenCodeSystemNotifications(
         dismissNotificationsForViewedSession()
     }
 
-    private fun openSession(sessionID: String) {
-        val serverUrl = serverManager.getServerUrl() ?: return
+    private fun openSession(sessionID: String, identity: OpenCodeNotificationServerIdentity) {
+        if (!isCurrentServer(identity)) return
+        val serverUrl = serverManager.getBrowserUrl() ?: return
         if (!isProjectOpen()) return
         // Always use the 1.18 server session URL. Legacy directory routes force a reload/redirect
         // even when the panel is already on the same session under /server/.../session/<id>.
@@ -200,7 +204,7 @@ internal class OpenCodeSystemNotifications(
                 sessionID.takeIf(OpenCodeServerProtocol::isSessionId),
             )
         activatePanel {
-            if (disposed || project.isDisposed) return@activatePanel
+            if (project.isDisposed || !isCurrentServer(identity)) return@activatePanel
             if (
                 !OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                     serverUrl,
@@ -214,7 +218,7 @@ internal class OpenCodeSystemNotifications(
             // The user is now looking at the notified session; its other notifications
             // (e.g. an earlier "response ready") are obsolete too.
             sessionID.takeIf(OpenCodeServerProtocol::isSessionId)?.let {
-                dismissByKey("session:$it")
+                dismissByKeyNow(identity.key("session:$it"))
             }
         }
     }
@@ -260,7 +264,7 @@ internal class OpenCodeSystemNotifications(
                 serverIdentity = ::identityForDirectory,
                 notify = ::showNow,
                 dismiss = ::dismissByKeyNow,
-                activeRequestKeys = { activeNotifications.keys("request:") },
+                activeRequestKeys = activeNotifications::keys,
                 executeOnUi = { task ->
                     ApplicationManager.getApplication().invokeLater { task() }
                 },
@@ -301,11 +305,11 @@ internal class OpenCodeSystemNotifications(
                 OpenCodeGlobalEventListener.TOPIC,
                 object : OpenCodeGlobalEventListener {
                     override fun connected(backendId: String) {
-                        reconcilePendingRequests()
+                        pendingReconciler.reconcile(backendId)
                     }
 
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
-                        handleGlobalEvent(event)
+                        eventDispatcher.eventReceived(event)
                     }
                 },
             )
@@ -330,7 +334,7 @@ internal class OpenCodeSystemNotifications(
                 object : OpenCodeSettingsListener {
                     override fun systemNotificationsChanged(enabled: Boolean) {
                         if (enabled) {
-                            reconcilePendingRequests()
+                            pendingReconciler.reconcile()
                         } else {
                             notificationInvalidator.invalidate()
                         }
@@ -339,27 +343,18 @@ internal class OpenCodeSystemNotifications(
             )
         }
 
-        private fun handleGlobalEvent(event: OpenCodeGlobalEvent) {
-            if (event.type !in OpenCodeNotificationEventProcessor.RELEVANT_EVENT_TYPES) return
-            if (targetFor(event.directory)?.serverManager?.backendId != event.backendId) return
-            eventDispatcher.eventReceived(event)
-        }
-
-        private fun reconcilePendingRequests() {
-            pendingReconciler.reconcile()
-        }
-
         private fun identityForDirectory(directory: String): OpenCodeNotificationServerIdentity? {
             val serverManager = targetFor(directory)?.serverManager ?: return null
             if (serverManager.getLifecycleState() != OpenCodeServerLifecycleState.RUNNING)
                 return null
-            val serverUrl = serverManager.getServerUrl() ?: return null
-            val generation = serverManager.getServerGeneration().takeIf { it > 0L } ?: return null
+            val connection =
+                serverManager.getConnection()?.takeIf { it.generation > 0L } ?: return null
             return OpenCodeNotificationServerIdentity(
-                generation,
-                serverUrl,
+                connection.generation,
+                connection.url,
                 notificationEpoch.get(),
                 directory,
+                serverManager.backendId,
             )
         }
 
@@ -368,15 +363,15 @@ internal class OpenCodeSystemNotifications(
             sessionID: String,
         ): OpenCodeSessionInfo? {
             val serverManager = targetFor(directory)?.serverManager ?: return null
-            val serverUrl = serverManager.getServerUrl() ?: return null
-            val password = serverManager.getServerPassword() ?: return null
+            val connection = serverManager.getConnection() ?: return null
             return OpenCodeServerProtocol.fetchSessionInfo(
-                serverUrl,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
-                directory,
-                sessionID,
-                wireProtocol = serverManager.getWireProtocol(),
-            )
+                    connection.url,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+                    directory,
+                    sessionID,
+                    wireProtocol = connection.wireProtocol,
+                )
+                ?.takeIf { connection.sameProcess(serverManager.getConnection()) }
         }
 
         private fun loadPendingNotificationRequests(
@@ -388,11 +383,12 @@ internal class OpenCodeSystemNotifications(
             val serverManager =
                 targetFor(directory)?.serverManager
                     ?: return OpenCodePendingNotificationLoad(emptyList(), false)
-            val password =
-                serverManager.getServerPassword()
-                    ?: return OpenCodePendingNotificationLoad(emptyList(), false)
-            val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(password)
-            val wireProtocol = serverManager.getWireProtocol()
+            val connection =
+                serverManager.getConnection()?.takeIf {
+                    it.url == identity.serverUrl && it.generation == identity.generation
+                } ?: return OpenCodePendingNotificationLoad(emptyList(), false)
+            val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+            val wireProtocol = connection.wireProtocol
             val permissions =
                 OpenCodeServerProtocol.fetchPendingRequestsResult(
                     identity.serverUrl,
@@ -447,15 +443,6 @@ internal class OpenCodeSystemNotifications(
             )
         }
 
-        private fun dismissByKey(key: String) {
-            val application = ApplicationManager.getApplication()
-            if (application.isDispatchThread) {
-                dismissByKeyNow(key)
-            } else {
-                application.invokeLater { dismissByKeyNow(key) }
-            }
-        }
-
         private fun dismissByKeyNow(key: String) {
             val toExpire = activeNotifications.removeByKey(key)
             if (toExpire.isEmpty()) return
@@ -476,7 +463,7 @@ internal class OpenCodeSystemNotifications(
             val requestKey =
                 openCodeNotification.requestID
                     .takeIf { OpenCodeServerProtocol.isOpenCodeRecordId(it) }
-                    ?.let { "request:$it" }
+                    ?.let { identity.key("request:$it") }
             if (requestKey != null && activeNotifications.containsKey(requestKey)) return
             if (
                 !markRecent(
@@ -530,22 +517,18 @@ internal class OpenCodeSystemNotifications(
                     override fun actionPerformed(e: AnActionEvent, notification: Notification) {
                         notification.expire()
                         targetFor(openCodeNotification.directory)
-                            ?.openSession(openCodeNotification.sessionID)
+                            ?.openSession(openCodeNotification.sessionID, identity)
                     }
                 },
             )
             OpenCodeServerProtocol.notificationDismissKeys(openCodeNotification).forEach { key ->
-                registerForAutoDismiss(key, ideNotification)
+                activeNotifications.register(identity.key(key), ideNotification)
             }
             if (!target.isCurrentServer(identity)) {
                 ideNotification.expire()
                 return
             }
             ideNotification.notify(target.project)
-        }
-
-        private fun registerForAutoDismiss(key: String, notification: Notification) {
-            activeNotifications.register(key, notification)
         }
 
         private fun targetFor(directory: String): OpenCodeSystemNotifications? {

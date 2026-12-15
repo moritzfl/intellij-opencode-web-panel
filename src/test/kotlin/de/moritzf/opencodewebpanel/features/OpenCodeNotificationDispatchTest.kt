@@ -112,9 +112,9 @@ class OpenCodeNotificationDispatchTest {
             OpenCodeNotificationOutcomeDispatcher(
                 enabled = { true },
                 serverIdentity = { _ -> identity },
-                notify = { payload, _ ->
+                notify = { payload, owner ->
                     actions += "notify"
-                    active += "request:${payload.requestID}"
+                    active += owner.key("request:${payload.requestID}")
                 },
                 dismiss = { key ->
                     actions += "dismiss"
@@ -179,9 +179,9 @@ class OpenCodeNotificationDispatchTest {
             OpenCodeNotificationOutcomeDispatcher(
                 enabled = { true },
                 serverIdentity = { _ -> identity },
-                notify = { payload, _ ->
+                notify = { payload, owner ->
                     actions += "notify"
-                    active += "request:${payload.requestID}"
+                    active += owner.key("request:${payload.requestID}")
                 },
                 dismiss = { key ->
                     actions += "dismiss"
@@ -224,6 +224,44 @@ class OpenCodeNotificationDispatchTest {
 
         assertEquals(listOf("notify", "dismiss"), actions)
         assertTrue(active.isEmpty())
+    }
+
+    @Test
+    fun reconnectOnlyReconcilesItsOwnLocationOnASharedServer() {
+        val first =
+            OpenCodeNotificationServerIdentity(1L, "http://127.0.0.1:4096", 0L, "/a", "service:a")
+        val second = first.copy(directory = "/b", backendId = "service:b")
+        val identities = listOf(first, second).associateBy { it.directory }
+        val active = OpenCodeActiveNotificationRegistry<String>()
+        active.register(first.key("request:per_a"), "a")
+        active.register(second.key("request:per_b"), "b")
+        val loaded = mutableListOf<String>()
+        val outcomes =
+            OpenCodeNotificationOutcomeDispatcher(
+                enabled = { true },
+                serverIdentity = identities::get,
+                notify = { _, _ -> error("no pending requests") },
+                dismiss = { active.removeByKey(it) },
+                activeRequestKeys = active::keys,
+                executeOnUi = { it() },
+            )
+        val reconciler =
+            OpenCodePendingNotificationReconciler(
+                enabled = { true },
+                serverIdentity = identities::get,
+                directories = { identities.keys.toList() },
+                load = { _, directory ->
+                    loaded += directory
+                    OpenCodePendingNotificationLoad(emptyList(), authoritative = true)
+                },
+                reconcileActiveRequestKeys = outcomes::reconcileRequestKeys,
+                process = { _, _ -> null },
+                dispatch = outcomes::dispatch,
+                executeAsync = { it() },
+            )
+        reconciler.reconcile(first.backendId)
+        assertEquals(listOf("/a"), loaded)
+        assertEquals(setOf(second.key("request:per_b")), active.keys(""))
     }
 
     @Test
