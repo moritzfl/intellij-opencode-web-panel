@@ -3,19 +3,24 @@ package de.moritzf.opencodewebpanel.server
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
+import com.intellij.serviceContainer.NonInjectable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 
 /**
- * Application-wide map from canonical directory to the OpenCode backend that owns that origin. Host
- * CLI and Docker Sandbox are both one process per workspace.
+ * Application-wide map from canonical directory to browser origin. Dedicated and sandbox servers
+ * own one process per workspace; shared origins borrow one external service.
  */
-class OpenCodeServerBackendRegistry : Disposable {
+class OpenCodeServerBackendRegistry
+@NonInjectable
+internal constructor(
+    private val service: OpenCodeSharedServiceConnection,
+) : Disposable {
+    constructor() : this(OpenCodeSharedServiceConnection())
 
     private val lock = Any()
     private val nativeBackends = linkedMapOf<String, SharedOpenCodeServerManager>()
     private val serviceBackends = linkedMapOf<String, OpenCodeSharedServiceBackend>()
-    private val service = OpenCodeSharedServiceConnection()
     private val sbxBackends = linkedMapOf<String, SbxOpenCodeServerBackend>()
 
     companion object {

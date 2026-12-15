@@ -53,7 +53,12 @@ jobs:
           node scripts/check-browser-contract.mjs
       - name: Exercise real JCEF callbacks, injection lifecycle, replacement, editor transfers, and clipboard
         run: |
+          extra=()
+          if [[ '${{ matrix.version }}' == '2.x' ]]; then
+            extra=(--tests '*OpenCodeSharedServiceLiveTest')
+          fi
           xvfb-run --auto-servernum ./gradlew test --rerun -Pjcef \
+            "${extra[@]}" \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.firstDocumentDeliversRendererHeartbeatsWithoutReload' \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.panelInjectionLifecycleDeliversHeartbeatsAndRemovesDisabledPatches' \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.homeRouteSurvivesRepeatedBackendBrowserReplacement' \
@@ -64,11 +69,15 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { readFileSync } from 'node:fs';
-          const xml = readFileSync('build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.OpenCodeJcefLiveRuntimeSwitchTest.xml', 'utf8');
-          const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
-          for (const [key, expected] of Object.entries({ tests: 6, skipped: 0, failures: 0, errors: 0 })) {
-            const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
-            if (Number(actual) !== expected) throw new Error(`${key}: expected ${expected}, got ${actual}`);
+          const suites = { OpenCodeJcefLiveRuntimeSwitchTest: 6 };
+          if ('${{ matrix.version }}' === '2.x') suites.OpenCodeSharedServiceLiveTest = 1;
+          for (const [name, tests] of Object.entries(suites)) {
+            const xml = readFileSync(`build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.${name}.xml`, 'utf8');
+            const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
+            for (const [key, expected] of Object.entries({ tests, skipped: 0, failures: 0, errors: 0 })) {
+              const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
+              if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
+            }
           }
           JS
       - name: Upload JCEF diagnostics

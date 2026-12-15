@@ -1,0 +1,412 @@
+package de.moritzf.opencodewebpanel.jcef
+
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.ex.ProjectManagerEx
+import com.intellij.openapi.project.impl.ProjectImpl
+import com.intellij.openapi.wm.impl.IdeGlassPaneImpl
+import com.intellij.testFramework.ApplicationRule
+import com.intellij.testFramework.DisposableRule
+import com.intellij.testFramework.replaceService
+import com.intellij.ui.jcef.JBCefBrowser
+import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
+import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
+import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.swing.JFrame
+import org.cef.browser.CefBrowser
+import org.cef.browser.CefFrame
+import org.cef.handler.CefLoadHandlerAdapter
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.ClassRule
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** Opt-in. Use a foreground service in a private home; never run service stop against the host. */
+class OpenCodeSharedServiceLiveTest {
+    companion object {
+        @ClassRule @JvmField val application = ApplicationRule()
+    }
+
+    @get:Rule val disposable = DisposableRule()
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun twoPanelsShareOneServiceAndRecoverFromExternalReplacement() {
+        OpenCodeJcefTestHelper.assumeHarnessEnabled()
+        val cli =
+            System.getenv("OPENCODE_JCEF_EXECUTABLE")
+                ?: checkNotNull(OpenCodeServerProtocol.detectExecutablePath())
+        val cliVersion =
+            OpenCodeServerProtocol.parseOpenCodeVersion(
+                OpenCodeExecutableProbes.openCode(cli).version,
+            )
+        val minimum = OpenCodeSharedServiceDiscovery.MINIMUM_VERSION
+        assumeTrue(
+            "Requires OpenCode 2.x from $minimum",
+            cliVersion != null &&
+                cliVersion.major == 2 &&
+                cliVersion >= requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion(minimum)),
+        )
+        val root = temp.root.toPath().toRealPath()
+        var port = ServerSocket(0).use { it.localPort }
+        val config = root.resolve("config/opencode/service.json")
+        val registration = root.resolve("state/opencode/service.json")
+        Files.createDirectories(config.parent)
+        Files.writeString(config, """{"port":$port}""")
+        val launched = ConcurrentLinkedQueue<Process>()
+        fun launch() =
+            ProcessBuilder(cli, "serve", "--service", "--port", port.toString())
+                .directory(root.toFile())
+                .apply {
+                    val env = environment()
+                    env.keys.retainAll(setOf("PATH", "SystemRoot", "TMPDIR", "TEMP"))
+                    env["HOME"] = root.toString()
+                    env["OPENCODE_TEST_HOME"] = root.toString()
+                    env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+                    env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+                    for (dir in listOf("state", "config", "cache", "data")) {
+                        env["XDG_${dir.uppercase()}_HOME"] = root.resolve(dir).toString()
+                    }
+                }
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .redirectError(ProcessBuilder.Redirect.DISCARD)
+                .start()
+                .also(launched::add)
+        fun terminate(process: Process) {
+            process.destroy()
+            if (!process.waitFor(8, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
+        }
+        val app = ApplicationManager.getApplication()
+        val registry =
+            OpenCodeServerBackendRegistry(
+                OpenCodeSharedServiceConnection(
+                    OpenCodeSharedServiceDiscovery(registration, config) {
+                        // Substitute a private foreground process for the daemonizing CLI command.
+                        val service = launch()
+                        OpenCodeJcefTestHelper.awaitCondition("private service registration") {
+                            check(service.isAlive) {
+                                "Install a supported CLI 2.x with serve --service"
+                            }
+                            Files.exists(registration)
+                        }
+                        true
+                    },
+                ),
+            )
+        app.replaceService(
+            OpenCodeServerBackendRegistry::class.java,
+            registry,
+            disposable.disposable,
+        )
+        app.replaceService(
+            OpenCodeSettingsState::class.java,
+            OpenCodeSettingsState().apply {
+                useSharedService = true
+                waitForIntellijMcpServer = false
+                notifyOpenCodeUpdates = false
+            },
+            disposable.disposable,
+        )
+        val projects = ProjectManagerEx.getInstanceEx()
+        val frames = mutableMapOf<Project, JFrame>()
+        val events = ConcurrentLinkedQueue<OpenCodeGlobalEvent>()
+        app.messageBus
+            .connect(disposable.disposable)
+            .subscribe(
+                OpenCodeGlobalEventListener.TOPIC,
+                object : OpenCodeGlobalEventListener {
+                    override fun eventReceived(event: OpenCodeGlobalEvent) {
+                        events.add(event)
+                    }
+                },
+            )
+        fun open(name: String): Project {
+            val dir = Files.createDirectory(root.resolve(name))
+            val project =
+                checkNotNull(
+                    projects.newProject(dir, OpenProjectTask.build().withProjectName(name)),
+                )
+            project.putUserData(ProjectImpl.RUN_START_UP_ACTIVITIES, false)
+            projects.openProject(dir, OpenProjectTask.build().withProject(project))
+            val controller = OpenCodePanelController.getInstance(project)
+            app.invokeAndWait {
+                controller.ensurePanel()
+                frames[project] =
+                    JFrame(name).apply {
+                        glassPane = IdeGlassPaneImpl(rootPane)
+                        setSize(850, 650)
+                        add(controller.toolWindowComponent)
+                        isVisible = true
+                    }
+            }
+            return project
+        }
+        fun close(project: Project) = app.invokeAndWait {
+            frames.remove(project)?.dispose()
+            projects.forceCloseProject(project)
+        }
+        fun browser(project: Project): JBCefBrowser {
+            val content = checkNotNull(OpenCodePanelController.getInstance(project).content())
+            return OpenCodeWebToolWindowContent::class
+                .java
+                .getDeclaredField("browser")
+                .apply { isAccessible = true }
+                .get(content) as JBCefBrowser
+        }
+        fun evaluate(project: Project, js: String) =
+            OpenCodeJcefTestHelper.evaluateString(browser(project), js)
+        try {
+            val alpha = open("alpha")
+            val a = registry.backendFor(alpha) as OpenCodeSharedServiceBackend
+            OpenCodeJcefTestHelper.awaitCondition("offer explicit start without launching") {
+                a.canStartService
+            }
+            assertTrue(launched.isEmpty())
+            app.invokeAndWait { a.startService(alpha) }
+            OpenCodeJcefTestHelper.awaitCondition("alpha connected after explicit start") {
+                assertNull(a.startFailureMessage())
+                a.getConnection() != null
+            }
+            var process = launched.single()
+            val beta = open("beta")
+            val b = registry.backendFor(beta)
+            for (project in listOf(alpha, beta)) {
+                val backend = registry.backendFor(project)
+                OpenCodeJcefTestHelper.awaitCondition("authenticated draft in ${project.name}") {
+                    assertNull(backend.startFailureMessage())
+                    backend.getConnection() != null &&
+                        browser(project)
+                            .cefBrowser
+                            .url
+                            .orEmpty()
+                            .startsWith("${backend.getBrowserUrl()}/new-session") &&
+                        evaluate(
+                            project,
+                            "!!document.querySelector('main [contenteditable=true]')",
+                        ) == "true"
+                }
+                assertEquals(
+                    project.basePath,
+                    evaluate(
+                        project,
+                        "JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))[0].directory",
+                    ),
+                )
+            }
+            assertNotEquals(a.getBrowserUrl(), b.getBrowserUrl())
+            val connection = checkNotNull(b.getConnection())
+            assertEquals(connection.url, a.getServerUrl())
+            assertTrue(connection.password == a.getServerPassword())
+            val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+            fun post(path: String, body: String): JsonObject {
+                val response =
+                    OpenCodeHttpTransport.httpPostJsonResponse(
+                        connection.url + path,
+                        auth,
+                        body,
+                        2000,
+                        8000,
+                        65536,
+                    )
+                return JsonParser.parseString((response as OpenCodeProtocolResult.Success).value)
+                    .asJsonObject
+                    .getAsJsonObject("data")
+            }
+            val session =
+                post(
+                        "/api/session",
+                        JsonObject()
+                            .apply {
+                                add(
+                                    "location",
+                                    JsonObject().apply { addProperty("directory", beta.basePath) },
+                                )
+                                add(
+                                    "permissions",
+                                    JsonParser.parseString(
+                                        """[{"action":"fixture","resource":"*","effect":"ask"}]""",
+                                    ),
+                                )
+                            }
+                            .toString(),
+                    )
+                    .get("id")
+                    .asString
+            val path = "/api/session/$session/form"
+            val id =
+                post(path, """{"title":"Test form","fields":[{"type":"string","key":"sample"}]}""")
+                    .get("id")
+                    .asString
+            OpenCodeJcefTestHelper.awaitCondition("form delivered to beta") {
+                events.any {
+                    it.backendId == b.backendId &&
+                        it.type.startsWith("form.") &&
+                        it.properties.toString().contains(id)
+                }
+            }
+            assertTrue(
+                events.none {
+                    it.backendId == a.backendId && it.properties.toString().contains(id)
+                },
+            )
+            close(alpha)
+            assertNull(a.getConnection())
+            assertTrue(process.isAlive)
+            assertTrue(
+                OpenCodeHttpTransport.httpPostJson(
+                    connection.url + "$path/$id/reply",
+                    auth,
+                    """{"answer":{"sample":"done"}}""",
+                    2000,
+                    5000,
+                ),
+            )
+            val permission =
+                post(
+                    "/api/session/$session/permission",
+                    """{"action":"fixture","resources":["sample.txt"]}""",
+                )
+            assertEquals("ask", permission.get("effect").asString)
+            val requestID = permission.get("id").asString
+            OpenCodeJcefTestHelper.awaitCondition("one permission request in beta") {
+                events.any {
+                    it.type == "permission.asked" && it.properties.toString().contains(requestID)
+                }
+            }
+            assertTrue(
+                OpenCodeServerProtocol.replyToPermission(
+                    connection.url,
+                    auth,
+                    checkNotNull(beta.basePath),
+                    session,
+                    requestID,
+                    OpenCodePermissionResponse.ONCE,
+                    wireProtocol = connection.wireProtocol,
+                ),
+            )
+            OpenCodeJcefTestHelper.awaitCondition("permission reply in beta") {
+                events.any {
+                    it.type == "permission.replied" && it.properties.toString().contains(requestID)
+                }
+            }
+            assertEquals(
+                listOf(b.backendId),
+                events
+                    .filter {
+                        it.type == "permission.asked" &&
+                            it.properties.toString().contains(requestID)
+                    }
+                    .map { it.backendId },
+            )
+            fun expectReload(description: String, action: () -> Unit) {
+                // A new connection can be published while the old document is still alive.
+                // Evaluating JS across the subsequent navigation loses the console callback.
+                val client = browser(beta)
+                val loaded = CountDownLatch(1)
+                val handler =
+                    object : CefLoadHandlerAdapter() {
+                        override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
+                            if (
+                                frame?.isMain == true &&
+                                    status == 200 &&
+                                    frame.url.startsWith("${b.getBrowserUrl()}/")
+                            )
+                                loaded.countDown()
+                        }
+                    }
+                client.jbCefClient.addLoadHandler(handler, client.cefBrowser)
+                try {
+                    action()
+                    OpenCodeJcefTestHelper.await(loaded, description)
+                    OpenCodeJcefTestHelper.awaitCondition("usable panel after $description") {
+                        evaluate(
+                            beta,
+                            "!!document.querySelector('main [contenteditable=true], [data-component=home-session-search]')",
+                        ) == "true"
+                    }
+                } finally {
+                    client.jbCefClient.removeLoadHandler(handler, client.cefBrowser)
+                }
+            }
+            expectReload("external restart") {
+                terminate(process)
+                process = launch()
+            }
+            assertTrue(b.getConnection()?.let { !it.sameProcess(connection) } == true)
+            expectReload("explicit Reconnect") {
+                app.invokeAndWait { OpenCodeProjectRuntime.getInstance(beta).restart() }
+            }
+            assertTrue(process.isAlive)
+            val oldOrigin = b.getBrowserUrl()
+            expectReload("service moved to another port") {
+                port = ServerSocket(0).use { it.localPort }
+                terminate(process)
+                Files.writeString(config, """{"port":$port}""")
+                process = launch()
+            }
+            assertNotEquals(oldOrigin, b.getBrowserUrl())
+            assertEquals("http://127.0.0.1:$port", b.getServerUrl())
+            b.stopServer()
+            assertNull(b.getConnection())
+            OpenCodeJcefTestHelper.awaitCondition("Disconnect unloaded the web client") {
+                browser(beta).cefBrowser.url.orEmpty().startsWith("data:")
+            }
+            assertTrue(process.isAlive)
+            // Apply publishes an empty set for stopped panels. Replace the browser without
+            // launching either runtime, then explicitly connect the new panel.
+            for (shared in listOf(false, true)) {
+                val oldBrowser = browser(beta)
+                app.invokeAndWait {
+                    OpenCodeSettingsState.getInstance().useSharedService = shared
+                    app.messageBus
+                        .syncPublisher(OpenCodeSettingsListener.TOPIC)
+                        .serverRestartRequested(OpenCodeRestartScope.NATIVE, emptySet())
+                }
+                OpenCodeJcefTestHelper.awaitCondition("stopped panel runtime switch") {
+                    browser(beta) !== oldBrowser
+                }
+                assertEquals(
+                    OpenCodeServerLifecycleState.STOPPED,
+                    registry.backendFor(beta).getLifecycleState(),
+                )
+            }
+            expectReload("explicit Connect") {
+                app.invokeAndWait { OpenCodeProjectRuntime.getInstance(beta).restart() }
+            }
+            close(beta)
+            assertNull(b.getConnection())
+            assertTrue(process.isAlive)
+        } finally {
+            frames.keys.toList().forEach(::close)
+            launched.filter(Process::isAlive).forEach(::terminate)
+        }
+    }
+}
