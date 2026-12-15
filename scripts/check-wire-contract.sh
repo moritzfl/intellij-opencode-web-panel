@@ -99,8 +99,9 @@ if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
-if (shared && !load('location')?.project?.id) {
-  failures.push('/api/location did not identify its project');
+const project = load('location')?.project;
+if (shared && (!project?.id || typeof project.canonical !== 'string')) {
+  failures.push('/api/location did not identify its project and canonical checkout');
 }
 if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsolute(directory) || win32.isAbsolute(directory))) {
   failures.push('/api/location did not return an absolute directory');

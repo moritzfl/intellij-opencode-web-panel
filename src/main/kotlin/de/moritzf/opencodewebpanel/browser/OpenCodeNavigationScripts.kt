@@ -18,6 +18,7 @@ internal object OpenCodeNavigationScripts {
     fun buildShortcutDispatchScript(
         newLayoutKeybinds: List<String>,
         classicKeybinds: List<String>,
+        requiredPageUrl: String? = null,
     ): String? {
         if (newLayoutKeybinds.isEmpty() && classicKeybinds.isEmpty()) return null
         val newLayout =
@@ -34,10 +35,17 @@ internal object OpenCodeNavigationScripts {
             } else {
                 "document.querySelector('[data-slot=\"titlebar-v2\"]') ? $newLayout : $classic"
             }
+        val guard =
+            requiredPageUrl
+                ?.let {
+                    "if (location.href !== '${escapeJavaScript(it)}' || !document.querySelector('[data-component=\"composer-editor\"]')) return;"
+                }
+                .orEmpty()
         @Language("JavaScript")
         val script =
             $$"""
             (() => {
+              $$guard
               const configs = $${configs};
               const isMac = /(Mac|iPod|iPhone|iPad)/.test(navigator.platform);
               const namedKeys = {

@@ -39,6 +39,8 @@ internal object OpenCodeStorageScripts {
         serverUrl: String? = null,
         selectLegacyProject: Boolean = true,
         backendId: String? = null,
+        sharedProjectID: String? = null,
+        sharedProjectRoot: String? = null,
     ): String? {
         if (projectBasePath.isNullOrBlank()) return null
         val directory = escapeJavaScript(projectBasePath)
@@ -61,7 +63,17 @@ internal object OpenCodeStorageScripts {
                 state.lastProject[scope] = directory;
                 """
                     .trimIndent()
+            } else if (sharedProjectID != null) {
+                """
+                const projectID = '${escapeJavaScript(sharedProjectID)}';
+                state.lastProjectID = { ...state.lastProjectID, [scope]: projectID };
+                const used = state.usedProjectIDs?.[scope];
+                if (!Array.isArray(used) || !used.includes(projectID)) {
+                  state.usedProjectIDs = { ...state.usedProjectIDs, [scope]: [projectID, ...(Array.isArray(used) ? used : [])] };
+                }
+                """
             } else ""
+        val sharedSeed = if (sharedProjectID == null) "" else sharedDraftSeed(sharedProjectRoot)
         @Language("JavaScript")
         val permissionOwnerSeed =
             backendId
@@ -157,6 +169,7 @@ internal object OpenCodeStorageScripts {
                   $$legacySelection
                   const nextRaw = JSON.stringify(state);
                   if (nextRaw !== raw) window.localStorage.setItem(storageKey, nextRaw);
+                  $$sharedSeed
                 }
               } catch (error) {
                 if (window.console && window.console.warn) {
@@ -169,11 +182,70 @@ internal object OpenCodeStorageScripts {
     }
 
     /**
+     * A service's default project can be unrelated to this panel. Seed an empty window once,
+     * leaving Home, notifications and existing tabs to the SPA. Older 2.x and native New Tab
+     * resolve Local to the main checkout even for a draft opened in a subdirectory.
+     */
+    @Language("JavaScript")
+    private fun sharedDraftSeed(projectRoot: String?): String =
+        $$"""
+        if (window.__ocwpSharedDrafts) return;
+        window.__ocwpSharedDrafts = true;
+        const key = 'opencode.window.browser.dat:tabs';
+        const tabs = () => JSON.parse(localStorage.getItem(key) || '[]');
+        if (location.pathname === '/' && document.readyState === 'loading' && tabs().length === 0) {
+          const draftID = crypto.randomUUID();
+          localStorage.setItem(key, JSON.stringify([
+            { type: 'draft', server: location.origin, draftID, directory, worktree: directory }
+          ]));
+          history.replaceState(history.state, '', '/new-session?draftId=' + draftID);
+        }
+        const root = '$${escapeJavaScript(projectRoot.orEmpty())}';
+        if (!root || sameWorktree(root, directory)) return;
+        const currentDraft = () => {
+          if (location.pathname !== '/new-session') return;
+          const id = new URLSearchParams(location.search).get('draftId');
+          try {
+            return tabs().find(t => t.type === 'draft' && t.server === location.origin && t.draftID === id);
+          } catch (_) {}
+        };
+        // Recent versions navigate optimistically to the new session before issuing the POST.
+        let pending;
+        window.navigation?.addEventListener('navigate', e => {
+          const target = new URL(e.destination.url);
+          if (target.href === location.href) return;
+          pending = target.origin === location.origin && /^\/server\/[^/]+\/session\/ses_/.test(target.pathname)
+            ? { url: target.href, draft: currentDraft() } : undefined;
+        });
+        const previousFetch = window.fetch;
+        window.fetch = async function(input, init) {
+          if (input instanceof Request && input.method === 'POST' && !init?.body &&
+              input.url === location.origin + '/api/session') {
+            const active = currentDraft();
+            const draft = active ?? (pending?.url === location.href ? pending.draft : undefined);
+            pending = undefined;
+            // Home creates a draft at the checkout root. An explicit workspace choice
+            // persists a worktree (including "main"); leave those and other projects alone.
+            if (draft && (sameWorktree(draft.directory, directory) || sameWorktree(draft.directory, root)) &&
+                (!draft.worktree || sameWorktree(draft.worktree, directory))) {
+              const body = await input.clone().json().catch(() => null);
+              if (body?.id?.startsWith('ses_') && !body.parentID && sameWorktree(body.location?.directory, root) &&
+                  (active || body.id === location.pathname.split('/').pop())) {
+                body.location.directory = directory;
+                input = new Request(input, { body: JSON.stringify(body) });
+              }
+            }
+          }
+          return previousFetch.call(this, input, init);
+        };
+        """
+
+    /**
      * Reports OpenCode 2's native auto-accept state to the JVM so the panel's toggle mirrors it.
      *
      * OpenCode keys the default and per-project overrides in `settings.v3` under `permissions`
      * (project keys are `<scope>\0<projectID>`). Only the default is readable without knowing the
-     * session's project ID, which is the state shown on Home and on builds before 2.2. A
+     * session's project ID, which is the state shown on Home and on builds before 2.0.28. A
      * conversation's own project override is resolved JVM-side from [projectID] when present.
      */
     fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? {
@@ -185,15 +257,16 @@ internal object OpenCodeStorageScripts {
         val script =
             """
             (() => {
+              window.__opencodeIntellijAutoAcceptProject = $project;
               if (window.__opencodeIntellijAutoAcceptStateInstalled) {
                 window.__opencodeIntellijAutoAcceptStateReport();
                 return;
               }
               window.__opencodeIntellijAutoAcceptStateInstalled = true;
               const scope = 'local';
-              const projectID = $project;
               const read = () => {
                 try {
+                  const projectID = window.__opencodeIntellijAutoAcceptProject;
                   const raw = window.localStorage.getItem('settings.v3');
                   const settings = raw ? JSON.parse(raw) : undefined;
                   const permissions = settings?.permissions;

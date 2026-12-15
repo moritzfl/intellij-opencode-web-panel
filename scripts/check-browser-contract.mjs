@@ -4,7 +4,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,7 @@ const cli = process.argv[2] || 'opencode';
 const executable = /[/\\]/.test(cli) ? path.resolve(cli) : cli;
 const base = path.join(tmpdir(), 'opencode');
 await mkdir(base, { recursive: true });
-const root = await mkdtemp(path.join(base, 'browser-contract-'));
+const root = await realpath(await mkdtemp(path.join(base, 'browser-contract-')));
 const workspace = path.join(root, 'workspace');
 const password = 'contract-test-only';
 const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
@@ -117,7 +117,7 @@ async function stopServer() {
 }
 
 try {
-  for (const dir of ['workspace/src', 'home', 'config/opencode', 'data', 'cache', 'state']) {
+  for (const dir of ['workspace/src', 'workspace/nested', 'home', 'config/opencode', 'data', 'cache', 'state']) {
     await mkdir(path.join(root, dir), { recursive: true });
   }
   await writeFile(path.join(root, 'config/opencode/opencode.json'), '{}');
@@ -126,6 +126,9 @@ try {
   await run('git', ['init', '-q', '-b', 'main'], { cwd: workspace });
   await run('git', ['add', '.'], { cwd: workspace });
   await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace });
+  const other = path.join(root, 'other-checkout');
+  await run('git', ['init', '-q', '-b', 'main', other]);
+  await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid', 'commit', '--allow-empty', '-qm', 'Other checkout'], { cwd: other });
   await run('git', ['checkout', '-qb', 'fixture-branch'], { cwd: workspace });
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nCommitted change.\n');
   await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid', 'commit', '-qam', 'Branch fixture'], { cwd: workspace });

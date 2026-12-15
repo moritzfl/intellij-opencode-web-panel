@@ -207,18 +207,26 @@ try {
   fi
 fi
 
-# The promotional queue first shipped in CLI 2.3. Its snooze history is a consumed
-# storage contract; earlier generations have no queue to suppress.
+# Shared-service drafts, project selection and the 2.3 promotional queue.
 if [ "$CLI2X" = 1 ]; then
-  if curl -fsu "$AUTH" "$BASE_URL/api/info" | node --input-type=module -e '
+  LEVEL=$(curl -fsu "$AUTH" "$BASE_URL/api/info" | node --input-type=module -e '
 import { readFileSync } from "node:fs";
 try {
   const version = JSON.parse(readFileSync(0, "utf8")).version?.match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!version) process.exit(1);
-  const [major, minor] = version.slice(1).map(Number);
-  process.exit(major > 2 || (major === 2 && minor >= 3) ? 0 : 1);
-} catch { process.exit(1); }
-'; then
+  const [major, minor, patch] = version.slice(1).map(Number);
+  console.log(major > 2 ? 300 : minor * 100 + patch);
+} catch { console.log(0); }
+' || true)
+  if [ "$LEVEL" -ge 17 ]; then
+    MARKERS_V2+=('draftID' 'draftId' 'worktree' 'composer-model' 'composer-submit')
+  fi
+  if [ "$LEVEL" -ge 28 ]; then
+    MARKERS_V2+=('autoApproveProjects' 'permissions.autoaccept')
+  fi
+  if [ "$LEVEL" -ge 200 ]; then
+    MARKERS_V2+=('lastProjectID' 'usedProjectIDs')
+  fi
+  if [ "$LEVEL" -ge 300 ]; then
     MARKERS_V2+=('tips.queue' 'shownAt' 'dismissedAt')
   fi
 fi

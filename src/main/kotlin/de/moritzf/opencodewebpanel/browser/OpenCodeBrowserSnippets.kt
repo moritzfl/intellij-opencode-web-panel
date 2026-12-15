@@ -41,12 +41,16 @@ internal object OpenCodeBrowserSnippets {
         serverUrl: String? = null,
         selectLegacyProject: Boolean = true,
         backendId: String? = null,
+        sharedProjectID: String? = null,
+        sharedProjectRoot: String? = null,
     ): String? =
         OpenCodeStorageScripts.buildOpenProjectScript(
             projectBasePath,
             serverUrl,
             selectLegacyProject,
             backendId,
+            sharedProjectID,
+            sharedProjectRoot,
         )
 
     /**
@@ -72,8 +76,13 @@ internal object OpenCodeBrowserSnippets {
     fun buildShortcutDispatchScript(
         newLayoutKeybinds: List<String>,
         classicKeybinds: List<String>,
+        requiredPageUrl: String? = null,
     ): String? =
-        OpenCodeNavigationScripts.buildShortcutDispatchScript(newLayoutKeybinds, classicKeybinds)
+        OpenCodeNavigationScripts.buildShortcutDispatchScript(
+            newLayoutKeybinds,
+            classicKeybinds,
+            requiredPageUrl,
+        )
 
     fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String? =
         OpenCodeNavigationScripts.buildExternalLinkHandlerScript(enabled, openExternalCallback)

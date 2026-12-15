@@ -116,6 +116,11 @@ class OpenCodeScriptBehaviorTest {
                         "window.states.push(state)",
                         projectID = "proj_1",
                     )!!,
+                "other" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                        "window.states.push(state)",
+                        projectID = "proj_2",
+                    )!!,
             ),
             """
             window.states = [];
@@ -136,6 +141,11 @@ class OpenCodeScriptBehaviorTest {
             localStorage.setItem('settings.v3', settings({
               autoApproveProjects: { 'local\u0000proj_2': true },
             }));
+            eval(scripts.state);
+            assert.equal(last(), '0');
+            // SPA navigation reuses the loaded document and its existing storage listener.
+            eval(scripts.other);
+            assert.equal(last(), '1');
             eval(scripts.state);
             assert.equal(last(), '0');
             // Persisted writes are reported without a second script evaluation.

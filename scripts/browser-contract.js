@@ -19,6 +19,76 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   const isAtLeast25 = version && (Number(version[1]) > 2 || Number(version[2]) >= 5);
   const seed = usesProjectIds ? snippets.seedProjectIds : snippets.seed;
   const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
+  if (version && (Number(version[2]) > 0 || Number(version[3]) >= 17)) {
+    const location = await getJson(`/api/location?location%5Bdirectory%5D=${encodeURIComponent(workspace + '/nested')}`);
+    const checkDraft = async (context, entry, expected) => {
+      const draft = await context.newPage();
+      const script = usesProjectIds ? snippets.sharedSeed : snippets.sharedLegacySeed;
+      await draft.addInitScript({ content: script.replaceAll('contractProjectID', location.project.id) });
+      const posts = [];
+      // Capture the real composer's choice without creating a session or running a model.
+      await draft.route('**/*', route => {
+        const request = route.request();
+        const url = request.url();
+        if (request.method() === 'POST' && url.startsWith(`${origin}/api/`)) posts.push(url.slice(origin.length));
+        if (!url.startsWith(`${origin}/`) || (request.method() === 'POST' && url.startsWith(`${origin}/api/session`))) {
+          return route.abort();
+        }
+        return route.continue({ headers: { ...request.headers(), Authorization: authorization } });
+      });
+      await draft.goto(origin);
+      const editor = draft.locator('main [contenteditable=true]').last();
+      const ready = async () => {
+        await editor.waitFor();
+        // Earlier 2.x mounts the editor before the model and checkout have loaded.
+        await draft.waitForFunction(() => document.querySelector('[data-action="composer-model"]')?.textContent.trim()
+          && document.querySelector('main')?.innerText.includes('fixture-branch'));
+      };
+      await ready();
+      const first = draft.url();
+      assert(first.includes('/new-session?draftId='), 'Empty shared panel did not open a project draft');
+      if (entry === 'Home') {
+        await draft.locator('button:has(use[href="#opencode-v2-icon-sessions-stack"], use[href="#opencode-v2-icon-grid-plus"])').first().click();
+        await draft.waitForURL(url => url.pathname === '/');
+      }
+      if (entry === 'IDE') await draft.evaluate(snippets.dispatchNewTab);
+      if (entry === 'Home' || entry === 'native')
+        await draft.locator('button:has(use[href="#opencode-v2-icon-plus"])').first().click();
+      if (entry === 'other') {
+        await draft.locator('[data-action="prompt-project"]').last().click();
+        await draft.getByText('Other projects', { exact: true }).first().click();
+        await draft.getByText('other-checkout', { exact: true }).last().click();
+        await draft.waitForFunction(dir => JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))
+          .some(t => t.draftID === new URLSearchParams(location.search).get('draftId') && t.directory === dir), expected);
+      } else if (entry !== 'initial') {
+        await draft.waitForURL(url => url.href !== first && url.pathname === '/new-session');
+      }
+      await draft.waitForFunction(() => JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))
+        .some(t => t.draftID === new URLSearchParams(location.search).get('draftId')));
+      if (entry !== 'other') await ready();
+      await editor.pressSequentially('Draft contract');
+      const create = draft.waitForRequest(req => req.method() === 'POST' && req.url() === `${origin}/api/session`,
+        { timeout: 8000 }).catch(() => null);
+      await draft.locator('main [data-action="composer-submit"]').last().click({ timeout: 7000 });
+      const request = await create;
+      assert(request, `${entry}: no session request (${posts.join(', ')}): ${(await draft.locator('body').innerText()).slice(0, 250)}`);
+      const body = request.postDataJSON();
+      assert(normalizeTempPath(body.location.directory) === normalizeTempPath(expected),
+        `${entry}: shared draft escaped to ${body.location.directory}, expected ${expected}`);
+    };
+    const entries = ['initial', 'IDE', 'native', 'Home'];
+    const other = workspace.replace(/\/workspace$/, '/other-checkout');
+    if (isAtLeast25) {
+      await getJson(`/api/location?location%5Bdirectory%5D=${encodeURIComponent(other)}`);
+      entries.push('other');
+    }
+    for (const entry of entries) {
+      const context = await page.context().browser().newContext({ serviceWorkers: 'block', locale: 'en-US' });
+      try {
+        await checkDraft(context, entry, entry === 'other' ? other : location.directory);
+      } finally { await context.close(); }
+    }
+  }
   const response = await page.request.post(v2 ? `${origin}/api/session` : `${origin}/session?directory=${encodeURIComponent(workspace)}`, {
     headers: { Authorization: authorization },
     data: v2 ? { title: 'Browser contract', location: { directory: workspace } } : { title: 'Browser contract' },
@@ -161,6 +231,19 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     }))));
     await page.setViewportSize({ width: 2000, height: 1000 });
     await row.waitFor();
+    if (Number(version[2]) > 0 || Number(version[3]) >= 28) {
+      const toggle = snippets.sharedAutoAcceptDispatch.replaceAll('FIXTURE_URL', page.url());
+      const projectKey = `local\0${session.projectID}`;
+      await page.evaluate(`window.__states = []; ${snippets.autoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID)}`);
+      await page.evaluate(snippets.sharedAutoAcceptDispatch); // stale URL: must not dispatch
+      await page.evaluate(toggle);
+      await page.waitForFunction(key => {
+        const permissions = JSON.parse(localStorage.getItem('settings.v3'))?.permissions;
+        return permissions?.autoApproveProjects?.[key] === true && !permissions.autoApprove && window.__states.at(-1) === '1';
+      }, projectKey, { timeout: 5000 });
+      await page.evaluate(toggle);
+      await page.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 5000 });
+    }
     const native = await widths();
     const nativeText = (await text.boundingBox()).width;
     const nativeComposer = (await composerBox.boundingBox()).width;

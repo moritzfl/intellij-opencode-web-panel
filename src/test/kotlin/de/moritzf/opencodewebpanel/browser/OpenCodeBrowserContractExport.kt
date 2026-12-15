@@ -16,16 +16,34 @@ object OpenCodeBrowserContractExport {
          * The plugin's real dispatch script for one command, using the production keybind
          * resolution (so an audit can never drift from what ships).
          */
-        fun dispatch(command: OpenCodeBrowserCommand): String? {
+        fun dispatch(command: OpenCodeBrowserCommand, requiredPageUrl: String? = null): String? {
             val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
             return OpenCodeBrowserSnippets.buildShortcutDispatchScript(
                 keybinds.newLayout,
                 keybinds.classic,
+                requiredPageUrl,
             )
         }
         val snippets =
             mapOf(
                 "seed" to OpenCodeBrowserSnippets.buildOpenProjectScript(directory, origin),
+                "sharedSeed" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "$directory/nested",
+                        origin,
+                        selectLegacyProject = false,
+                        backendId = "service:contract",
+                        sharedProjectID = "contractProjectID",
+                        sharedProjectRoot = directory,
+                    ),
+                "sharedLegacySeed" to
+                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                        "$directory/nested",
+                        origin,
+                        backendId = "service:contract",
+                        sharedProjectID = "contractProjectID",
+                        sharedProjectRoot = directory,
+                    ),
                 "seedProjectIds" to
                     OpenCodeBrowserSnippets.buildOpenProjectScript(
                         directory,
@@ -105,15 +123,9 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
-                "toggleAutoAcceptDispatch" to
-                    OpenCodeBrowserSnippets.buildShortcutDispatchScript(
-                        OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
-                                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
-                                null,
-                            )
-                            .newLayout,
-                        emptyList(),
-                    ),
+                "toggleAutoAcceptDispatch" to dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT),
+                "sharedAutoAcceptDispatch" to
+                    dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "FIXTURE_URL"),
                 "autoAcceptState" to
                     OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
                         "window.__states.push(state)",
