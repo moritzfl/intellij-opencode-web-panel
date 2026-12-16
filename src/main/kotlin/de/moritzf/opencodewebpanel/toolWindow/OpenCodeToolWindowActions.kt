@@ -48,7 +48,9 @@ import de.moritzf.opencodewebpanel.server.isOpenCodePageReloadEnabled
 import de.moritzf.opencodewebpanel.server.isOpenCodeServerStopEnabled
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
+import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
 import de.moritzf.opencodewebpanel.ui.OpenCodeSandboxUpdateChoice
+import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
 import de.moritzf.opencodewebpanel.ui.chooseOpenCodeSandboxUpdate
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
@@ -63,10 +65,8 @@ import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.nio.file.Path
 import javax.swing.Action
-import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
-import javax.swing.Timer
 
 internal const val OPEN_CODE_MOVE_PANEL_ACTION_ID = "OpenCodeWebPanel.MovePanel"
 
@@ -96,12 +96,13 @@ internal fun openCodeGearActions() =
         add(OpenCodeRestartServerAction())
         add(OpenCodeStopServerAction())
         addSeparator()
-        add(OpenCodeResetWebStateAction())
-        add(OpenCodeResetSandboxAction())
         add(OpenCodeUpgradeSandboxBinaryAction())
-        add(OpenCodeOpenDevToolsAction())
         add(OpenCodeViewServerLogAction())
         add(OpenCodeNavigationMissesAction())
+        add(OpenCodeOpenDevToolsAction())
+        addSeparator()
+        add(OpenCodeResetWebStateAction())
+        add(OpenCodeResetSandboxAction())
         addSeparator()
         add(OpenCodeOpenProjectSettingsAction())
         add(OpenCodeOpenSettingsAction())
@@ -262,29 +263,10 @@ private fun copyableCommandBlock(command: String): JComponent {
             caret.isVisible = false
         }
     val copyButton =
-        JButton(AllIcons.Actions.Copy).apply {
-            toolTipText = "Copy command"
-            accessibleContext.accessibleName = "Copy command"
-            putClientProperty("JButton.buttonType", "toolBarButton")
-            border = JBUI.Borders.empty(4)
-            isBorderPainted = false
-            isContentAreaFilled = false
-            isOpaque = false
-            isFocusable = false
-            preferredSize = JBUI.size(28, 28)
-            val feedbackTimer =
-                Timer(1_500) {
-                        icon = AllIcons.Actions.Copy
-                        toolTipText = "Copy command"
-                        accessibleContext.accessibleName = "Copy command"
-                    }
-                    .apply { isRepeats = false }
+        OpenCodeCopyButton("Copy", "Copy command").apply {
             addActionListener {
                 CopyPasteManager.getInstance().setContents(StringSelection(command))
-                icon = AllIcons.Actions.Checked
-                toolTipText = "Copied"
-                accessibleContext.accessibleName = "Copied"
-                feedbackTimer.restart()
+                copied()
             }
         }
     return object : JPanel(BorderLayout(JBUI.scale(16), 0)) {
@@ -482,23 +464,11 @@ internal class OpenCodeRestartServerAction :
     override fun update(e: AnActionEvent) {
         val backend = openCodeBackend(e.project)
         val state = backend.getLifecycleState()
-        e.presentation.text =
-            when {
-                backend.ownsProcess -> "Restart OpenCode Server"
-                state == OpenCodeServerLifecycleState.STOPPED -> "Connect"
-                else -> "Reconnect"
-            }
-        e.presentation.isEnabled =
-            state != OpenCodeServerLifecycleState.STARTING &&
-                state != OpenCodeServerLifecycleState.RESTARTING
-        e.presentation.description =
-            if (!backend.ownsProcess) {
-                "Reconnect to the OpenCode service without interrupting other clients."
-            } else if (OpenCodeServerBackend.isNative(backend.backendId)) {
-                "Restart this project's OpenCode server and recover a stuck panel."
-            } else {
-                "Restart OpenCode in this project's sandbox and recover a stuck panel."
-            }
+        val action = OpenCodeServerAction.forState(state, shared = !backend.ownsProcess)
+        e.presentation.text = action.title
+        e.presentation.icon = action.icon
+        e.presentation.description = action.description
+        e.presentation.isEnabled = e.project != null && !state.starting
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -544,7 +514,7 @@ internal class OpenCodeReloadPageAction :
 
     override fun update(e: AnActionEvent) {
         e.presentation.isEnabled =
-            e.project != null &&
+            openCodePanelContent(e) != null &&
                 isOpenCodePageReloadEnabled(openCodeBackend(e.project).getLifecycleState())
         e.presentation.description = "Reload the page. The server stays running."
     }
@@ -599,11 +569,6 @@ private fun openCodePanelContent(e: AnActionEvent): OpenCodeWebToolWindowContent
     return project.getServiceIfCreated(OpenCodePanelController::class.java)?.content()
 }
 
-/**
- * Gear-only escape hatch: recovers from corrupted embedded web-app state (a bad mirrored snapshot
- * or seeded project state that is re-applied on every load) without requiring the user to locate
- * and wipe the JCEF profile manually.
- */
 internal class OpenCodeResetSandboxAction :
     DumbAwareAction(
         "Reset Sandbox",
@@ -677,7 +642,9 @@ internal class OpenCodeResetWebStateAction :
     }
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = e.project != null
+        e.presentation.isEnabled =
+            openCodePanelContent(e) != null &&
+                isOpenCodePageReloadEnabled(openCodeBackend(e.project).getLifecycleState())
         e.presentation.description = "Clear local web UI state and reload."
     }
 
@@ -720,7 +687,7 @@ internal class OpenCodeOpenDevToolsAction :
     }
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = e.project != null
+        e.presentation.isEnabled = openCodePanelContent(e) != null
         e.presentation.description = "Open Chromium DevTools for this panel."
     }
 

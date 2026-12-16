@@ -41,7 +41,13 @@ class OpenCodeStartupProgressTest {
         assertEquals(0L, progress.snapshot()!!.stageElapsedMillis)
         millis += 65_000
         assertTrue(progress.snapshot()!!.takingLonger)
-        assertTrue(formatStartupActivity(progress.snapshot()!!).contains("Check the log"))
+        assertTrue(
+            formatStartupActivity(progress.snapshot()!!, logAvailable = true)
+                .contains("Check the log"),
+        )
+        assertFalse(
+            formatStartupActivity(progress.snapshot()!!, logAvailable = false).contains("log"),
+        )
     }
 
     @Test

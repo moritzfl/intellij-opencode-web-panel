@@ -9,27 +9,11 @@ import org.junit.Test
 class OpenCodeServerLifecycleTest {
 
     @Test
-    fun retryIsVisibleForFailedAndStoppedServers() {
-        assertTrue(isOpenCodeServerRetryVisible(OpenCodeServerLifecycleState.FAILED))
-        assertTrue(isOpenCodeServerRetryVisible(OpenCodeServerLifecycleState.STOPPED))
-        assertFalse(isOpenCodeServerRetryVisible(OpenCodeServerLifecycleState.STARTING))
-        assertFalse(isOpenCodeServerRetryVisible(OpenCodeServerLifecycleState.RESTARTING))
-        assertFalse(isOpenCodeServerRetryVisible(OpenCodeServerLifecycleState.RUNNING))
-    }
-
-    @Test
-    fun retryLabelDistinguishesStartFromRetry() {
-        assertEquals("Start", openCodeServerRetryLabel(OpenCodeServerLifecycleState.STOPPED))
-        assertEquals("Retry", openCodeServerRetryLabel(OpenCodeServerLifecycleState.FAILED))
-        assertEquals("Retry", openCodeServerRetryLabel(OpenCodeServerLifecycleState.RUNNING))
-    }
-
-    @Test
-    fun reloadActionIsDisabledOnlyWhenServerIsStopped() {
-        assertTrue(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.STARTING))
+    fun reloadNeedsARunningServerAndMustNotTriggerAStart() {
+        assertFalse(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.STARTING))
         assertTrue(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.RUNNING))
-        assertTrue(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.FAILED))
-        assertTrue(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.RESTARTING))
+        assertFalse(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.FAILED))
+        assertFalse(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.RESTARTING))
         assertFalse(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.STOPPED))
     }
 
@@ -84,27 +68,31 @@ class OpenCodeServerLifecycleTest {
 
     @Test
     fun stripStaysVisibleWhileThePageIsOpening() {
+        val opening =
+            OpenCodeLifecycleStripModel(OpenCodeServerLifecycleState.RUNNING, pageOpening = true)
+        assertTrue(isOpenCodeLifecycleStripVisible(opening))
+        assertTrue(formatOpenCodeLifecycleStrip(opening).contains("Opening the OpenCode page"))
+        assertFalse(isOpenCodeLifecycleStripVisible(opening.copy(pageOpening = false)))
         assertTrue(
             isOpenCodeLifecycleStripVisible(
-                OpenCodeServerLifecycleState.RUNNING,
-                pageOpening = true,
+                opening.copy(state = OpenCodeServerLifecycleState.STARTING),
+            ),
+        )
+        assertTrue(
+            isOpenCodeLifecycleStripVisible(
+                opening.copy(state = OpenCodeServerLifecycleState.RESTARTING),
             ),
         )
         assertFalse(
             isOpenCodeLifecycleStripVisible(
-                OpenCodeServerLifecycleState.RUNNING,
-                pageOpening = false,
+                opening.copy(state = OpenCodeServerLifecycleState.STOPPED),
             ),
         )
-        assertTrue(
+        assertFalse(
             isOpenCodeLifecycleStripVisible(
-                OpenCodeServerLifecycleState.STARTING,
-                pageOpening = true,
+                opening.copy(state = OpenCodeServerLifecycleState.FAILED),
             ),
         )
-        assertFalse(isOpenCodeLifecycleStripVisible(OpenCodeServerLifecycleState.STOPPED))
-        assertTrue(isOpenCodeLifecycleStripVisible(OpenCodeServerLifecycleState.RESTARTING))
-        assertTrue(isOpenCodeLifecycleStripVisible(OpenCodeServerLifecycleState.FAILED))
     }
 
     @Test
@@ -121,14 +109,6 @@ class OpenCodeServerLifecycleTest {
         assertFalse(
             shouldShowPageOpeningStatus(pageLoadInProgress = false, openCodePagePainted = true),
         )
-    }
-
-    @Test
-    fun pageOpeningStatusUsesTheSameDotStyle() {
-        val html = formatOpenCodePageOpeningStatusText()
-        assertTrue(html.contains("&#9679;"))
-        assertTrue(html.contains("#FFC107"))
-        assertTrue(html.contains("Opening the OpenCode page"))
     }
 
     @Test
@@ -151,6 +131,15 @@ class OpenCodeServerLifecycleTest {
         assertTrue(
             isOpenCodeLifecycleStripVisible(
                 OpenCodeLifecycleStripModel(OpenCodeServerLifecycleState.FAILED, cancelled = true),
+            ),
+        )
+        assertFalse(
+            shouldTickLifecycleStrip(
+                OpenCodeLifecycleStripModel(
+                    OpenCodeServerLifecycleState.STOPPED,
+                    cancelled = true,
+                    recovery = OpenCodeRecoveryNotice("old recovery", 1),
+                ),
             ),
         )
     }
@@ -216,7 +205,7 @@ class OpenCodeServerLifecycleTest {
     }
 
     @Test
-    fun restartingStripShowsUpgradeStageAndElapsed() {
+    fun restartingStripLeavesElapsedTimeToTheResponsiveLayout() {
         val html =
             formatOpenCodeLifecycleStrip(
                 OpenCodeLifecycleStripModel(

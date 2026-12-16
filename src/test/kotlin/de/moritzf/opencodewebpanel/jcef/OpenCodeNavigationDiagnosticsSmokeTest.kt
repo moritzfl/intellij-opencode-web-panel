@@ -30,6 +30,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
+import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
@@ -43,6 +44,7 @@ import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeNavigationMissesAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeRestartServerAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import de.moritzf.opencodewebpanel.toolWindow.openCodeGearActions
 import java.awt.Component
@@ -165,7 +167,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
         val sbx =
             if (sandbox) checkNotNull(OpenCodeServerProtocol.detectExecutablePath("sbx")) else null
-        val runtime = if (sandbox) "Docker Sandbox" else "Host CLI"
+        val runtime = if (sandbox) "Docker Sandbox" else "Dedicated Server"
         val guestPort = 41237
         val name = SbxCli.sandboxName(root.toString())
         val node = System.getenv("OPENCODE_NAVIGATION_SBX_NODE")
@@ -334,12 +336,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(guestPort, modelPort(guestModel))
                 }
                 val content = checkNotNull(controller.content())
-                fun field(name: String) =
+                fun field(name: String, panel: OpenCodeWebToolWindowContent = content) =
                     OpenCodeWebToolWindowContent::class
                         .java
                         .getDeclaredField(name)
                         .apply { isAccessible = true }
-                        .get(content)
+                        .get(panel)
                 val browser = field("browser") as JBCefBrowser
                 val lifecycle = field("pageLifecycle") as OpenCodePageLifecycle
                 await("the panel's initial OpenCode document") {
@@ -403,17 +405,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         .java
                         .getDeclaredMethod(
                             "loadProjectPageAt",
-                            String::class.java,
+                            OpenCodeServerConnection::class.java,
                             String::class.java,
                         )
                         .apply { isAccessible = true }
-                        .invoke(content, connection.url, originalId)
+                        .invoke(content, connection, originalId)
                 }
                 await("live Markdown and navigation handlers") {
-                    js(
-                        browser,
-                        "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled",
-                    ) == "true"
+                    lifecycle.loadSucceeded &&
+                        OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
+                            originalId &&
+                        js(
+                            browser,
+                            "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled",
+                        ) == "true"
                 }
                 val log = OpenCodeNavigationMissLog.getInstance(project)
                 val action =
@@ -597,6 +602,50 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 assertTrue(log.snapshot().isEmpty())
                 assertFalse(Files.exists(logFile))
+                if (!sandbox && liveModel == null) {
+                    val startAction = OpenCodeRestartServerAction()
+                    val startEvent =
+                        AnActionEvent.createEvent(
+                            startAction,
+                            event.dataContext,
+                            null,
+                            ActionPlaces.UNKNOWN,
+                            ActionUiKind.NONE,
+                            null,
+                        )
+                    val stopped = CountDownLatch(1)
+                    backend.stopServer { stopped.countDown() }
+                    OpenCodeJcefTestHelper.await(stopped, "Stop")
+                    startAction.update(startEvent)
+                    assertEquals("Start OpenCode Server", startEvent.presentation.text)
+                    app.invokeAndWait {
+                        assertEquals("Start", (controller.preferredFocus() as JButton).text)
+                        startAction.actionPerformed(startEvent)
+                    }
+                    await("Start reuses the parked browser and delivers an interactive page") {
+                        val url = backend.getConnection()?.url ?: return@await false
+                        assertTrue(controller.content() === content)
+                        lifecycle.loadSucceeded &&
+                            browser.cefBrowser.url.orEmpty().startsWith("$url/") &&
+                            js(browser, "!!window.__opencodeIntellijCodeNavInstalled") == "true"
+                    }
+                    startAction.update(startEvent)
+                    assertEquals("Restart OpenCode Server", startEvent.presentation.text)
+                    app.invokeAndWait { OpenCodeProjectRuntime.getInstance(project).restart() }
+                    await("Restart installs a fresh, interactive browser") {
+                        val successor =
+                            controller.content()?.takeUnless { it === content }
+                                ?: return@await false
+                        val url = backend.getConnection()?.url ?: return@await false
+                        val next = field("browser", successor) as JBCefBrowser
+                        assertTrue(next !== browser)
+                        (field("pageLifecycle", successor) as OpenCodePageLifecycle)
+                            .loadSucceeded &&
+                            next.cefBrowser.url.orEmpty().startsWith("$url/") &&
+                            js(next, "!!window.__opencodeIntellijCodeNavInstalled") == "true"
+                    }
+                    println("Dedicated Stop, Start and Restart verified")
+                }
                 println(
                     "Navigation diagnostics smoke passed: $runtime, OpenCode ${connection.version}",
                 )

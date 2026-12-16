@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.server
 
-import com.intellij.openapi.util.text.StringUtil
 import com.intellij.util.messages.Topic
 
 enum class OpenCodeServerLifecycleState(
@@ -31,7 +30,7 @@ interface OpenCodeServerLifecycleListener {
 
 internal fun formatOpenCodeServerRuntimeLabel(backendId: String): String {
     if (OpenCodeServerBackend.isSharedService(backendId)) return "Shared Service"
-    return if (OpenCodeServerBackend.isNative(backendId)) "Host CLI" else "Docker Sandbox"
+    return if (OpenCodeServerBackend.isNative(backendId)) "Dedicated Server" else "Docker Sandbox"
 }
 
 internal data class OpenCodeRecoveryNotice(
@@ -47,11 +46,12 @@ internal data class OpenCodeLifecycleStripModel(
     val elapsedMillis: Long? = null,
     val recovery: OpenCodeRecoveryNotice? = null,
     val progress: OpenCodeStartupProgress? = null,
+    val loggingEnabled: Boolean = true,
     val logAvailable: Boolean = true,
     val shared: Boolean = false,
 )
 
-private fun OpenCodeServerLifecycleState.label(shared: Boolean) =
+internal fun OpenCodeServerLifecycleState.label(shared: Boolean) =
     if (!shared) displayLabel
     else
         when (this) {
@@ -97,41 +97,29 @@ internal fun formatOpenCodeLifecycleStrip(
     if (
         model.pageOpening && model.state == OpenCodeServerLifecycleState.RUNNING && !model.cancelled
     ) {
-        return formatOpenCodePageOpeningStatusText()
+        return "Opening the OpenCode page…"
     }
-    val state =
-        if (model.cancelled) {
-            OpenCodeServerLifecycleState.FAILED
-        } else {
-            model.state
-        }
-    val label = if (model.cancelled) "Cancelled" else state.label(model.shared)
-    val color =
-        if (model.cancelled) OpenCodeServerLifecycleState.STOPPED.colorHex else state.colorHex
-    val extra = buildString {
-        val stage = (model.progress?.stage ?: model.stage)?.trim()?.takeIf { it.isNotEmpty() }
-        if (
-            stage != null &&
-                (model.state == OpenCodeServerLifecycleState.STARTING ||
-                    model.state == OpenCodeServerLifecycleState.RESTARTING)
-        ) {
-            append(" — ")
-            append(stage)
-        }
-        val recovery = model.recovery
-        if (recovery != null && model.state == OpenCodeServerLifecycleState.RUNNING) {
-            append(". ")
-            append(formatOpenCodeRecoveryLine(recovery, nowMillis))
-        }
+    if (model.cancelled) return "Cancelled"
+    val recovery = model.recovery
+    if (recovery != null && model.state == OpenCodeServerLifecycleState.RUNNING) {
+        return formatOpenCodeRecoveryLine(recovery, nowMillis)
     }
-    return "<html><span style=\"color: $color\">&#9679;</span>&nbsp;" +
-        "OpenCode server: ${StringUtil.escapeXmlEntities(label)}${StringUtil.escapeXmlEntities(extra)}</html>"
+    val label = model.state.label(model.shared)
+    val stage = (model.progress?.stage ?: model.stage)?.trim()
+    return if (model.state.starting && !stage.isNullOrEmpty()) "$label — $stage" else label
 }
 
-internal fun formatStartupActivity(progress: OpenCodeStartupProgress): String =
+internal fun formatStartupActivity(
+    progress: OpenCodeStartupProgress,
+    logAvailable: Boolean,
+): String =
     when {
-        progress.takingLonger ->
-            "No new activity for ${formatElapsedMillis(progress.quietMillis)}. Check the log or cancel and retry."
+        progress.takingLonger -> {
+            val guidance =
+                if (logAvailable) "Check the log or cancel and retry."
+                else "You can cancel and retry."
+            "No new activity for ${formatElapsedMillis(progress.quietMillis)}. $guidance"
+        }
         progress.quietMillis >= 15_000L ->
             "Waiting for the next update · no new output for ${formatElapsedMillis(progress.quietMillis)}"
         else -> "Activity received ${formatElapsedMillis(progress.quietMillis)} ago"
@@ -159,70 +147,38 @@ internal fun visibleRecoveryNotice(
 }
 
 internal fun isOpenCodeLifecycleStripVisible(model: OpenCodeLifecycleStripModel): Boolean {
-    if (model.cancelled) return true
-    if (model.pageOpening && model.state == OpenCodeServerLifecycleState.RUNNING) return true
-    if (model.recovery != null && model.state == OpenCodeServerLifecycleState.RUNNING) return true
-    return model.state == OpenCodeServerLifecycleState.STARTING ||
-        model.state == OpenCodeServerLifecycleState.RESTARTING ||
-        model.state == OpenCodeServerLifecycleState.FAILED
+    // The failure card owns diagnostics and recovery actions. Only progress needs a pinned strip.
+    return model.cancelled ||
+        model.state.starting ||
+        (model.state == OpenCodeServerLifecycleState.RUNNING &&
+            (model.pageOpening || model.recovery != null))
 }
 
 internal fun shouldTickLifecycleStrip(model: OpenCodeLifecycleStripModel): Boolean {
-    if (
-        model.state == OpenCodeServerLifecycleState.STARTING ||
-            model.state == OpenCodeServerLifecycleState.RESTARTING
-    ) {
-        return true
-    }
-    return model.recovery != null && isOpenCodeLifecycleStripVisible(model)
+    if (model.state.starting) return true
+    return model.state == OpenCodeServerLifecycleState.RUNNING && model.recovery != null
 }
 
 internal fun formatOpenCodeServerStatusDetail(
-    state: OpenCodeServerLifecycleState,
     serverUrl: String?,
     version: String?,
-    backendId: String,
     wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.UNKNOWN,
 ): String {
-    val runtime = formatOpenCodeServerRuntimeLabel(backendId)
-    if (state == OpenCodeServerLifecycleState.RUNNING && !serverUrl.isNullOrBlank()) {
-        val bits =
-            listOfNotNull(
-                version?.takeIf { it.isNotBlank() }?.let { "OpenCode $it" },
-                wireProtocol.statusLabel(),
-                runtime,
-            )
-        return ": $serverUrl (${bits.joinToString(", ")})"
-    }
-    return " ($runtime)"
+    val release =
+        version?.takeIf { it.isNotBlank() }?.let { "OpenCode $it" }
+            ?: wireProtocol.statusLabel()?.let { "API $it" }
+    return listOfNotNull(release, serverUrl?.takeIf { it.isNotBlank() }).joinToString(" · ")
 }
 
-/** [detail] is plain text and gets HTML-escaped here. */
+/** Keep the status line short. The address and version go in the selectable details below. */
 internal fun formatOpenCodeServerLifecycleStatusText(
     state: OpenCodeServerLifecycleState,
-    detail: String = "",
-    shared: Boolean = false,
+    backendId: String,
 ): String {
+    val runtime = formatOpenCodeServerRuntimeLabel(backendId)
+    val label = state.label(OpenCodeServerBackend.isSharedService(backendId))
     return "<html><span style=\"color: ${state.colorHex}\">&#9679;</span>&nbsp;" +
-        "OpenCode server: ${state.label(shared)}${StringUtil.escapeXmlEntities(detail)}</html>"
-}
-
-internal fun isOpenCodeServerLifecycleStatusVisible(state: OpenCodeServerLifecycleState): Boolean {
-    return state != OpenCodeServerLifecycleState.RUNNING
-}
-
-/**
- * Keep the strip up after the server is running until the embedded page actually paints. Stopped
- * uses the idle card (Start). Restarting keeps the strip for stage/log/cancel.
- */
-internal fun isOpenCodeLifecycleStripVisible(
-    state: OpenCodeServerLifecycleState,
-    pageOpening: Boolean = false,
-): Boolean {
-    if (pageOpening && state == OpenCodeServerLifecycleState.RUNNING) return true
-    return state == OpenCodeServerLifecycleState.STARTING ||
-        state == OpenCodeServerLifecycleState.RESTARTING ||
-        state == OpenCodeServerLifecycleState.FAILED
+        "$runtime: $label</html>"
 }
 
 /** Hide "Opening…" on later in-app navigations once a page has already painted. */
@@ -231,32 +187,16 @@ internal fun shouldShowPageOpeningStatus(
     openCodePagePainted: Boolean,
 ): Boolean = pageLoadInProgress && !openCodePagePainted
 
-internal fun formatOpenCodePageOpeningStatusText(): String {
-    return "<html><span style=\"color: ${OpenCodeServerLifecycleState.STARTING.colorHex}\">&#9679;</span>&nbsp;" +
-        "Opening the OpenCode page…</html>"
-}
-
 internal fun shouldShowStartupError(state: OpenCodeServerLifecycleState): Boolean {
     return state == OpenCodeServerLifecycleState.FAILED
 }
 
-internal fun isOpenCodeServerRetryVisible(state: OpenCodeServerLifecycleState): Boolean {
-    return state == OpenCodeServerLifecycleState.FAILED ||
-        state == OpenCodeServerLifecycleState.STOPPED
-}
-
-internal fun openCodeServerRetryLabel(state: OpenCodeServerLifecycleState): String {
-    return if (state == OpenCodeServerLifecycleState.STOPPED) "Start" else "Retry"
-}
-
 internal fun isOpenCodePageReloadEnabled(state: OpenCodeServerLifecycleState): Boolean {
-    return state != OpenCodeServerLifecycleState.STOPPED
+    return state == OpenCodeServerLifecycleState.RUNNING
 }
 
 internal fun isOpenCodeServerStopEnabled(state: OpenCodeServerLifecycleState): Boolean {
-    return state == OpenCodeServerLifecycleState.STARTING ||
-        state == OpenCodeServerLifecycleState.RUNNING ||
-        state == OpenCodeServerLifecycleState.RESTARTING
+    return state.starting || state == OpenCodeServerLifecycleState.RUNNING
 }
 
 /** Drop lifecycle events that were queued before a newer state replaced them. */

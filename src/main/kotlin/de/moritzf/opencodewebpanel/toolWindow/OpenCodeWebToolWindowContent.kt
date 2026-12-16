@@ -75,6 +75,7 @@ import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.isSuccessfulOpenCodeDocumentLoad
+import de.moritzf.opencodewebpanel.server.manualStartState
 import de.moritzf.opencodewebpanel.server.parkedEmbeddedCenterCard
 import de.moritzf.opencodewebpanel.server.shouldApplyPublishedLifecycleState
 import de.moritzf.opencodewebpanel.server.shouldHideEmbeddedPage
@@ -151,8 +152,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val browser = JBCefBrowser()
     private val lifecycleStatusPanel =
         OpenCodeLifecycleStatusPanel(
-            onRetry = ::restartOpenCodeServer,
-            onViewLog = { openOpenCodeServerLogInEditor(project) },
+            onViewLog = {
+                openOpenCodeServerLogInEditor(project, serverManager::getCurrentServerLogFile)
+            },
             onCancel = { serverManager.stopServer() },
         )
     @Suppress("UnstableApiUsage")
@@ -160,12 +162,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private var lastPanelRecovery: OpenCodeRecoveryNotice? = null
     private val startupErrorPanel = OpenCodeStartupErrorPanel(project, ::restartOpenCodeServer)
     private val centerCardLayout = CardLayout()
-    private val idleCard =
-        OpenCodeIdleCard(
-            onStart = ::restartOpenCodeServer,
-            onCancel = { serverManager.stopServer() },
-            onViewLog = { openOpenCodeServerLogInEditor(project) },
-        )
+    private val idleCard = OpenCodeIdleCard(::restartOpenCodeServer)
     private val centerCardPanel =
         JPanel(centerCardLayout).apply {
             add(browser.component, BROWSER_CARD)
@@ -1121,7 +1118,14 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         get() = contentPanel
 
     override val preferredFocus: JComponent
-        get() = browser.component
+        get() =
+            when {
+                startupErrorPanel.component.isVisible -> startupErrorPanel.preferredFocus
+                lifecycleStatusPanel.cancelButton.isVisible -> lifecycleStatusPanel.cancelButton
+                idleCard.component.isVisible && idleCard.startButton.isVisible ->
+                    idleCard.startButton
+                else -> browser.component
+            }
 
     override fun onHostChanged() {
         if (isContentDisposed()) return
@@ -1146,18 +1150,17 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             resetAgentStatusTracking()
         }
         val sbx = serverManager as? SbxOpenCodeServerBackend
-        val starting =
-            state == OpenCodeServerLifecycleState.STARTING ||
-                state == OpenCodeServerLifecycleState.RESTARTING
+        val starting = state.starting
         val progress = serverManager.getStartupProgress()
-        val logAvailable = OpenCodeSettingsState.getInstance().enableServerLogs
+        val loggingEnabled = OpenCodeSettingsState.getInstance().enableServerLogs
+        val logAvailable = loggingEnabled && serverManager.hasCurrentServerLog()
         if (starting || state == OpenCodeServerLifecycleState.STOPPED) {
             idleCard.show(
                 state,
                 stage = sbx?.startupStage(),
                 progress = progress,
-                logAvailable = logAvailable,
                 shared = !serverManager.ownsProcess,
+                logAvailable = logAvailable,
             )
             showCenterCard(IDLE_CARD)
         } else {
@@ -1187,6 +1190,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 elapsedMillis = if (starting) progress?.elapsedMillis else null,
                 recovery = recovery,
                 progress = if (starting) progress else null,
+                loggingEnabled = loggingEnabled,
                 logAvailable = logAvailable,
                 shared = !serverManager.ownsProcess,
             )
@@ -1282,7 +1286,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     notification: com.intellij.notification.Notification,
                 ) {
                     notification.expire()
-                    if (project.isDisposed) return
+                    if (project.isDisposed || panelBackendIsStale()) return
                     if (!confirmOpenCodeSandboxReset(project)) return
                     OpenCodeProjectRuntime.getInstance(project).resetSandbox()
                 }
@@ -1300,48 +1304,41 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 return@invokeLater
             }
             if (isContentDisposed()) return@invokeLater
+            // Reset Sandbox has already entered RESTARTING when the panel joins the attempt.
+            // A plain Start after Stop keeps the parked browser.
+            val replace =
+                panelBackendIsStale() ||
+                    (serverManager.ownsProcess &&
+                        serverManager.getLifecycleState().manualStartState() ==
+                            OpenCodeServerLifecycleState.RESTARTING)
             restartOpenCodeServer()
-            if (serverManager.ownsProcess || panelBackendIsStale()) schedulePanelReplacement()
+            if (replace) schedulePanelReplacement()
         }
     }
 
-    private fun restartOpenCodeServer() {
-        if (isContentDisposed()) return
-        if (panelBackendIsStale()) return
-        lifecycleStatusPanel.setRetryEnabled(false)
-        serverManager.restartServer(
-            project,
-            sandboxWorkspaceDirectory(),
-            callbackActive = { !isContentDisposed() },
-            onStarted = {
-                pendingServerStartGeneration = null
-                warnIfOpenCodeVersionIsUnsupported()
-                loadProjectPage()
-            },
-            onFailed = {
-                pendingServerStartGeneration = null
-                if (shouldShowStartupError(serverManager.getLifecycleState())) showErrorInBrowser()
-            },
-        )
-        pendingServerStartGeneration = serverManager.getServerGeneration()
-    }
+    private fun restartOpenCodeServer() = startAndLoadContent(manual = true)
 
-    override fun checkAndLoadContent() {
+    override fun checkAndLoadContent() = startAndLoadContent(manual = false)
+
+    private fun startAndLoadContent(manual: Boolean) {
         if (isContentDisposed()) return
         if (panelBackendIsStale()) {
             schedulePanelReplacement()
             return
         }
-        serverManager.ensureStarted(
+        // A manual Connect rechecks the registration; only opening a panel can auto-start a
+        // service.
+        val start = if (manual) serverManager::restartServer else serverManager::ensureStarted
+        start(
             project,
             sandboxWorkspaceDirectory(),
-            callbackActive = { !isContentDisposed() },
-            onStarted = {
+            { !isContentDisposed() },
+            {
                 pendingServerStartGeneration = null
                 warnIfOpenCodeVersionIsUnsupported()
                 loadProjectPage()
             },
-            onFailed = {
+            {
                 pendingServerStartGeneration = null
                 if (shouldShowStartupError(serverManager.getLifecycleState())) showErrorInBrowser()
             },
@@ -1692,7 +1689,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun noteOpenCodePageVisible(pageUrl: String?) {
         val serverUrl = serverManager.getBrowserUrl()
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return
-        if (pageLifecycle.painted && !pageLifecycle.loadInProgress) return
+        // A previous document can already have painted, and onAddressChange can dismiss the
+        // opening strip before this document's onLoadEnd. Only the latter confirms success.
+        if (pageLifecycle.loadSucceeded) return
         pageLifecycle.visible()
         pageLoadWatchdogAlarm.cancelAllRequests()
         updateLifecycleIndicator()
@@ -2503,6 +2502,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     override fun dispose() {
         disposed = true
+        startupErrorPanel.cancelPendingDiagnostics()
+        idleCard.stopProgressAnimation()
         pageLifecycle.reset()
         clearDisplayedSession()
         permissionAutoResponder.dispose()

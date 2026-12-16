@@ -3,7 +3,6 @@ package de.moritzf.opencodewebpanel.toolWindow
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeStartupProgress
 import javax.swing.JButton
-import javax.swing.JLabel
 import javax.swing.JProgressBar
 import javax.swing.JTextArea
 import javax.swing.SwingUtilities
@@ -17,9 +16,12 @@ class OpenCodeIdleCardTest {
         onEdt {
             val card = OpenCodeIdleCard {}
             card.show(OpenCodeServerLifecycleState.STOPPED)
-            val start = startButton(card)
+            val start = card.startButton
             assertTrue(start.isVisible)
             assertTrue(start.isEnabled)
+            assertTrue(start.text == "Start")
+            card.show(OpenCodeServerLifecycleState.STOPPED, shared = true)
+            assertTrue(start.text == "Connect")
         }
     }
 
@@ -28,7 +30,7 @@ class OpenCodeIdleCardTest {
         onEdt {
             val card = OpenCodeIdleCard {}
             card.show(OpenCodeServerLifecycleState.RESTARTING)
-            assertFalse(startButton(card).isVisible)
+            assertFalse(card.startButton.isVisible)
         }
     }
 
@@ -37,21 +39,14 @@ class OpenCodeIdleCardTest {
         onEdt {
             val card = OpenCodeIdleCard {}
             card.show(OpenCodeServerLifecycleState.RESTARTING, stage = "Downloading 50%")
-            assertTrue(labels(card).any { it == "Downloading 50%" })
+            assertTrue(texts(card).any { it == "Downloading 50%" })
         }
     }
 
     @Test
-    fun startupShowsLiveActivityAndActionsWithoutMarkupFromCliOutput() {
+    fun startupShowsLiveActivityWithoutMarkupOrDuplicateActions() {
         onEdt {
-            var cancelled = false
-            var logOpened = false
-            val card =
-                OpenCodeIdleCard(
-                    onCancel = { cancelled = true },
-                    onViewLog = { logOpened = true },
-                    onStart = {},
-                )
+            val card = OpenCodeIdleCard {}
             card.show(
                 OpenCodeServerLifecycleState.STARTING,
                 progress =
@@ -75,52 +70,56 @@ class OpenCodeIdleCardTest {
                 parts.filterIsInstance<JTextArea>().any { it.text.contains("several minutes") },
             )
             assertTrue(parts.filterIsInstance<JProgressBar>().single().isIndeterminate)
-            parts.filterIsInstance<JButton>().single { it.text == "Cancel" }.doClick()
-            parts.filterIsInstance<JButton>().single { it.text == "Open full log" }.doClick()
-            assertTrue(cancelled)
-            assertTrue(logOpened)
-            assertTrue(labels(card).any { it.startsWith("Elapsed 1m 35s") })
+            assertFalse(
+                parts.filterIsInstance<JButton>().any {
+                    it.isVisible && it.text in setOf("Cancel", "View Log")
+                },
+            )
+            assertTrue(texts(card).any { it.startsWith("Elapsed 1m 35s") })
             card.stopProgressAnimation()
             assertFalse(parts.filterIsInstance<JProgressBar>().single().isIndeterminate)
-            card.show(OpenCodeServerLifecycleState.STARTING, logAvailable = false)
-            assertFalse(
-                parts.filterIsInstance<JButton>().single { it.text == "Open full log" }.isEnabled,
-            )
             card.show(OpenCodeServerLifecycleState.STOPPED)
             assertFalse(parts.filterIsInstance<JProgressBar>().single().isVisible)
         }
     }
 
     @Test
-    fun progressCardUsesAvailableWidthAndKeepsActionsWithinNarrowPanels() {
+    fun progressCardUsesAvailableWidthAndWrapsLongExplanations() {
         onEdt {
             for (width in listOf(320, 720)) {
                 val card = OpenCodeIdleCard {}
-                card.show(OpenCodeServerLifecycleState.STARTING)
+                card.show(
+                    OpenCodeServerLifecycleState.STARTING,
+                    progress =
+                        OpenCodeStartupProgress(
+                            "Preparing sandbox…",
+                            "A long explanation. ".repeat(20),
+                            0,
+                            0,
+                            0,
+                            0,
+                            listOf("Preparing…"),
+                        ),
+                )
                 card.component.setSize(width, 600)
                 fun layout(container: java.awt.Container) {
                     container.doLayout()
                     container.components.filterIsInstance<java.awt.Container>().forEach(::layout)
                 }
-                layout(card.component)
+                repeat(3) { layout(card.component) }
                 val parts = descendants(card.component)
                 val log = parts.filterIsInstance<JTextArea>().single { it.rows == 7 }
                 assertTrue(
                     "Log must use available width",
                     log.width >= width.coerceAtMost(620) - 64,
                 )
-                for (button in parts.filterIsInstance<JButton>().filter { it.isVisible }) {
-                    val bounds =
-                        SwingUtilities.convertRectangle(
-                            button.parent,
-                            button.bounds,
-                            card.component,
-                        )
-                    assertTrue(
-                        "${button.text} must fit",
-                        bounds.x >= 0 && bounds.x + bounds.width <= width,
-                    )
-                }
+                val explanation =
+                    parts.filterIsInstance<JTextArea>().single { it.text.startsWith("A long") }
+                assertTrue(
+                    "The whole explanation must fit",
+                    explanation.height >= explanation.preferredSize.height,
+                )
+                card.stopProgressAnimation()
             }
         }
     }
@@ -130,31 +129,8 @@ class OpenCodeIdleCardTest {
             listOf(it) + if (it is java.awt.Container) descendants(it) else emptyList()
         }
 
-    private fun labels(card: OpenCodeIdleCard): List<String> {
-        val found = mutableListOf<String>()
-        fun walk(container: java.awt.Container) {
-            container.components.forEach { child ->
-                if (child is JLabel) found += child.text.orEmpty()
-                if (child is java.awt.Container) walk(child)
-            }
-        }
-        walk(card.component)
-        return found
-    }
-
-    private fun startButton(card: OpenCodeIdleCard): JButton {
-        fun walk(container: java.awt.Container): JButton? {
-            container.components.forEach { child ->
-                if (child is JButton) return child
-                if (child is java.awt.Container)
-                    walk(child)?.let {
-                        return it
-                    }
-            }
-            return null
-        }
-        return checkNotNull(walk(card.component))
-    }
+    private fun texts(card: OpenCodeIdleCard) =
+        descendants(card.component).filterIsInstance<JTextArea>().map { it.text }
 
     private fun onEdt(block: () -> Unit) {
         if (SwingUtilities.isEventDispatchThread()) {

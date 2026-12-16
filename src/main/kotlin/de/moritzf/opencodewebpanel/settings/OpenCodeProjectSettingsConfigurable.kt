@@ -24,7 +24,6 @@ import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.CollectionComboBoxModel
@@ -43,6 +42,7 @@ import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.CollapsibleRow
 import com.intellij.ui.dsl.builder.HyperlinkEventAction
 import com.intellij.ui.dsl.builder.LabelPosition
+import com.intellij.ui.dsl.builder.MAX_LINE_LENGTH_WORD_WRAP
 import com.intellij.ui.dsl.builder.RightGap
 import com.intellij.ui.dsl.builder.Row
 import com.intellij.ui.dsl.builder.panel
@@ -69,6 +69,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
+import de.moritzf.opencodewebpanel.server.SbxInstalledVmStatus
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeImages
@@ -76,11 +77,14 @@ import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
+import de.moritzf.opencodewebpanel.server.SbxSetupChecklist
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerLifecycleStatusText
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerStatusDetail
+import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
+import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.awt.event.HierarchyEvent
 import java.awt.event.ItemEvent
@@ -112,32 +116,23 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     private val serverStatusLabel =
         JBLabel().apply { toolTipText = "OpenCode server status for this project" }
     // Copyable: the server URL and the conversation store path are worth pasting elsewhere.
-    private val diagnosticsLabel =
-        JBLabel().apply {
-            foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
-            setCopyable(true)
-        }
+    private val diagnosticsLabel = openCodeWrappingText()
     private val installedHintLabel =
-        JBLabel().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
+        openCodeWrappingText().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
     private val setupChecklistLabel =
-        JBLabel().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
+        openCodeWrappingText().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
     private val checkSetupButton =
         JButton("Check Sandbox Setup").apply {
             toolTipText =
                 "Check sandbox setup and guest network access using saved project settings"
         }
-    private val setupCheckResultLabel =
-        JBLabel().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
+    private val setupCheckResultLabel = openCodeWrappingText()
     private val specStatusLabel =
-        JBLabel().apply {
-            foreground = com.intellij.util.ui.UIUtil.getErrorForeground()
+        openCodeWrappingText().apply {
+            foreground = UIUtil.getErrorForeground()
             isVisible = false
         }
-    private val restartServerButton =
-        JButton("Restart Server", AllIcons.Actions.Restart).apply {
-            toolTipText = "Restart OpenCode for this project"
-            accessibleContext.accessibleName = "Restart OpenCode server"
-        }
+    private val restartServerButton = JButton()
     private val serverLogPathButtons = OpenCodeLogPathButtons.server(project)
     private val upgradeOpenCodeButton =
         JButton("Upgrade OpenCode", AllIcons.Actions.Lightning).apply {
@@ -149,18 +144,16 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             accessibleContext.accessibleName = "Reset Docker Sandbox"
             isVisible = false
         }
-    private val actionsHintLabel =
-        JBLabel("Apply first: these actions use the saved settings, not unapplied changes.").apply {
-            foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
-            isVisible = false
-        }
+    private val actionsHintLabel = openCodeWrappingText().apply { isVisible = false }
     private val sbxPrerequisitesLabel =
-        JBLabel().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
+        openCodeWrappingText().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
     private val sbxPrerequisitesLink =
-        ActionLink("Docker Sandbox settings") { openApplicationSettings() }
+        ActionLink("Docker Sandboxes settings") {
+            openApplicationSettings(OpenCodeSettingsTab.DOCKER_SANDBOXES)
+        }
     private var prerequisitesGeneration = 0L
     private var prerequisitesRequested = false
-    /** Last [isModified] answer; Reset Sandbox must not run on settings that are not saved. */
+    /** Server actions operate on the saved configuration, never the form's pending values. */
     private var formModified = false
     private val autoPortRadioButton = JBRadioButton("Auto select")
     private val fixedPortRadioButton = JBRadioButton("Fixed port")
@@ -180,7 +173,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 cell(fixedPortField)
             }
         }
-        row { portHint = comment("").component }
+        row { portHint = comment("", MAX_LINE_LENGTH_WORD_WRAP).component }
     }
     private val autoProjectDirectoryRadioButton = JBRadioButton("Auto detect")
     private val customProjectDirectoryRadioButton = JBRadioButton("Custom directory")
@@ -277,7 +270,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     private val sbxShareHostConfigCheckBox =
         JBCheckBox("Share your OpenCode config with the sandbox (read-only)")
     private val sbxProtectSandboxFilesCheckBox =
-        JBCheckBox("Protect sandbox files: opencode-sbx/ and local kits are read-only inside")
+        JBCheckBox("Protect sandbox files and local kits (read-only)")
     private val sbxPersistSandboxSessionsCheckBox =
         JBCheckBox("Persist sandbox sessions and sign-ins across Reset Sandbox")
     private val sbxEnableIntellijMcpCheckBox =
@@ -556,25 +549,24 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 row {
                     cell(sbxOpenCodeV1RadioButton)
                         .comment(
-                            "Docker's OpenCode 1.x kit (${SbxCli.V1_KIT}). Upgrade OpenCode updates it inside the sandbox.",
+                            "Starts from ${SbxCli.V1_KIT}. Upgrade OpenCode updates it in the sandbox.",
                             maxLineLength = SANDBOX_HELP_COLUMNS,
                         )
                 }
                 row {
                     cell(sbxOpenCodeV2RadioButton)
                         .comment(
-                            "Docker's OpenCode 2 kit. Choose it before the first start when sharing an OpenCode 2 config.",
+                            "Choose this version to share an OpenCode 2 config.",
                             maxLineLength = SANDBOX_HELP_COLUMNS,
                         )
                 }
                 indent {
                     sbxOpenCodeImageRow =
                         row("Docker image:") {
-                                cell(sbxOpenCodeImageComboBox).gap(RightGap.SMALL)
-                                cell(sbxOpenCodeImageHint)
+                                cell(sbxOpenCodeImageComboBox).resizableColumn().align(AlignX.FILL)
                             }
                             .rowComment(
-                                "Keep latest. Pin a tag or sha256: digest only while a new Docker image is broken; Docker keeps recent tags only. " +
+                                "Use latest, or pin a tag or sha256: digest temporarily. Docker keeps only recent tags. " +
                                     "<a href=\"$OPENCODE_IMAGE_TAGS_PAGE\">Tags on Docker Hub</a>",
                                 maxLineLength = SANDBOX_HELP_COLUMNS,
                                 action =
@@ -583,6 +575,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                                         if (!href.isNullOrBlank()) BrowserUtil.browse(href)
                                     },
                             )
+                    row { cell(sbxOpenCodeImageHint) }
                 }
                 row {
                     comment(
@@ -593,29 +586,31 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             }
             row("Working directory:") {
                 cell(sbxWorkingDirectoryField)
+                    .resizableColumn()
+                    .align(AlignX.FILL)
                     .comment(
-                        "Where OpenCode runs inside the project, e.g. ./app in a monorepo (default ./). Restarts OpenCode; the sandbox stays.",
-                        maxLineLength = 54,
+                        "A folder inside the project, e.g. ./app. Changes restart OpenCode and keep the sandbox.",
+                        maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
                     )
             }
             row {
                 cell(sbxShareHostConfigCheckBox)
                     .comment(
-                        "Settings, skills, agents, commands and plugins from your OpenCode config folder. Credentials written into those files are readable in the sandbox; auth.json is never shared, so sign in inside the sandbox or use sbx secret. Needs a new sandbox; Apply asks first.",
+                        "The sandbox can read config files, plugins and any credentials in them. It cannot read auth.json. Sign in inside the sandbox or use sbx secret. Changing this requires a new sandbox.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row {
                 cell(sbxProtectSandboxFilesCheckBox)
                     .comment(
-                        "So OpenCode cannot change its own launch settings, launcher or network kit. Takes effect at the next Reset Sandbox.",
+                        "Makes opencode-sbx/ and local kit folders read-only at the next Reset Sandbox.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
             row {
                 cell(sbxPersistSandboxSessionsCheckBox)
                     .comment(
-                        "Stored on this computer in a plugin folder, separate from the Host CLI's conversations. Takes effect at the next Reset Sandbox.",
+                        "Keeps a separate copy on this computer. Takes effect at the next Reset Sandbox.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
@@ -668,15 +663,15 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             )
                     }
                 }
-            row { cell(setupChecklistLabel) }
+            row { cell(setupChecklistLabel).resizableColumn().align(AlignX.FILL) }
             row {
                 cell(checkSetupButton)
                     .comment(
-                        "Checks that the running sandbox reaches models.opencode.ai, using the saved settings; does not test provider sign-in.",
+                        "Checks setup and network access to models.opencode.ai, not provider sign-in.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
-            row { cell(setupCheckResultLabel) }
+            row { cell(setupCheckResultLabel).resizableColumn().align(AlignX.FILL) }
         }
     }
 
@@ -686,9 +681,16 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         installControlListenersOnce()
         panel = panel {
             buttonsGroup("OpenCode directory:") {
-                row {
-                    cell(autoProjectDirectoryRadioButton)
-                        .comment("This IDE project's root: ${project.basePath ?: "not available"}")
+                row { cell(autoProjectDirectoryRadioButton) }
+                indent {
+                    row {
+                        val root =
+                            openCodeWrappingText(
+                                "Project root: ${project.basePath ?: "not available"}",
+                            )
+                        root.foreground = UIUtil.getContextHelpForeground()
+                        cell(root).resizableColumn().align(AlignX.FILL)
+                    }
                 }
                 row {
                     cell(customProjectDirectoryRadioButton).gap(RightGap.SMALL)
@@ -696,48 +698,53 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 }
             }
             group("Runtime") {
-                row { cell(specStatusLabel) }
+                row { cell(specStatusLabel).resizableColumn().align(AlignX.FILL) }
                 buttonsGroup {
                     row {
                         cell(hostRuntimeRadioButton)
                             .comment(
-                                "Uses Dedicated Server or Shared Service as selected on the Server tab.",
+                                "Choose Dedicated Server or Shared Service in <a href=\"server\">Server settings</a>.",
+                                maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
+                                action =
+                                    HyperlinkEventAction {
+                                        openApplicationSettings(OpenCodeSettingsTab.SERVER)
+                                    },
                             )
                     }
                     row {
                         cell(sbxRuntimeRadioButton)
                             .comment(
-                                "Runs OpenCode in a Docker Sandbox VM from Docker's OpenCode kits. Needs sbx ${SbxCli.MINIMUM_SBX_VERSION} or later and a Docker account; Apple silicon Mac, Windows 11 with Hyper-V (WHP), or Linux with KVM.",
+                                "Requires sbx ${SbxCli.MINIMUM_SBX_VERSION}+ and a Docker account. Supports Apple silicon, Windows 11 with Hyper-V (WHP) and Linux with KVM.",
+                                maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                     indent {
-                        row {
-                            cell(sbxPrerequisitesLabel).gap(RightGap.SMALL)
-                            cell(sbxPrerequisitesLink)
-                        }
+                        row { cell(sbxPrerequisitesLabel).resizableColumn().align(AlignX.FILL) }
+                        row { cell(sbxPrerequisitesLink) }
                     }
                 }
                 row {
                     comment(
-                        "Saved in opencode-sbx/opencode-sbx.yaml with the project; the standalone launcher next to it reads the same file.",
+                        "The project and standalone launcher share opencode-sbx/opencode-sbx.yaml.",
+                        maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
                     )
                 }
             }
             row { cell(sandboxOnlyPanel).align(AlignX.FILL) }
             group("Server") {
                 row { cell(serverStatusLabel) }
-                row { cell(diagnosticsLabel) }
+                row { cell(diagnosticsLabel).resizableColumn().align(AlignX.FILL) }
+                row { cell(actionsHintLabel).resizableColumn().align(AlignX.FILL) }
                 row { cell(restartServerButton) }
                 row {
                     cell(upgradeOpenCodeButton).gap(RightGap.SMALL)
                     cell(resetSandboxButton)
                 }
-                row { cell(actionsHintLabel) }
                 row {
                     cell(serverLogPathButtons.copyButton).gap(RightGap.SMALL)
                     cell(serverLogPathButtons.revealButton)
                 }
-                row { cell(installedHintLabel) }
+                row { cell(installedHintLabel).resizableColumn().align(AlignX.FILL) }
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
         }
@@ -760,7 +767,6 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         formDiffersFromSavedSettings().also { modified ->
             if (panel != null && modified != formModified) {
                 formModified = modified
-                actionsHintLabel.isVisible = modified
                 updateSandboxControls()
             }
         }
@@ -771,6 +777,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             selectedProjectDirectoryMode() != settings.projectDirectoryModeValue() ||
                 projectDirectory() != settings.openCodeProjectDirectory
         if (directoryChanged) return true
+        if (portControlsPanel.isVisible && invalidFixedPort()) return true
         if (
             SbxLaunchSpec.inspect(effectiveDirectory())
                 is de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Invalid
@@ -819,16 +826,8 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         val connecting =
             !sbxRuntimeRadioButton.isSelected &&
                 resolveHostOnApply(settings.useSharedService, settings.executablePath())
-        if (!connecting && selectedPortMode() == OpenCodePortMode.FIXED) {
-            val portText = fixedPortField.text.trim()
-            // Blank stays lenient for compatibility (falls back to the default port); reject only
-            // real garbage.
-            if (
-                portText.isNotEmpty() &&
-                    (portText.toIntOrNull() == null || portText.toInt() !in 1..65535)
-            ) {
-                throw ConfigurationException("Fixed port must be a number between 1 and 65535.")
-            }
+        if (!connecting && invalidFixedPort()) {
+            throw ConfigurationException("Fixed port must be a number between 1 and 65535.")
         }
         if (sbxRuntimeRadioButton.isSelected) {
             if (SbxCli.parseMemory(sbxMemoryField.text) == null) {
@@ -959,8 +958,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             if (!confirmed) throw applyCancelled()
         }
         applier.apply(plan, exposure)
+        formModified = false
+        clearSetupResult()
         fixedPortField.text = plan.values.fixedPort.toString()
-        updateSandboxControls()
         updateServerStatus()
         showSpecStatus(SbxLaunchSpec.inspect(effectiveDirectory()))
     }
@@ -984,10 +984,10 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             )
             loadedSpecDirectory = effectiveDirectory()
             showSpecStatus(SbxLaunchSpec.inspect(loadedSpecDirectory))
-            setupCheckResultLabel.text = ""
+            formModified = false
+            clearSetupResult()
             updateProjectDirectoryControls()
             if (hostRuntimeRadioButton.isSelected) detectHostRuntime()
-            updateSandboxControls()
             updateServerStatus()
         } finally {
             hydrating = false
@@ -1124,7 +1124,12 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             if (backendId != projectBackend().backendId) return
                             ApplicationManager.getApplication()
                                 .invokeLater(
-                                    { if (panel != null) updateServerStatus() },
+                                    {
+                                        if (panel != null && !project.isDisposed) {
+                                            clearSetupResult()
+                                            updateServerStatus()
+                                        }
+                                    },
                                     ModalityState.stateForComponent(panel ?: serverStatusLabel),
                                 )
                         }
@@ -1137,65 +1142,31 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         if (buildingSearchIndex()) return
         val backend = projectBackend()
         val state = backend.getLifecycleState()
-        val connection = backend.getConnection()
-        val detail =
-            formatOpenCodeServerStatusDetail(
-                state,
-                connection?.url,
-                connection?.version,
-                backend.backendId,
-                connection?.wireProtocol ?: backend.getWireProtocol(),
-            )
-        serverStatusLabel.text =
-            formatOpenCodeServerLifecycleStatusText(state, detail, shared = !backend.ownsProcess)
-        serverLogPathButtons.copyButton.isVisible = backend.ownsProcess
-        serverLogPathButtons.revealButton.isVisible = backend.ownsProcess
-        val sbx = backend as? SbxOpenCodeServerBackend
+        serverStatusLabel.text = formatOpenCodeServerLifecycleStatusText(state, backend.backendId)
         diagnosticsLabel.text =
-            sbx?.diagnostics()
-                ?.rows()
-                ?.let { rows ->
-                    "<html><table cellpadding=\"0\" cellspacing=\"0\">" +
-                        rows.joinToString("") { (label, value) ->
-                            "<tr><td>${StringUtil.escapeXmlEntities(label)}:&nbsp;&nbsp;</td>" +
-                                "<td>${StringUtil.escapeXmlEntities(value)}</td></tr>"
-                        } +
-                        "</table></html>"
-                }
-                .orEmpty()
-        diagnosticsLabel.isVisible = sbx != null
-        val starting =
-            state == OpenCodeServerLifecycleState.STARTING ||
-                state == OpenCodeServerLifecycleState.RESTARTING
-        restartServerButton.isEnabled = !starting
-        val start =
-            state == OpenCodeServerLifecycleState.STOPPED ||
-                state == OpenCodeServerLifecycleState.FAILED
-        restartServerButton.apply {
-            text =
-                when {
-                    !backend.ownsProcess -> if (start) "Connect" else "Reconnect"
-                    start -> "Start Server"
-                    else -> "Restart Server"
-                }
-            icon = if (start) AllIcons.Actions.Execute else AllIcons.Actions.Restart
-            toolTipText =
-                if (!backend.ownsProcess) "Connect this project to the running OpenCode service"
-                else if (start) "Start OpenCode for this project"
-                else "Restart OpenCode for this project"
-            accessibleContext.accessibleName =
-                if (!backend.ownsProcess) text
-                else if (start) "Start OpenCode server" else "Restart OpenCode server"
-        }
-        updateSandboxControls()
+            when {
+                backend is SbxOpenCodeServerBackend -> backend.diagnostics().format()
+                state == OpenCodeServerLifecycleState.RUNNING ->
+                    backend
+                        .getConnection()
+                        ?.let {
+                            formatOpenCodeServerStatusDetail(it.url, it.version, it.wireProtocol)
+                        }
+                        .orEmpty()
+                else -> ""
+            }
+        diagnosticsLabel.caretPosition = 0
+        updateSandboxControls(backend)
     }
 
     private fun restartThisProjectServer() {
+        if (isModified()) return
         if (!confirmOpenCodeServerRestart(project)) return
         OpenCodeProjectRuntime.getInstance(project).restart()
     }
 
     private fun upgradeOpenCodeInSandbox() {
+        if (isModified()) return
         val backend = projectBackend() as? SbxOpenCodeServerBackend ?: return
         // The backend upgrades according to the saved spec, not unapplied form changes.
         val dockerKit =
@@ -1208,27 +1179,26 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     }
 
     private fun resetThisProjectSandbox() {
+        if (isModified()) return
         if (projectBackend() !is SbxOpenCodeServerBackend) return
         if (!confirmOpenCodeSandboxReset(project)) return
         OpenCodeProjectRuntime.getInstance(project).resetSandbox()
     }
 
     /** Settings lives in the dialog's data context; outside it, open a dialog for the page. */
-    private fun openApplicationSettings() {
+    private fun openApplicationSettings(tab: OpenCodeSettingsTab) {
         val component = panel ?: sbxPrerequisitesLink
         val settings = Settings.KEY.getData(DataManager.getInstance().getDataContext(component))
         val target = settings?.find(OpenCodeSettingsConfigurable.ID)
         if (settings != null && target != null) {
-            settings
-                .find(OpenCodeSettingsConfigurable::class.java)
-                ?.selectTab(OpenCodeSettingsTab.DOCKER_SANDBOXES)
+            settings.find(OpenCodeSettingsConfigurable::class.java)?.selectTab(tab)
             settings.select(target)
         } else {
             ShowSettingsUtil.getInstance().showSettingsDialog(
                 project,
                 OpenCodeSettingsConfigurable::class.java,
             ) {
-                it.selectTab(OpenCodeSettingsTab.DOCKER_SANDBOXES)
+                it.selectTab(tab)
             }
         }
     }
@@ -1236,8 +1206,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
     /**
      * What a sandbox start needs from this computer, read off the EDT each time the page is shown:
      * an sbx that is new enough, and a network policy. Shown under the runtime choice before
-     * anything is applied. The policy is read live like the start does; the stored flag only
-     * answers when sbx cannot.
+     * anything is applied. A cached consent flag is not a live check of the network policy.
      */
     private fun loadSandboxPrerequisites() {
         val app = ApplicationManager.getApplication()
@@ -1267,13 +1236,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                     if (panel == null || generation != prerequisitesGeneration) {
                         return@invokeLater
                     }
-                    val policyReady =
-                        when (policy) {
-                            SbxPolicyStatus.PRESENT -> true
-                            SbxPolicyStatus.ABSENT -> false
-                            else -> settings.sbxNetworkPolicyConsent
-                        }
-                    val (text, problem) = sandboxPrerequisitesText(probe, policyReady)
+                    val (text, problem) = sandboxPrerequisitesText(probe, policy)
                     sbxPrerequisitesLabel.text = text
                     sbxPrerequisitesLabel.foreground =
                         if (problem) UIUtil.getErrorForeground()
@@ -1284,7 +1247,14 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         }
     }
 
+    private fun clearSetupResult() {
+        setupCheckSequence++
+        setupCheckRunning = false
+        setupCheckResultLabel.text = ""
+    }
+
     private fun checkSandboxSetup() {
+        if (isModified()) return
         val backend = projectBackend() as? SbxOpenCodeServerBackend ?: return
         val sequence = ++setupCheckSequence
         val modality = ModalityState.stateForComponent(checkSetupButton)
@@ -1303,15 +1273,10 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                             else if (error != null) {
                                 "Setup check failed. Check the sbx installation and try again."
                             } else {
-                                de.moritzf.opencodewebpanel.server.SbxSetupChecklist.format(
-                                    steps.orEmpty(),
-                                )
+                                SbxSetupChecklist.format(steps.orEmpty())
                             }
-                        setupCheckResultLabel.text =
-                            "<html>" +
-                                com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(text)
-                                    .replace("\n", "<br>") +
-                                "</html>"
+                        setupCheckResultLabel.text = text
+                        setupCheckResultLabel.caretPosition = 0
                         updateSandboxControls()
                     },
                     modality,
@@ -1770,35 +1735,58 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         projectDirectoryField.textField.isEnabled = customSelected
     }
 
-    private fun updateSandboxControls() {
+    private fun updateSandboxControls(backend: OpenCodeServerBackend = projectBackend()) {
         val sandbox = sbxRuntimeRadioButton.isSelected
         sandboxOnlyPanel.isVisible = sandbox
-        val sandboxBackend = !OpenCodeServerBackend.isNative(projectBackend().backendId)
+        val sandboxBackend = backend is SbxOpenCodeServerBackend
+        val conflict = sandboxBackend && backend.hasSandboxConflict()
         val directory =
             OpenCodeProjectSettingsState.getInstance(project)
                 .effectiveProjectDirectory(project.basePath)
-        val state = projectBackend().getLifecycleState()
-        val owned =
-            directory != null &&
-                de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore.getInstance()
-                    .recordFor(directory) != null
-        upgradeOpenCodeButton.isVisible = sandbox
-        resetSandboxButton.isVisible = sandbox
+        val state = backend.getLifecycleState()
+        val differentDirectory = !sameDirectory(directory, effectiveDirectory())
+        val switching = sandbox != sandboxBackend || differentDirectory
+        val managedSandbox = sandbox && !switching && !conflict
+        val pending = switching || formModified
+        val applyFirst = "Apply first: server actions use the saved settings."
+        actionsHintLabel.isVisible = pending
+        actionsHintLabel.text =
+            when {
+                differentDirectory -> "Apply the new OpenCode directory to see its server controls."
+                switching -> "Apply to switch to ${if (sandbox) "Docker Sandbox" else "Host CLI"}."
+                formModified -> "Apply or revert your changes to use the server controls."
+                else -> ""
+            }
+        val action = OpenCodeServerAction.forState(state, shared = !backend.ownsProcess)
+        restartServerButton.apply {
+            text = action.title
+            icon = action.icon
+            isVisible = !switching
+            isEnabled = !pending && !state.starting
+            toolTipText = if (pending) applyFirst else action.description
+        }
+        diagnosticsLabel.isVisible = !switching && diagnosticsLabel.text.isNotEmpty()
+        serverLogPathButtons.copyButton.isVisible = backend.ownsProcess && !switching
+        serverLogPathButtons.revealButton.isVisible = backend.ownsProcess && !switching
+        upgradeOpenCodeButton.isVisible = managedSandbox
+        resetSandboxButton.isVisible = managedSandbox
         sbxPrerequisitesLabel.isVisible = sandbox
         sbxPrerequisitesLink.isVisible = sandbox
         if (sandbox) loadSandboxPrerequisites()
         val pinnable = sandbox && sbxOpenCodeV2RadioButton.isSelected
         sbxOpenCodeImageRow?.visible(pinnable)
+        sbxOpenCodeImageHint.isVisible = pinnable
         if (pinnable) loadOpenCodeImageTags()
-        val busy =
-            state == OpenCodeServerLifecycleState.STARTING ||
-                state == OpenCodeServerLifecycleState.RESTARTING
+        val record =
+            directory
+                ?.takeIf { managedSandbox }
+                ?.let { SbxSandboxRecordStore.getInstance().recordFor(it) }
         // Say why a sandbox action is unavailable instead of only greying it out.
         val vmBlocker =
             when {
-                !sandboxBackend -> "Apply first: this project still runs the Host CLI."
-                !owned -> "No sandbox yet. It is created when OpenCode starts the first time."
-                busy -> "Wait until OpenCode has started."
+                pending -> applyFirst
+                state.starting -> "Wait until OpenCode has started."
+                record == null -> "Start OpenCode to create the sandbox first."
                 else -> null
             }
         upgradeOpenCodeButton.isEnabled = vmBlocker == null
@@ -1807,20 +1795,16 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 ?: "Install the latest OpenCode release inside this sandbox. The VM and sessions stay; Reset Sandbox returns to Docker's image."
         // Same rule as the gear action (any sandbox backend; Reset cancels a pending start), plus
         // saved settings only: Reset recreates the VM from the saved YAML, never from this form.
-        val resetBlocker =
-            when {
-                !sandboxBackend -> "Apply first: this project still runs the Host CLI."
-                formModified -> "Apply first: Reset Sandbox uses the saved settings."
-                else -> null
-            }
-        resetSandboxButton.isEnabled = resetBlocker == null
+        resetSandboxButton.isEnabled = managedSandbox && !pending
         resetSandboxButton.toolTipText =
-            resetBlocker
-                ?: "Delete this project's sandbox and create a new one from Docker's OpenCode kit. Applies create-time settings such as memory and CPUs."
+            if (pending) applyFirst
+            else
+                "Recreate this sandbox from Docker's OpenCode kit and apply pending settings such as memory and CPUs."
         val checkBlocker =
             when {
-                !sandboxBackend -> "Apply first: this project still runs the Host CLI."
-                busy -> "Wait until OpenCode has started."
+                pending || !sandboxBackend -> applyFirst
+                conflict -> "Resolve the sandbox conflict in the OpenCode panel first."
+                state.starting -> "Wait until OpenCode has started."
                 setupCheckRunning -> "A check is running."
                 else -> null
             }
@@ -1829,37 +1813,34 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             checkBlocker
                 ?: "Check sandbox setup and guest network access using saved project settings"
         // What the next Reset would apply: the saved spec, not unapplied edits in this form.
-        val spec = directory?.let(SbxLaunchSpec::load)
-        val record = directory?.let {
-            de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore.getInstance().recordFor(it)
-        }
-        val pending =
-            if (sandbox && spec != null && !buildingSearchIndex()) {
-                de.moritzf.opencodewebpanel.server.SbxInstalledVmStatus.hint(
-                    de.moritzf.opencodewebpanel.server.SbxInstalledVmStatus.settings(spec, record),
+        val spec = if (managedSandbox) SbxLaunchSpec.load(directory) else null
+        val installedHint =
+            if (spec != null && !buildingSearchIndex()) {
+                SbxInstalledVmStatus.hint(
+                    SbxInstalledVmStatus.settings(spec, record),
                     adopted = record?.adopted == true,
                 )
             } else {
                 null
             }
-        installedHintLabel.text = pending.orEmpty()
-        installedHintLabel.isVisible = !pending.isNullOrBlank()
+        installedHintLabel.text = installedHint.orEmpty()
+        installedHintLabel.isVisible = !installedHint.isNullOrBlank()
+        setupChecklistLabel.isVisible = sandbox && !buildingSearchIndex()
         setupChecklistLabel.text =
-            if (buildingSearchIndex()) ""
-            else
-                "<html>" +
-                    de.moritzf.opencodewebpanel.server.SbxSetupChecklist.format(
-                            de.moritzf.opencodewebpanel.server.SbxSetupChecklist.projectSteps(
-                                owned = record != null,
-                                // Not the Host CLI's state while Docker Sandbox is chosen,
-                                // unapplied.
-                                running =
-                                    sandboxBackend && state == OpenCodeServerLifecycleState.RUNNING,
-                            ),
-                        )
-                        .replace("\n", "<br>") +
-                    "</html>"
-        setupChecklistLabel.isVisible = sandbox
+            when {
+                !setupChecklistLabel.isVisible -> ""
+                pending -> "Apply your changes before checking sandbox setup."
+                conflict -> checkBlocker
+                else ->
+                    SbxSetupChecklist.format(
+                        SbxSetupChecklist.projectSteps(
+                            owned = record != null,
+                            running = state == OpenCodeServerLifecycleState.RUNNING,
+                        ),
+                    )
+            }
+        setupCheckResultLabel.isVisible =
+            managedSandbox && !pending && setupCheckResultLabel.text.isNotEmpty()
         updatePortControls()
     }
 
@@ -1868,11 +1849,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             sbxRuntimeRadioButton.isSelected ||
                 !OpenCodeServerBackendRegistry.getInstance().usesSharedService()
         fixedPortField.isEnabled = fixedPortRadioButton.isSelected
-        val portText = fixedPortField.text.trim()
-        val invalid =
-            fixedPortRadioButton.isSelected &&
-                portText.isNotEmpty() &&
-                portText.toIntOrNull()?.takeIf { it in 1..65535 } == null
+        val invalid = invalidFixedPort()
         fixedPortField.putClientProperty("JComponent.outline", if (invalid) "error" else null)
         val hint =
             when {
@@ -1890,6 +1867,13 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             } else {
                 hint
             }
+    }
+
+    private fun invalidFixedPort(): Boolean {
+        val port = fixedPortField.text.trim()
+        return fixedPortRadioButton.isSelected &&
+            port.isNotEmpty() &&
+            port.toIntOrNull() !in 1..65535
     }
 
     private fun selectedPortMode(): OpenCodePortMode {
@@ -1936,7 +1920,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         }
         loadedSpecDirectory = next
         showSpecStatus(inspection)
-        setupCheckResultLabel.text = ""
+        clearSetupResult()
         updateSandboxControls()
     }
 
@@ -1952,12 +1936,9 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         specStatusLabel.isVisible = invalid != null
         if (invalid != null) {
             specStatusLabel.text =
-                "<html>" +
-                    com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(
-                        "Invalid ${SbxCli.posixPath(invalid.path.toString())}: ${invalid.reason}. " +
-                            "OpenCode will not start until the file is fixed, or replaced with these values on Apply.",
-                    ) +
-                    "</html>"
+                "Invalid ${SbxCli.posixPath(invalid.path.toString())}: ${invalid.reason}. " +
+                    "Fix the file or replace it with these values on Apply before starting OpenCode."
+            specStatusLabel.caretPosition = 0
             sbxRuntimeRadioButton.isSelected = true
             // Apply can replace the file with this form: show everything it would write.
             resourcesGroup?.expanded = true
@@ -1968,8 +1949,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         /** plugin.xml `projectConfigurable` id. */
         const val ID = "opencode.web.panel.project.settings"
         const val PROJECT_SETTINGS_DISPLAY_NAME = "This Project"
-        // The Settings tree and nested groups take width before these comments can wrap.
-        private const val SANDBOX_HELP_COLUMNS = 60
+        private const val SANDBOX_HELP_COLUMNS = MAX_LINE_LENGTH_WORD_WRAP
         private const val SBX_KIT_DOCS_URL = "https://docs.docker.com/ai/sandboxes/customize/"
         private const val OPENCODE_IMAGE_TAGS_PAGE = "https://hub.docker.com/r/sbx/opencode/tags"
     }

@@ -6,17 +6,13 @@ import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.content.ContentFactory
 import de.moritzf.opencodewebpanel.features.OPEN_CODE_TOOL_WINDOW_TITLE
-import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.server.formatOpenCodeServerRuntimeLabel
 import kotlin.jvm.JvmDefaultWithoutCompatibility
 
 internal fun openCodeToolWindowHeading(project: Project?): String {
     val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-    return when {
-        !backend.ownsProcess -> "OpenCode (Shared Service)"
-        OpenCodeServerBackend.isNative(backend.backendId) -> "OpenCode (Host CLI)"
-        else -> "OpenCode (Sandbox)"
-    }
+    return "OpenCode (${formatOpenCodeServerRuntimeLabel(backend.backendId)})"
 }
 
 internal fun updateOpenCodeToolWindowHeading(toolWindow: ToolWindow) {
@@ -37,6 +33,7 @@ class OpenCodeWebToolWindowFactoryImpl : ToolWindowFactory, DumbAware {
         val controller = OpenCodePanelController.getInstance(project)
         val content =
             ContentFactory.getInstance().createContent(controller.toolWindowComponent, null, false)
+        content.setPreferredFocusedComponent { controller.preferredFocus() }
         toolWindow.contentManager.addContent(content)
         controller.attachToolWindow(toolWindow)
         updateOpenCodeToolWindowHeading(toolWindow)

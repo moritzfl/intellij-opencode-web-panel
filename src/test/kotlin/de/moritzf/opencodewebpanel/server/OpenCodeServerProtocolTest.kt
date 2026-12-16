@@ -476,68 +476,48 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun lifecycleStatusTextUsesCircleStatusStyle() {
-        val html = formatOpenCodeServerLifecycleStatusText(OpenCodeServerLifecycleState.STARTING)
+    fun lifecycleStatusNamesTheCurrentRuntimeAndItsState() {
+        val html =
+            formatOpenCodeServerLifecycleStatusText(
+                OpenCodeServerLifecycleState.STARTING,
+                "native:example",
+            )
 
         assertTrue(html.contains("&#9679;"))
         assertTrue(html.contains("#FFC107"))
-        assertTrue(html.contains("OpenCode server: Starting"))
+        assertTrue(html.contains("Dedicated Server: Starting"))
+        assertTrue(
+            formatOpenCodeServerLifecycleStatusText(
+                    OpenCodeServerLifecycleState.STOPPED,
+                    "service:example",
+                )
+                .contains("Shared Service: Disconnected"),
+        )
+        assertTrue(
+            formatOpenCodeServerLifecycleStatusText(
+                    OpenCodeServerLifecycleState.RUNNING,
+                    "sbx:example",
+                )
+                .contains("Docker Sandbox: Running"),
+        )
     }
 
     @Test
-    fun lifecycleStatusDetailIncludesRuntimeAndVersion() {
-        val runningNative =
-            formatOpenCodeServerStatusDetail(
-                OpenCodeServerLifecycleState.RUNNING,
-                "http://127.0.0.1:4096",
-                "1.18.23",
-                OpenCodeServerBackend.nativeBackendId("/tmp/project"),
-                OpenCodeWireProtocol.V1_18,
-            )
-        val runningCli =
-            formatOpenCodeServerStatusDetail(
-                OpenCodeServerLifecycleState.RUNNING,
-                "http://127.0.0.1:4096",
-                "2.0.5",
-                OpenCodeServerBackend.nativeBackendId("/tmp/project"),
-                OpenCodeWireProtocol.V2_CLI,
-            )
-        val runningSbx =
-            formatOpenCodeServerStatusDetail(
-                OpenCodeServerLifecycleState.RUNNING,
-                "http://127.0.0.1:49196",
-                "1.18.23",
-                "sbx:ide-ocwp-deadbeef",
-                OpenCodeWireProtocol.V1_18,
-            )
-        val stoppedSbx =
-            formatOpenCodeServerStatusDetail(
-                OpenCodeServerLifecycleState.STOPPED,
-                null,
-                null,
-                "sbx:ide-ocwp-deadbeef",
-            )
-        assertEquals(": http://127.0.0.1:4096 (OpenCode 1.18.23, 1.18, Host CLI)", runningNative)
-        assertEquals(": http://127.0.0.1:4096 (OpenCode 2.0.5, 2.x, Host CLI)", runningCli)
+    fun statusShowsTheReleaseAndAddressWithProtocolOnlyAsFallback() {
+        val url = "http://127.0.0.1:4096"
         assertEquals(
-            ": http://127.0.0.1:49196 (OpenCode 1.18.23, 1.18, Docker Sandbox)",
-            runningSbx,
+            "OpenCode 1.18.23 · $url",
+            formatOpenCodeServerStatusDetail(url, "1.18.23", OpenCodeWireProtocol.V1_18),
         )
-        assertEquals(" (Docker Sandbox)", stoppedSbx)
         assertEquals(
-            "Host CLI",
-            formatOpenCodeServerRuntimeLabel(OpenCodeServerBackend.NATIVE_ID),
+            "OpenCode 2.0.5 · $url",
+            formatOpenCodeServerStatusDetail(url, "2.0.5", OpenCodeWireProtocol.V2_CLI),
         )
-        assertEquals("Docker Sandbox", formatOpenCodeServerRuntimeLabel("sbx:ide-ocwp-deadbeef"))
-    }
-
-    @Test
-    fun lifecycleStatusIsHiddenWhenServerIsRunning() {
-        assertFalse(isOpenCodeServerLifecycleStatusVisible(OpenCodeServerLifecycleState.RUNNING))
-        assertTrue(isOpenCodeServerLifecycleStatusVisible(OpenCodeServerLifecycleState.STARTING))
-        assertTrue(isOpenCodeServerLifecycleStatusVisible(OpenCodeServerLifecycleState.FAILED))
-        assertTrue(isOpenCodeServerLifecycleStatusVisible(OpenCodeServerLifecycleState.RESTARTING))
-        assertTrue(isOpenCodeServerLifecycleStatusVisible(OpenCodeServerLifecycleState.STOPPED))
+        assertEquals(
+            "API 2.x · $url",
+            formatOpenCodeServerStatusDetail(url, null, OpenCodeWireProtocol.V2_CLI),
+        )
+        assertEquals(url, formatOpenCodeServerStatusDetail(url, null))
     }
 
     @Test

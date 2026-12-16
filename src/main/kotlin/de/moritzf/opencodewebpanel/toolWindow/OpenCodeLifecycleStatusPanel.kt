@@ -1,39 +1,36 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
-import com.intellij.icons.AllIcons
+import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.components.BorderLayoutPanel
 import de.moritzf.opencodewebpanel.server.OpenCodeLifecycleStripModel
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.formatElapsedMillis
 import de.moritzf.opencodewebpanel.server.formatOpenCodeLifecycleStrip
 import de.moritzf.opencodewebpanel.server.isOpenCodeLifecycleStripVisible
-import de.moritzf.opencodewebpanel.server.isOpenCodeServerRetryVisible
-import de.moritzf.opencodewebpanel.server.openCodeServerRetryLabel
+import de.moritzf.opencodewebpanel.server.label
+import java.awt.BorderLayout
+import java.awt.Color
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.JButton
 import javax.swing.JPanel
 
 internal class OpenCodeLifecycleStatusPanel(
-    onRetry: () -> Unit,
     onViewLog: () -> Unit = {},
     onCancel: () -> Unit = {},
 ) {
-    private val lifecycleStatusLabel = JBLabel().apply { border = JBUI.Borders.emptyRight(8) }
-    private val retryServerButton =
-        JButton("Retry", AllIcons.Actions.Restart).apply {
-            isVisible = false
-            addActionListener { onRetry() }
-        }
+    // Keep the text on one line: Swing's HTML renderer wraps behind the buttons in narrow panels.
+    private val lifecycleStatusLabel = JBLabel().apply { border = JBUI.Borders.empty(0, 6, 0, 4) }
+    private var statusTexts = emptyList<String>()
+    private val dot = JBLabel("●")
     private val viewLogButton =
-        JButton("View Log", AllIcons.Actions.Show).apply {
+        ActionLink("View Log").apply {
             isVisible = false
             addActionListener { onViewLog() }
         }
-    private val cancelButton =
-        JButton("Cancel", AllIcons.Actions.Cancel).apply {
+    val cancelButton =
+        JButton("Cancel").apply {
             isVisible = false
             addActionListener { onCancel() }
         }
@@ -42,20 +39,35 @@ internal class OpenCodeLifecycleStatusPanel(
             isOpaque = false
             layout = BoxLayout(this, BoxLayout.X_AXIS)
             add(cancelButton)
-            add(Box.createHorizontalStrut(JBUI.scale(4)))
+            add(Box.createHorizontalStrut(JBUI.scale(8)))
             add(viewLogButton)
-            add(Box.createHorizontalStrut(JBUI.scale(4)))
-            add(retryServerButton)
         }
 
-    val component =
-        BorderLayoutPanel().apply {
-            isOpaque = false
-            isVisible = false
-            border = JBUI.Borders.empty(4, 8)
-            addToCenter(lifecycleStatusLabel)
-            addToRight(buttons)
-        }
+    val component: JPanel =
+        object : JPanel(BorderLayout()) {
+                override fun doLayout() {
+                    super.doLayout()
+                    fitStatusText()
+                }
+            }
+            .apply {
+                isOpaque = false
+                isVisible = false
+                border = JBUI.Borders.empty(4, 8)
+                add(dot, BorderLayout.WEST)
+                add(lifecycleStatusLabel, BorderLayout.CENTER)
+                add(buttons, BorderLayout.EAST)
+            }
+
+    // The full stage also heads the card. Prefer a complete state or timer to "Restar…".
+    private fun fitStatusText() {
+        if (statusTexts.isEmpty()) return
+        val label = lifecycleStatusLabel
+        val available = label.width - label.insets.left - label.insets.right
+        val metrics = label.getFontMetrics(label.font)
+        label.text =
+            statusTexts.firstOrNull { metrics.stringWidth(it) <= available } ?: statusTexts.last()
+    }
 
     fun update(
         state: OpenCodeServerLifecycleState,
@@ -92,49 +104,52 @@ internal class OpenCodeLifecycleStatusPanel(
         nowMillis: Long = System.currentTimeMillis(),
     ): Boolean {
         val visibleBefore = component.isVisible
-        val retryBefore = retryServerButton.isVisible
         val logBefore = viewLogButton.isVisible
         val cancelBefore = cancelButton.isVisible
-        lifecycleStatusLabel.text = formatOpenCodeLifecycleStrip(model, nowMillis)
-        lifecycleStatusLabel.toolTipText = buildString {
-            append(
-                if (model.shared) "Connection to the OpenCode background service"
-                else model.progress?.explanation ?: "OpenCode server: ${model.state.displayLabel}",
-            )
-            (model.progress?.elapsedMillis ?: model.elapsedMillis)?.let {
-                append(" Elapsed ${formatElapsedMillis(it)}.")
+        val colorState =
+            when {
+                model.cancelled -> OpenCodeServerLifecycleState.STOPPED
+                model.pageOpening -> OpenCodeServerLifecycleState.STARTING
+                else -> model.state
             }
-            model.recovery?.let { append(" Recovery reason: ${it.reason}") }
+        dot.foreground = Color.decode(colorState.colorHex)
+        val full = formatOpenCodeLifecycleStrip(model, nowMillis)
+        val elapsed =
+            (model.progress?.elapsedMillis ?: model.elapsedMillis)?.let(::formatElapsedMillis)
+        statusTexts =
+            if (model.state.starting && !model.cancelled) {
+                val state = model.state.label(model.shared)
+                val time = elapsed?.let { " · $it" }.orEmpty()
+                listOf(full + time, state + time, state, elapsed ?: state)
+            } else listOf(full)
+        fitStatusText()
+        lifecycleStatusLabel.toolTipText = buildString {
+            append(full)
+            if (model.state.starting) model.progress?.let { append(" ${it.explanation}") }
+            elapsed?.let { append(" Elapsed $it.") }
+            if (model.state.starting || model.pageOpening) {
+                model.recovery?.let { append(" Recovery reason: ${it.reason}") }
+            }
         }
-        val starting =
-            model.state == OpenCodeServerLifecycleState.STARTING ||
-                model.state == OpenCodeServerLifecycleState.RESTARTING
-        val retryVisible = isOpenCodeServerRetryVisible(model.state) || model.cancelled
-        val startLabel = model.state == OpenCodeServerLifecycleState.STOPPED && !model.cancelled
-        retryServerButton.isVisible = retryVisible
-        retryServerButton.isEnabled = retryVisible
-        retryServerButton.text =
-            if (model.shared) "Reconnect"
-            else if (model.cancelled) "Retry" else openCodeServerRetryLabel(model.state)
-        retryServerButton.icon =
-            if (startLabel) AllIcons.Actions.Execute else AllIcons.Actions.Restart
         viewLogButton.isVisible =
             !model.shared &&
-                (starting || model.state == OpenCodeServerLifecycleState.FAILED || model.cancelled)
-        viewLogButton.isEnabled = viewLogButton.isVisible && model.logAvailable
+                (model.state.starting ||
+                    (model.cancelled && model.state == OpenCodeServerLifecycleState.STOPPED))
+        viewLogButton.isEnabled =
+            viewLogButton.isVisible && model.loggingEnabled && model.logAvailable
         viewLogButton.toolTipText =
-            if (model.logAvailable) "Open the full server log in the editor"
-            else "File logging is disabled. Recent activity is still available in the startup view."
-        cancelButton.isVisible = starting && !model.cancelled
+            when {
+                !model.loggingEnabled ->
+                    "Server logging is off. Enable it in OpenCode Web Panel settings under Server."
+                !model.logAvailable -> "No log file is available for this start yet."
+                else -> "Open the full server log in the editor"
+            }
+        cancelButton.isVisible = model.state.starting && !model.cancelled
+        cancelButton.toolTipText = if (model.shared) "Cancel this connection" else "Cancel startup"
         cancelButton.isEnabled = cancelButton.isVisible
         component.isVisible = isOpenCodeLifecycleStripVisible(model)
         return component.isVisible != visibleBefore ||
-            retryServerButton.isVisible != retryBefore ||
             viewLogButton.isVisible != logBefore ||
             cancelButton.isVisible != cancelBefore
-    }
-
-    fun setRetryEnabled(enabled: Boolean) {
-        retryServerButton.isEnabled = enabled
     }
 }

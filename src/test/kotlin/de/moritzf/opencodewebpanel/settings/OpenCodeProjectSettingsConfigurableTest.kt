@@ -134,11 +134,19 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertFalse(shared.ownsProcess)
             assertFalse(shared.offersHostPortControls)
             assertFalse(field<JComponent>("portControlsPanel").isVisible)
-            assertEquals("Connect", field<AbstractButton>("restartServerButton").text)
+            val start = field<AbstractButton>("restartServerButton")
+            assertEquals("Connect", start.text)
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             assertTrue(field<JComponent>("portControlsPanel").isVisible)
+            assertFalse("Connect would target the old service", start.isEnabled)
+            assertFalse(start.isVisible)
+            assertTrue(field<JComponent>("actionsHintLabel").isVisible)
             configurable.apply()
             val sandbox = registry.backendFor(project)
+            assertEquals("Start OpenCode Server", start.text)
+            assertTrue(start.isVisible)
+            assertTrue(start.isEnabled)
+            assertFalse(field<JComponent>("actionsHintLabel").isVisible)
             assertTrue(sandbox.ownsProcess)
             assertTrue(sandbox.offersHostPortControls)
             assertFalse(
@@ -147,8 +155,11 @@ class OpenCodeProjectSettingsConfigurableTest {
                 ),
             )
             field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
+            assertFalse(start.isEnabled)
             configurable.apply()
             assertSame(shared, registry.backendFor(project))
+            assertEquals("Connect", start.text)
+            assertTrue(start.isEnabled)
         }
     }
 
@@ -700,8 +711,15 @@ class OpenCodeProjectSettingsConfigurableTest {
             field<JTextField>("sbxMemoryField").text = "8g"
             assertTrue(configurable.isModified())
             assertFalse("Reset must not run on unsaved settings", reset.isEnabled)
+            assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
+            assertFalse(field<AbstractButton>("checkSetupButton").isEnabled)
             assertTrue(reset.toolTipText, reset.toolTipText.startsWith("Apply first"))
             assertTrue(hint.isVisible)
+            configurable.reset()
+            assertTrue(reset.isEnabled)
+            assertTrue(field<AbstractButton>("restartServerButton").isEnabled)
+            assertTrue(field<AbstractButton>("checkSetupButton").isEnabled)
+            assertFalse(hint.isVisible)
         }
     }
 
