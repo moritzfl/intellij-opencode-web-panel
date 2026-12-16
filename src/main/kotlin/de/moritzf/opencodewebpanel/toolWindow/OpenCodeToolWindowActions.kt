@@ -13,6 +13,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.keymap.impl.ui.KeymapPanel
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbAwareAction
@@ -28,6 +29,7 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.intellij.util.ui.update.UiNotifyConnector
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -387,15 +389,16 @@ internal class OpenCodeOpenProjectSettingsAction :
 internal class OpenCodeOpenKeymapAction :
     DumbAwareAction(
         "Keyboard Shortcuts…",
-        "Open Keymap settings for OpenCode actions",
+        "View or change OpenCode shortcuts in the IDE keymap",
         AllIcons.General.Keyboard,
     ) {
     override fun actionPerformed(e: AnActionEvent) {
-        ShowSettingsUtil.getInstance().showSettingsDialog(e.project, "Keymap")
-    }
-
-    override fun update(e: AnActionEvent) {
-        e.presentation.description = "New session, close tab, choose model…"
+        ShowSettingsUtil.getInstance().showSettingsDialog(e.project, KeymapPanel::class.java) { page
+            ->
+            // The selected keymap is only initialized on reset. Filter its action tree, not
+            // the settings dialog's list of pages.
+            UiNotifyConnector.doWhenFirstShown(page) { page.enableSearch("OpenCode")?.run() }
+        }
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
