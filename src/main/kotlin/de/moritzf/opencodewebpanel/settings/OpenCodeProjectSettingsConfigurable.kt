@@ -748,6 +748,11 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
         }
+        // A Swing separator can report its last allocated width as its minimum. The DSL
+        // adds the group insets again on the next pass, growing the settings viewport.
+        UIUtil.findComponentsOfType(panel!!, javax.swing.JSeparator::class.java).forEach {
+            it.minimumSize = it.preferredSize
+        }
         // Coming back from the Docker Sandbox settings link must not show the old prerequisites.
         panel!!.addHierarchyListener { event ->
             val showing = panel?.isShowing == true

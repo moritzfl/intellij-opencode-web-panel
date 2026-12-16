@@ -113,6 +113,35 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun expandedSandboxFormDoesNotGrowOnRepeatedLayout() {
+        SwingUtilities.invokeAndWait {
+            val panel = configurable.createComponent()
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            field<com.intellij.ui.dsl.builder.CollapsibleRow>("resourcesGroup").expanded = true
+            configurable.isModified()
+            val viewport = javax.swing.JViewport().apply { view = panel }
+            fun layoutTree(component: java.awt.Container) {
+                component.doLayout()
+                component.components
+                    .filterIsInstance<java.awt.Container>()
+                    .filter { it.isVisible }
+                    .forEach(::layoutTree)
+            }
+            for (width in listOf(940, 760, 600)) {
+                viewport.setSize(width, 600)
+                val widths =
+                    List(12) {
+                        layoutTree(viewport)
+                        panel.width
+                    }
+                assertEquals("Viewport $width: $widths", 1, widths.distinct().size)
+                if (width >= 760) assertEquals(width, panel.width)
+                assertTrue(field<JComponent>("setupChecklistLabel").width > 0)
+            }
+        }
+    }
+
+    @Test
     fun projectServerLogControlsAreAvailableBeforeTheFirstStart() {
         SwingUtilities.invokeAndWait {
             val panel = configurable.createComponent()
