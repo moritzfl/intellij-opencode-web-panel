@@ -3,7 +3,7 @@ package de.moritzf.opencodewebpanel.settings
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.SbxCli
 
-/** One line under an executable choice; [problem] renders it as an error. */
+/** Status under an executable choice; [problem] renders it as an error. */
 internal data class ExecutableStatus(val text: String, val problem: Boolean)
 
 internal fun openCodeExecutableStatus(
@@ -22,7 +22,7 @@ internal fun openCodeExecutableStatus(
             ExecutableStatus("$path did not answer opencode --version.", true)
         path != null ->
             ExecutableStatus(
-                "Uses $path" + probe.version?.let { " (OpenCode $it)" }.orEmpty(),
+                probe.version?.let { "OpenCode $it · $path" } ?: path,
                 false,
             )
         custom && entered.isEmpty() ->
@@ -43,7 +43,7 @@ internal fun openCodeExecutableStatus(
  */
 internal fun sandboxPrerequisitesText(
     probe: OpenCodeExecutableProbe,
-    policyReady: Boolean,
+    policy: SbxPolicyStatus?,
 ): ExecutableStatus {
     val sbx =
         when {
@@ -52,9 +52,16 @@ internal fun sandboxPrerequisitesText(
             probe.tooOld -> "sbx ${probe.version} is too old (needs ${SbxCli.MINIMUM_SBX_VERSION})"
             else -> probe.version?.let { "sbx $it" } ?: "sbx found"
         }
-    val policy = if (policyReady) "network policy set up" else "no network policy yet"
-    val ready = probe.path != null && !probe.failed && !probe.tooOld && policyReady
-    return ExecutableStatus("This computer: $sbx · $policy", !ready)
+    val network =
+        when (policy) {
+            SbxPolicyStatus.PRESENT -> "network policy set up"
+            SbxPolicyStatus.ABSENT -> "no network policy yet"
+            null -> null // A missing or incompatible sbx cannot report a policy.
+            else -> "could not check network policy"
+        }
+    val ready =
+        probe.path != null && !probe.failed && !probe.tooOld && policy == SbxPolicyStatus.PRESENT
+    return ExecutableStatus("This computer: $sbx" + network?.let { " · $it" }.orEmpty(), !ready)
 }
 
 /** sbx is optional: missing is only a problem when the user pointed at a path. */
@@ -72,8 +79,7 @@ internal fun sbxExecutableStatus(
                     "${SbxCli.MINIMUM_SBX_VERSION} or later; update sbx.",
                 true,
             )
-        path != null ->
-            ExecutableStatus("Uses $path" + probe.version?.let { " (sbx $it)" }.orEmpty(), false)
+        path != null -> ExecutableStatus(probe.version?.let { "sbx $it · $path" } ?: path, false)
         custom && entered.isEmpty() ->
             ExecutableStatus("Enter the path to sbx, or choose Auto detect.", true)
         custom -> ExecutableStatus("Not found or not executable: $entered", true)

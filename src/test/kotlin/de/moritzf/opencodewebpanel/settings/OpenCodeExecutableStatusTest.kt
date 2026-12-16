@@ -10,11 +10,11 @@ class OpenCodeExecutableStatusTest {
     @Test
     fun openCodeStatusNamesTheExecutableOrWhatIsWrong() {
         assertEquals(
-            ExecutableStatus("Uses /bin/opencode (OpenCode 2.1.2)", false),
+            ExecutableStatus("OpenCode 2.1.2 · /bin/opencode", false),
             openCodeExecutableStatus(OpenCodeExecutableProbe("/bin/opencode", "2.1.2"), false, ""),
         )
         assertEquals(
-            ExecutableStatus("Uses /bin/opencode", false),
+            ExecutableStatus("/bin/opencode", false),
             openCodeExecutableStatus(OpenCodeExecutableProbe("/bin/opencode", null), true, "x"),
         )
         assertEquals(
@@ -51,16 +51,25 @@ class OpenCodeExecutableStatusTest {
 
     @Test
     fun sandboxPrerequisitesNameWhatIsMissing() {
+        val installed = OpenCodeExecutableProbe("/bin/sbx", "0.53.0")
         assertEquals(
             ExecutableStatus("This computer: sbx 0.53.0 · network policy set up", false),
-            sandboxPrerequisitesText(OpenCodeExecutableProbe("/bin/sbx", "0.53.0"), true),
+            sandboxPrerequisitesText(installed, SbxPolicyStatus.PRESENT),
         )
         assertEquals(
-            ExecutableStatus("This computer: sbx not found · no network policy yet", true),
-            sandboxPrerequisitesText(OpenCodeExecutableProbe(null, null), false),
+            ExecutableStatus("This computer: sbx not found", true),
+            sandboxPrerequisitesText(OpenCodeExecutableProbe(null, null), null),
+        )
+        assertEquals(
+            ExecutableStatus("This computer: sbx 0.53.0 · could not check network policy", true),
+            sandboxPrerequisitesText(installed, SbxPolicyStatus.UNKNOWN),
+        )
+        assertEquals(
+            ExecutableStatus("This computer: sbx 0.53.0 · no network policy yet", true),
+            sandboxPrerequisitesText(installed, SbxPolicyStatus.ABSENT),
         )
         assertTrue(
-            sandboxPrerequisitesText(OpenCodeExecutableProbe("/bin/sbx", "0.48.0", true), true)
+            sandboxPrerequisitesText(OpenCodeExecutableProbe("/bin/sbx", "0.48.0", true), null)
                 .text
                 .contains("sbx 0.48.0 is too old (needs 0.51.0)"),
         )

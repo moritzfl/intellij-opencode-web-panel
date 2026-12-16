@@ -11,6 +11,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeLogPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
 import java.awt.datatransfer.StringSelection
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -22,8 +23,8 @@ internal class OpenCodeLogPathButtons(
     private val project: Project?,
     private val resolvePath: (Project?) -> Path,
 ) {
-    val copyButton =
-        JButton("Copy $name path", AllIcons.Actions.Copy).apply {
+    val copyButton: JButton =
+        OpenCodeCopyButton("Copy $name path").apply {
             toolTipText = "Copy the $name file path, or the log folder if no file path is available"
             addActionListener {
                 val modality = ModalityState.stateForComponent(this)
@@ -33,6 +34,7 @@ internal class OpenCodeLogPathButtons(
                             {
                                 CopyPasteManager.getInstance()
                                     .setContents(StringSelection(path.toString()))
+                                copied()
                             },
                             modality,
                         )

@@ -24,7 +24,9 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import javax.swing.AbstractButton
+import javax.swing.JPasswordField
 import javax.swing.JTabbedPane
+import javax.swing.JTextArea
 import javax.swing.SwingUtilities
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -156,12 +158,78 @@ class OpenCodeSettingsConfigurableTest {
             field<AbstractButton>("customBinaryRadioButton").isSelected = true
             field<TextFieldWithBrowseButton>("binaryPathField").text =
                 temp.root.resolve("missing").absolutePath
+            configurable.selectTab(OpenCodeSettingsTab.PANEL)
             val error = assertThrows(ConfigurationException::class.java) { configurable.apply() }
             assertTrue(
                 error.messageHtml.toString(),
                 error.messageHtml.toString().contains("not found"),
             )
             assertEquals(OpenCodeBinaryMode.AUTO, settings.binaryModeValue())
+            assertEquals(
+                OpenCodeSettingsTab.SERVER.ordinal,
+                field<JTabbedPane>("panel").selectedIndex,
+            )
+            field<AbstractButton>("autoBinaryRadioButton").isSelected = true
+            field<AbstractButton>("customSbxRadioButton").isSelected = true
+            field<TextFieldWithBrowseButton>("sbxPathField").text = ""
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertEquals(
+                OpenCodeSettingsTab.DOCKER_SANDBOXES.ordinal,
+                field<JTabbedPane>("panel").selectedIndex,
+            )
+        }
+    }
+
+    @Test
+    fun passwordActionsFollowTypingAndRemaskWhenLeavingTheTab() {
+        SwingUtilities.invokeAndWait {
+            open()
+            val input = field<JPasswordField>("passwordField")
+            val copy = field<AbstractButton>("copyPasswordButton")
+            val show = field<AbstractButton>("showPasswordButton")
+            val hint = field<JTextArea>("hintLabel")
+            input.text = "example"
+            assertTrue(copy.isEnabled)
+            assertTrue(hint.isVisible && hint.text.contains("Apply"))
+            show.doClick(0)
+            assertEquals(0, input.echoChar.code)
+            configurable.selectTab(OpenCodeSettingsTab.PANEL)
+            configurable.selectTab(OpenCodeSettingsTab.SERVER)
+            assertTrue(input.echoCharIsSet())
+            assertFalse(show.isSelected)
+            show.doClick(0)
+            input.text = ""
+            assertTrue(input.echoCharIsSet())
+            assertFalse(copy.isEnabled)
+            assertFalse(show.isEnabled)
+            input.text = "another example"
+            show.doClick(0)
+            field<AbstractButton>("generatePasswordButton").doClick(0)
+            assertTrue(copy.isEnabled)
+            assertTrue(show.isEnabled)
+            assertTrue(input.echoCharIsSet())
+        }
+    }
+
+    @Test
+    fun policySetupRequiresAConfirmedAbsenceAndStaysBusyAcrossFormUpdates() {
+        SwingUtilities.invokeAndWait {
+            open()
+            val action = field<AbstractButton>("initSbxPolicyButton")
+            val status = field<JTextArea>("sbxPolicyHintLabel")
+            set("policyCheckedExecutable", "sbx")
+            set("policyStatus", SbxPolicyStatus.ABSENT)
+            configurable.reset()
+            assertTrue(action.isEnabled && action.text.startsWith("Set Up"))
+            set("policyStatus", SbxPolicyStatus.SETTING_UP)
+            configurable.reset()
+            assertFalse(action.isEnabled)
+            assertTrue(status.text.contains("Setting up"))
+            settings.sbxNetworkPolicyConsent = true
+            set("policyStatus", SbxPolicyStatus.UNKNOWN)
+            configurable.reset()
+            assertTrue(action.isEnabled && action.text == "Check Network Policy")
+            assertTrue(status.text.contains("check failed"))
         }
     }
 
@@ -320,6 +388,7 @@ class OpenCodeSettingsConfigurableTest {
                     { clipboard.getContents<String>(DataFlavor.stringFlavor) == expected },
                     5,
                 )
+                assertEquals("Copied navigation log path", button.text)
             } finally {
                 clipboard.setContents(previous ?: StringSelection(""))
             }

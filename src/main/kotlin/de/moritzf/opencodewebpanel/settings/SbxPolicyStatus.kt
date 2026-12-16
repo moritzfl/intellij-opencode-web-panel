@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.server.SbxCommandResult
 
 internal enum class SbxPolicyStatus {
     CHECKING,
+    SETTING_UP,
     PRESENT,
     ABSENT,
     UNKNOWN,

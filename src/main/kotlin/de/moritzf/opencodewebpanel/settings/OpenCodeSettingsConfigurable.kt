@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.settings
 
-import com.intellij.icons.AllIcons
 import com.intellij.ide.BrowserUtil
 import com.intellij.ide.DataManager
 import com.intellij.openapi.application.ApplicationManager
@@ -17,11 +16,12 @@ import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.components.JBCheckBox
-import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBRadioButton
+import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.HyperlinkEventAction
+import com.intellij.ui.dsl.builder.MAX_LINE_LENGTH_WORD_WRAP
 import com.intellij.ui.dsl.builder.RightGap
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.UIUtil
@@ -40,11 +40,14 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
+import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServersRestart
+import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+import java.awt.event.HierarchyEvent
 import java.awt.event.ItemEvent
 import java.util.concurrent.atomic.AtomicLong
 import javax.swing.ButtonGroup
@@ -64,25 +67,11 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             toolTipText = "Password used for the local OpenCode web server"
         }
     private val showPasswordButton =
-        JToggleButton(AllIcons.Actions.Show).apply {
+        JToggleButton("Show").apply {
             toolTipText = "Show password"
             accessibleContext.accessibleName = "Show password"
         }
-    private val copyPasswordButton =
-        JButton("Copy", AllIcons.Actions.Copy).apply {
-            toolTipText = "Copy password to clipboard"
-            accessibleContext.accessibleName = "Copy password"
-        }
-    private val copyPasswordFeedbackTimer =
-        Timer(1_500) {
-                copyPasswordButton.apply {
-                    text = "Copy"
-                    icon = AllIcons.Actions.Copy
-                    toolTipText = "Copy password to clipboard"
-                    accessibleContext.accessibleName = "Copy password"
-                }
-            }
-            .apply { isRepeats = false }
+    private val copyPasswordButton = OpenCodeCopyButton("Copy", "Copy password")
     private val generatePasswordButton =
         JButton("Generate").apply {
             toolTipText = "Generate a new password; apply settings to save it"
@@ -98,8 +87,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val customBinaryRadioButton = JBRadioButton("Custom path")
     private val autoSbxRadioButton = JBRadioButton("Auto detect")
     private val customSbxRadioButton = JBRadioButton("Custom path")
-    private val binaryStatusLabel = JBLabel().apply { setAllowAutoWrapping(true) }
-    private val sbxStatusLabel = JBLabel().apply { setAllowAutoWrapping(true) }
+    private val binaryStatusLabel = openCodeWrappingText()
+    private val sbxStatusLabel = openCodeWrappingText()
     private val probeTimer =
         Timer(PROBE_DELAY_MILLIS) { probeExecutables() }.apply { isRepeats = false }
     private val probeGeneration = AtomicLong(0)
@@ -118,17 +107,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 customSbxRadioButton.isSelected = true
             }
         }
-    private val sbxLoginHintLabel =
-        JBLabel(
-            "Sign in once with sbx login in a terminal; the panel does not show Docker's sign-in.",
-        )
-    private val sbxPolicyHintLabel = JBLabel("No sandbox network policy yet.")
-    private val initSbxPolicyButton =
-        JButton("Set Up Default Network Policy…").apply {
-            toolTipText =
-                "Runs Docker's balanced policy once on this computer so sandboxes can reach typical AI APIs and package sites"
-            accessibleContext.accessibleName = "Set up default sandbox network policy"
-        }
+    private val sbxPolicyHintLabel = openCodeWrappingText()
+    private val initSbxPolicyButton = JButton("Set Up Default Network Policy…")
     private val binaryPathField =
         TextFieldWithBrowseButton().apply {
             textField.columns = 40
@@ -153,17 +133,15 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val openDiffsInIdeCheckBox =
         JBCheckBox("Open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click")
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
-    private val forceCompactLayoutCheckBox =
-        JBCheckBox("Use full-width content (OpenCode 2) or compact layout (OpenCode 1)")
+    private val forceCompactLayoutCheckBox = JBCheckBox("Use full-width content or compact layout")
     private val showResponseModelInCompactLayoutCheckBox =
-        JBCheckBox("Show agent and model on responses in the compact layout (OpenCode 2)")
+        JBCheckBox("Show agent and model in narrow panels (OpenCode 2)")
     private val hideWebsiteButtonCheckBox = JBCheckBox("Hide OpenCode's floating website button")
-    private val hidePromotionalTipsCheckBox =
-        JBCheckBox("Hide promotional tips for Browse, Voice, and other tools (OpenCode 2)")
+    private val hidePromotionalTipsCheckBox = JBCheckBox("Hide promotional tips (OpenCode 2)")
     private val fasterPathHoverPreviewCheckBox =
         JBCheckBox("Enhance path previews on Home and tabs")
     private val syncThemeWithIdeCheckBox =
-        JBCheckBox("Match OpenCode's color scheme (dark/light) to the IDE theme")
+        JBCheckBox("Match OpenCode’s color scheme to the IDE theme")
     private val suppressProjectSwitchPromptsCheckBox =
         JBCheckBox("Hide prompts to switch to another session or project")
     private val mirrorBrowserCursorCheckBox =
@@ -173,7 +151,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val recoverFailedChunkLoadsCheckBox =
         JBCheckBox("Reload the page when part of it fails to load")
     private val recoverStalledRendererCheckBox =
-        JBCheckBox("Reload the panel when the embedded browser stops responding")
+        JBCheckBox("Reload when the embedded browser stops responding")
     private val notifyOpenCodeUpdatesCheckBox =
         JBCheckBox("Show when a newer OpenCode release is available")
     private val enableSystemNotificationsCheckBox =
@@ -183,7 +161,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private val showAgentStatusBadgeCheckBox =
         JBCheckBox("Show agent status on the tool window icon")
     private val warnForeignSessionCheckBox =
-        JBCheckBox("Warn when a conversation belongs to another folder or workspace")
+        JBCheckBox("Warn about conversations from another workspace")
     private val autoContinueInterruptedSessionsCheckBox =
         JBCheckBox("Continue interrupted conversations after a restart")
     private val waitForIntellijMcpServerCheckBox =
@@ -201,7 +179,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 toolTipText = "Scale the embedded OpenCode UI"
                 accessibleContext.accessibleName = "OpenCode UI zoom percentage"
             }
-    private val hintLabel = JBLabel().apply { isVisible = false }
+    private val hintLabel = openCodeWrappingText().apply { isVisible = false }
     private val hiddenPasswordEchoChar = passwordField.echoChar
     private val passwordLoadGeneration = AtomicLong(0)
     private var savedPassword: String? = null
@@ -416,8 +394,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         } catch (error: Throwable) {
             Logger.getInstance(OpenCodeSettingsConfigurable::class.java)
                 .error("Failed to create OpenCode Web Panel settings", error)
-            JBLabel(
-                    "<html>Failed to open OpenCode settings.<br>${error.javaClass.simpleName}: ${error.message.orEmpty()}</html>",
+            openCodeWrappingText(
+                    "Failed to open OpenCode settings.\n${error.javaClass.simpleName}: ${error.message.orEmpty()}",
                 )
                 .also { panel = it }
         }
@@ -433,18 +411,21 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         cell(autoHostRadioButton)
                             .comment(
                                 "Use Shared Service when supported and enabled, otherwise Dedicated Server.",
+                                MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                     row {
                         cell(dedicatedRadioButton)
                             .comment(
-                                "Start a separate OpenCode server for each project (1.x or 2.x).",
+                                "Start a separate server for each OpenCode directory (1.x or 2.x).",
+                                MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                     row {
                         cell(sharedRadioButton)
                             .comment(
-                                "Connect to OpenCode’s local background service with Desktop and the TUI. OpenCode manages its password, proxy and port.",
+                                "Share the local service with Desktop and the TUI. OpenCode manages its password, proxy and port.",
+                                MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                 }
@@ -454,7 +435,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
                 row {
                     comment(
-                        "Applies to all Host CLI projects. Docker Sandbox takes precedence in <a href=\"project\">project settings</a>.",
+                        "Applies to all Host CLI projects. Choose Docker Sandbox in <a href=\"project\">project settings</a>.",
+                        MAX_LINE_LENGTH_WORD_WRAP,
                         action = HyperlinkEventAction { openProjectSettings() },
                     )
                 }
@@ -464,7 +446,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                     row {
                         cell(autoBinaryRadioButton)
                             .comment(
-                                "Prefers the standalone CLI on PATH or in common install locations, then Desktop's bundled CLI.",
+                                "Look for the standalone CLI first, then the CLI bundled with Desktop.",
+                                MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                     row {
@@ -475,16 +458,17 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
             }
             group("Authentication") {
-                row("Password:") {
-                    cell(passwordField).resizableColumn().align(AlignX.FILL).gap(RightGap.SMALL)
+                row("Password:") { cell(passwordField).resizableColumn().align(AlignX.FILL) }
+                row {
                     cell(showPasswordButton).gap(RightGap.SMALL)
                     cell(copyPasswordButton).gap(RightGap.SMALL)
                     cell(generatePasswordButton)
                 }
-                row { cell(hintLabel) }
+                row { cell(hintLabel).resizableColumn().align(AlignX.FILL) }
                 row {
                     comment(
                         "Protects Dedicated Server and Docker Sandbox. Stored in the IDE's password safe.",
+                        MAX_LINE_LENGTH_WORD_WRAP,
                     )
                 }
             }
@@ -494,20 +478,21 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         cell(ideProxyRadioButton)
                             .comment(
                                 "Includes auto-detect and PAC; PAC is resolved for a generic HTTPS address.",
+                                MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
                     row {
                         cell(environmentProxyRadioButton)
                             .comment(
-                                "HTTP_PROXY and HTTPS_PROXY from the environment the IDE started with.",
+                                "Use the IDE process’s HTTP_PROXY and HTTPS_PROXY.",
                             )
                     }
                     row { cell(noProxyRadioButton).comment("Provider traffic goes out directly.") }
                 }
                 row {
                     comment(
-                        "Dedicated Server only. Docker Sandboxes route traffic through Docker's gateway; " +
-                            "configure a company proxy in Docker Sandboxes.",
+                        "Applies to Dedicated Server only. Docker manages the sandbox proxy.",
+                        MAX_LINE_LENGTH_WORD_WRAP,
                     )
                 }
             }
@@ -515,31 +500,43 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(waitForIntellijMcpServerCheckBox)
                         .comment(
-                            "Only when IntelliJ's MCP server is enabled; waits briefly so OpenCode finds its tools.",
+                            "Wait briefly so OpenCode can find the tools when IntelliJ MCP is enabled.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
                 row {
                     cell(enableServerLogsCheckBox)
                         .comment(
                             "Dedicated Server and Docker Sandbox only. Old logs are removed automatically.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
-                    cell(serverLogPathButtons.copyButton)
-                    cell(serverLogPathButtons.revealButton)
+                }
+                indent {
+                    row {
+                        cell(serverLogPathButtons.copyButton).gap(RightGap.SMALL)
+                        cell(serverLogPathButtons.revealButton)
+                    }
                 }
                 row {
                     cell(logNavigationMissesCheckBox)
                         .comment(
                             "Keeps the latest 100 misses in a per-project file in the IDE log directory.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
-                    cell(navigationLogPathButtons.copyButton)
-                    cell(navigationLogPathButtons.revealButton)
+                }
+                indent {
+                    row {
+                        cell(navigationLogPathButtons.copyButton).gap(RightGap.SMALL)
+                        cell(navigationLogPathButtons.revealButton)
+                    }
                 }
             }
             group("Updates") {
                 row {
                     cell(notifyOpenCodeUpdatesCheckBox)
                         .comment(
-                            "A lightning bolt in the panel's title bar. Click it to upgrade a sandbox or to copy the Host CLI command. Stays within the major version you use.",
+                            "Click the lightning bolt to upgrade a sandbox or copy the Host CLI command for your major version.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
             }
@@ -547,8 +544,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val sandboxPanel = panel {
             row {
                 comment(
-                    "For projects that run OpenCode in a Docker Sandbox. Each project chooses " +
-                        "its runtime in its <a href=\"project\">project settings</a>.",
+                    "Choose Docker Sandbox in <a href=\"project\">project settings</a> to use this setup.",
+                    MAX_LINE_LENGTH_WORD_WRAP,
                     action = HyperlinkEventAction { openProjectSettings() },
                 )
             }
@@ -565,16 +562,22 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                     row { cell(sbxStatusLabel).resizableColumn().align(AlignX.FILL) }
                 }
             }
-            group("Sign-In") { row { cell(sbxLoginHintLabel) } }
+            group("Sign-In") {
+                row {
+                    text(
+                        "Sign in to Docker once in a terminal with <code>sbx login</code>.",
+                        MAX_LINE_LENGTH_WORD_WRAP,
+                    )
+                }
+            }
             group("Network Policy") {
-                row { cell(sbxPolicyHintLabel) }
+                row { cell(sbxPolicyHintLabel).resizableColumn().align(AlignX.FILL) }
                 row {
                     cell(initSbxPolicyButton)
                         .comment(
-                            "Sandboxes cannot reach the internet until a policy exists. Docker's balanced " +
-                                "profile allows common AI APIs and package registries and blocks the rest. It " +
-                                "applies to every sandbox on this computer; the plugin never sets it up " +
-                                "without asking. <a href=\"$SBX_POLICY_DOCS_URL\">Docker network defaults</a>",
+                            "Docker’s balanced policy allows common AI APIs and package registries for all sandboxes on this computer. " +
+                                "<a href=\"$SBX_POLICY_DOCS_URL\">Docker network defaults</a>",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                             action =
                                 HyperlinkEventAction { event ->
                                     val href = event.url?.toString() ?: event.description
@@ -587,11 +590,11 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val uiSettingsPanel = panel {
             row {
                 comment(
-                        "Most of these options change OpenCode's page in the panel. If one clashes " +
-                            "with an OpenCode update, turn it off: the page reloads without it.",
+                        "If an option conflicts with an OpenCode update, turn it off to reload the page without it.",
+                        MAX_LINE_LENGTH_WORD_WRAP,
                     )
                     .resizableColumn()
-                link("Restore defaults") { restorePanelDefaults() }.align(AlignX.RIGHT)
+                link("Restore panel defaults") { restorePanelDefaults() }.align(AlignX.RIGHT)
             }
             group("Appearance") {
                 row("Zoom:") {
@@ -602,13 +605,14 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(forceCompactLayoutCheckBox)
                         .comment(
-                            "OpenCode 2 expands chat and Home to fit the panel. OpenCode 1 keeps the mobile layout at any width.",
+                            "OpenCode 2 fills the panel with chat and Home. OpenCode 1 uses the mobile layout at any width.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
                 row {
                     cell(showResponseModelInCompactLayoutCheckBox)
                         .comment(
-                            "OpenCode 2 leaves them out in the compact layout, including the model an automatic router picked.",
+                            "See which model answered, even with automatic routing.",
                         )
                 }
                 row {
@@ -617,7 +621,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 }
                 row {
                     cell(hidePromotionalTipsCheckBox)
-                        .comment("Suppresses tool-install promotions in this panel.")
+                        .comment("Hide install offers for Browse, Voice and other tools.")
                 }
                 row {
                     cell(fasterPathHoverPreviewCheckBox)
@@ -630,20 +634,21 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(mirrorBrowserCursorCheckBox)
                         .comment(
-                            "The embedded browser does not change the cursor on its own; without this, resize cursors can get stuck.",
+                            "Keep the cursor in sync when moving between text, links and resize handles.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
             }
             group("Navigation and Input") {
                 row {
                     cell(openFileLinksInIdeCheckBox)
-                        .comment("Local file links and changed-file buttons open in the editor.")
+                        .comment("Local links and changed files open in the editor.")
                 }
                 indent { row { cell(enableCodeNavigationCheckBox) } }
                 row {
                     cell(openDiffsInIdeCheckBox)
                         .comment(
-                            "In chat and in the changes list. F4 jumps from the diff to the file.",
+                            "Works in chat and the changes list. F4 jumps to the file.",
                         )
                 }
                 row {
@@ -653,7 +658,8 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(enableChatFileDropCheckBox)
                         .comment(
-                            "Project files become @path references; other files and screenshots become attachments.",
+                            "Project files become @path references. Other files and screenshots become attachments.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
             }
@@ -670,13 +676,15 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(suppressProjectSwitchPromptsCheckBox)
                         .comment(
-                            "OpenCode asks the panel to switch sessions or projects for approvals elsewhere; the panel stays where it is.",
+                            "Stay in the current conversation when another one needs approval.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
                 row {
                     cell(warnForeignSessionCheckBox)
                         .comment(
-                            "An IDE warning and a red border when the open conversation's folder is not this project's OpenCode directory. Opening it is not blocked.",
+                            "Show a notification and red border outside this project’s OpenCode directory or Git worktree.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
             }
@@ -684,7 +692,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(autoContinueInterruptedSessionsCheckBox)
                         .comment(
-                            "Continues recently interrupted conversations on Dedicated Server and Docker Sandbox only.",
+                            "Applies to Dedicated Server and Docker Sandbox only.",
                         )
                 }
                 row {
@@ -694,7 +702,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 row {
                     cell(recoverFailedChunkLoadsCheckBox)
                         .comment(
-                            "Recovers from \"Failed to fetch dynamically imported module\", which otherwise needs a manual reload.",
+                            "Retry a failed download of part of the OpenCode interface.",
                         )
                 }
                 row {
@@ -714,6 +722,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         panel =
             OpenCodeSettingsTabbedPane().apply {
                 OpenCodeSettingsTab.entries.forEach { addTab(it.title, tabs.getValue(it)) }
+                addChangeListener { hidePassword() }
                 pendingTab?.let { selectedIndex = it.ordinal }
                 pendingTab = null
             }
@@ -724,7 +733,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
 
     override fun isModified(): Boolean {
         val settings = OpenCodeSettingsState.getInstance()
-        val passwordModified = password() != savedPassword
+        val passwordModified = passwordEdited()
         val binaryModeModified = selectedBinaryMode() != settings.binaryModeValue()
         val binaryPathModified = binaryPath() != settings.binaryPath.trim()
         val sbxBinaryModeModified = selectedSbxBinaryMode() != settings.sbxBinaryModeValue()
@@ -783,6 +792,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val oldPassword = passwordUpdate.previous
         val nextPassword = passwordUpdate.current
         savedPassword = nextPassword
+        hidePassword()
         setPasswordText(nextPassword)
         passwordLoadError = null
 
@@ -797,6 +807,12 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         registry.hostSelectionApplied()
         settings.sbxBinaryMode = nextSbxBinaryMode.name
         settings.sbxBinaryPath = nextSbxBinaryPath
+        if (sandboxChanged) {
+            // A check of an unapplied path must not change what the saved executable can use.
+            settings.sbxNetworkPolicyConsent =
+                policyCheckedExecutable == settings.sbxExecutablePath() &&
+                    policyStatus == SbxPolicyStatus.PRESENT
+        }
         settings.proxyMode = selectedProxyMode().name
         checkBoxSettingBindings.forEach { it.write(settings, it.checkBox.isSelected) }
         settings.uiZoomPercent = nextUiZoomPercent
@@ -894,29 +910,44 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     override fun disposeUIResources() {
         panel = null
         passwordLoadGeneration.incrementAndGet()
+        hidePassword()
+        savedPassword = null
+        setPasswordText(null)
         policyCheckGeneration.incrementAndGet()
+        policyStatus = SbxPolicyStatus.UNKNOWN
+        policyCheckedExecutable = null
         probeGeneration.incrementAndGet()
         probeTimer.stop()
     }
 
     /**
      * The stored consent flag only says a policy existed once; a policy set up in a terminal, by
-     * the organisation, or removed since is only visible live. Read-only: never initializes one.
+     * the organisation, or removed since is only visible live. Setup requires a fresh, conclusive
+     * check and a separate confirmation after the user clicks the setup button.
      */
-    private fun checkSbxPolicy() {
+    private fun checkSbxPolicy(setUpIfAbsent: Boolean = false) {
         val app = ApplicationManager.getApplication()
         // Building searchable options creates this page headless; never run sbx there.
-        if (app.isUnitTestMode || app.isHeadlessEnvironment) return
+        if (
+            app.isUnitTestMode ||
+                app.isHeadlessEnvironment ||
+                policyStatus == SbxPolicyStatus.SETTING_UP
+        )
+            return
         val generation = policyCheckGeneration.incrementAndGet()
         val executable = sbxExecutableForChecks()
         policyCheckedExecutable = executable
-        // Label-only update: run even while the settings dialog is modal, before it is showing.
-        val modality = ModalityState.any()
+        val modality =
+            if (setUpIfAbsent) ModalityState.stateForComponent(initSbxPolicyButton)
+            else ModalityState.any()
         policyStatus = SbxPolicyStatus.CHECKING
         policyCheckDetail = null
         updateRuntimeControls()
         app.executeOnPooledThread {
-            val resolved = OpenCodeServerProtocol.detectExecutablePath(executable)
+            val resolved = runCatching {
+                OpenCodeServerProtocol.detectExecutablePath(executable)
+            }
+                .getOrNull()
             val result = resolved?.let { sbx ->
                 runCatching {
                     SbxProcessRunner.run(
@@ -930,24 +961,38 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             val check = sbxPolicyCheckOf(resolved != null, result)
             app.invokeLater(
                 {
-                    if (generation != policyCheckGeneration.get() || panel == null) {
+                    if (
+                        generation != policyCheckGeneration.get() ||
+                            panel == null ||
+                            executable != sbxExecutableForChecks()
+                    ) {
                         return@invokeLater
                     }
                     policyStatus = check.status
                     policyCheckDetail = check.detail
-                    // Match the start-time check: an existing policy counts as consent, and a
-                    // removed one must be noticed before the next sandbox start.
-                    when (check.status) {
-                        SbxPolicyStatus.PRESENT ->
-                            OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
-                        SbxPolicyStatus.ABSENT ->
-                            OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = false
-                        else -> Unit
-                    }
+                    rememberPolicyForSavedExecutable()
                     updateRuntimeControls()
+                    if (
+                        setUpIfAbsent &&
+                            initSbxPolicyButton.isShowing &&
+                            resolved != null &&
+                            check.status == SbxPolicyStatus.ABSENT
+                    ) {
+                        initializeSbxPolicy(resolved, modality)
+                    }
                 },
                 modality,
             )
+        }
+    }
+
+    private fun rememberPolicyForSavedExecutable() {
+        val settings = OpenCodeSettingsState.getInstance()
+        if (policyCheckedExecutable != settings.sbxExecutablePath()) return
+        when (policyStatus) {
+            SbxPolicyStatus.PRESENT -> settings.sbxNetworkPolicyConsent = true
+            SbxPolicyStatus.ABSENT -> settings.sbxNetworkPolicyConsent = false
+            else -> Unit
         }
     }
 
@@ -1030,6 +1075,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             passwordLoadError =
                 "Could not save password to secure storage: ${error.message ?: error::class.java.simpleName}"
             updatePasswordHint()
+            selectTab(OpenCodeSettingsTab.SERVER)
             throw ConfigurationException(passwordLoadError!!)
         }
     }
@@ -1109,7 +1155,16 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             field.document.addDocumentListener(
                 object : DocumentAdapter() {
                     override fun textChanged(e: DocumentEvent) {
-                        if (!field.isFocusOwner) scheduleExecutableProbe()
+                        if (field.isFocusOwner) {
+                            // A pending timer must not launch a partially typed path. Ignore any
+                            // older check, even if the user later types the original path again.
+                            probeTimer.stop()
+                            probeGeneration.incrementAndGet()
+                            if (field === sbxPathField.textField) {
+                                sbxStatusLabel.text = ""
+                                invalidatePolicySelection()
+                            } else binaryStatusLabel.text = ""
+                        } else scheduleExecutableProbe()
                     }
                 },
             )
@@ -1119,13 +1174,32 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 },
             )
         }
-        showPasswordButton.addActionListener { updatePasswordVisibility() }
+        passwordField.document.addDocumentListener(
+            object : DocumentAdapter() {
+                override fun textChanged(e: DocumentEvent) {
+                    copyPasswordButton.resetFeedback()
+                    updatePasswordHint()
+                }
+            },
+        )
+        passwordField.addHierarchyListener { event ->
+            if (
+                event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L &&
+                    !passwordField.isShowing
+            ) {
+                hidePassword()
+            }
+        }
+        showPasswordButton.addItemListener { updatePasswordVisibility() }
         copyPasswordButton.addActionListener { copyPassword() }
         generatePasswordButton.addActionListener {
+            hidePassword()
             setPasswordText(OpenCodePasswordStore.getInstance().generatePasswordForEditing())
-            updatePasswordHint()
         }
-        initSbxPolicyButton.addActionListener { consentToSbxPolicy() }
+        initSbxPolicyButton.addActionListener {
+            // Recheck before setup: a policy may already have been created outside the IDE.
+            checkSbxPolicy(setUpIfAbsent = policyStatus == SbxPolicyStatus.ABSENT)
+        }
         dedicatedRadioButton.addItemListener { updateUiDependencyControls() }
         openFileLinksInIdeCheckBox.addItemListener { updateUiDependencyControls() }
         enableSystemNotificationsCheckBox.addItemListener { updateUiDependencyControls() }
@@ -1170,14 +1244,11 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         if (buildingSearchIndex()) return
         val store = OpenCodePasswordStore.getInstance()
         val cachedPassword = store.cachedPassword()
-        if (cachedPassword != null && password() == savedPassword) {
-            savedPassword = cachedPassword
-            setPasswordText(cachedPassword)
-        }
+        hidePassword()
+        savedPassword = cachedPassword
+        setPasswordText(cachedPassword)
 
         val generation = passwordLoadGeneration.incrementAndGet()
-        val fieldValueAtRequest = password()
-        val savedPasswordAtRequest = savedPassword
         passwordLoading = cachedPassword == null
         passwordLoadError = null
         updatePasswordHint()
@@ -1192,11 +1263,10 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         result.fold(
                             onSuccess = { loadedPassword ->
                                 savedPassword = loadedPassword
-                                val currentFieldValue = password()
                                 if (
-                                    currentFieldValue == fieldValueAtRequest ||
-                                        currentFieldValue == savedPasswordAtRequest
+                                    password() == cachedPassword && loadedPassword != cachedPassword
                                 ) {
+                                    hidePassword()
                                     setPasswordText(loadedPassword)
                                 }
                             },
@@ -1209,26 +1279,25 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         )
                         updatePasswordHint()
                     },
-                    uiModality(),
+                    ModalityState.any(),
                 )
         }
-    }
-
-    private fun uiModality(): ModalityState {
-        val component = panel ?: passwordField
-        if (!component.isShowing) return ModalityState.defaultModalityState()
-        return runCatching { ModalityState.stateForComponent(component) }
-            .getOrDefault(ModalityState.defaultModalityState())
     }
 
     private fun setPasswordText(password: String?) {
         passwordField.text = password.orEmpty()
     }
 
+    private fun hidePassword() {
+        showPasswordButton.isSelected = false
+        copyPasswordButton.resetFeedback()
+    }
+
     private fun updatePasswordVisibility() {
         val visible = showPasswordButton.isSelected
         passwordField.echoChar = if (visible) 0.toChar() else hiddenPasswordEchoChar
         val action = if (visible) "Hide" else "Show"
+        showPasswordButton.text = action
         showPasswordButton.toolTipText = "$action password"
         showPasswordButton.accessibleContext.accessibleName = "$action password"
     }
@@ -1236,19 +1305,28 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
     private fun copyPassword() {
         val password = password() ?: return
         Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(password), null)
-        copyPasswordButton.apply {
-            text = "Copied"
-            icon = AllIcons.Actions.Checked
-            toolTipText = "Copied"
-            accessibleContext.accessibleName = "Copied"
-        }
-        copyPasswordFeedbackTimer.restart()
+        copyPasswordButton.copied()
     }
 
     private fun scheduleExecutableProbe() {
         val app = ApplicationManager.getApplication()
         if (panel == null || app.isUnitTestMode || app.isHeadlessEnvironment) return
+        probeGeneration.incrementAndGet()
+        invalidatePolicySelection()
         probeTimer.restart()
+    }
+
+    private fun invalidatePolicySelection() {
+        if (
+            policyStatus == SbxPolicyStatus.SETTING_UP ||
+                policyCheckedExecutable == sbxExecutableForChecks()
+        )
+            return
+        policyCheckGeneration.incrementAndGet()
+        policyCheckedExecutable = null
+        policyStatus = SbxPolicyStatus.UNKNOWN
+        policyCheckDetail = null
+        updateRuntimeControls()
     }
 
     /**
@@ -1256,6 +1334,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
      */
     private fun probeExecutables() {
         if (panel == null) return
+        if (sbxExecutableForChecks() != policyCheckedExecutable) checkSbxPolicy()
         val generation = probeGeneration.incrementAndGet()
         val customOpenCode = customBinaryRadioButton.isSelected
         val customSbx = customSbxRadioButton.isSelected
@@ -1300,16 +1379,15 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                         openCodeExecutableStatus(openCode, customOpenCode, openCodeEntered),
                     )
                     showStatus(sbxStatusLabel, sbxExecutableStatus(sbx, customSbx, sbxEntered))
-                    if (sbxExecutableForChecks() != policyCheckedExecutable) checkSbxPolicy()
-                    updateRuntimeControls()
                 },
                 modality,
             )
         }
     }
 
-    private fun showStatus(label: JBLabel, status: ExecutableStatus) {
+    private fun showStatus(label: JBTextArea, status: ExecutableStatus) {
         label.text = status.text
+        label.caretPosition = 0
         label.foreground =
             if (status.problem) UIUtil.getErrorForeground() else UIUtil.getContextHelpForeground()
     }
@@ -1323,60 +1401,27 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 (settings.binaryModeValue() != OpenCodeBinaryMode.CUSTOM ||
                     binaryPath() != settings.binaryPath.trim())
         ) {
-            requireRunnable(binaryPath(), "OpenCode")
+            requireRunnable(binaryPath(), "OpenCode", OpenCodeSettingsTab.SERVER)
         }
         if (
             customSbxRadioButton.isSelected &&
                 (settings.sbxBinaryModeValue() != OpenCodeBinaryMode.CUSTOM ||
                     sbxPath() != settings.sbxBinaryPath.trim())
         ) {
-            requireRunnable(sbxPath(), "sbx")
+            requireRunnable(sbxPath(), "sbx", OpenCodeSettingsTab.DOCKER_SANDBOXES)
         }
     }
 
-    private fun requireRunnable(path: String, name: String) {
-        if (path.isEmpty()) {
-            throw ConfigurationException("Enter the $name executable path, or choose Auto detect.")
-        }
-        if (OpenCodeServerProtocol.detectExecutablePath(path) == null) {
-            throw ConfigurationException("$name executable not found or not executable: $path")
-        }
-    }
-
-    private fun consentToSbxPolicy() {
-        val settings = OpenCodeSettingsState.getInstance()
-        val executable = OpenCodeServerProtocol.resolveExecutableForLaunch(sbxExecutableForChecks())
-        // Captured on the EDT: a pooled thread's invokeLater would otherwise wait for Settings to
-        // close.
-        val modality = ModalityState.stateForComponent(initSbxPolicyButton)
-        initSbxPolicyButton.isEnabled = false
-        policyCheckGeneration.incrementAndGet()
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val existing =
-                SbxProcessRunner.run(SbxCli.buildPolicyLsCommand(executable), emptyMap(), 30_000L)
-            val initialized = existing.exitCode == 0 && SbxCli.policyIsInitialized(existing.stdout)
-            ApplicationManager.getApplication()
-                .invokeLater(
-                    {
-                        if (initialized) {
-                            // `sbx policy init` is one-time; never replace a policy set up
-                            // elsewhere.
-                            settings.sbxNetworkPolicyConsent = true
-                            policyStatus = SbxPolicyStatus.PRESENT
-                            policyCheckDetail = null
-                            Messages.showInfoMessage(
-                                panel ?: initSbxPolicyButton,
-                                "This computer already has a sandbox network policy. The plugin uses it and does not change the global policy.",
-                                "Sandbox Network Policy",
-                            )
-                            if (panel != null) updateRuntimeControls()
-                            return@invokeLater
-                        }
-                        initializeSbxPolicy(executable, modality)
-                    },
-                    modality,
-                )
-        }
+    private fun requireRunnable(path: String, name: String, tab: OpenCodeSettingsTab) {
+        val error =
+            when {
+                path.isEmpty() -> "Enter the $name executable path, or choose Auto detect."
+                OpenCodeServerProtocol.detectExecutablePath(path) == null ->
+                    "$name executable not found or not executable: $path"
+                else -> return
+            }
+        selectTab(tab)
+        throw ConfigurationException(error)
     }
 
     private fun initializeSbxPolicy(executable: String, modality: ModalityState) {
@@ -1393,33 +1438,48 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                 .noText("Cancel")
                 .icon(Messages.getWarningIcon())
                 .ask(panel)
-        if (!confirmed) {
-            if (panel != null) updateRuntimeControls()
+        if (!confirmed || panel == null || policyCheckedExecutable != sbxExecutableForChecks())
             return
-        }
-        val settings = OpenCodeSettingsState.getInstance()
+        val generation = policyCheckGeneration.incrementAndGet()
+        policyStatus = SbxPolicyStatus.SETTING_UP
+        updateRuntimeControls()
         ApplicationManager.getApplication().executeOnPooledThread {
-            val result =
+            val result = runCatching {
                 SbxProcessRunner.run(
                     SbxCli.buildPolicyInitCommand(executable),
                     emptyMap(),
                     60_000L,
                 )
+            }
+                .getOrNull()
             ApplicationManager.getApplication()
                 .invokeLater(
                     {
-                        if (result.exitCode == 0) {
-                            settings.sbxNetworkPolicyConsent = true
+                        if (generation != policyCheckGeneration.get() || panel == null)
+                            return@invokeLater
+                        policyStatus = SbxPolicyStatus.UNKNOWN
+                        if (policyCheckedExecutable != sbxExecutableForChecks()) {
+                            invalidatePolicySelection()
+                            if (!sbxPathField.textField.isFocusOwner) checkSbxPolicy()
+                            return@invokeLater
+                        }
+                        if (result?.exitCode == 0) {
                             policyStatus = SbxPolicyStatus.PRESENT
                             policyCheckDetail = null
+                            rememberPolicyForSavedExecutable()
                         } else {
+                            val detail =
+                                result?.let { "Exit ${it.exitCode}.\n${it.output.takeLast(2000)}" }
+                                    ?: "Could not run sbx."
                             Messages.showErrorDialog(
                                 panel ?: initSbxPolicyButton,
-                                "sbx policy init failed (exit ${result.exitCode}).\n${result.output.takeLast(2000)}",
+                                "sbx policy init failed. $detail",
                                 "Sandbox Network Policy",
                             )
+                            checkSbxPolicy()
+                            return@invokeLater
                         }
-                        if (panel != null) updateRuntimeControls()
+                        updateRuntimeControls()
                     },
                     modality,
                 )
@@ -1437,22 +1497,25 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val hint =
             when {
                 passwordLoading && currentPassword == null ->
-                    "Loading password from secure storage..."
+                    "Loading password from secure storage…"
                 loadError != null -> {
                     isError = true
                     loadError
                 }
                 currentPassword == null && savedPassword == null ->
-                    "No password yet; apply settings to generate and store one."
+                    "OpenCode generates a password on first start, or you can set one now."
+                currentPassword == null -> "Leave blank to keep the saved password."
                 currentPassword != savedPassword ->
-                    "Apply to save the new password. Running OpenCode servers restart with it."
+                    "Apply saves this password and restarts running dedicated and sandbox servers."
                 else -> null
             }
         hintLabel.foreground =
             if (isError) UIUtil.getErrorForeground() else UIUtil.getContextHelpForeground()
         hintLabel.text = hint.orEmpty()
         hintLabel.isVisible = hint != null
+        if (currentPassword == null) showPasswordButton.isSelected = false
         copyPasswordButton.isEnabled = currentPassword != null
+        showPasswordButton.isEnabled = currentPassword != null
     }
 
     private fun updateBinaryControls() {
@@ -1468,36 +1531,36 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             sbxPolicyHintLabel.text = ""
             return
         }
-        val consented = OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent
-        val sbxFound = OpenCodeServerProtocol.detectExecutablePath(sbxExecutableForChecks()) != null
+        val settings = OpenCodeSettingsState.getInstance()
+        val consented =
+            policyCheckedExecutable == settings.sbxExecutablePath() &&
+                settings.sbxNetworkPolicyConsent
         val detail = policyCheckDetail?.let { " ($it)" }.orEmpty()
         sbxPolicyHintLabel.text =
             when (policyStatus) {
                 SbxPolicyStatus.CHECKING -> "Checking the sandbox network policy…"
+                SbxPolicyStatus.SETTING_UP -> "Setting up the sandbox network policy…"
                 SbxPolicyStatus.PRESENT ->
-                    "This computer has a sandbox network policy. The plugin uses it and never changes the global policy."
+                    "Network policy detected. OpenCode uses the existing policy."
                 SbxPolicyStatus.ABSENT ->
-                    "No sandbox network policy yet. Sandboxes cannot reach the internet until you set one up."
+                    "Set up a network policy to give sandboxes internet access."
                 SbxPolicyStatus.UNKNOWN ->
-                    if (consented) {
-                        "A sandbox network policy was found earlier; it could not be checked now$detail."
+                    if (policyCheckedExecutable == null) {
+                        "The network policy will be checked when you finish choosing the sbx executable."
+                    } else if (consented) {
+                        "A policy was found earlier. The latest check failed$detail."
                     } else {
-                        "Could not check the sandbox network policy$detail. A sandbox checks again when it starts."
+                        "Could not check the sandbox network policy$detail."
                     }
             }
-        val policyReady =
-            policyStatus == SbxPolicyStatus.PRESENT ||
-                (policyStatus != SbxPolicyStatus.ABSENT && consented)
+        val setup = policyStatus == SbxPolicyStatus.ABSENT
+        initSbxPolicyButton.text =
+            if (setup) "Set Up Default Network Policy…" else "Check Network Policy"
         initSbxPolicyButton.isEnabled =
-            sbxFound && !policyReady && policyStatus != SbxPolicyStatus.CHECKING
+            policyStatus != SbxPolicyStatus.CHECKING && policyStatus != SbxPolicyStatus.SETTING_UP
         initSbxPolicyButton.toolTipText =
-            when {
-                policyStatus == SbxPolicyStatus.CHECKING -> "Checking the current policy…"
-                policyReady -> "This computer already has a sandbox network policy."
-                !sbxFound -> "Install sbx first, or choose its Custom path above."
-                else ->
-                    "Runs Docker's balanced policy once on this computer so sandboxes can reach typical AI APIs and package sites"
-            }
+            if (setup) "Set up Docker’s balanced policy for all sandboxes on this computer"
+            else "Check the network policy again using the selected sbx executable"
         updateSbxControls()
         updateBinaryControls()
     }
