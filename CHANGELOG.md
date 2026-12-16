@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- The Auto-Accept check mark updates immediately from the menu or keyboard
+  shortcut and follows the current OpenCode 2 project's saved setting.
 - The optional workspace warning and red border now follow newly created
   conversations, moves between projects and reconnects. Switching quickly
   between conversations no longer lets a late result mark the wrong one.

@@ -263,21 +263,23 @@ internal class OpenCodeBrowserShortcutHandler(
     }
 
     internal companion object {
+        /** True if a command was sent to JCEF. OpenCode decides whether to handle it. */
         fun dispatch(
             browser: JBCefBrowser,
             serverManager: OpenCodeServerBackend,
             command: OpenCodeBrowserCommand,
             verifiedSession: OpenCodeAutoAcceptSession? = null,
-        ) {
-            val connection = serverManager.getConnection() ?: return
+        ): Boolean {
+            val connection = serverManager.getConnection() ?: return false
             val serverUrl = connection.browserUrl
             val pageUrl = browser.cefBrowser.url
-            if (!isCommandAvailable(command, serverUrl, pageUrl)) return
+            if (!isCommandAvailable(command, serverUrl, pageUrl)) return false
             // A delayed JCEF script must not turn a project toggle into a global toggle
             // after navigation to a draft or Home.
             val scoped =
                 command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT && !serverManager.ownsProcess
-            if (scoped && verifiedSession?.matchesSharedProject(connection, pageUrl) != true) return
+            if (scoped && verifiedSession?.matchesSharedProject(connection, pageUrl) != true)
+                return false
             val keybinds =
                 resolveOpenCodeKeybinds(
                     command,
@@ -289,12 +291,13 @@ internal class OpenCodeBrowserShortcutHandler(
                     keybinds.newLayout,
                     keybinds.classic,
                     requiredPageUrl = if (scoped) pageUrl else null,
-                ) ?: return
+                ) ?: return false
             browser.cefBrowser.executeJavaScript(
                 script,
                 OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
                 0,
             )
+            return true
         }
 
         fun resolveOpenCodeKeybinds(

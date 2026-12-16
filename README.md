@@ -126,7 +126,8 @@ The tool window title bar and editor toolbar offer quick controls (also availabl
 **Keymap → OpenCode**).
 
 On OpenCode 2 the toggle and shortcut run OpenCode's native command. The
-checkbox follows the web app's permission setting. OpenCode stores this choice
+check mark updates immediately. If OpenCode ignores the command, it returns
+to the saved setting. OpenCode stores this choice
 with the panel's browser origin; a new server port may require enabling it
 again. IntelliJ can still notify you about requests awaiting a manual
 decision.

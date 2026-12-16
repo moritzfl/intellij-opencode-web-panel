@@ -118,12 +118,13 @@ class OpenCodeScriptBehaviorTest {
                     )!!,
                 "other" to
                     OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
-                        "window.states.push(state)",
+                        "window.states.push(state); window.otherReports++",
                         projectID = "proj_2",
                     )!!,
             ),
             """
             window.states = [];
+            window.otherReports = 0;
             const settings = permissions => JSON.stringify({ general: {}, permissions });
             const last = () => window.states.at(-1);
             eval(scripts.state);
@@ -146,6 +147,9 @@ class OpenCodeScriptBehaviorTest {
             // SPA navigation reuses the loaded document and its existing storage listener.
             eval(scripts.other);
             assert.equal(last(), '1');
+            localStorage.removeItem('settings.v3');
+            assert.equal(last(), '0');
+            assert.equal(window.otherReports, 2);
             eval(scripts.state);
             assert.equal(last(), '0');
             // Persisted writes are reported without a second script evaluation.
@@ -164,6 +168,9 @@ class OpenCodeScriptBehaviorTest {
             localStorage.setItem('settings.v3', 'not json');
             assert.equal(window.states.length, readable);
             assert.equal(last(), '1');
+            localStorage.clear();
+            assert.equal(last(), '0');
+            assert.equal(window.otherReports, 2, 'The previous project still reported a change');
             """,
         )
         assertNull(OpenCodeBrowserSnippets.buildAutoAcceptStateScript(null))

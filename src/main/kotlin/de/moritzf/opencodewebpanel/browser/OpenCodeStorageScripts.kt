@@ -251,22 +251,15 @@ internal object OpenCodeStorageScripts {
     fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? {
         if (stateCallback == null) return null
         val project = projectID?.let { "'${escapeJavaScript(it)}'" } ?: "undefined"
-        // The JS-query expression reads its argument from a page variable named `state`.
-        val callback = stateCallback
         @Language("JavaScript")
         val script =
             """
             (() => {
-              window.__opencodeIntellijAutoAcceptProject = $project;
-              if (window.__opencodeIntellijAutoAcceptStateInstalled) {
-                window.__opencodeIntellijAutoAcceptStateReport();
-                return;
-              }
-              window.__opencodeIntellijAutoAcceptStateInstalled = true;
+              // Each SPA selection gets its own project and JVM revision, even in one document.
+              const projectID = $project;
               const scope = 'local';
               const read = () => {
                 try {
-                  const projectID = window.__opencodeIntellijAutoAcceptProject;
                   const raw = window.localStorage.getItem('settings.v3');
                   const settings = raw ? JSON.parse(raw) : undefined;
                   const permissions = settings?.permissions;
@@ -281,23 +274,26 @@ internal object OpenCodeStorageScripts {
               const report = () => {
                 const state = read();
                 if (!state) return;
-                try { $callback; } catch (_) {}
+                try { $stateCallback; } catch (_) {}
               };
+              const installed = !!window.__opencodeIntellijAutoAcceptStateReport;
               window.__opencodeIntellijAutoAcceptStateReport = report;
-              // `persisted` writes settings.v3 through a debounced setter, so observe storage
-              // events and re-read on each report rather than patching any SPA internals.
-              window.addEventListener('storage', (event) => {
-                if (event.key === 'settings.v3' || event.key === null) report();
-              });
-              const send = Storage.prototype.setItem;
-              Storage.prototype.setItem = function(key, value) {
-                const result = send.apply(this, arguments);
-                try {
-                  if (this === window.localStorage && key === 'settings.v3') report();
-                } catch (_) {}
-                return result;
-              };
               report();
+              if (installed) return;
+              const refresh = () => window.__opencodeIntellijAutoAcceptStateReport();
+              window.addEventListener('storage', (event) => {
+                if (event.key === 'settings.v3' || event.key === null) refresh();
+              });
+              for (const method of ['setItem', 'removeItem', 'clear']) {
+                const previous = Storage.prototype[method];
+                Storage.prototype[method] = function(key) {
+                  const result = previous.apply(this, arguments);
+                  try {
+                    if (this === window.localStorage && (method === 'clear' || key === 'settings.v3')) refresh();
+                  } catch (_) {}
+                  return result;
+                };
+              }
             })();
         """
         return script.trimIndent()

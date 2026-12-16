@@ -3,6 +3,13 @@ package de.moritzf.opencodewebpanel.jcef
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.Toggleable
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
@@ -29,6 +36,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.net.ServerSocket
@@ -121,6 +129,7 @@ class OpenCodeSharedServiceLiveTest {
                 binaryPath = cli
                 waitForIntellijMcpServer = false
                 notifyOpenCodeUpdates = false
+                warnForeignSession = true
             },
             disposable.disposable,
         )
@@ -139,6 +148,24 @@ class OpenCodeSharedServiceLiveTest {
             )
         fun open(name: String): Project {
             val dir = Files.createDirectory(root.resolve(name))
+            if (name == "beta") {
+                // A real project ID is required for the native project-scoped permission toggle.
+                fun git(vararg args: String) {
+                    val process = ProcessBuilder("git", *args).directory(dir.toFile()).start()
+                    check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
+                }
+                git("init", "-q")
+                git(
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qm",
+                    "Fixture",
+                    "--allow-empty",
+                )
+            }
             val project =
                 checkNotNull(
                     projects.newProject(dir, OpenProjectTask.build().withProjectName(name)),
@@ -315,6 +342,100 @@ class OpenCodeSharedServiceLiveTest {
                     }
                     .map { it.backendId },
             )
+            if (
+                OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)!! >=
+                    OpenCodeServerProtocol.parseOpenCodeVersion("2.5.0")!!
+            ) {
+                val panel = checkNotNull(OpenCodePanelController.getInstance(beta).content())
+                val url =
+                    OpenCodeServerProtocol.buildServerSessionUrl(connection.browserUrl, session)
+                val client = browser(beta)
+                val action = OpenCodeAutoAcceptPermissionsAction()
+                fun eventFor(target: AnAction) =
+                    AnActionEvent.createEvent(
+                        target,
+                        SimpleDataContext.getSimpleContext(CommonDataKeys.PROJECT, beta),
+                        null,
+                        ActionPlaces.UNKNOWN,
+                        ActionUiKind.NONE,
+                        null,
+                    )
+                fun checked(): Boolean {
+                    val event = eventFor(action)
+                    action.update(event)
+                    return Toggleable.isSelected(event.presentation)
+                }
+                app.invokeAndWait { client.cefBrowser.loadURL(url) }
+                OpenCodeJcefTestHelper.awaitCondition("verified project session") {
+                    panel.canTogglePermissionAutoAccept() &&
+                        evaluate(
+                            beta,
+                            "!!document.querySelector('[data-component=composer-editor]') && !!window.__opencodeIntellijAutoAcceptStateReport",
+                        ) == "true"
+                }
+                assertTrue(!checked())
+                app.invokeAndWait {
+                    action.actionPerformed(eventFor(action))
+                    assertTrue("menu update before JCEF callback", checked())
+                }
+                OpenCodeJcefTestHelper.awaitCondition("project auto-accept enabled in OpenCode") {
+                    evaluate(
+                        beta,
+                        "JSON.parse(localStorage.getItem('settings.v3'))?.permissions?.autoApproveProjects?.['local\\u0000${connection.projectID}']",
+                    ) == "true"
+                }
+                assertTrue("first gear update reflects the page", checked())
+                // A modal can swallow the key. An unconfirmed check mark must revert to the
+                // saved state even when the browser sends no settings change at all.
+                evaluate(
+                    beta,
+                    "window.addEventListener('keydown', e => e.stopImmediatePropagation(), {capture:true, once:true})",
+                )
+                app.invokeAndWait {
+                    panel.togglePermissionAutoAccept()
+                    assertTrue(!checked())
+                }
+                OpenCodeJcefTestHelper.awaitCondition("ignored shortcut restores the saved state") {
+                    checked()
+                }
+                fun move(directory: String) {
+                    assertTrue(
+                        OpenCodeHttpTransport.httpPostJson(
+                            "${connection.url}/api/session/$session/move",
+                            auth,
+                            JsonObject().apply { addProperty("directory", directory) }.toString(),
+                            2000,
+                            8000,
+                        ),
+                    )
+                }
+                move(root.resolve("alpha").toString())
+                OpenCodeJcefTestHelper.awaitCondition("foreign border without a route change") {
+                    panel.component.border != null &&
+                        !panel.canTogglePermissionAutoAccept() &&
+                        !checked()
+                }
+                move(checkNotNull(beta.basePath))
+                OpenCodeJcefTestHelper.awaitCondition("home project and checkbox restored") {
+                    panel.component.border == null &&
+                        panel.canTogglePermissionAutoAccept() &&
+                        checked()
+                }
+                assertEquals(url, client.cefBrowser.url)
+                app.invokeAndWait {
+                    panel.togglePermissionAutoAccept()
+                    assertTrue("shortcut updates the menu immediately", !checked())
+                }
+                OpenCodeJcefTestHelper.awaitCondition(
+                    "project auto-accept disabled from shortcut",
+                ) {
+                    !checked() &&
+                        evaluate(
+                            beta,
+                            "!!JSON.parse(localStorage.getItem('settings.v3'))?.permissions?.autoApproveProjects?.['local\\u0000${connection.projectID}']",
+                        ) == "false"
+                }
+            }
             fun expectReload(description: String, action: () -> Unit) {
                 // A new connection can be published while the old document is still alive.
                 // Evaluating JS across the subsequent navigation loses the console callback.

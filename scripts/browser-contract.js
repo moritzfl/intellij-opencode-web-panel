@@ -242,7 +242,10 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         return permissions?.autoApproveProjects?.[key] === true && !permissions.autoApprove && window.__states.at(-1) === '1';
       }, projectKey, { timeout: 5000 });
       await page.evaluate(toggle);
-      await page.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 5000 });
+      await page.waitForFunction(key => {
+        const permissions = JSON.parse(localStorage.getItem('settings.v3'))?.permissions;
+        return !permissions?.autoApproveProjects?.[key] && window.__states.at(-1) === '0';
+      }, projectKey, { timeout: 5000 });
     }
     const native = await widths();
     const nativeText = (await text.boundingBox()).width;

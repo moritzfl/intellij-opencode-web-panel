@@ -236,6 +236,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     private var foreignSessionNotification: Notification? = null
     private val sessionRetryAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    private val autoAcceptPreviewAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private val displayedSession =
         OpenCodeDisplayedSession(
             warningEnabled = { OpenCodeSettingsState.getInstance().warnForeignSession },
@@ -947,9 +948,17 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             localStorageBridge.sync(snapshot)
             null
         }
-        autoAcceptStateQuery.addHandler { state ->
+        autoAcceptStateQuery.addHandler { report ->
             ApplicationManager.getApplication().invokeLater {
-                if (!isContentDisposed()) nativeAutoAcceptState = state == "1"
+                if (isContentDisposed()) return@invokeLater
+                // A report from the previous project can still be queued in JCEF.
+                nativeAutoAcceptState =
+                    when (report) {
+                        "$nativeAutoAcceptRevision:1" -> true
+                        "$nativeAutoAcceptRevision:0" -> false
+                        else -> return@invokeLater
+                    }
+                clearAutoAcceptPreview()
             }
             null
         }
@@ -2329,6 +2338,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     private fun clearDisplayedSession() {
         sessionRetryAlarm.cancelAllRequests()
+        clearAutoAcceptPreview()
+        nativeAutoAcceptRevision++
         nativeAutoAcceptSession = null
         nativeAutoAcceptState = false
         displayedSession.onDisplayedSessionChanged(null, force = true)
@@ -2355,6 +2366,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val changed = sessionID != displayedSession.displayedSessionID
         if (!changed && !force) return
         sessionRetryAlarm.cancelAllRequests()
+        clearAutoAcceptPreview()
+        nativeAutoAcceptRevision++
         nativeAutoAcceptSession = null
         if (changed) nativeAutoAcceptState = false
         if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
@@ -2372,12 +2385,20 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      */
     internal fun togglePermissionAutoAccept() {
         if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            OpenCodeBrowserShortcutHandler.dispatch(
-                browser,
-                serverManager,
-                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
-                nativeAutoAcceptSession,
-            )
+            val sent =
+                OpenCodeBrowserShortcutHandler.dispatch(
+                    browser,
+                    serverManager,
+                    OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                    nativeAutoAcceptSession,
+                )
+            if (!sent) return
+            // IntelliJ may update the still-open menu in this very EDT turn. OpenCode 2.5
+            // batches settings writes for 100ms. Preview only the check mark until the page
+            // reports its actual value; expire the preview if it ignored the shortcut.
+            nativeAutoAcceptPreview = !(nativeAutoAcceptPreview ?: nativeAutoAcceptState)
+            autoAcceptPreviewAlarm.cancelAllRequests()
+            addAlarmRequest(autoAcceptPreviewAlarm, 500) { nativeAutoAcceptPreview = null }
         } else {
             setPermissionAutoAcceptEnabled(!isPermissionAutoAcceptEnabled())
         }
@@ -2385,14 +2406,22 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     /** Latest state OpenCode 2's page reported for the displayed conversation's project. */
     @Volatile private var nativeAutoAcceptState: Boolean = false
+    @Volatile private var nativeAutoAcceptPreview: Boolean? = null
     @Volatile private var nativeAutoAcceptSession: OpenCodeAutoAcceptSession? = null
+    private var nativeAutoAcceptRevision = 0L
+
+    private fun clearAutoAcceptPreview() {
+        autoAcceptPreviewAlarm.cancelAllRequests()
+        nativeAutoAcceptPreview = null
+    }
 
     private fun refreshNativeAutoAcceptState() {
         if (serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI) return
         val serverUrl = serverManager.getBrowserUrl() ?: return
+        val revision = ++nativeAutoAcceptRevision
         val script =
             OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
-                autoAcceptStateQuery.inject("state"),
+                autoAcceptStateQuery.inject("'$revision:' + state"),
                 projectID = nativeAutoAcceptSession?.info?.projectID,
             ) ?: return
         browser.cefBrowser.executeJavaScript(
@@ -2412,8 +2441,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     /** Session-scoped and includes subagent children through their parent lineage. */
     internal fun isPermissionAutoAcceptEnabled(): Boolean {
         if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            refreshNativeAutoAcceptState()
-            return nativeAutoAcceptState
+            return nativeAutoAcceptPreview ?: nativeAutoAcceptState
         }
         val sessionID = displayedPermissionAutoAcceptSessionID() ?: return false
         permissionAutoResponder.prepareSession(sessionID)
