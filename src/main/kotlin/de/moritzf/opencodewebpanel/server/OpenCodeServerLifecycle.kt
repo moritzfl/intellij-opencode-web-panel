@@ -11,7 +11,10 @@ enum class OpenCodeServerLifecycleState(
     RUNNING("Running", "#4CAF50"),
     FAILED("Failed", "#F44336"),
     RESTARTING("Restarting", "#FFC107"),
-    STOPPED("Stopped", "#9E9E9E"),
+    STOPPED("Stopped", "#9E9E9E");
+
+    val starting: Boolean
+        get() = this == STARTING || this == RESTARTING
 }
 
 interface OpenCodeServerLifecycleListener {

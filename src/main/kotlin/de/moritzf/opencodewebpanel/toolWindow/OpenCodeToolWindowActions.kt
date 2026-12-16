@@ -618,10 +618,8 @@ internal class OpenCodeResetSandboxAction :
     }
 
     override fun update(e: AnActionEvent) {
-        val sandbox =
-            e.project != null &&
-                !OpenCodeServerBackend.isNative(openCodeBackend(e.project).backendId)
-        e.presentation.isEnabledAndVisible = sandbox
+        val sandbox = e.project?.let(::openCodeBackend) as? SbxOpenCodeServerBackend
+        e.presentation.isEnabledAndVisible = sandbox != null && !sandbox.hasSandboxConflict()
         e.presentation.description =
             "Delete this project's Docker Sandbox and create a new one from Docker's OpenCode kit."
     }
@@ -645,16 +643,15 @@ internal class OpenCodeUpgradeSandboxBinaryAction :
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val sandbox =
-            project != null && !OpenCodeServerBackend.isNative(openCodeBackend(project).backendId)
-        val state = project?.let { openCodeBackend(it).getLifecycleState() }
-        val version = if (sandbox) sandboxOpenCodeVersion(project) else null
+        val sandbox = project?.let(::openCodeBackend) as? SbxOpenCodeServerBackend
+        val version =
+            if (sandbox != null && !sandbox.hasSandboxConflict()) sandboxOpenCodeVersion(project)
+            else null
         e.presentation.isVisible = version != null
         e.presentation.isEnabled =
             version != null &&
                 ownedSandboxRecord(project) != null &&
-                state != OpenCodeServerLifecycleState.STARTING &&
-                state != OpenCodeServerLifecycleState.RESTARTING
+                sandbox?.getLifecycleState()?.starting == false
         e.presentation.description =
             if (version == SbxOpenCodeVersion.V2) {
                 "Install the latest OpenCode 2 release inside this sandbox without recreating it. " +

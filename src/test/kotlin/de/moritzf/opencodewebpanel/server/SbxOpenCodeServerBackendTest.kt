@@ -179,6 +179,7 @@ class SbxOpenCodeServerBackendTest {
 
     @Test
     fun resetWaitsForStopThenRemovesBeforeStarting() {
+        saveSandboxSpec()
         assertStopBeforeStart(
             expected = listOf("ls", "stop", "ls", "rm", "version", "diagnose", "daemon"),
         ) {
@@ -257,6 +258,41 @@ class SbxOpenCodeServerBackendTest {
 
         assertEquals(1, calls.count { it == "daemon" })
         assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+    }
+
+    @Test
+    fun failedPolicyCheckOffersARecheckInsteadOfClaimingThePolicyIsMissing() {
+        val empty = """{"rules":[]}"""
+        for ((result, failure) in
+            listOf(
+                SbxCommandResult(1, empty) to SbxFailureKind.POLICY_CHECK_FAILED,
+                SbxCommandResult(0, "{}") to SbxFailureKind.POLICY_CHECK_FAILED,
+                SbxCommandResult(0, empty) to SbxFailureKind.POLICY_UNINITIALIZED,
+            )) {
+            behavior = { command ->
+                when (command[1]) {
+                    "ls" -> listed()
+                    "policy" -> {
+                        assertEquals("ls", command[2])
+                        result
+                    }
+                    else -> SbxCommandResult(0, "")
+                }
+            }
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(failure, backend.lastFailure())
+            val message = checkNotNull(backend.startFailureMessage())
+            assertEquals(
+                failure == SbxFailureKind.POLICY_CHECK_FAILED,
+                message.contains("Check Network Policy"),
+            )
+            assertEquals(
+                failure == SbxFailureKind.POLICY_UNINITIALIZED,
+                message.contains("Set Up Default Network Policy"),
+            )
+            assertFalse(OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent)
+        }
     }
 
     @Test
@@ -354,6 +390,7 @@ class SbxOpenCodeServerBackendTest {
 
     @Test
     fun resetLeavesBackendAbleToStartAgain() {
+        saveSandboxSpec()
         backend.resetSandbox(project, { false }, {}, {})
         drain()
         calls.clear()
@@ -744,7 +781,7 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
-    fun createThatCannotBeListedRemovesTheNewNameAndStoresNoRecord() {
+    fun unverifiedCreateNeverDeletesByNameOrClaimsOwnership() {
         store.remove(directory)
         val settings = OpenCodeSettingsState.getInstance().apply { sbxNetworkPolicyConsent = true }
         val spec =
@@ -762,9 +799,10 @@ class SbxOpenCodeServerBackendTest {
         backend.ensureStarted(project, directory, { false }, {}, {})
         drain()
         assertTrue(calls.contains("create"))
-        assertTrue("Orphan create must be removed", calls.contains("rm"))
+        assertFalse("The name might already belong to another VM", calls.contains("rm"))
         assertNull(store.recordFor(directory))
-        assertEquals(SbxFailureKind.SERVE_UNHEALTHY, backend.lastFailure())
+        assertEquals(SbxFailureKind.FOREIGN_SANDBOX, backend.lastFailure())
+        assertTrue(backend.startFailureMessage()!!.contains("Retry"))
     }
 
     @Test
@@ -824,7 +862,8 @@ class SbxOpenCodeServerBackendTest {
         )
         assertTrue(message.contains("stopped VM"))
         assertTrue(message.contains("sbx daemon status"))
-        assertTrue(message.contains("Link extra mount failed (exit -1)"))
+        assertTrue(message.contains("Link extra mount failed."))
+        assertFalse(message.contains("exit -1"))
         assertTrue(message.contains("Command timed out after 30000ms"))
         assertFalse(message.contains("restart the host operating system"))
     }
@@ -1186,6 +1225,178 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun adoptingTheDisplayedSandboxKeepsItsVmAndStartsItAsAdopted() {
+        val conflict = startWithConflict()
+        assertTrue(conflict.canAdopt)
+        assertTrue(conflict.canReplace)
+        assertTrue(backend.startFailureMessage()!!.contains(conflict.name))
+        assertEquals(SbxOwnership.FOREIGN, backend.diagnostics().ownership)
+        behavior = { command ->
+            if (command[1] == "ls") listed(id = conflict.id)
+            else SbxCommandResult(1, "stop after adoption")
+        }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.ADOPT)
+        drain()
+        val adopted = checkNotNull(store.recordFor(directory))
+        assertTrue(adopted.adopted)
+        assertEquals(conflict.id, adopted.sandboxId)
+        assertNull(backend.foreignSandbox())
+        assertEquals(SbxOwnership.ADOPTED, backend.diagnostics().ownership)
+        assertFalse(calls.contains("rm"))
+    }
+
+    @Test
+    fun replacementRefusesAReusedNameAndDoesNotReplayOldConsent() {
+        val conflict = startWithConflict()
+        behavior = { listed(id = "replacement-id") }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals(SbxFailureKind.FOREIGN_SANDBOX, backend.lastFailure())
+        assertNull(backend.foreignSandbox())
+        assertEquals(SbxOwnership.FOREIGN, backend.diagnostics().ownership)
+        assertFalse(calls.contains("rm"))
+        assertFalse(calls.contains("create"))
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage()!!.contains("Retry"))
+    }
+
+    @Test
+    fun replacementVerifiesThenRemovesOnlyTheConfirmedVmAndRecordsTheNewOne() {
+        val conflict = startWithConflict()
+        calls.clear()
+        var removed: String? = null
+        behavior = { command ->
+            when (command[1]) {
+                "ls" ->
+                    when {
+                        "create" in calls ->
+                            listed(
+                                id = "fresh-id",
+                                workspaces =
+                                    listOf(directory, SbxCli.sandboxPersistDataHome(record.name)),
+                            )
+                        removed != null -> SbxCommandResult(0, "[]")
+                        else -> listed(id = conflict.id)
+                    }
+                "rm" -> {
+                    removed = command.last()
+                    SbxCommandResult(0, "")
+                }
+                "exec" -> SbxCommandResult(1, "stop after provisioning")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals(conflict.name, removed)
+        assertEquals(listOf("ls", "rm"), calls.take(2))
+        assertEquals(1, calls.count { it == "rm" })
+        assertEquals(1, calls.count { it == "create" })
+        assertEquals("fresh-id", store.recordFor(directory)?.sandboxId)
+        assertEquals(SbxOwnership.OWNED, backend.diagnostics().ownership)
+        assertFalse(backend.hasSandboxConflict())
+    }
+
+    @Test
+    fun replacementRefusesNewOwnershipEvenWhenTheNameAndIdStillMatch() {
+        val conflict = startWithConflict()
+        val other = temp.newFolder("owner").canonicalPath
+        store.save(other, record.copy(sandboxId = conflict.id, workspace = other))
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertFalse("rm" in calls)
+        assertFalse("create" in calls)
+        assertEquals(conflict.id, store.recordFor(other)?.sandboxId)
+        assertTrue(backend.hasSandboxConflict())
+    }
+
+    @Test
+    fun replacementRequiresUnambiguousInventoryAndFreshConfirmation() {
+        val conflict = startWithConflict()
+        behavior = {
+            val row =
+                """{"name":"${conflict.name}","id":"${conflict.id}","agent":"opencode","workspaces":${jsonWorkspaces(listOf(directory))}}"""
+            SbxCommandResult(0, """[$row,{"name":"${conflict.name}"}]""")
+        }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertTrue(backend.startFailureMessage()!!.contains("ownership"))
+        assertFalse(backend.startFailureMessage()!!.contains("exit 0"))
+        assertTrue(backend.hasSandboxConflict())
+        val refreshed = startWithConflict()
+        assertEquals(conflict, refreshed)
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertFalse("rm" in calls)
+        assertFalse("create" in calls)
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun replacementDoesNotDeleteTheVmWhenCreationWouldBeBlocked() {
+        val conflict = startWithConflict()
+        trusted = false
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals(SbxFailureKind.UNTRUSTED_PROJECT, backend.lastFailure())
+        assertFalse("rm" in calls)
+        assertFalse("create" in calls)
+    }
+
+    @Test
+    fun aMissingKitNamesTheSetupProblemBeforeReplacingAnyVm() {
+        val conflict = startWithConflict()
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        assertNotNull(SbxLaunchSpec.persist(spec.copy(kits = listOf("./missing-kit"))))
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        val message = checkNotNull(backend.startFailureMessage())
+        assertTrue(message, message.contains("missing-kit"))
+        assertTrue(message, message.contains("Project Settings"))
+        assertFalse("rm" in calls)
+        assertTrue(backend.hasSandboxConflict())
+    }
+
+    @Test
+    fun conflictWithAnotherProjectsSandboxOffersNeitherAdoptionNorRemoval() {
+        val other = temp.newFolder("other").canonicalPath
+        store.save(other, record.copy(sandboxId = "foreign-id", workspace = other))
+        val conflict = startWithConflict()
+        assertFalse(conflict.canAdopt)
+        assertFalse(conflict.canReplace)
+        assertFalse(backend.startFailureMessage()!!.contains("Adopt it"))
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertFalse(calls.contains("rm"))
+    }
+
+    @Test
+    fun differentWorkspaceCannotBeAdoptedAndFailedRemovalIsNotHiddenByAnotherStart() {
+        val other = temp.newFolder("other").canonicalPath
+        val conflict = startWithConflict(other)
+        assertFalse(conflict.canAdopt)
+        assertTrue(conflict.canReplace)
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertTrue(backend.startFailureMessage()!!.contains("remove refused"))
+        assertEquals("rm", calls.last())
+        assertNull(backend.foreignSandbox())
+        assertEquals(SbxOwnership.FOREIGN, backend.diagnostics().ownership)
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed()
+                "exec" -> SbxCommandResult(1, "stop before serve")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxOwnership.OWNED, backend.diagnostics().ownership)
+    }
+
+    @Test
     fun anotherProjectsVmMountingThisDirectoryIsNotForeign() {
         store.remove(directory)
         val other = "/tmp/other-project"
@@ -1258,7 +1469,31 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun resetKeepsTheCurrentVmWhenTheReplacementCannotBeProvisioned() {
+        saveSandboxSpec(kits = listOf("./missing-kit"))
+        backend.resetSandbox(project, { false }, {}, {})
+        drain()
+        assertTrue(backend.startFailureMessage()!!.contains("missing-kit"))
+        assertEquals(record, store.recordFor(directory))
+        assertFalse("rm" in calls)
+        assertFalse("create" in calls)
+    }
+
+    @Test
+    fun resetRefusesAReusedNameAndStopsShowingThePreviousOwnersDetails() {
+        saveSandboxSpec()
+        behavior = { listed(id = "replacement-id") }
+        backend.resetSandbox(project, { false }, {}, {})
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
+        assertEquals(SbxOwnership.FOREIGN, backend.diagnostics().ownership)
+        assertTrue(backend.startFailureMessage()!!.contains("Retry"))
+    }
+
+    @Test
     fun failedRemovalKeepsOwnershipAndDoesNotStart() {
+        saveSandboxSpec()
         behavior = { command ->
             if (command[1] == "ls") listed() else SbxCommandResult(9, "remove refused")
         }
@@ -1271,6 +1506,7 @@ class SbxOpenCodeServerBackendTest {
 
     @Test
     fun malformedListCannotEraseOwnership() {
+        saveSandboxSpec()
         behavior = { SbxCommandResult(0, "not JSON") }
         backend.resetSandbox(project, { false }, {}, {})
         drain()
@@ -1373,6 +1609,31 @@ class SbxOpenCodeServerBackendTest {
 
     private fun drain() = executor.submit {}.get(10, TimeUnit.SECONDS)
 
+    private fun saveSandboxSpec(kits: List<String> = emptyList()) {
+        assertNotNull(
+            SbxLaunchSpec.persist(
+                SbxLaunchSpec.defaults(directory)
+                    .copy(useSandbox = true, enableIntellijMcp = false, kits = kits),
+            ),
+        )
+    }
+
+    private fun startWithConflict(workspace: String = directory): SbxSandboxConflict {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        saveSandboxSpec()
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed(workspaces = listOf(workspace), id = "foreign-id")
+                "rm" -> SbxCommandResult(1, "remove refused")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxFailureKind.FOREIGN_SANDBOX, backend.lastFailure())
+        return checkNotNull(backend.foreignSandbox())
+    }
+
     private fun startWithLinkFailure(result: SbxCommandResult): String {
         val settings = OpenCodeSettingsState.getInstance().apply { sbxNetworkPolicyConsent = true }
         val spec =
@@ -1413,10 +1674,11 @@ class SbxOpenCodeServerBackendTest {
     private fun listed(
         status: String = "running",
         workspaces: List<String> = listOf(directory),
+        id: String = "owned-id",
     ): SbxCommandResult {
         return SbxCommandResult(
             0,
-            """{"sandboxes":[{"id":"owned-id","name":"${record.name}","agent":"opencode","status":"$status","workspaces":${jsonWorkspaces(workspaces)}}]}""",
+            """{"sandboxes":[{"id":"$id","name":"${record.name}","agent":"opencode","status":"$status","workspaces":${jsonWorkspaces(workspaces)}}]}""",
         )
     }
 

@@ -4,14 +4,11 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.text.StringUtil
+import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBFont
-import com.intellij.util.ui.JBUI
-import com.intellij.util.ui.WrapLayout
-import com.intellij.util.ui.components.BorderLayoutPanel
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -22,14 +19,11 @@ import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsTab
-import java.awt.FlowLayout
+import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import java.awt.Font
 import java.nio.file.Path
-import javax.swing.Box
-import javax.swing.BoxLayout
 import javax.swing.JButton
 import javax.swing.JComponent
-import javax.swing.JPanel
 
 /**
  * Native, theme-aware replacement for the previous HTML startup error page. Shows what failed,
@@ -40,17 +34,15 @@ internal class OpenCodeStartupErrorPanel(
     private val project: Project,
     private val onRetry: () -> Unit,
 ) {
-    private val titleLabel =
-        JBLabel("Could not start OpenCode").apply { font = JBFont.label().asBold().biggerOn(2f) }
-    private val messageLabel =
-        JBLabel().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
+    private val titleLabel = statusTitle("Could not start OpenCode")
+    private val messageLabel = openCodeWrappingText()
     private val retryButton =
         JButton("Retry", AllIcons.Actions.Restart).apply {
             toolTipText = "Retry starting the OpenCode server"
             addActionListener { onRetry() }
         }
     private val openSettingsButton =
-        JButton("OpenCode Settings", AllIcons.General.Settings).apply {
+        ActionLink("OpenCode Settings").apply {
             toolTipText = "Executables, password, proxy, and Docker Sandbox setup"
             addActionListener {
                 ShowSettingsUtil.getInstance().showSettingsDialog(
@@ -62,7 +54,7 @@ internal class OpenCodeStartupErrorPanel(
             }
         }
     private val openProjectSettingsButton =
-        JButton("Project Settings", AllIcons.Actions.Properties).apply {
+        ActionLink("Project Settings").apply {
             toolTipText = "This project's directory, runtime, sandbox, and port"
             addActionListener {
                 ShowSettingsUtil.getInstance()
@@ -70,9 +62,10 @@ internal class OpenCodeStartupErrorPanel(
             }
         }
     private val viewLogButton =
-        JButton("View Full Log", AllIcons.Actions.Show).apply {
+        ActionLink("View Log").apply {
             toolTipText = "Open the OpenCode server log in the editor"
-            isEnabled = false
+            isVisible = false
+            addActionListener { logFile?.let { openOpenCodeServerLogInEditor(project) { it } } }
         }
     private val useAutoPortButton =
         JButton("Use Automatic Port").apply {
@@ -88,82 +81,63 @@ internal class OpenCodeStartupErrorPanel(
                 OpenCodeProjectRuntime.getInstance(project).restart()
             }
         }
-    private val adoptSandboxButton =
-        JButton("Adopt Sandbox").apply {
-            toolTipText = "Take ownership of the existing sandbox at this workspace"
-            isVisible = false
-        }
-    private val createNewSandboxButton =
-        JButton("Create New Sandbox").apply {
-            toolTipText = "Remove the unmatched sandbox and create one owned by this panel"
+    private val replaceSandboxButton =
+        JButton("Delete and Replace…").apply {
+            toolTipText = "Delete the existing sandbox and create a new one for this project"
             isVisible = false
         }
     private val recoveryButton = JButton().apply { isVisible = false }
     private val logArea =
-        JBTextArea().apply {
+        JBTextArea(8, 1).apply {
             isEditable = false
-            lineWrap = false
-            font = Font(Font.MONOSPACED, Font.PLAIN, JBFont.label().size)
+            lineWrap = true
+            font = Font(Font.MONOSPACED, Font.PLAIN, JBFont.small().size)
         }
     private val logTitleLabel =
-        JBLabel("Recent server output:").apply {
-            border = JBUI.Borders.emptyTop(12)
+        JBLabel("Recent server output").apply {
+            font = JBFont.label().asBold()
+            labelFor = logArea
             isVisible = false
         }
     private val logScrollPane = JBScrollPane(logArea).apply { isVisible = false }
     private var logFile: Path? = null
+    private var revision = 0L
     /** The application settings tab that can fix the current failure. */
     private var applicationTab = OpenCodeSettingsTab.SERVER
 
-    // Wraps instead of clipping: the tool window is often narrower than all actions together.
+    private val recoveryActions =
+        statusActions(
+            recoveryButton,
+            useAutoPortButton,
+            retryButton,
+            replaceSandboxButton,
+        )
     private val actionsPanel =
-        JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(4))).apply {
-            isOpaque = false
-            alignmentX = 0f
-        }
+        statusActions(openProjectSettingsButton, openSettingsButton, viewLogButton)
+    val component =
+        openCodeStatusCard(
+            titleLabel,
+            messageLabel,
+            recoveryActions,
+            actionsPanel,
+            logTitleLabel,
+            logScrollPane,
+        )
+    val preferredFocus: JComponent
+        get() =
+            when {
+                recoveryButton.isVisible -> recoveryButton
+                useAutoPortButton.isVisible -> useAutoPortButton
+                else -> retryButton
+            }
 
-    val component: JComponent =
-        BorderLayoutPanel().apply {
-            border = JBUI.Borders.empty(16)
-            addToTop(
-                JPanel().apply {
-                    layout = BoxLayout(this, BoxLayout.Y_AXIS)
-                    isOpaque = false
-                    add(titleLabel)
-                    add(Box.createVerticalStrut(JBUI.scale(8)))
-                    add(messageLabel)
-                    add(Box.createVerticalStrut(JBUI.scale(8)))
-                    add(actionsPanel)
-                    add(logTitleLabel)
-                    components.filterIsInstance<JComponent>().forEach { it.alignmentX = 0f }
-                },
-            )
-            addToCenter(logScrollPane)
-        }
-
-    init {
-        arrangeActions(applicationSettingsFirst = false)
-    }
-
-    /** The settings page that can fix the failure comes right after the recovery actions. */
     private fun arrangeActions(applicationSettingsFirst: Boolean) {
-        actionsPanel.removeAll()
-        val settings =
-            if (applicationSettingsFirst) listOf(openSettingsButton, openProjectSettingsButton)
-            else listOf(openProjectSettingsButton, openSettingsButton)
-        (listOf(
-                retryButton,
-                recoveryButton,
-                useAutoPortButton,
-                adoptSandboxButton,
-                createNewSandboxButton,
-            ) + settings + viewLogButton)
-            .forEach(actionsPanel::add)
+        actionsPanel.setComponentZOrder(openSettingsButton, if (applicationSettingsFirst) 0 else 1)
         actionsPanel.revalidate()
     }
 
-    init {
-        viewLogButton.addActionListener { openOpenCodeServerLogInEditor(project) }
+    fun cancelPendingDiagnostics() {
+        revision++
     }
 
     /**
@@ -173,43 +147,50 @@ internal class OpenCodeStartupErrorPanel(
      */
     fun showFailure(
         executable: String,
-        serverLogFile: Path?,
+        serverLogFile: () -> Path? = { null },
         offerAutomaticPort: Boolean = true,
         failureMessage: String? = null,
         failureDetail: String? = null,
         recentOutput: List<String> = emptyList(),
-        onAdoptForeign: (() -> Unit)? = null,
-        onCreateNewSandbox: (() -> Unit)? = null,
+        onReplaceSandbox: (() -> Unit)? = null,
         recoveryAction: OpenCodeStartupRecoveryAction? = null,
         applicationSettingsTab: OpenCodeSettingsTab? = null,
         shared: Boolean = false,
+        cancelled: Boolean = false,
     ) {
-        logFile = serverLogFile
+        val request = ++revision
+        component.verticalScrollBar.value = 0
+        logFile = null
+        logArea.text = ""
+        listOf(viewLogButton, useAutoPortButton, logTitleLabel, logScrollPane).forEach {
+            it.isVisible = false
+        }
         applicationTab = applicationSettingsTab ?: OpenCodeSettingsTab.SERVER
         arrangeActions(applicationSettingsFirst = applicationSettingsTab != null)
-        val cancelled = failureMessage?.contains("cancelled", ignoreCase = true) == true
         titleLabel.text =
             if (shared) "Could not connect to OpenCode"
             else if (cancelled) "Start cancelled" else "Could not start OpenCode"
-        if (shared) {
-            retryButton.text = "Reconnect"
-            retryButton.toolTipText = "Check the local service again"
-        }
+        retryButton.text = if (shared) "Reconnect" else "Retry"
+        retryButton.toolTipText =
+            if (shared) "Check the local service again" else "Retry starting the OpenCode server"
+        val fallback =
+            when {
+                shared -> "Check that the OpenCode service is running, then reconnect."
+                cancelled -> "Retry when you are ready to start OpenCode."
+                else ->
+                    "OpenCode was started as “$executable” but the server did not become available."
+            }
         messageLabel.text =
-            (failureMessage ?: failureDetail)?.let(::messageHtml)
-                ?: "OpenCode was started as \u201C$executable\u201D but the server did not become available."
-        adoptSandboxButton.isVisible = onAdoptForeign != null
-        createNewSandboxButton.isVisible = onCreateNewSandbox != null
-        adoptSandboxButton.actionListeners.forEach { adoptSandboxButton.removeActionListener(it) }
-        createNewSandboxButton.actionListeners.forEach {
-            createNewSandboxButton.removeActionListener(it)
+            if (cancelled) fallback
+            else failureMessage?.takeIf { it.isNotBlank() } ?: failureDetail ?: fallback
+        messageLabel.caretPosition = 0
+        replaceSandboxButton.isVisible = onReplaceSandbox != null
+        replaceSandboxButton.actionListeners.forEach {
+            replaceSandboxButton.removeActionListener(it)
         }
         recoveryButton.actionListeners.forEach { recoveryButton.removeActionListener(it) }
-        if (onAdoptForeign != null) {
-            adoptSandboxButton.addActionListener { onAdoptForeign() }
-        }
-        if (onCreateNewSandbox != null) {
-            createNewSandboxButton.addActionListener { onCreateNewSandbox() }
+        if (onReplaceSandbox != null) {
+            replaceSandboxButton.addActionListener { onReplaceSandbox() }
         }
         recoveryButton.isVisible = recoveryAction != null
         if (recoveryAction != null) {
@@ -217,54 +198,43 @@ internal class OpenCodeStartupErrorPanel(
             recoveryButton.toolTipText = recoveryAction.tooltip
             recoveryButton.addActionListener { recoveryAction.run() }
         }
-        if (shared) {
-            listOf(viewLogButton, useAutoPortButton, logTitleLabel, logScrollPane).forEach {
-                it.isVisible = false
-            }
-            return
-        }
+        if (shared) return
+        val settings = OpenCodeProjectSettingsState.getInstance(project)
+        val directory = settings.effectiveProjectDirectory(project.basePath)
+        val savedPort = settings.hostPortOrNull()
+        val logsEnabled = OpenCodeSettingsState.getInstance().enableServerLogs
         ApplicationManager.getApplication().executeOnPooledThread {
-            val executableFound = runCatching {
-                OpenCodeServerProtocol.detectExecutablePath(executable) != null
-            }
-                .getOrDefault(true)
-            // With server logs off the newest file on disk is from an older run; this attempt's
-            // output only exists in memory.
-            val logTail =
-                if (OpenCodeSettingsState.getInstance().enableServerLogs) {
-                    OpenCodeServerLogBuffer.tailLines(serverLogFile).ifEmpty { recentOutput }
-                } else {
-                    recentOutput
-                }
-            val settings = OpenCodeProjectSettingsState.getInstance(project)
-            val directory = settings.effectiveProjectDirectory(project.basePath)
-            val yamlPort = SbxLaunchSpec.load(directory)?.hostPort?.takeIf { it in 1..65535 }
-            val fixedPort = yamlPort ?: settings.hostPortOrNull()
+            val executableFound =
+                !failureMessage.isNullOrBlank() ||
+                    runCatching { OpenCodeServerProtocol.detectExecutablePath(executable) != null }
+                        .getOrDefault(true)
+            val file = if (logsEnabled) serverLogFile() else null
+            val logTail = OpenCodeServerLogBuffer.tailLines(file).ifEmpty { recentOutput }
+            val spec = SbxLaunchSpec.load(directory)
+            val fixedPort = if (spec == null) savedPort else spec.hostPort
             val portConflict =
-                executableFound &&
+                !cancelled &&
+                    offerAutomaticPort &&
+                    executableFound &&
                     fixedPort != null &&
                     OpenCodeServerProtocol.logIndicatesPortConflict(logTail)
             ApplicationManager.getApplication().invokeLater {
-                messageLabel.text =
-                    when {
-                        !failureMessage.isNullOrBlank() -> messageHtml(failureMessage)
-                        !executableFound ->
-                            "The OpenCode executable \u201C$executable\u201D was not found. " +
-                                "Configure its location in the settings or install OpenCode."
-                        portConflict ->
-                            "OpenCode could not start on the fixed port $fixedPort. " +
-                                "The port appears to be in use by another application."
-                        !failureDetail.isNullOrBlank() -> messageHtml(failureDetail)
-                        else ->
-                            "OpenCode was started as \u201C$executable\u201D but the server did not become available."
-                    }
-                // The Host CLI executable is chosen on the application page.
-                if (failureMessage.isNullOrBlank() && !executableFound) {
+                if (project.isDisposed || request != revision) return@invokeLater
+                if (!executableFound) {
+                    messageLabel.text =
+                        "The OpenCode executable “$executable” was not found. " +
+                            "Choose its path in OpenCode Settings or install OpenCode."
+                    messageLabel.caretPosition = 0
                     applicationTab = OpenCodeSettingsTab.SERVER
                     arrangeActions(applicationSettingsFirst = true)
+                } else if (portConflict && failureMessage.isNullOrBlank()) {
+                    messageLabel.text =
+                        "Port $fixedPort is already in use. Choose another port in Project Settings or let OpenCode pick a free port."
+                    messageLabel.caretPosition = 0
                 }
-                useAutoPortButton.isVisible = portConflict && offerAutomaticPort
-                viewLogButton.isEnabled = serverLogFile != null
+                useAutoPortButton.isVisible = portConflict
+                logFile = file
+                viewLogButton.isVisible = file != null
                 val hasLog = logTail.isNotEmpty()
                 logTitleLabel.isVisible = hasLog
                 logScrollPane.isVisible = hasLog
@@ -274,11 +244,6 @@ internal class OpenCodeStartupErrorPanel(
                 component.repaint()
             }
         }
-    }
-
-    private fun messageHtml(message: String): String {
-        if ('\n' !in message) return message
-        return "<html>" + StringUtil.escapeXmlEntities(message).replace("\n", "<br>") + "</html>"
     }
 }
 

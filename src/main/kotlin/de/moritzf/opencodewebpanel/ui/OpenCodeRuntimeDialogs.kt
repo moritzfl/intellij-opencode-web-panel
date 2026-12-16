@@ -6,8 +6,10 @@ import com.intellij.openapi.ui.Messages
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+import de.moritzf.opencodewebpanel.server.SANDBOX_RECREATION_WARNING
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.isOpenCodeServerStopEnabled
 import java.awt.Component
 
@@ -64,7 +66,7 @@ internal fun openCodeServersRestartMessage(hostServers: Int, sandboxServers: Int
     if (total <= 0) return null
     val runtimes =
         listOfNotNull(
-                hostServers.takeIf { it > 0 }?.let { "$it Host CLI" },
+                hostServers.takeIf { it > 0 }?.let { "$it Dedicated Server" },
                 sandboxServers.takeIf { it > 0 }?.let { "$it Docker Sandbox" },
             )
             .joinToString(", ")
@@ -138,12 +140,7 @@ internal fun chooseOpenCodeSandboxUpdate(
     dockerImage: String?,
     pinnedImage: String? = null,
 ): OpenCodeSandboxUpdateChoice? {
-    val retention =
-        project?.let {
-            OpenCodeProjectSettingsState.getInstance(it)
-                .effectiveProjectDirectory(it.basePath)
-                ?.let(::sandboxSessionRetentionSummary)
-        } ?: "Conversation history retention is unknown until the VM is inspected."
+    val retention = sandboxSessionRetentionSummary(project)
     val buttons =
         if (dockerImage != null)
             arrayOf(UPGRADE_IN_SANDBOX, RESET_SANDBOX, Messages.getCancelButton())
@@ -183,7 +180,7 @@ internal fun openCodeSandboxUpdateMessage(
                     "would not update OpenCode."
             dockerImage != null ->
                 "$RESET_SANDBOX recreates the VM from Docker's OpenCode image, which has " +
-                    "OpenCode $dockerImage. Packages and other VM-only state are dropped. $retention"
+                    "OpenCode $dockerImage. $SANDBOX_RECREATION_WARNING $retention"
             else ->
                 "Docker's OpenCode image has no newer release yet, so Reset Sandbox would not " +
                     "update OpenCode."
@@ -207,31 +204,27 @@ internal fun confirmOpenCodeSandboxExposure(project: Project?, exposure: SbxExpo
         .ask(project)
 }
 
-internal fun confirmDiscardForeignSandbox(project: Project?): Boolean {
-    return MessageDialogBuilder.yesNo(
-            "Create New Sandbox",
-            "This force-removes the unmatched sandbox at this name or workspace, then creates one owned by this panel. " +
-                "Sessions in that VM are dropped.",
-        )
-        .yesText("Create New Sandbox")
-        .noText("Cancel")
-        .icon(Messages.getWarningIcon())
-        .ask(project)
+internal fun confirmDiscardForeignSandbox(project: Project?, name: String): Boolean {
+    // The existing VM was not created by this project. Enter must not approve its deletion.
+    return Messages.showDialog(
+        project,
+        "Delete sandbox “$name” and create a new one for this project?\n\n" +
+            "This stops any running work and permanently deletes sandbox-specific secrets, " +
+            "conversations stored only in this VM and other VM-only data.",
+        "Delete and Replace Sandbox",
+        arrayOf("Delete and Replace", Messages.getCancelButton()),
+        1,
+        Messages.getWarningIcon(),
+    ) == 0
 }
 
 internal fun confirmOpenCodeSandboxRecreate(project: Project?, reasons: List<String>): Boolean {
-    val retention =
-        project?.let {
-            OpenCodeProjectSettingsState.getInstance(it)
-                .effectiveProjectDirectory(it.basePath)
-                ?.let(::sandboxSessionRetentionSummary)
-        } ?: "Conversation history retention is unknown until the VM is inspected."
+    val retention = sandboxSessionRetentionSummary(project)
     return MessageDialogBuilder.yesNo(
             "Recreate Sandbox",
             "The sandbox differs from opencode-sbx.yaml:\n" +
                 reasons.joinToString("\n") { "• $it" } +
-                "\n\nRecreating removes the VM and creates a new one from the file, like Reset Sandbox. " +
-                "Packages and other VM-only state are dropped. $retention",
+                "\n\nReplace the VM using the settings in that file? $SANDBOX_RECREATION_WARNING $retention",
         )
         .yesText("Recreate Sandbox")
         .noText("Cancel")
@@ -240,18 +233,12 @@ internal fun confirmOpenCodeSandboxRecreate(project: Project?, reasons: List<Str
 }
 
 internal fun confirmOpenCodeSandboxReset(project: Project?): Boolean {
-    val retention =
-        project?.let {
-            OpenCodeProjectSettingsState.getInstance(it)
-                .effectiveProjectDirectory(it.basePath)
-                ?.let(::sandboxSessionRetentionSummary)
-        } ?: "Conversation history retention is unknown until the VM is inspected."
+    val retention = sandboxSessionRetentionSummary(project)
     return MessageDialogBuilder.yesNo(
             "Reset Sandbox",
-            "This force-removes the plugin-owned Docker Sandbox VM and creates a new one from Docker's " +
-                "selected OpenCode sandbox kit (2.x: the latest or pinned image), then starts OpenCode. " +
-                "Packages, in-VM OpenCode upgrades and other VM-only state are dropped. $retention " +
-                "Host OpenCode history is not affected.",
+            "Replace this project's VM with a new one using the saved settings and Docker's selected " +
+                "OpenCode image? OpenCode will start at the version in that image.\n\n" +
+                "$SANDBOX_RECREATION_WARNING $retention Host CLI conversations are unaffected.",
         )
         .yesText("Reset Sandbox")
         .noText("Cancel")
@@ -259,14 +246,23 @@ internal fun confirmOpenCodeSandboxReset(project: Project?): Boolean {
         .ask(project)
 }
 
+private fun sandboxSessionRetentionSummary(project: Project?): String =
+    project
+        ?.let {
+            OpenCodeProjectSettingsState.getInstance(it).effectiveProjectDirectory(it.basePath)
+        }
+        ?.let(::sandboxSessionRetentionSummary)
+        ?: "Conversations stored only in the VM will be deleted."
+
 internal fun sandboxSessionRetentionSummary(canonicalDirectory: String): String {
     val record =
-        de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore.getInstance()
-            .recordFor(canonicalDirectory) ?: return "There is no plugin-owned sandbox yet."
+        SbxSandboxRecordStore.getInstance().recordFor(canonicalDirectory)
+            ?: return "There is no plugin-owned sandbox yet."
     val persistHost = SbxCli.sandboxPersistDataHome(record.name)
-    return if (SbxCli.recordHasPersistMount(record, persistHost)) {
-        "Conversation history is on the host persist mount and should survive recreation."
-    } else {
-        "Conversation history in this VM will be dropped."
+    return when (SbxCli.recordHasPersistMount(record, persistHost)) {
+        true -> "Sandbox conversations and sign-ins saved on this computer are kept."
+        false -> "This VM's conversations and sign-ins will be deleted."
+        null ->
+            "Conversation storage is unknown. Conversations stored only in the VM will be deleted."
     }
 }

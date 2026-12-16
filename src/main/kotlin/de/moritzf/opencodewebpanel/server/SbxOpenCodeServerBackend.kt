@@ -33,7 +33,7 @@ internal class SbxCommandFailure(
      * False for OpenCode's own output, whose provider errors must not read as an sbx login problem.
      */
     val fromSbx: Boolean = true,
-) : Exception("$stage failed (exit $exitCode).")
+) : Exception(if (exitCode > 0) "$stage failed (exit $exitCode)." else "$stage failed.")
 
 /** A kit that widens the sandbox's permissions; only a new sandbox can grant it without a TTY. */
 internal class SbxKitNeedsRecreate(ref: String) :
@@ -75,6 +75,7 @@ internal enum class SbxFailureKind {
     NOT_AUTHENTICATED,
     UNSUPPORTED_OS,
     POLICY_UNINITIALIZED,
+    POLICY_CHECK_FAILED,
     FOREIGN_SANDBOX,
     SERVE_UNHEALTHY,
     COMMAND_FAILED,
@@ -83,6 +84,18 @@ internal enum class SbxFailureKind {
     UNTRUSTED_PROJECT,
     EXPOSURE_UNCONFIRMED,
     RECREATE_REQUIRED,
+}
+
+internal data class SbxSandboxConflict(
+    val name: String,
+    val id: String,
+    val canAdopt: Boolean,
+    val canReplace: Boolean,
+)
+
+internal enum class SbxConflictResolution {
+    ADOPT,
+    DELETE_AND_REPLACE,
 }
 
 private fun defaultSandboxTrustCheck(project: Project?, directory: String): Boolean = runCatching {
@@ -133,7 +146,10 @@ internal class SbxOpenCodeServerBackend(
     private var unsupportedSbxVersion: String? = null
     private var pendingBinaryUpgrade: PendingBinaryUpgrade? = null
     private var lastRecovery: OpenCodeRecoveryNotice? = null
-    private var lastForeignSandbox: SbxSandboxListEntry? = null
+    // A retry invalidates the card's actions immediately, but only a verified inventory or
+    // successful resolution can make the old ownership record trustworthy again.
+    private var unverifiedSandboxName: String? = null
+    private var lastForeignSandbox: SbxSandboxConflict? = null
     private var pendingCreateStaleReasons: List<String> = emptyList()
     private var warnedCreateSnapshot: String? = null
     private var pendingExposure: SbxExposure? = null
@@ -159,54 +175,112 @@ internal class SbxOpenCodeServerBackend(
 
     fun lastFailure(): SbxFailureKind = synchronized(lock) { lastFailure }
 
-    fun foreignSandbox(): SbxSandboxListEntry? = synchronized(lock) { lastForeignSandbox }
+    fun foreignSandbox(): SbxSandboxConflict? = synchronized(lock) { lastForeignSandbox }
 
-    fun adoptForeignSandbox(): Boolean {
-        val entry = synchronized(lock) { lastForeignSandbox } ?: return false
-        if (entry.agent != SbxCli.AGENT) return false
-        if (ownedByAnotherDirectory(entry)) return false
-        if (
-            entry.workspaces.none {
-                OpenCodeServerProtocol.isSameFilesystemPath(it, canonicalDirectory)
-            }
-        ) {
-            return false
-        }
-        recordStore()
-            .save(
-                canonicalDirectory,
-                SbxSandboxRecord(
-                    sandboxId = entry.id,
-                    name = entry.name,
-                    agent = entry.agent,
-                    workspace = canonicalDirectory,
-                    adopted = true,
-                ),
-            )
-        synchronized(lock) {
-            lastForeignSandbox = null
-            lastFailure = SbxFailureKind.NONE
-        }
-        return true
+    fun hasSandboxConflict(): Boolean = synchronized(lock) { unverifiedSandboxName != null }
+
+    private fun conflictFor(entry: SbxSandboxListEntry): SbxSandboxConflict {
+        val available =
+            SbxCli.isValidSandboxName(entry.name) &&
+                recordStore().directoryForSandboxId(entry.id) == null
+        return SbxSandboxConflict(
+            entry.name,
+            entry.id,
+            canAdopt =
+                available &&
+                    entry.agent == SbxCli.AGENT &&
+                    entry.workspaces.any {
+                        OpenCodeServerProtocol.isSameFilesystemPath(it, canonicalDirectory)
+                    },
+            canReplace = available,
+        )
     }
 
-    fun discardForeignSandbox() {
-        val entry = synchronized(lock) { lastForeignSandbox } ?: return
-        // Never remove a VM this plugin records for another directory.
-        if (ownedByAnotherDirectory(entry)) return
+    /**
+     * A confirmation belongs to the displayed VM, even if its name was reused while the dialog was
+     * open.
+     */
+    fun resolveSandboxConflict(
+        project: Project,
+        conflict: SbxSandboxConflict,
+        resolution: SbxConflictResolution,
+    ) {
         synchronized(lock) {
-            if (disposed) return
-            runOnLifecycle {
-                try {
-                    requiredCommand(
-                        "Remove sandbox",
-                        SbxCli.buildRmForceCommand(sbxExecutable(), entry.name),
-                        60_000L,
+            if (
+                lastForeignSandbox !== conflict ||
+                    lifecycleState != OpenCodeServerLifecycleState.FAILED
+            )
+                return
+            when (resolution) {
+                SbxConflictResolution.ADOPT -> if (!conflict.canAdopt) return
+                SbxConflictResolution.DELETE_AND_REPLACE -> if (!conflict.canReplace) return
+            }
+            // Report the whole operation as one attempt; a failed removal must not be hidden by
+            // Retry.
+            enqueueStart(
+                project,
+                OpenCodeStartCallback({ false }, {}, {}),
+                OpenCodeServerLifecycleState.STARTING,
+            ) { startId ->
+                // Check the prerequisites for the replacement before deleting a working VM.
+                val spec = sandboxSpecForChange()
+                if (
+                    resolution == SbxConflictResolution.DELETE_AND_REPLACE &&
+                        !gateSandboxProvisioning(startId, spec)
+                )
+                    return@enqueueStart false
+                val executable = sbxExecutable()
+                val listed =
+                    parseSandboxList(
+                        requiredCommand(
+                            "Verify sandbox",
+                            SbxCli.buildLsCommand(executable),
+                            30_000L,
+                        ),
                     )
-                    synchronized(lock) { lastForeignSandbox = null }
-                } catch (e: SbxCommandFailure) {
-                    recordCommandFailure(e)
+                val record = recordStore().recordFor(canonicalDirectory)
+                val entry =
+                    SbxCli.conflictingSandbox(
+                        listed,
+                        SbxCli.sandboxName(canonicalDirectory),
+                        canonicalDirectory,
+                        ::ownedByAnotherDirectory,
+                    )
+                if (
+                    entry == null ||
+                        conflictFor(entry) != conflict ||
+                        (record != null && SbxCli.findOwnedSandbox(listed, record) != null)
+                ) {
+                    fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
+                    return@enqueueStart false
                 }
+                if (!isCurrentStart(startId)) return@enqueueStart false
+                when (resolution) {
+                    SbxConflictResolution.ADOPT ->
+                        recordStore()
+                            .save(
+                                canonicalDirectory,
+                                SbxSandboxRecord(
+                                    entry.id,
+                                    entry.name,
+                                    entry.agent,
+                                    canonicalDirectory,
+                                    adopted = true,
+                                ),
+                            )
+                    SbxConflictResolution.DELETE_AND_REPLACE -> {
+                        requiredCommand(
+                            "Remove sandbox",
+                            SbxCli.buildRmForceCommand(executable, entry.name),
+                            60_000L,
+                        )
+                        // The old record was absent from the verified inventory. If creation
+                        // fails, Settings must not present that record as the new VM.
+                        if (record != null) recordStore().remove(canonicalDirectory)
+                    }
+                }
+                synchronized(lock) { unverifiedSandboxName = null }
+                true
             }
         }
     }
@@ -221,20 +295,35 @@ internal class SbxOpenCodeServerBackend(
                     "OpenCode comes from Docker's OpenCode sandbox kits, which need sbx ${SbxCli.MINIMUM_SBX_VERSION} or later. " +
                     "Update sbx (brew upgrade docker/tap/sbx or winget upgrade Docker.sbx), then Retry."
             SbxFailureKind.UPGRADE_FAILED ->
-                "opencode upgrade failed inside the sandbox. Check the server log. Sessions were kept."
+                "OpenCode could not be upgraded inside the sandbox. Sessions were kept. Retry to start the current version."
             SbxFailureKind.NOT_AUTHENTICATED ->
                 "Docker Sandboxes is not signed in. Run sbx login in a terminal, then Retry."
             SbxFailureKind.UNSUPPORTED_OS ->
                 "Docker Sandboxes is not supported on this machine. Switch this project to the Host CLI runtime."
             SbxFailureKind.POLICY_UNINITIALIZED ->
-                "Sandbox network policy is not set up. Set up the default network policy under OpenCode Settings, Docker Sandboxes tab, or switch this project to the Host CLI runtime."
-            SbxFailureKind.FOREIGN_SANDBOX ->
-                "A sandbox already exists at this name or workspace that this panel does not own. Adopt it, or create a new one."
+                "No sandbox network policy was found. In OpenCode Settings → Docker Sandboxes, choose Set Up Default Network Policy, or switch this project to Host CLI."
+            SbxFailureKind.POLICY_CHECK_FAILED ->
+                "Could not check the sandbox network policy. In OpenCode Settings → Docker Sandboxes, choose Check Network Policy, then retry."
+            SbxFailureKind.FOREIGN_SANDBOX -> {
+                val conflict =
+                    foreignSandbox()
+                        ?: return "The recorded sandbox could not be verified. Retry to check this project's sandbox again."
+                val guidance =
+                    when {
+                        conflict.canAdopt ->
+                            "Adopt it to keep its data. Replacing it deletes the VM and its local data."
+                        conflict.canReplace ->
+                            "Only an OpenCode sandbox mounted at this project directory can be adopted. Replacing it deletes the VM and its local data."
+                        else ->
+                            "This project cannot adopt or delete it. Check the directory in Project Settings."
+                    }
+                "Sandbox “${conflict.name}” already uses this name or directory. $guidance"
+            }
             SbxFailureKind.SERVE_UNHEALTHY ->
                 "The sandbox started but OpenCode did not become available on the published loopback port."
             SbxFailureKind.COMMAND_FAILED ->
                 synchronized(lock) { lastFailureDetails }
-                    ?: "A Docker Sandboxes command failed. Check the server log."
+                    ?: "A Docker Sandboxes command failed. Check the recent output, then retry."
             SbxFailureKind.CANCELLED -> "Start was cancelled."
             SbxFailureKind.UNTRUSTED_PROJECT ->
                 "This project is not trusted, so its opencode-sbx.yaml is not used to create a Docker Sandbox. " +
@@ -277,11 +366,12 @@ internal class SbxOpenCodeServerBackend(
     fun lastRecoveryNotice(): OpenCodeRecoveryNotice? = synchronized(lock) { lastRecovery }
 
     fun diagnostics(): SbxDiagnosticsSnapshot {
+        val conflict = synchronized(lock) { unverifiedSandboxName }
         val record = recordStore().recordFor(canonicalDirectory)
         return SbxDiagnosticsSnapshot.from(
-            specName = SbxCli.sandboxName(canonicalDirectory),
+            specName = conflict ?: SbxCli.sandboxName(canonicalDirectory),
             record = record,
-            foreign = lastFailure() == SbxFailureKind.FOREIGN_SANDBOX || foreignSandbox() != null,
+            foreign = conflict != null,
             serverUrl = getServerUrl(),
             version = getServerVersion(),
             persistEnabled = SbxLaunchSpec.load(canonicalDirectory)?.persistSandboxSessions ?: true,
@@ -567,13 +657,8 @@ internal class SbxOpenCodeServerBackend(
                 project,
                 OpenCodeStartCallback(callbackActive, onStarted, onFailed),
                 OpenCodeServerLifecycleState.RESTARTING,
-            ) {
-                val name = recordStore().recordFor(canonicalDirectory)?.name
-                removeOwnedSandbox()
-                synchronized(lock) { pendingRecreateReasons = emptyList() }
-                if (name != null) SbxCli.deleteLegacyGuestOpenCode(name)
-                true
-            }
+                prepare = ::prepareSandboxReset,
+            )
         }
     }
 
@@ -827,11 +912,13 @@ internal class SbxOpenCodeServerBackend(
                 // A policy set up in a terminal or by the organisation counts as consent.
                 val policies =
                     commandRunner.run(SbxCli.buildPolicyLsCommand(sbx), emptyMap(), 30_000L)
-                if (policies.exitCode == 0 && SbxCli.policyIsInitialized(policies.stdout)) {
-                    settings.sbxNetworkPolicyConsent = true
-                } else {
-                    fail(startId, SbxFailureKind.POLICY_UNINITIALIZED)
-                    return
+                if (!isCurrentStart(startId)) return
+                val policy =
+                    policies.takeIf { it.exitCode == 0 }?.let { SbxCli.policyState(it.stdout) }
+                when (policy) {
+                    true -> settings.sbxNetworkPolicyConsent = true
+                    false -> return fail(startId, SbxFailureKind.POLICY_UNINITIALIZED)
+                    null -> return fail(startId, SbxFailureKind.POLICY_CHECK_FAILED)
                 }
             }
             var name = SbxCli.sandboxName(canonicalDirectory)
@@ -847,9 +934,12 @@ internal class SbxOpenCodeServerBackend(
                     ::ownedByAnotherDirectory,
                 )
             if (owned == null && conflicting != null) {
-                synchronized(lock) { lastForeignSandbox = conflicting }
-                fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
+                fail(startId, SbxFailureKind.FOREIGN_SANDBOX, conflictFor(conflicting))
                 return
+            }
+            synchronized(lock) {
+                if (startId != startSequence) return
+                unverifiedSandboxName = null
             }
             val spec =
                 when (val inspection = SbxLaunchSpec.inspect(canonicalDirectory)) {
@@ -873,7 +963,9 @@ internal class SbxOpenCodeServerBackend(
             val extraMounts =
                 existingExtraMounts(
                     SbxOpencodeConfigOverlay.withHostConfigShare(
-                        SbxCli.resolveExtraMounts(spec.extraMounts, canonicalDirectory),
+                        checkSandboxInputs {
+                            SbxCli.resolveExtraMounts(spec.extraMounts, canonicalDirectory)
+                        },
                         shareHostConfig,
                     ),
                 )
@@ -969,9 +1061,10 @@ internal class SbxOpenCodeServerBackend(
                             30_000L,
                         ),
                     )
-                val createdEntry = afterCreate.firstOrNull {
+                val createdEntry = afterCreate.singleOrNull {
                     it.name == name &&
                         it.agent == SbxCli.AGENT &&
+                        !ownedByAnotherDirectory(it) &&
                         it.workspaces.any { workspace ->
                             OpenCodeServerProtocol.isSameFilesystemPath(
                                 workspace,
@@ -980,8 +1073,9 @@ internal class SbxOpenCodeServerBackend(
                         }
                 }
                 if (createdEntry == null) {
-                    commandRunner.run(SbxCli.buildRmForceCommand(sbx, name), emptyMap(), 60_000L)
-                    fail(startId, SbxFailureKind.SERVE_UNHEALTHY)
+                    // A name alone is not evidence that the VM is ours. Retry can discover
+                    // the created VM and offer adoption once its identity is available.
+                    fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
                     return
                 }
                 record =
@@ -1210,7 +1304,7 @@ internal class SbxOpenCodeServerBackend(
             // Each version is a different Docker kit; switching an existing VM needs a new one.
             // Adopted VMs keep whatever their owner provisioned.
             val mismatch =
-                if (record?.adopted == true) null
+                if (record.adopted) null
                 else SbxCli.openCodeVersionMismatch(spec.openCodeVersion, getServerVersion())
             if (mismatch != null) {
                 synchronized(lock) { pendingRecreateReasons = listOf(mismatch) }
@@ -1337,6 +1431,21 @@ internal class SbxOpenCodeServerBackend(
             desiredKits.take(previousKits.size) == previousKits
     }
 
+    /** A missing host variable or unreadable local kit is a setup problem, not a dead server. */
+    private inline fun <T> checkSandboxInputs(read: () -> T): T =
+        try {
+            read()
+        } catch (cancelled: ProcessCanceledException) {
+            throw cancelled
+        } catch (error: Exception) {
+            throw SbxCommandFailure(
+                "Check sandbox mounts and kits",
+                -1,
+                "${error.message ?: error.javaClass.simpleName}\nReview Resources, Mounts and Kits in Project Settings.",
+                fromSbx = false,
+            )
+        }
+
     /**
      * Fails the start unless the project is trusted and the spec's host grants were acknowledged.
      */
@@ -1346,7 +1455,7 @@ internal class SbxOpenCodeServerBackend(
             fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
             return false
         }
-        val exposure = SbxExposure.of(spec, canonicalDirectory)
+        val exposure = checkSandboxInputs { SbxExposure.of(spec, canonicalDirectory) }
         if (recordStore().isExposureAcknowledged(canonicalDirectory, exposure.fingerprint))
             return true
         synchronized(lock) { pendingExposure = exposure }
@@ -1453,10 +1562,14 @@ internal class SbxOpenCodeServerBackend(
         return null
     }
 
-    private fun fail(startId: Long, kind: SbxFailureKind) {
+    private fun fail(startId: Long, kind: SbxFailureKind, conflict: SbxSandboxConflict? = null) {
         synchronized(lock) {
             if (startId != startSequence) return
             lastFailure = kind
+            if (kind == SbxFailureKind.FOREIGN_SANDBOX) {
+                unverifiedSandboxName = conflict?.name ?: SbxCli.sandboxName(canonicalDirectory)
+                lastForeignSandbox = conflict
+            }
         }
         stopOwnedServe(stopVm = false)
         finishStart(startId, success = false)
@@ -1519,11 +1632,11 @@ internal class SbxOpenCodeServerBackend(
     }
 
     private fun parseSandboxList(result: SbxCommandResult): List<SbxSandboxListEntry> =
-        SbxCli.parseLsJsonOrNull(result.stdout)
+        SbxCli.parseLsJsonOrNull(result.stdout, requireUniqueIdentities = true)
             ?: throw SbxCommandFailure(
                 "Read sandbox list",
                 result.exitCode,
-                "Invalid sbx ls JSON; sandbox ownership is unknown.",
+                "Could not verify sandbox ownership. Check the names and IDs in sbx ls --json, then retry.",
             )
 
     private fun startSandboxDaemon(sbx: String) {
@@ -1579,9 +1692,27 @@ internal class SbxOpenCodeServerBackend(
         thisLogger().warn(details)
     }
 
-    /** Keep the ownership record until removal succeeds; never delete a same-name replacement. */
-    private fun removeOwnedSandbox() {
-        val record = recordStore().recordFor(canonicalDirectory) ?: return
+    /** A settings edit can invalidate a pending reset or conflict dialog. */
+    private fun sandboxSpecForChange(): SbxLaunchSpec {
+        val inspection = SbxLaunchSpec.inspect(canonicalDirectory)
+        if (inspection is SbxLaunchSpecInspection.Valid && inspection.spec.useSandbox)
+            return inspection.spec
+        val problem =
+            if (inspection is SbxLaunchSpecInspection.Invalid)
+                "Invalid ${inspection.path}: ${inspection.reason}"
+            else "Docker Sandbox is no longer selected for this directory."
+        throw SbxCommandFailure(
+            "Check sandbox settings",
+            -1,
+            "$problem\nNothing was removed. Review the runtime in Project Settings.",
+            fromSbx = false,
+        )
+    }
+
+    /** Check the replacement first. Keep the ownership record until removal succeeds. */
+    private fun prepareSandboxReset(startId: Long): Boolean {
+        if (!gateSandboxProvisioning(startId, sandboxSpecForChange())) return false
+        val record = recordStore().recordFor(canonicalDirectory) ?: return true
         val executable = sbxExecutable()
         val listed =
             parseSandboxList(
@@ -1591,6 +1722,7 @@ internal class SbxOpenCodeServerBackend(
                     30_000L,
                 ),
             )
+        if (!isCurrentStart(startId)) return false
         val owned = SbxCli.findOwnedSandbox(listed, record)
         if (owned != null) {
             requiredCommand(
@@ -1606,13 +1738,12 @@ internal class SbxOpenCodeServerBackend(
                 ::ownedByAnotherDirectory,
             ) != null
         ) {
-            throw SbxCommandFailure(
-                "Remove sandbox",
-                -1,
-                "Sandbox ownership changed; nothing was removed.",
-            )
+            fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
+            return false
         }
         recordStore().remove(canonicalDirectory)
+        SbxCli.deleteLegacyGuestOpenCode(record.name)
+        return true
     }
 
     private fun ownedByAnotherDirectory(entry: SbxSandboxListEntry): Boolean {

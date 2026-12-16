@@ -69,6 +69,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResumeListener
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxConflictResolution
 import de.moritzf.opencodewebpanel.server.SbxFailureKind
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
@@ -88,6 +89,7 @@ import de.moritzf.opencodewebpanel.ui.confirmDiscardForeignSandbox
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxExposure
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxRecreate
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
+import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
@@ -1265,12 +1267,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val group =
             NotificationGroupManager.getInstance()
                 .getNotificationGroup(OpenCodeServerProtocol.NOTIFICATION_GROUP_ID) ?: return
-        val detail = reasons.joinToString("; ")
+        val detail = StringUtil.escapeXmlEntities(reasons.joinToString("; "))
+        val retention = sandboxWorkspaceDirectory()?.let(::sandboxSessionRetentionSummary).orEmpty()
         val notification =
             group.createNotification(
-                "Sandbox settings need Reset",
-                "The running sandbox does not have: $detail. Restart keeps the old VM. " +
-                    "Reset Sandbox applies current project settings and drops sessions in that VM.",
+                "Sandbox settings pending",
+                "Pending changes: $detail. Reset Sandbox recreates the VM to apply them. $retention",
                 NotificationType.WARNING,
             )
         notification.addAction(
@@ -2188,9 +2190,25 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         updateLifecycleIndicator()
         val sbx = serverManager as? SbxOpenCodeServerBackend
         val failure = sbx?.lastFailure()
-        val foreign = failure == SbxFailureKind.FOREIGN_SANDBOX
+        val conflict = if (failure == SbxFailureKind.FOREIGN_SANDBOX) sbx.foreignSandbox() else null
         val recoveryAction =
             when (failure) {
+                SbxFailureKind.FOREIGN_SANDBOX ->
+                    conflict
+                        ?.takeIf { it.canAdopt }
+                        ?.let {
+                            OpenCodeStartupRecoveryAction(
+                                "Adopt Sandbox",
+                                "Use the existing OpenCode sandbox without recreating it",
+                            ) {
+                                if (!panelBackendIsStale())
+                                    sbx.resolveSandboxConflict(
+                                        project,
+                                        it,
+                                        SbxConflictResolution.ADOPT,
+                                    )
+                            }
+                        }
                 SbxFailureKind.EXPOSURE_UNCONFIRMED ->
                     OpenCodeStartupRecoveryAction(
                         "Allow and Start",
@@ -2216,12 +2234,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val service = serverManager as? OpenCodeSharedServiceBackend
         startupErrorPanel.showFailure(
             OpenCodeSettingsState.getInstance().executablePath(),
-            serverManager.getCurrentServerLogFile(),
+            serverManager::getCurrentServerLogFile,
             offerAutomaticPort = serverManager.offersHostPortControls,
             failureMessage = serverManager.startFailureMessage(),
             failureDetail = serverManager.startFailureDetail(),
             recentOutput = serverManager.getStartupProgress()?.recentOutput.orEmpty(),
             shared = service != null,
+            cancelled = failure == SbxFailureKind.CANCELLED,
             recoveryAction =
                 if (service?.canStartService == true)
                     OpenCodeStartupRecoveryAction(
@@ -2239,20 +2258,22 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         failure == SbxFailureKind.SBX_NOT_FOUND ||
                             failure == SbxFailureKind.SBX_TOO_OLD ||
                             failure == SbxFailureKind.NOT_AUTHENTICATED ||
+                            failure == SbxFailureKind.POLICY_CHECK_FAILED ||
                             failure == SbxFailureKind.POLICY_UNINITIALIZED
                     },
-            onAdoptForeign =
-                if (foreign) {
-                    { if (sbx.adoptForeignSandbox()) restartOpenCodeServer() }
-                } else {
-                    null
-                },
-            onCreateNewSandbox =
-                if (foreign) {
+            onReplaceSandbox =
+                if (sbx != null && conflict?.canReplace == true) {
                     {
-                        if (confirmDiscardForeignSandbox(project)) {
-                            sbx.discardForeignSandbox()
-                            restartOpenCodeServer()
+                        if (
+                            confirmDiscardForeignSandbox(project, conflict.name) &&
+                                !isContentDisposed() &&
+                                !panelBackendIsStale()
+                        ) {
+                            sbx.resolveSandboxConflict(
+                                project,
+                                conflict,
+                                SbxConflictResolution.DELETE_AND_REPLACE,
+                            )
                         }
                     }
                 } else {
@@ -2263,6 +2284,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     private fun showCenterCard(card: String) {
+        if (card != ERROR_CARD && startupErrorPanel.component.isVisible) {
+            startupErrorPanel.cancelPendingDiagnostics()
+        }
         centerCardLayout.show(centerCardPanel, card)
         centerCardPanel.revalidate()
         centerCardPanel.repaint()

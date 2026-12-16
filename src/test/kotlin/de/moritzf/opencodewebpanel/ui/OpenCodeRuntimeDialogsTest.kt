@@ -14,7 +14,7 @@ class OpenCodeRuntimeDialogsTest {
                 "installer and restarts OpenCode. The VM and sessions stay; a later Reset Sandbox " +
                 "returns to Docker's image.\n\n" +
                 "Reset Sandbox recreates the VM from Docker's OpenCode image, which has OpenCode " +
-                "2.3.0. Packages and other VM-only state are dropped. Retention.",
+                "2.3.0. Recreating the sandbox deletes installed packages, sandbox-specific secrets and other VM-only data. Retention.",
             openCodeSandboxUpdateMessage("2.2.7", "2.3.1", "2.3.0", "Retention."),
         )
         assertEquals(
@@ -44,13 +44,13 @@ class OpenCodeRuntimeDialogsTest {
     fun serversRestartMessageCountsOnlyAffectedRunningServers() {
         assertNull("Nothing running: no prompt", openCodeServersRestartMessage(0, 0))
         assertEquals(
-            "Applying restarts the running OpenCode server (1 Host CLI) in all open projects. " +
+            "Applying restarts the running OpenCode server (1 Dedicated Server) in all open projects. " +
                 "Agent work in progress is interrupted; conversations are kept.",
             openCodeServersRestartMessage(1, 0),
         )
         assertTrue(
             openCodeServersRestartMessage(2, 1)!!.startsWith(
-                "Applying restarts 3 running OpenCode servers (2 Host CLI, 1 Docker Sandbox)",
+                "Applying restarts 3 running OpenCode servers (2 Dedicated Server, 1 Docker Sandbox)",
             ),
         )
     }
