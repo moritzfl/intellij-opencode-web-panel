@@ -123,7 +123,6 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
-                "toggleAutoAcceptDispatch" to dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT),
                 "sharedAutoAcceptDispatch" to
                     dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "FIXTURE_URL"),
                 "autoAcceptState" to
@@ -131,14 +130,10 @@ object OpenCodeBrowserContractExport {
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
                     ),
-                // Real generated dispatch scripts for the shortcut audit (one per candidate).
-                "dispatchSettings" to dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS),
-                "dispatchSearch" to dispatch(OpenCodeBrowserCommand.SEARCH_SESSIONS),
-                "dispatchReview" to dispatch(OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL),
-                "dispatchJump" to dispatch(OpenCodeBrowserCommand.JUMP_TO_MESSAGE),
-                "dispatchOpenFile" to dispatch(OpenCodeBrowserCommand.OPEN_FILE),
-                "dispatchNewTab" to dispatch(OpenCodeBrowserCommand.NEW_SESSION),
-                "dispatchCloseTab" to dispatch(OpenCodeBrowserCommand.CLOSE_TAB),
+                "commands" to
+                    OpenCodeBrowserCommand.entries.associate { command ->
+                        command.intellijActionID.substringAfterLast('.') to dispatch(command)
+                    },
             )
         val target = Path.of(output)
         Files.createDirectories(target.parent)

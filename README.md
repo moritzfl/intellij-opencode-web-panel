@@ -157,7 +157,19 @@ focus, so they leave the same chords alone in editors and other tool windows.
 | Open File | <kbd>Cmd+Option+2</kbd> | <kbd>Ctrl+Alt+2</kbd> |
 | Open Settings | <kbd>Cmd+Option+,</kbd> | <kbd>Ctrl+Alt+,</kbd> |
 
-OpenCode 1.x has none of these commands, so the actions stay hidden there.
+You can assign shortcuts to these additional OpenCode 2 actions under
+**Settings → Keymap → OpenCode**. They have no default IDE shortcuts.
+
+- **Chat:** Focus Chat Input, Find in Current Session, Toggle Shell Mode,
+  Previous Message, Next Message.
+- **Navigation:** Previous Session, Next Session, Close Session Tab, Archive
+  or Restore Session, Go Back, Go Forward.
+- **Commands and projects:** Command Palette, Choose MCP Servers, Select Project.
+- **New sessions:** Select Worktree, Cycle New Session Location, Choose Branch.
+  Available choices depend on the project and the selected location.
+
+These actions use the commands available in the running OpenCode 2 web app
+and are disabled on OpenCode 1.x.
 
 ### OpenCode in the Editor
 

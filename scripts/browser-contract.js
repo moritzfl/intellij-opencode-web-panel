@@ -51,7 +51,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await draft.locator('button:has(use[href="#opencode-v2-icon-sessions-stack"], use[href="#opencode-v2-icon-grid-plus"])').first().click();
         await draft.waitForURL(url => url.pathname === '/');
       }
-      if (entry === 'IDE') await draft.evaluate(snippets.dispatchNewTab);
+      if (entry === 'IDE') await draft.evaluate(snippets.commands.NewSession);
       if (entry === 'Home' || entry === 'native')
         await draft.locator('button:has(use[href="#opencode-v2-icon-plus"])').first().click();
       if (entry === 'other') {
@@ -126,6 +126,88 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   }
   await page.addInitScript(seed);
   await page.setViewportSize({ width: 1500, height: 1000 });
+  if (isAtLeast25) {
+    // Keep this window's navigation history and draft independent of the other scenarios.
+    const context = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+    });
+    try {
+      const tab = await context.newPage();
+      await tab.addInitScript(seed);
+      // Separate transcript: the first answer must scroll offscreen and Archive closes the tab.
+      const id = session.id + 'keys';
+      const now = Date.now();
+      const imported = await tab.request.post(`${origin}/api/experimental/session/import`, {
+        data: { info: { ...session, id, title: 'Keyboard navigation' }, messages: [1, 2].flatMap(n => [
+          { id: `msg_keys_u${n}`, type: 'user', text: `Question ${n}`, time: { created: now + n * 4 } },
+          { id: `msg_keys_a${n}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
+            finish: 'stop', time: { created: now + n * 4 + 1, completed: now + n * 4 + 2 },
+            content: [{ type: 'text', text: n === 1 ? 'First answer.\n\n'.repeat(35) : 'Second answer.' }] },
+          { id: `msg_keys_i${n}`, type: 'idle', outcome: 'succeeded', time: { created: now + n * 4 + 3 } },
+        ]) },
+      });
+      assert(imported.ok(), `Keyboard transcript import failed: ${await imported.text()}`);
+      const url = `${origin}/server/${serverKey}/session/${id}`;
+      await tab.goto(url);
+      const editor = tab.locator('main [contenteditable=true]').first();
+      await editor.waitFor();
+      await tab.locator('[data-component="text-part"]').first().waitFor();
+      const dispatch = async name => {
+        await tab.evaluate(() => {
+          window.__keyHandled = false;
+          window.addEventListener('keydown', e => queueMicrotask(() => { window.__keyHandled = e.defaultPrevented; }),
+            { once: true, capture: true });
+        });
+        await tab.evaluate(snippets.commands[name]);
+        assert(await tab.evaluate(() => window.__keyHandled), `OpenCode did not handle ${name}`);
+      };
+      const picker = async (name, placeholder) => {
+        await dispatch(name);
+        const field = tab.getByPlaceholder(placeholder).first();
+        await field.waitFor({ timeout: 5000 });
+        await field.press('Escape');
+        await field.waitFor({ state: 'hidden', timeout: 5000 });
+      };
+      await editor.evaluate(el => el.blur());
+      await dispatch('FocusInput');
+      await tab.waitForFunction(() => document.activeElement?.isContentEditable);
+      await picker('CommandPalette', /files, commands, and sessions/i);
+      await picker('ChooseMcp', /search mcps/i);
+      await picker('FindInSession', /find/i);
+      await dispatch('ToggleShell');
+      const exitShell = tab.locator('[data-action="composer-exit-shell"]').first();
+      await exitShell.waitFor();
+      await dispatch('ToggleShell');
+      await exitShell.waitFor({ state: 'hidden' });
+      // The first answer spans the top of the viewport, so Next targets the second prompt.
+      // Advancing past the last prompt returns the timeline to follow mode.
+      for (const [command, anchor] of [
+        ['NextMessage', '#message-msg_keys_u2'], ['PreviousMessage', '#message-msg_keys_u1'],
+        ['NextMessage', '#message-msg_keys_u2'], ['NextMessage', ''],
+      ]) {
+        await dispatch(command);
+        await tab.waitForURL(url + anchor, { timeout: 5000 });
+      }
+      await picker('SelectProject', /search projects/i);
+      await tab.waitForURL(u => u.pathname === '/new-session');
+      const draft = tab.url();
+      await tab.waitForFunction(() => document.querySelector('main')?.innerText.includes('fixture-branch'));
+      await dispatch('CycleLocation');
+      await picker('ChooseBranch', /search branches/i);
+      await picker('SelectWorktree', /search worktrees/i);
+      for (const [command, destination] of [
+        ['PreviousSession', url], ['NextSession', draft], ['GoBack', url], ['GoForward', draft], ['CloseSession', url],
+      ]) {
+        await dispatch(command);
+        await tab.waitForURL(destination, { timeout: 5000 });
+        await editor.waitFor();
+      }
+      const archived = tab.waitForResponse(r => r.url().includes(`/api/session/${id}`) &&
+        r.request().method() === 'PATCH' && r.request().postDataJSON().archived === true, { timeout: 5000 });
+      await dispatch('ToggleArchive');
+      assert((await archived).ok(), 'Archive did not update the selected session');
+    } finally { await context.close(); }
+  }
   if (v2) {
     // Click individual words in native Markdown, including punctuation outside code spans.
     // Each case gives the clicked substring and the exact callback (null = leave alone).
@@ -511,7 +593,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Exercise real file-tree rows and Markdown rendered from a real workspace file.
     // CLI 2.2.5 moved the review panel into the side-pane tab bar: the toggle opens the pane and
     // the Review action creates the tab. Earlier 2.x opens the panel directly.
-    if (isAtLeast25) await page.evaluate(snippets.dispatchReview);
+    if (isAtLeast25) await page.evaluate(snippets.commands.ToggleReviewPanel);
     else await page.locator('[data-slot="session-review-toggle"]').click();
     await page.waitForTimeout(500);
     if (!(await page.locator('[data-slot="session-review-v2-sidebar"]').count())) {

@@ -16,6 +16,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.net.URI
 import javax.swing.JComponent
 import org.cef.browser.CefFrame
@@ -54,11 +55,18 @@ internal class OpenCodeAutoAcceptSession(
     }
 }
 
+internal enum class OpenCodeCommandScope {
+    PANEL,
+    COMPOSER,
+    SESSION,
+    DRAFT,
+}
+
 internal enum class OpenCodeBrowserCommand(
     val intellijActionID: String,
     val newLayoutBindings: List<OpenCodeCommandBinding>,
     val classicBindings: List<OpenCodeCommandBinding> = newLayoutBindings,
-    val composerOnly: Boolean = false,
+    val scope: OpenCodeCommandScope = OpenCodeCommandScope.PANEL,
 ) {
     NEW_SESSION(
         "OpenCodeWebPanel.NewSession",
@@ -79,27 +87,27 @@ internal enum class OpenCodeBrowserCommand(
     CHOOSE_MODEL(
         "OpenCodeWebPanel.ChooseModel",
         newLayoutBindings = listOf(OpenCodeCommandBinding("model.choose", "mod+'")),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     CYCLE_AGENT(
         "OpenCodeWebPanel.CycleAgent",
         newLayoutBindings = listOf(OpenCodeCommandBinding("agent.cycle", "mod+.")),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     CYCLE_AGENT_REVERSE(
         "OpenCodeWebPanel.CycleAgentReverse",
         newLayoutBindings = listOf(OpenCodeCommandBinding("agent.cycle.reverse", "shift+mod+.")),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     CYCLE_THINKING_EFFORT(
         "OpenCodeWebPanel.CycleThinkingEffort",
         newLayoutBindings = listOf(OpenCodeCommandBinding("model.variant.cycle", "shift+mod+d")),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     ATTACH_FILES(
         "OpenCodeWebPanel.AttachFiles",
         newLayoutBindings = listOf(OpenCodeCommandBinding("file.attach", "mod+u")),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     CANCEL_OR_STOP(
         "OpenCodeWebPanel.CancelOrStop",
@@ -128,7 +136,7 @@ internal enum class OpenCodeBrowserCommand(
         "OpenCodeWebPanel.JumpToMessage",
         newLayoutBindings = listOf(OpenCodeCommandBinding("session.jumpToMessage", "mod+alt+g")),
         classicBindings = emptyList(),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.SESSION,
     ),
     SEARCH_SESSIONS(
         "OpenCodeWebPanel.SearchSessions",
@@ -139,13 +147,58 @@ internal enum class OpenCodeBrowserCommand(
         "OpenCodeWebPanel.OpenFile",
         newLayoutBindings = listOf(OpenCodeCommandBinding("file.open", "mod+p")),
         classicBindings = emptyList(),
-        composerOnly = true,
+        scope = OpenCodeCommandScope.COMPOSER,
     ),
     OPEN_SETTINGS(
         "OpenCodeWebPanel.OpenSettings",
         newLayoutBindings = listOf(OpenCodeCommandBinding("settings.open", "mod+comma")),
         classicBindings = emptyList(),
     ),
+    // User-assigned IDE shortcuts. These chords are forwarded inside the page only.
+    COMMAND_PALETTE("CommandPalette", "command.palette", "mod+k,mod+shift+p"),
+    FOCUS_INPUT("FocusInput", "input.focus", "ctrl+l", OpenCodeCommandScope.COMPOSER),
+    FIND_IN_SESSION("FindInSession", "session.search", "mod+f", OpenCodeCommandScope.SESSION),
+    TOGGLE_SHELL("ToggleShell", "prompt.mode.toggle", "mod+shift+x", OpenCodeCommandScope.COMPOSER),
+    CHOOSE_MCP("ChooseMcp", "mcp.toggle", "mod+;", OpenCodeCommandScope.SESSION),
+    PREVIOUS_MESSAGE(
+        "PreviousMessage",
+        "message.previous",
+        "mod+alt+[",
+        OpenCodeCommandScope.SESSION,
+    ),
+    NEXT_MESSAGE("NextMessage", "message.next", "mod+alt+]", OpenCodeCommandScope.SESSION),
+    PREVIOUS_SESSION("PreviousSession", "session.previous", "alt+arrowup"),
+    NEXT_SESSION("NextSession", "session.next", "alt+arrowdown"),
+    GO_BACK("GoBack", "common.goBack", "mod+["),
+    GO_FORWARD("GoForward", "common.goForward", "mod+]"),
+    CLOSE_SESSION("CloseSession", "tab.closeSession", "mod+alt+w", OpenCodeCommandScope.COMPOSER),
+    TOGGLE_ARCHIVE("ToggleArchive", "session.archive", "mod+shift+s", OpenCodeCommandScope.SESSION),
+    SELECT_PROJECT("SelectProject", "project.select", "mod+shift+o"),
+    SELECT_WORKTREE(
+        "SelectWorktree",
+        "session.location.select",
+        "mod+alt+o",
+        OpenCodeCommandScope.DRAFT,
+    ),
+    CYCLE_LOCATION(
+        "CycleLocation",
+        "session.location.cycle",
+        "mod+alt+l",
+        OpenCodeCommandScope.DRAFT,
+    ),
+    CHOOSE_BRANCH("ChooseBranch", "session.branch.choose", "mod+alt+b", OpenCodeCommandScope.DRAFT);
+
+    constructor(
+        action: String,
+        commandID: String,
+        chord: String,
+        scope: OpenCodeCommandScope = OpenCodeCommandScope.PANEL,
+    ) : this(
+        "OpenCodeWebPanel.$action",
+        listOf(OpenCodeCommandBinding(commandID, chord)),
+        emptyList(),
+        scope,
+    )
 }
 
 internal data class OpenCodeCommandBinding(val commandID: String?, val defaultKeybind: String)
@@ -235,9 +288,15 @@ internal class OpenCodeBrowserShortcutHandler(
                 }
 
                 override fun update(e: AnActionEvent) {
-                    val serverUrl = serverManager.getBrowserUrl()
+                    val connection = serverManager.getConnection()
                     e.presentation.isEnabled =
-                        isCommandAvailable(command, serverUrl, browser.cefBrowser.url)
+                        connection != null &&
+                            isCommandAvailable(
+                                command,
+                                connection.browserUrl,
+                                browser.cefBrowser.url,
+                                connection.wireProtocol,
+                            )
                 }
 
                 override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
@@ -273,7 +332,8 @@ internal class OpenCodeBrowserShortcutHandler(
             val connection = serverManager.getConnection() ?: return false
             val serverUrl = connection.browserUrl
             val pageUrl = browser.cefBrowser.url
-            if (!isCommandAvailable(command, serverUrl, pageUrl)) return false
+            if (!isCommandAvailable(command, serverUrl, pageUrl, connection.wireProtocol))
+                return false
             // A delayed JCEF script must not turn a project toggle into a global toggle
             // after navigation to a draft or Home.
             val scoped =
@@ -348,14 +408,21 @@ internal class OpenCodeBrowserShortcutHandler(
             command: OpenCodeBrowserCommand,
             serverUrl: String?,
             pageUrl: String?,
+            wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
         ): Boolean {
-            return OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl) &&
-                (!command.composerOnly || isComposerRoute(pageUrl))
-        }
-
-        private fun isComposerRoute(pageUrl: String?): Boolean {
+            if (command.classicBindings.isEmpty() && wireProtocol != OpenCodeWireProtocol.V2_CLI)
+                return false
+            if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
+            if (command.scope == OpenCodeCommandScope.PANEL) return true
             val path = runCatching { URI(pageUrl.orEmpty()).path }.getOrNull() ?: return false
-            return path == "/new-session" || Regex("/session(?:/|$)").containsMatchIn(path)
+            return when (command.scope) {
+                OpenCodeCommandScope.PANEL -> true
+                OpenCodeCommandScope.COMPOSER ->
+                    path == "/new-session" || Regex("/session(?:/|$)").containsMatchIn(path)
+                OpenCodeCommandScope.SESSION ->
+                    OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) != null
+                OpenCodeCommandScope.DRAFT -> path == "/new-session"
+            }
         }
     }
 }

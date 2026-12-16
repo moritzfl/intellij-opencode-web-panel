@@ -8,9 +8,12 @@ import com.intellij.openapi.actionSystem.ActionUiKind
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.KeyboardShortcut
 import com.intellij.openapi.actionSystem.Toggleable
+import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
@@ -37,6 +40,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.net.ServerSocket
@@ -45,6 +49,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
+import javax.swing.KeyStroke
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -372,6 +377,26 @@ class OpenCodeSharedServiceLiveTest {
                             beta,
                             "!!document.querySelector('[data-component=composer-editor]') && !!window.__opencodeIntellijAutoAcceptStateReport",
                         ) == "true"
+                }
+                val keymap = KeymapManager.getInstance().activeKeymap
+                val shortcut = KeyboardShortcut(KeyStroke.getKeyStroke("ctrl alt shift F11"), null)
+                val focus = OpenCodeBrowserCommand.FOCUS_INPUT.intellijActionID
+                evaluate(beta, "document.activeElement?.blur()")
+                app.invokeAndWait {
+                    assertTrue(keymap.getActionIdList(shortcut).isEmpty())
+                    keymap.addShortcut(focus, shortcut)
+                    try {
+                        val local =
+                            ActionUtil.getActions(client.component).single {
+                                shortcut in it.shortcutSet.shortcuts
+                            }
+                        local.actionPerformed(eventFor(local))
+                    } finally {
+                        keymap.removeShortcut(focus, shortcut)
+                    }
+                }
+                OpenCodeJcefTestHelper.awaitCondition("newly assigned Focus Chat Input shortcut") {
+                    evaluate(beta, "document.activeElement?.isContentEditable") == "true"
                 }
                 assertTrue(!checked())
                 app.invokeAndWait {

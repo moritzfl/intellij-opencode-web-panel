@@ -80,6 +80,23 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.SEARCH_SESSIONS to "mod+shift+f",
                 OpenCodeBrowserCommand.OPEN_FILE to "mod+p",
                 OpenCodeBrowserCommand.OPEN_SETTINGS to "mod+comma",
+                OpenCodeBrowserCommand.COMMAND_PALETTE to "mod+k,mod+shift+p",
+                OpenCodeBrowserCommand.FOCUS_INPUT to "ctrl+l",
+                OpenCodeBrowserCommand.FIND_IN_SESSION to "mod+f",
+                OpenCodeBrowserCommand.TOGGLE_SHELL to "mod+shift+x",
+                OpenCodeBrowserCommand.CHOOSE_MCP to "mod+;",
+                OpenCodeBrowserCommand.PREVIOUS_MESSAGE to "mod+alt+[",
+                OpenCodeBrowserCommand.NEXT_MESSAGE to "mod+alt+]",
+                OpenCodeBrowserCommand.PREVIOUS_SESSION to "alt+arrowup",
+                OpenCodeBrowserCommand.NEXT_SESSION to "alt+arrowdown",
+                OpenCodeBrowserCommand.GO_BACK to "mod+[",
+                OpenCodeBrowserCommand.GO_FORWARD to "mod+]",
+                OpenCodeBrowserCommand.CLOSE_SESSION to "mod+alt+w",
+                OpenCodeBrowserCommand.TOGGLE_ARCHIVE to "mod+shift+s",
+                OpenCodeBrowserCommand.SELECT_PROJECT to "mod+shift+o",
+                OpenCodeBrowserCommand.SELECT_WORKTREE to "mod+alt+o",
+                OpenCodeBrowserCommand.CYCLE_LOCATION to "mod+alt+l",
+                OpenCodeBrowserCommand.CHOOSE_BRANCH to "mod+alt+b",
             )
 
         expected.forEach { (command, chord) ->
@@ -94,6 +111,28 @@ class OpenCodeBrowserShortcutHandlerTest {
                 """{"settings.v3":"{\"keybinds\":{\"review.toggle\":\"alt+r\"}}"}""",
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+r"), classic = emptyList()),
         )
+    }
+
+    @Test
+    fun draftAndConversationShortcutsOnlyRunOnTheirOwnRoutes() {
+        val origin = "http://127.0.0.1:4141"
+        val draft = "$origin/new-session?draftId=example"
+        val session = "$origin/server/key/session/ses_123"
+        fun available(
+            command: OpenCodeBrowserCommand,
+            url: String,
+            protocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
+        ) = OpenCodeBrowserShortcutHandler.isCommandAvailable(command, origin, url, protocol)
+        assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
+        assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
+        assertTrue(available(OpenCodeBrowserCommand.FIND_IN_SESSION, session))
+        assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, draft))
+        assertFalse(
+            available(OpenCodeBrowserCommand.COMMAND_PALETTE, session, OpenCodeWireProtocol.V1_18),
+        )
+        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, draft))
+        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
+        assertFalse(available(OpenCodeBrowserCommand.FOCUS_INPUT, "$origin/"))
     }
 
     @Test

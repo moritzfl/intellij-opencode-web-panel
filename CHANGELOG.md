@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Keymap → OpenCode** offers 17 more assignable OpenCode 2 actions, including
+  the command palette, chat focus and search, message and session navigation,
+  shell mode, and project, worktree and branch selection.
+
 ### Fixed
 
 - The Auto-Accept check mark updates immediately from the menu or keyboard

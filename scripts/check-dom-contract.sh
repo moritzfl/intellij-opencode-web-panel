@@ -214,7 +214,7 @@ import { readFileSync } from "node:fs";
 try {
   const version = JSON.parse(readFileSync(0, "utf8")).version?.match(/(\d+)\.(\d+)\.(\d+)/);
   const [major, minor, patch] = version.slice(1).map(Number);
-  console.log(major > 2 ? 300 : minor * 100 + patch);
+  console.log(major > 2 ? 500 : minor * 100 + patch);
 } catch { console.log(0); }
 ' || true)
   if [ "$LEVEL" -ge 17 ]; then
@@ -228,6 +228,18 @@ try {
   fi
   if [ "$LEVEL" -ge 300 ]; then
     MARKERS_V2+=('tips.queue' 'shownAt' 'dismissedAt')
+  fi
+  if [ "$LEVEL" -ge 500 ]; then
+    MARKERS_V2+=(
+      'command.palette' 'mod+k' 'mod+shift+p' 'input.focus' 'ctrl+l'
+      'session.search' 'mod+f' 'prompt.mode.toggle' 'mod+shift+x' 'mcp.toggle' 'mod+;'
+      'message.previous' 'mod+alt+[' 'message.next' 'mod+alt+]'
+      'session.previous' 'alt+arrowup' 'session.next' 'alt+arrowdown'
+      'common.goBack' 'mod+[' 'common.goForward' 'mod+]' 'tab.closeSession' 'mod+alt+w'
+      'session.archive' 'mod+shift+s'
+      'project.select' 'mod+shift+o' 'session.location.select' 'mod+alt+o'
+      'session.location.cycle' 'mod+alt+l' 'session.branch.choose' 'mod+alt+b'
+    )
   fi
 fi
 

@@ -216,24 +216,40 @@ class OpenCodePluginTest : BasePlatformTestCase() {
             17,
             Regex("""keymap="Mac OS X"[^>]*replace-all="true"""").findAll(pluginXml).count(),
         )
+        val userAssigned =
+            setOf(
+                    "CommandPalette",
+                    "FocusInput",
+                    "FindInSession",
+                    "ToggleShell",
+                    "ChooseMcp",
+                    "PreviousMessage",
+                    "NextMessage",
+                    "PreviousSession",
+                    "NextSession",
+                    "GoBack",
+                    "GoForward",
+                    "CloseSession",
+                    "ToggleArchive",
+                    "SelectProject",
+                    "SelectWorktree",
+                    "CycleLocation",
+                    "ChooseBranch",
+                )
+                .map { "OpenCodeWebPanel.$it" }
         val actionIDs =
             OpenCodeBrowserCommand.entries.map { it.intellijActionID } +
                 listOf(
                     OPEN_CODE_ZOOM_IN_ACTION_ID,
                     OPEN_CODE_ZOOM_OUT_ACTION_ID,
                     OPEN_CODE_RESET_ZOOM_ACTION_ID,
-                    OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID,
-                    "OpenCodeWebPanel.ToggleReviewPanel",
-                    "OpenCodeWebPanel.JumpToMessage",
-                    "OpenCodeWebPanel.SearchSessions",
-                    "OpenCodeWebPanel.OpenFile",
-                    "OpenCodeWebPanel.OpenSettings",
                 )
+        assertTrue(actionIDs.containsAll(userAssigned))
 
         actionIDs.forEach { actionID ->
             val action = ActionManager.getInstance().getAction(actionID)
             assertNotNull(actionID, action)
-            assertTrue(actionID, action.shortcutSet.shortcuts.isNotEmpty())
+            assertEquals(actionID, actionID in userAssigned, action.shortcutSet.shortcuts.isEmpty())
         }
 
         // The IDE-side defaults for the newer commands avoid IntelliJ's own shortcuts. (The

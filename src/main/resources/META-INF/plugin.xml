@@ -142,6 +142,41 @@
                 <keyboard-shortcut keymap="$default" first-keystroke="control alt COMMA"/>
                 <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt COMMA" replace-all="true"/>
             </action>
+            <!-- Assign in Keymap. OpenCode's native chords often belong to IDE actions. -->
+            <action id="OpenCodeWebPanel.CommandPalette" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Command Palette"/>
+            <action id="OpenCodeWebPanel.FocusInput" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Focus Chat Input"/>
+            <action id="OpenCodeWebPanel.FindInSession" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Find in Current Session"/>
+            <action id="OpenCodeWebPanel.ToggleShell" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Toggle Shell Mode"/>
+            <action id="OpenCodeWebPanel.ChooseMcp" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Choose MCP Servers"/>
+            <action id="OpenCodeWebPanel.PreviousMessage" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Previous Message"/>
+            <action id="OpenCodeWebPanel.NextMessage" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Next Message"/>
+            <action id="OpenCodeWebPanel.PreviousSession" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Previous Session"/>
+            <action id="OpenCodeWebPanel.NextSession" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Next Session"/>
+            <action id="OpenCodeWebPanel.GoBack" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Go Back"/>
+            <action id="OpenCodeWebPanel.GoForward" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Go Forward"/>
+            <action id="OpenCodeWebPanel.CloseSession" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Close Session Tab"/>
+            <action id="OpenCodeWebPanel.ToggleArchive" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Archive or Restore Session"/>
+            <action id="OpenCodeWebPanel.SelectProject" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Select Project"/>
+            <action id="OpenCodeWebPanel.SelectWorktree" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Select Worktree for New Session"/>
+            <action id="OpenCodeWebPanel.CycleLocation" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Cycle New Session Location"/>
+            <action id="OpenCodeWebPanel.ChooseBranch" class="com.intellij.openapi.actionSystem.EmptyAction"
+                    text="OpenCode: Choose Branch for New Session"/>
             <action id="OpenCodeWebPanel.ZoomIn"
                     class="com.intellij.openapi.actionSystem.EmptyAction"
                     text="OpenCode: Zoom In"
