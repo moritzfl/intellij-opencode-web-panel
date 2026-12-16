@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.icons.AllIcons
 import com.intellij.ide.BrowserUtil
 import com.intellij.ide.DataManager
 import com.intellij.openapi.application.ApplicationManager
@@ -13,6 +14,7 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.components.JBCheckBox
@@ -67,16 +69,20 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             toolTipText = "Password used for the local OpenCode web server"
         }
     private val showPasswordButton =
-        JToggleButton("Show").apply {
+        JToggleButton(AllIcons.Actions.Show).apply {
             toolTipText = "Show password"
             accessibleContext.accessibleName = "Show password"
         }
     private val copyPasswordButton = OpenCodeCopyButton("Copy", "Copy password")
     private val generatePasswordButton =
-        JButton("Generate").apply {
-            toolTipText = "Generate a new password; apply settings to save it"
-            accessibleContext.accessibleName = "Generate password"
-        }
+        JButton(
+                "Generate",
+                IconLoader.getIcon("/icons/dice.svg", OpenCodeSettingsConfigurable::class.java),
+            )
+            .apply {
+                toolTipText = "Generate a new password; apply settings to save it"
+                accessibleContext.accessibleName = "Generate password"
+            }
 
     private val autoHostRadioButton = JBRadioButton("Automatic")
     private val dedicatedRadioButton = JBRadioButton("Dedicated Server")
@@ -1297,7 +1303,6 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val visible = showPasswordButton.isSelected
         passwordField.echoChar = if (visible) 0.toChar() else hiddenPasswordEchoChar
         val action = if (visible) "Hide" else "Show"
-        showPasswordButton.text = action
         showPasswordButton.toolTipText = "$action password"
         showPasswordButton.accessibleContext.accessibleName = "$action password"
     }
