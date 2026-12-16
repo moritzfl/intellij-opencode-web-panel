@@ -4,11 +4,14 @@
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-16
+
 ### Added
 
 - **Keymap → OpenCode** offers 17 more assignable OpenCode 2 actions, including
   the command palette, chat focus and search, message and session navigation,
-  shell mode, and project, worktree and branch selection.
+  shell mode, and project, worktree and branch selection. **Keyboard Shortcuts…**
+  opens the IDE keymap filtered to OpenCode actions.
 
 ### Changed
 
@@ -32,8 +35,8 @@
   start restores the progress display and **Cancel** button.
 - A failed sandbox network policy check can be retried without offering to
   set up a new policy until the check confirms that none exists.
-- Opening another conversation after the first page loaded could leave the
-  panel waiting for a page that was already ready.
+- Opening another conversation no longer leaves the panel waiting for a page
+  that has already loaded.
 - The Auto-Accept check mark updates immediately from the menu or keyboard
   shortcut and follows the current OpenCode 2 project's saved setting.
 - The optional workspace warning and red border now follow newly created
@@ -1530,7 +1533,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...HEAD
+[2.16.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...2.16.0
 [2.15.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...2.15.0
 [2.14.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.0...2.14.1
 [2.14.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.13.0...2.14.0
