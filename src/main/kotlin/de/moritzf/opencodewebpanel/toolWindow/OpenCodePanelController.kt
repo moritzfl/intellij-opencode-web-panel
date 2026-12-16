@@ -60,6 +60,7 @@ internal constructor(
         private set
 
     @Volatile private var panel: OpenCodePanel? = null
+    private var failureCard: OpenCodePanelFailureCard? = null
     private var pendingReplacement: OpenCodePanel? = null
     private var toolWindow: ToolWindow? = null
     @Volatile private var disposed = false
@@ -104,7 +105,8 @@ internal constructor(
 
     fun content(): OpenCodeWebToolWindowContent? = panel as? OpenCodeWebToolWindowContent
 
-    fun preferredFocus(): JComponent = panel?.preferredFocus ?: component
+    fun preferredFocus(): JComponent =
+        panel?.preferredFocus ?: failureCard?.retryButton ?: component
 
     fun moveToEditor() {
         if (isDisposed) return
@@ -260,7 +262,7 @@ internal constructor(
         if (window is Frame) window.extendedState = window.extendedState and Frame.ICONIFIED.inv()
         window?.toFront()
         action()
-        panel?.preferredFocus?.requestFocusInWindow()
+        preferredFocus().requestFocusInWindow()
         panel?.onHostChanged()
     }
 
@@ -331,13 +333,12 @@ internal constructor(
         OpenCodeChatInputService.getInstance(project).requeueInFlight()
         previous?.let(Disposer::dispose)
         component.removeAll()
-        component.addToCenter(
-            OpenCodePanelFailureCard {
-                OpenCodeRendererWatchdog.resetProcessRecreatesAfterStall()
-                replacePanel()
-            }
-                .component,
-        )
+        val card = OpenCodePanelFailureCard {
+            OpenCodeRendererWatchdog.resetProcessRecreatesAfterStall()
+            replacePanel()
+        }
+        failureCard = card
+        component.addToCenter(card.component)
         component.revalidate()
         component.repaint()
     }
@@ -353,6 +354,7 @@ internal constructor(
         }
 
     private fun install(created: OpenCodePanel) {
+        failureCard = null
         panel = created
         component.removeAll()
         component.addToCenter(created.component)
@@ -379,6 +381,7 @@ internal constructor(
         pendingReplacement = null
         panel?.let(Disposer::dispose)
         panel = null
+        failureCard = null
     }
 
     companion object {

@@ -119,11 +119,14 @@ class OpenCodePanelControllerTest {
             controller.showFailure()
             assertEquals(1, first.disposals)
             assertFalse(controller.component.getComponent(0) === first.component)
-            controller.replacePanel()
+            val retry = controller.preferredFocus() as javax.swing.JButton
+            assertEquals("Retry", retry.text)
+            retry.doClick(0)
         }
         next.ready.complete(Unit)
         onEdt {
             assertSame(next.component, controller.component.getComponent(0))
+            assertSame(next.preferredFocus, controller.preferredFocus())
             Disposer.dispose(controller)
         }
     }
