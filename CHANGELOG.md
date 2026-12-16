@@ -10,8 +10,30 @@
   the command palette, chat focus and search, message and session navigation,
   shell mode, and project, worktree and branch selection.
 
+### Changed
+
+- Startup and error views wrap long messages and scroll in narrow panels.
+  **Cancel** and **View Log** stay at the top during startup. After a failure,
+  the panel puts the relevant recovery action and settings link first.
+- The toolbar, gear menu and project settings show **Start** or **Restart**
+  for owned servers and **Connect** or **Reconnect** for Shared Service.
+  Project settings explain when you need to apply edits before using an action.
+- Settings show copy feedback, mask the password when you leave the tab and
+  take you to the correct tab if an executable path is invalid.
+- Sandbox conflicts offer **Adopt Sandbox** when possible. **Delete and Replace…**
+  names the VM and explains what will be lost. Both replacement and reset check
+  sandbox access and local kits before deleting the VM. Project settings show
+  where conversations are stored and which changes take effect at the next reset.
+
 ### Fixed
 
+- **View Server Log** and startup diagnostics no longer fall back to another
+  project's log or the previous start attempt. Retrying a cancelled sandbox
+  start restores the progress display and **Cancel** button.
+- A failed sandbox network policy check can be retried without offering to
+  set up a new policy until the check confirms that none exists.
+- Opening another conversation after the first page loaded could leave the
+  panel waiting for a page that was already ready.
 - The Auto-Accept check mark updates immediately from the menu or keyboard
   shortcut and follows the current OpenCode 2 project's saved setting.
 - The optional workspace warning and red border now follow newly created

@@ -103,8 +103,9 @@ directory for new conversations, project configuration, IDE notifications and
 status. OpenCode Home can still open sessions from other projects. The separate
 browser origins do not restrict access to the shared service.
 
-**Disconnect** detaches the workspace. **Reconnect** reconnects the panel, and
-**Reload Page** refreshes just the web UI. Closing a project or the IDE leaves
+**Disconnect** detaches the workspace. **Connect** attaches it again.
+**Reconnect** checks the connection and reloads the panel. **Reload OpenCode Page**
+refreshes just the web UI. Closing a project or the IDE leaves
 the service and other clients running. The panel reconnects after an external
 restart. OpenCode manages the service's port, credentials, proxy, logs and
 updates. The panel does not automatically continue interrupted turns on it.
@@ -114,10 +115,10 @@ updates. The panel does not automatically continue interrupted turns on it.
 The tool window title bar and editor toolbar offer quick controls (also available in their gear menus on narrow panels):
 
 - **Zoom out / Zoom in** - Scale the embedded OpenCode UI in 10% steps without reloading. Cmd/Ctrl with <kbd>+</kbd>, <kbd>-</kbd>, and <kbd>0</kbd> work inside the panel too.
-- **Reload Page** - Reload the embedded OpenCode UI. The server stays running.
+- **Reload OpenCode Page** - Reload the embedded UI while connected. The server stays running.
 - **Move to Editor / Move to Tool Window** - Move the live panel without reloading. The current session, draft, and browser state stay intact.
-- **Restart Server** - Restart the dedicated or sandbox server and recreate the embedded browser. Shared Service offers **Connect** / **Reconnect** instead.
-- The gear menu additionally offers **Reset Zoom**, **OpenCode Web Panel Settings**, and **View Server Log** for dedicated and sandbox servers.
+- **Start OpenCode Server** / **Restart OpenCode Server** - Start a stopped server or restart the running server and recreate the embedded browser. Shared Service offers **Connect** / **Reconnect** instead.
+- The gear menu also offers **Reset Zoom**, **Project Settings…** and **OpenCode Web Panel Settings**. **Keyboard Shortcuts…** opens the IDE keymap filtered to OpenCode actions. **View Server Log** opens this project's dedicated or sandbox server log in the editor.
 
 ### Auto-Accept Permissions
 
@@ -200,7 +201,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 - **OpenCode Executable**: **Auto detect** or a **Custom path**. Auto detect prefers the standalone CLI, then looks for Desktop's bundled `opencode-cli` on Windows, macOS and Linux. The setting shows the executable a start would use and its version, or what is wrong.
   - Desktop detection covers Windows per-user and system installs, macOS `/Applications` and `~/Applications`, Linux `/opt/OpenCode`, and Desktop's versioned user cache. For Linux AppImages or a custom install location, open Desktop once to populate that cache, or select its `opencode-cli` executable manually. On macOS, a custom `OpenCode.app` path also works.
   - The panel uses that binary to start Dedicated Server or a missing Shared Service. Update a bundled CLI by updating Desktop.
-- **Authentication**: edit, generate, show, or copy the dedicated and sandbox server password stored in IntelliJ Password Safe. Shared Service pairs automatically and keeps the client token in memory.
+- **Authentication**: edit, generate, show, or copy the dedicated and sandbox server password stored in IntelliJ Password Safe. **Generate** fills the field; **Apply** saves it. Leaving the field blank keeps the saved password. Shared Service pairs automatically and keeps the client token in memory.
 - **HTTP Proxy**: how Dedicated Server reaches the network: the IDE HTTP Proxy, environment variables, or no proxy.
 - **Startup and Logs**: wait briefly for the IntelliJ MCP server before starting OpenCode; write server logs to disk; opt in to writing a separate navigation log. **Copy … log path** copies the current project's file path, or the log folder if no file path is available. **Reveal in Finder** on macOS, **Reveal in File Explorer** on Windows, or **Reveal in File Manager** on Linux selects the log or opens the nearest existing folder.
 - **Updates**: an optional lightning-bolt action indicates a newer same-major OpenCode release for Dedicated Server or Docker Sandbox. Click it to upgrade a sandbox or view a copyable Host CLI upgrade command. For a 2.x sandbox it also checks Docker's OpenCode image and offers **Reset Sandbox** when that image is newer.
@@ -208,7 +209,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 
 ### Panel
 
-Most of these options change OpenCode's page in the panel. If one clashes with an OpenCode update, turn it off: the page reloads without it. **Restore defaults** resets this tab.
+Most of these options change OpenCode's page in the panel. If one clashes with an OpenCode update, turn it off: the page reloads without it. **Restore panel defaults** resets just this tab.
 
 - **Appearance**: zoom; use the full available width for chat, composer, and Home in OpenCode 2, or keep the compact (mobile) layout at any width in OpenCode 1. OpenCode 2 keeps its responsive tabs, sidebar, and review panel; turn the option off to restore OpenCode's own content width. Other options show agent and model on narrow responses, hide OpenCode's floating website button, hide promotional tips for Browse, Voice, and other tools (on by default, preserves saved tip history and normal notifications), show path previews faster, match OpenCode's color scheme to the IDE theme, and show the page's mouse cursors.
 - **Navigation and Input**: open file links in the IDE, optionally also file, class, and code references in chat; open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click; open web links in the system browser; drop and paste files into chat, using `@relative/path` for project files.
@@ -227,7 +228,7 @@ Most of these options change OpenCode's page in the panel. If one clashes with a
 
 - **sbx Executable**: **Auto detect** or a **Custom path**, with the version found. Docker Sandboxes need **sbx 0.51.0** or later.
 - **Sign-In**: sign in once with `sbx login` in a terminal.
-- **Network Policy**: shows whether this computer has a sandbox network policy, checked live, and sets up Docker's balanced default when asked. The plugin never changes an existing policy.
+- **Network Policy**: **Check Network Policy** repeats the live check, for example after starting Docker. If no policy exists, **Set Up Default Network Policy…** offers Docker's balanced default. A failed check does not count as a missing policy.
 
 ### This Project
 
@@ -235,8 +236,8 @@ Settings for the open project, stored with it. Apply asks before it recreates th
 
 - **OpenCode directory**: **Auto detect** opens the IDE project root; **Custom directory** points OpenCode at another directory, such as a monorepo root or a subproject.
 - **Runtime**: Host CLI or Docker Sandbox, stored in `opencode-sbx/opencode-sbx.yaml` (source of truth; the panel hydrates from it). Choosing Docker Sandbox shows whether this computer has a recent enough `sbx` and a network policy. Apply also writes `opencode-sbx/opencode-sbx.sh`: run it with no arguments for the TUI, `--web` for the published browser server, or `acp` for ACP stdio, without the plugin. On Windows, run the `.sh` from Git Bash.
-- **Server**: this project's status and **Connect** / **Reconnect** for Shared Service. Dedicated and sandbox servers offer **Start Server** / **Restart Server**, **Copy server log path**, a reveal button and automatic or fixed ports. Dedicated Server binds that loopback port; Docker Sandbox republishes VM 4096 to it without recreating the sandbox. Sandboxes also offer **Upgrade OpenCode** and **Reset Sandbox…**.
-- During startup/restart, the waiting view explains the current step and streams recent command output. Image downloads and kit installation can take several minutes. Elapsed time belongs to the current attempt, and a quiet step offers log/cancel guidance rather than an estimated countdown. Recent activity is available even with file logging disabled.
+- **Server** shows the saved runtime and its status. Apply or revert project edits before using the server controls or checking sandbox setup. Shared Service offers **Connect** / **Reconnect**. Dedicated and sandbox servers offer **Start OpenCode Server** / **Restart OpenCode Server**, log controls and automatic or fixed ports. Dedicated Server binds that loopback port; Docker Sandbox republishes VM port 4096 to it without recreating the sandbox. Sandboxes also offer **Upgrade OpenCode** and **Reset Sandbox…**.
+- During startup, **Cancel** stays at the top of the panel alongside **View Log** for dedicated and sandbox servers. The panel explains the current step and shows elapsed time and recent activity, even with file logging disabled. Image downloads and kit installation can take several minutes.
 
 #### Docker Sandbox
 
@@ -252,13 +253,13 @@ Settings for the open project, stored with it. Apply asks before it recreates th
 - Docker's 2.x kit configures OpenCode to run tools without approval prompts, because the sandbox is the isolation boundary. The plugin keeps each kit's configuration and only merges its MCP entries over it.
 - Apply/start writes one shell launcher, `opencode-sbx.sh`. The IDE and launcher leave provider/model configuration to OpenCode. Apply/start removes the older helper scripts and provider-compatibility JSON.
 - **Protect sandbox files** overlays the `opencode-sbx/` folder (spec, launchers, extra-network kit) and other local kit directories read-only on top of the writable project mount (on by default). Reset the sandbox to apply to an existing VM.
-- **Persist sandbox sessions and sign-ins across Reset Sandbox** keeps this sandbox's OpenCode data, including conversations and sandbox-owned logins, on the host in a plugin data directory (not Host CLI's `opencode.db`). Reset recreates the VM and remounts the same store.
+- **Persist sandbox sessions and sign-ins across Reset Sandbox** keeps the sandbox's OpenCode data in a separate directory on this computer. The **Server** section shows where the current VM stores conversations. Changing this option takes effect at the next reset and does not migrate conversations out of the current VM. Reset deletes installed packages, sandbox-specific secrets and data stored only in the VM.
 - **Resources, Mounts and Kits** (collapsed while all are defaults): memory and CPUs apply at the next Reset Sandbox.
   - Kits must use `schemaVersion: "3"`: both of Docker's OpenCode kits are v3, and `sbx` refuses to combine them with v1/v2 kits. Add a kit with **+**: a local folder or `.zip` file from the chooser (a kit's `spec.yaml` stands for its folder), a typed registry or Git reference, or **Extra-Network Kit for This Project…**, which opens the existing descriptor or a v3 template in an editor. **Save and Add** writes it to `opencode-sbx/opencode-network-kit` and adds it to the form before Apply installs it; Cancel does neither. **Edit spec.yaml** opens any local kit folder the same way; its **Restore Template** replaces an extra-network kit written by an earlier release. A kit that requests new permissions, such as network hosts, cannot be added to an existing sandbox without a terminal prompt, so OpenCode offers **Recreate Sandbox** instead.
   - Mounts can be marked **Read-only** (`readOnly: true`, or sbx's `host:ro`). Mount paths that do not exist on this machine are skipped, and marked in the table. **+ → File or Folder…** writes a chosen path relative to the project, or with `~` under your home folder, so the shared spec also works on a colleague's computer.
   - Extra-mount host paths support a leading `${NAME}` or `${NAME:-fallback}`, resolved from the host environment. For example, `host: '${GRADLE_USER_HOME:-~/.gradle}'` with `readOnly: true` shares each developer's existing Gradle configuration without copying it. The fallback applies when the variable is unset or empty; `~` expands to the host home. Expansion is literal (no shell evaluation) and applies only to host mount paths, not guest environment variables. The entire directory is mounted, so its credentials and other contents are readable in the sandbox. Keep writable guest caches separate. An existing VM needs Recreate Sandbox to apply changed mounts.
 - A project without `opencode-sbx/opencode-sbx.yaml` runs the Host CLI. Creating a sandbox from a spec requires a trusted project; a spec that mounts host paths outside the project, shares the host config, or adds kits asks once per distinct set of grants (settings Apply counts as consent).
-- Starting never deletes the VM. When the spec asks for kits removed or reordered, config sharing toggled, or mounts added, removed, or switched to read-only, OpenCode stops with the differences and a **Recreate Sandbox** action; Apply asks before recreating.
+- Starting never deletes the VM. When the spec asks for kits removed or reordered, config sharing toggled, or mounts added, removed, or switched to read-only, OpenCode stops with the differences and a **Recreate Sandbox** action; Apply asks before recreating. Before removing the VM, the panel checks the saved settings, project trust and sandbox access. If a local kit is missing, fix its path in **Project Settings** and try again.
 - The spec is parsed strictly by the plugin and the launcher alike: unknown structure, `yes`/`no` flags or values such as `8GB` make it invalid instead of being ignored. Apply keeps comments and unknown keys.
 
 ### Sandbox credentials and standalone use
@@ -374,15 +375,15 @@ in the VM may start a second service.
 **OpenCode does not start**
 
 - Check that the OpenCode CLI or OpenCode Desktop is installed.
-- The panel shows an error view with recent server output plus **Retry**, **Open Settings**, and **View Full Log** actions.
-- Open the plugin settings: the OpenCode executable setting shows which executable a start uses and its version, or what is wrong. Choose **Custom path** to set it manually.
+- Check the message and recent output on the error card. **View Log** opens the full log when one is available for this attempt.
+- **OpenCode Settings** takes you to the executable or Docker setup. Choose **Custom path** if the detected executable is wrong. **Project Settings** opens the directory, runtime and port controls.
+- If another process is using the fixed port, choose **Use Automatic Port**. Otherwise, fix the reported problem and click **Retry**.
 
-**The panel shows a failed server state**
+**A sandbox already uses this name or directory**
 
-- Click **Retry** in the tool-window status strip or on the error view.
-- If it still fails, review the server output shown on the error view.
-- With a fixed port, the error view detects port conflicts and offers **Use Automatic Port**.
-- Verify the configured OpenCode project directory exists.
+- **Adopt Sandbox** keeps the existing VM. This option is available for an OpenCode sandbox that mounts this project read-write and is not managed by another project.
+- **Delete and Replace…** asks you to confirm the sandbox name before deleting the VM, its sandbox-specific secrets and any conversations stored only in it. The panel checks the VM's identity again before removal.
+- If another project manages the sandbox, check the OpenCode directory in **Project Settings**. After resolving the conflict, choose **Retry**.
 
 **Provider API calls fail behind a proxy (Dedicated Server)**
 
@@ -393,12 +394,12 @@ in the VM may start a second service.
   accepts only a single `HTTP_PROXY` value.
 - **Use environment variables** keeps `HTTP_PROXY` / `HTTPS_PROXY` from the environment the IDE was started with.
 - **No proxy** removes proxy variables from the OpenCode process.
-- Restart the OpenCode server after changing proxy settings.
+- Click **Apply** and confirm the restart if prompted.
 
 **The panel is stuck, blank, or frozen on “Opening the OpenCode page…”**
 
-- Use **Reconnect** for Shared Service. For Dedicated Server or Docker Sandbox, use **Restart Server** in the title bar, gear menu, or **OpenCode Web Panel | This Project** settings (**Start Server** while stopped).
-- **Reload Page** reloads the UI without restarting the server; use Restart if that is not enough.
+- Try **Reload OpenCode Page** first. If the embedded browser could not open, click **Retry** to reopen it.
+- If the page stays stuck, use **Reconnect** for Shared Service or **Restart OpenCode Server** for Dedicated Server or Docker Sandbox. Both actions are available in the title bar, gear menu and **OpenCode Web Panel → This Project**.
 
 **The embedded UI behaves unexpectedly after an OpenCode update**
 
