@@ -1,5 +1,8 @@
 package de.moritzf.opencodewebpanel.server
 
+internal const val SANDBOX_RECREATION_WARNING =
+    "Recreating the sandbox deletes installed packages, sandbox-specific secrets and other VM-only data."
+
 internal enum class SbxApplyEffect {
     NONE,
     LIVE,
@@ -40,8 +43,10 @@ internal data class SbxApplyPreview(
                 lines += "• ${change.summary}" + label?.let { " — $it" }.orEmpty()
             }
         }
-        if (historyNote.isNotBlank()) lines += historyNote
+        // The retention note describes removing a VM, never a server restart or a live edit.
         if (effect == SbxApplyEffect.RECREATE) {
+            lines += SANDBOX_RECREATION_WARNING
+            if (historyNote.isNotBlank()) lines += historyNote
             lines += "Cancel leaves settings and the VM unchanged."
         }
         return lines.joinToString("\n")

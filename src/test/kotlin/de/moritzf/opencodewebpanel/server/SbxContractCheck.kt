@@ -112,7 +112,10 @@ object SbxContractCheck {
         }
 
         val inventory = run(SbxCli.buildLsCommand(executable))
-        val entries = checkNotNull(SbxCli.parseLsJsonOrNull(inventory)) { "Unrecognized ls JSON" }
+        val entries =
+            checkNotNull(SbxCli.parseLsJsonOrNull(inventory, requireUniqueIdentities = true)) {
+                "Unrecognized ls JSON or ambiguous sandbox identities"
+            }
         check(entries.size == listArray(inventory, "sandboxes").size()) {
             "Sandbox identities were lost"
         }
@@ -136,7 +139,7 @@ object SbxContractCheck {
         val rules = JsonParser.parseString(policy).asJsonObject.getAsJsonArray("rules")
         checkNotNull(rules) { "Unrecognized policy JSON" }
         check(
-            SbxCli.policyIsInitialized(policy) ==
+            SbxCli.policyState(policy) ==
                 rules.any {
                     val rule = it.asJsonObject
                     rule.get("scope")?.asString == "global" ||

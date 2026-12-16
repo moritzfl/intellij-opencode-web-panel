@@ -1018,7 +1018,12 @@ class SbxCliTest {
     fun policyStateIsUnknownUnlessSbxAnsweredWithARuleList() {
         assertEquals(false, SbxCli.policyState("""{"rules":[]}"""))
         assertEquals(false, SbxCli.policyState("""{"rules":[{"scope":"sandbox"}]}"""))
+        assertEquals(false, SbxCli.policyState("""{"rules":[{"scope":"sandbox:example"}]}"""))
+        assertNull(SbxCli.policyState("""{"rules":[{"scope":"unknown"}]}"""))
         assertEquals(true, SbxCli.policyState("""{"rules":[{"scope":"global"}]}"""))
+        assertEquals(true, SbxCli.policyState("""{"rules":[null,{"applies_to":"all"}]}"""))
+        assertNull(SbxCli.policyState("""{"rules":[{"scope":"sandbox"},{}]}"""))
+        assertNull(SbxCli.policyState("""{"rules":[null]}"""))
         for (unreadable in listOf("", "not json", "[]", "{}", """{"rules":null}""")) {
             assertNull(unreadable, SbxCli.policyState(unreadable))
         }

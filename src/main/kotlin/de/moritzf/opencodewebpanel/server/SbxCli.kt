@@ -897,8 +897,10 @@ internal object SbxCli {
         return workspaceContains(workspaces, persistMount.hostPath)
     }
 
-    fun recordHasPersistMount(record: SbxSandboxRecord, persistHostPath: String): Boolean {
-        val stored = parseCreateSnapshot(record.createSnapshot) ?: return false
+    /** Adopted and older VMs have no reliable snapshot of their conversation storage. */
+    fun recordHasPersistMount(record: SbxSandboxRecord, persistHostPath: String): Boolean? {
+        if (record.adopted) return null
+        val stored = parseCreateSnapshot(record.createSnapshot) ?: return null
         return stored.extraCreateArgs.any { arg ->
             OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(arg), persistHostPath)
         }
@@ -1217,10 +1219,21 @@ internal object SbxCli {
                 ?.takeIf { it.isJsonObject }
                 ?.asJsonObject ?: return null
         val rules = root.get("rules")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        return rules.any { element ->
-            val rule = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@any false
-            rule.stringMember("scope") == "global" || rule.stringMember("applies_to") == "all"
+        var readable = true
+        for (element in rules) {
+            val rule = element.takeIf { it.isJsonObject }?.asJsonObject
+            val scope = rule?.stringMember("scope")
+            val target = rule?.stringMember("applies_to")
+            if (scope == "global" || target == "all") return true
+            // sbx reports both "sandbox" and "sandbox:<name>". A new or malformed scope
+            // might be global; only recognized local rules prove that setup is needed.
+            when ((scope ?: target)?.substringBefore(':')) {
+                "sandbox",
+                "kit" -> Unit
+                else -> readable = false
+            }
         }
+        return if (readable) false else null
     }
 
     fun buildPolicyAllowCommand(
@@ -1267,13 +1280,24 @@ internal object SbxCli {
 
     fun parseLsJson(json: String): List<SbxSandboxListEntry> = parseLsJsonOrNull(json).orEmpty()
 
-    fun parseLsJsonOrNull(json: String): List<SbxSandboxListEntry>? {
+    fun parseLsJsonOrNull(
+        json: String,
+        requireUniqueIdentities: Boolean = false,
+    ): List<SbxSandboxListEntry>? {
         val sandboxes = parseListArray(json, "sandboxes") ?: return null
-        // An entry without name or id cannot be matched by ownership (id) or conflict (name)
-        // checks; skip it instead of discarding the whole inventory.
-        return sandboxes.mapNotNull { element ->
+        val entries = sandboxes.mapNotNull { element ->
             element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseSandboxListEntry)
         }
+        // Read-only callers can still use a partial inventory. Lifecycle commands address VMs
+        // by name but ownership is by ID; never act on an incomplete or ambiguous mapping.
+        if (
+            requireUniqueIdentities &&
+                (entries.size != sandboxes.size() ||
+                    entries.distinctBy { it.name }.size != entries.size ||
+                    entries.distinctBy { it.id }.size != entries.size)
+        )
+            return null
+        return entries
     }
 
     /** sbx 0.48 removed the envelope from the sandbox list. */

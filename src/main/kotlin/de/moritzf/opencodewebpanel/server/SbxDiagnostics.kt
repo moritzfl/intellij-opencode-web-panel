@@ -14,7 +14,7 @@ internal data class SbxDiagnosticsSnapshot(
     val serverUrl: String?,
     val version: String?,
     val persistPath: String?,
-    val persistActive: Boolean,
+    val persistActive: Boolean?,
 ) {
     /** Label and value per line, for a key/value block the user can read and copy. */
     fun rows(): List<Pair<String, String>> {
@@ -24,13 +24,23 @@ internal data class SbxDiagnosticsSnapshot(
                 SbxOwnership.NONE -> "not created yet"
                 SbxOwnership.OWNED -> "created by the plugin"
                 SbxOwnership.ADOPTED -> "adopted"
-                SbxOwnership.FOREIGN -> "another sandbox uses this name or folder"
+                SbxOwnership.FOREIGN ->
+                    return listOf(
+                        "Sandbox" to
+                            "Could not verify ownership of $name. Open the OpenCode panel to resolve the conflict.",
+                    )
             }
         val conversations =
             when {
+                ownership == SbxOwnership.NONE ->
+                    if (persistPath == null) "will be stored only in the VM"
+                    else "will be stored on this computer: $persistPath"
+                persistActive == null ->
+                    "storage unknown; Reset Sandbox deletes conversations stored only in the VM"
                 persistActive && !persistPath.isNullOrBlank() ->
                     "kept on this computer: $persistPath"
-                persistPath != null -> "inside the VM; kept on this computer after Reset Sandbox"
+                persistPath != null ->
+                    "inside this VM only; Reset Sandbox deletes them and saves new conversations on this computer"
                 else -> "inside the VM only"
             }
         return listOf(
@@ -52,14 +62,24 @@ internal data class SbxDiagnosticsSnapshot(
             version: String?,
             persistEnabled: Boolean = true,
         ): SbxDiagnosticsSnapshot {
+            // A stale record says nothing about the VM that now occupies the name or directory.
+            if (foreign)
+                return SbxDiagnosticsSnapshot(
+                    specName,
+                    null,
+                    SbxOwnership.FOREIGN,
+                    null,
+                    null,
+                    null,
+                    null,
+                )
             val storePath = SbxCli.sandboxPersistDataHome(record?.name ?: specName)
-            val persistActive = record != null && SbxCli.recordHasPersistMount(record, storePath)
+            val persistActive = record?.let { SbxCli.recordHasPersistMount(it, storePath) }
             // A VM created with the store keeps it; with persistence off and no store it is
             // VM-local.
-            val persistPath = storePath.takeIf { persistEnabled || persistActive }
+            val persistPath = storePath.takeIf { persistEnabled || persistActive == true }
             val ownership =
                 when {
-                    record == null && foreign -> SbxOwnership.FOREIGN
                     record == null -> SbxOwnership.NONE
                     record.adopted -> SbxOwnership.ADOPTED
                     else -> SbxOwnership.OWNED

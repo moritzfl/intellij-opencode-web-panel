@@ -20,11 +20,12 @@ class SbxApplyPreviewTest {
                 base.copy(kits = listOf("./a", "./b")),
                 false,
                 false,
-                "",
+                "VM-only conversations will be deleted.",
             )
         assertEquals(SbxApplyEffect.LIVE, appended.effect)
         assertFalse(appended.reloadPage)
         assertTrue(appended.message().contains("Append sandbox kit"))
+        assertFalse(appended.message().contains("will be deleted"))
         val removed =
             SbxApplyPreview.build(
                 "/tmp/p",
@@ -32,9 +33,10 @@ class SbxApplyPreviewTest {
                 base.copy(kits = listOf("./a")),
                 false,
                 false,
-                "",
+                "VM-only conversations will be deleted.",
             )
         assertEquals(SbxApplyEffect.RECREATE, removed.effect)
+        assertTrue(removed.message().contains("VM-only conversations will be deleted."))
         assertTrue(removed.message().contains("Cancel leaves settings"))
     }
 
@@ -67,11 +69,11 @@ class SbxApplyPreviewTest {
                 base.copy(memory = "8g"),
                 false,
                 false,
-                "sessions kept",
+                "VM-only conversations will be deleted.",
             )
         assertEquals(SbxApplyEffect.NONE, preview.effect)
-        assertTrue(preview.message().contains("• Memory 4g → 8g (applies at Reset)\n"))
-        assertTrue(preview.message().contains("sessions kept"))
+        assertTrue(preview.message().contains("• Memory 4g → 8g (applies at Reset)"))
+        assertFalse(preview.message().contains("will be deleted"))
     }
 
     @Test
@@ -108,11 +110,12 @@ class SbxApplyPreviewTest {
                 base.copy(workingDirectory = "./app"),
                 false,
                 false,
-                "sessions kept",
+                "VM-only conversations will be deleted.",
             )
         assertEquals(SbxApplyEffect.RESTART, preview.effect)
         assertTrue(preview.message().contains("OpenCode working directory"))
         assertFalse(preview.message().contains("recreates the sandbox"))
+        assertFalse(preview.message().contains("will be deleted"))
     }
 
     @Test
