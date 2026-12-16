@@ -61,6 +61,7 @@ import java.awt.Graphics2D
 import java.awt.GridLayout
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
+import java.nio.file.Path
 import javax.swing.Action
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -743,8 +744,10 @@ internal class OpenCodeViewServerLogAction :
     override fun update(e: AnActionEvent) {
         val backend = e.project?.let(::openCodeBackend)
         e.presentation.isVisible = backend?.ownsProcess == true
-        e.presentation.isEnabled = backend?.getServerLogFile() != null
-        e.presentation.description = "Open the server log in the editor."
+        e.presentation.isEnabled = backend?.getCurrentServerLogFile() != null
+        e.presentation.description =
+            if (e.presentation.isEnabled) "Open this project's server log in the editor."
+            else "No server log is available for this project."
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -793,14 +796,32 @@ internal fun sandboxSpec(project: Project?): SbxLaunchSpec? {
 internal fun sandboxOpenCodeVersion(project: Project?): SbxOpenCodeVersion? =
     sandboxSpec(project)?.openCodeVersion
 
-internal fun openOpenCodeServerLogInEditor(project: Project) {
-    val file = openCodeBackend(project).getServerLogFile() ?: return
-    runCatching {
-        val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file) ?: return
-        OpenFileDescriptor(project, virtualFile).navigate(true)
-    }
-        .onFailure { error ->
-            Logger.getInstance(OpenCodeServerBackendRegistry::class.java)
-                .warn("Could not open OpenCode server log: ${error.message}")
+internal fun openOpenCodeServerLogInEditor(
+    project: Project,
+    resolveFile: () -> Path? = { openCodeBackend(project).getCurrentServerLogFile() },
+) {
+    val app = ApplicationManager.getApplication()
+    app.executeOnPooledThread {
+        if (project.isDisposed) return@executeOnPooledThread
+        val file = runCatching {
+            resolveFile()?.let { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it) }
         }
+            .onFailure { error ->
+                Logger.getInstance(OpenCodeServerBackendRegistry::class.java)
+                    .warn("Could not open OpenCode server log", error)
+            }
+            .getOrNull()
+        app.invokeLater {
+            if (project.isDisposed) return@invokeLater
+            if (file != null && file.isValid) {
+                OpenFileDescriptor(project, file).navigateInEditor(project, true)
+            } else {
+                Messages.showInfoMessage(
+                    project,
+                    "No server log is available for this project yet.",
+                    "OpenCode Server Log",
+                )
+            }
+        }
+    }
 }

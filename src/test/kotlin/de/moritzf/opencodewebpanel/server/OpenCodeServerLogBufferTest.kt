@@ -29,7 +29,6 @@ class OpenCodeServerLogBufferTest {
             buffer.append("first")
             buffer.append("second")
 
-            assertEquals(file, buffer.currentOrLatestFile())
             assertEquals(file, buffer.currentFile())
             assertEquals(
                 "Another buffer sharing the directory has no file of its own",
@@ -44,6 +43,32 @@ class OpenCodeServerLogBufferTest {
                 ),
                 Files.readAllLines(file),
             )
+        } finally {
+            deleteRecursively(dir)
+        }
+    }
+
+    @Test
+    fun queuedStartHidesTheOldLogEvenWhenASupersededWorkerArrivesLate() {
+        val dir = Files.createTempDirectory("opencode-log-start")
+        try {
+            val buffer = OpenCodeServerLogBuffer(logDir = dir, enabled = { true })
+            val previous = buffer.startNewFile()
+            buffer.expectNewFile(1)
+            buffer.append("Previous server shutting down")
+            assertFalse(buffer.hasCurrentFile())
+            assertEquals(null, buffer.currentFile())
+            buffer.expectNewFile(2)
+            assertEquals(null, buffer.startNewFile(startId = 1))
+            assertEquals(null, buffer.currentFile())
+            val current = checkNotNull(buffer.startNewFile(startId = 2))
+            assertTrue(buffer.hasCurrentFile())
+            buffer.append("Previous server flushed its output", startId = 0)
+            buffer.append("New server starting", startId = 2)
+            assertTrue(current != previous)
+            assertEquals(current, buffer.currentFile())
+            assertFalse(Files.readString(current).contains("Previous server"))
+            assertTrue(Files.readString(current).contains("New server"))
         } finally {
             deleteRecursively(dir)
         }
@@ -70,7 +95,7 @@ class OpenCodeServerLogBufferTest {
             assertTrue(Files.size(firstFile) > 0)
             // The most recent file is the active one and keeps receiving appends.
             buffer.append("after-rotation")
-            val latest = buffer.currentOrLatestFile()!!
+            val latest = buffer.currentFile()!!
             assertTrue(latest != firstFile)
             assertTrue(Files.readString(latest).contains("after-rotation"))
         } finally {
@@ -93,7 +118,7 @@ class OpenCodeServerLogBufferTest {
             assertEquals(null, buffer.startNewFile())
             buffer.append("first")
 
-            assertEquals(null, buffer.currentOrLatestFile())
+            assertEquals(null, buffer.currentFile())
             assertEquals(0L, Files.list(dir).use { stream -> stream.count() })
         } finally {
             deleteRecursively(dir)

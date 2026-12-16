@@ -71,12 +71,12 @@ interface OpenCodeServerBackend {
 
     fun verifyServerNow(callbackActive: () -> Boolean = { true }, onHealthy: () -> Unit)
 
-    fun getServerLogFile(): Path?
+    /** In-memory availability for the startup strip. Resolve the file off the EDT on click. */
+    fun hasCurrentServerLog(): Boolean = false
 
     /**
-     * The log file this backend writes for its current or last start in this IDE session. Unlike
-     * [getServerLogFile] never the newest file in the shared log directory, which can be an older
-     * run or another project's server.
+     * The log for this backend's current or last start in this IDE session. Never fall back to the
+     * newest file in the shared directory: it may belong to a different project.
      */
     fun getCurrentServerLogFile(): Path? = null
 

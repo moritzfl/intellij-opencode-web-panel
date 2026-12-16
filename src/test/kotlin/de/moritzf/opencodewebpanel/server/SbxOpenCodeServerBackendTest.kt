@@ -133,6 +133,22 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun retryAfterCancellingAQueuedStartShowsFreshProgressImmediately() {
+        // Hold the serial worker so that neither start can finish before the UI reads its state.
+        executor
+            .submit {
+                backend.ensureStarted(project, directory, { false }, {}, {})
+                backend.stopServer()
+                assertEquals(SbxFailureKind.CANCELLED, backend.lastFailure())
+                backend.restartServer(project, directory, { false }, {}, {})
+                assertEquals(SbxFailureKind.NONE, backend.lastFailure())
+                assertEquals(OpenCodeServerLifecycleState.STARTING, backend.getLifecycleState())
+            }
+            .get(5, TimeUnit.SECONDS)
+        drain()
+    }
+
+    @Test
     fun setupChecksRunOnSerialWorkerAfterPendingStop() {
         assertNotNull(
             SbxLaunchSpec.persist(

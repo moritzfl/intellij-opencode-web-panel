@@ -2216,7 +2216,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val service = serverManager as? OpenCodeSharedServiceBackend
         startupErrorPanel.showFailure(
             OpenCodeSettingsState.getInstance().executablePath(),
-            serverManager.getServerLogFile(),
+            serverManager.getCurrentServerLogFile(),
             offerAutomaticPort = serverManager.offersHostPortControls,
             failureMessage = serverManager.startFailureMessage(),
             failureDetail = serverManager.startFailureDetail(),

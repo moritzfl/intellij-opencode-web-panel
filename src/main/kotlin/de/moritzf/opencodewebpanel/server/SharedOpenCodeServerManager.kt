@@ -123,9 +123,7 @@ class SharedOpenCodeServerManager(
 
     override fun getStartupProgress(): OpenCodeStartupProgress? = startupProgress.snapshot()
 
-    override fun getServerLogFile(): Path? {
-        return serverLogBuffer.currentOrLatestFile()
-    }
+    override fun hasCurrentServerLog(): Boolean = serverLogBuffer.hasCurrentFile()
 
     override fun getCurrentServerLogFile(): Path? = serverLogBuffer.currentFile()
 
@@ -170,7 +168,7 @@ class SharedOpenCodeServerManager(
                 if (starting) return
                 starting = true
                 allowHealthRestart = true
-                (++startSequence).also { startupProgress.begin(it) }
+                beginLaunch()
             }
 
         setLifecycleState(OpenCodeServerLifecycleState.STARTING)
@@ -225,7 +223,10 @@ class SharedOpenCodeServerManager(
             finishStart(startId, success = true)
             return
         }
-        if (!isCurrentStart(startId)) return
+        synchronized(lock) {
+            if (startId != startSequence) return
+            serverLogBuffer.expectNewFile(startId)
+        }
         setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
         destroyCurrentProcess()
         startOpenCodeServer(project, projectBasePath, startId)
@@ -411,17 +412,19 @@ class SharedOpenCodeServerManager(
             return
         }
         val resources: ServerResourcesToStop
+        val requestedState: OpenCodeServerLifecycleState
         val startId =
             synchronized(lock) {
                 pendingStarts.add(callback)
                 if (starting) return
                 starting = true
                 allowHealthRestart = true
+                requestedState = lifecycleState.manualStartState()
                 resources = detachServerResources()
-                (++startSequence).also { startupProgress.begin(it) }
+                beginLaunch()
             }
 
-        setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
+        setLifecycleState(requestedState)
         // Wait for the previous process to finish stopping before binding a new one (fixed port).
         stopResourcesAsync(resources) {
             // The queued start may have been superseded (stopServer, dispose, another restart)
@@ -623,14 +626,21 @@ class SharedOpenCodeServerManager(
         }
     }
 
+    /** Caller holds [lock]. A health probe alone keeps the running server's log. */
+    private fun beginLaunch(): Long {
+        val startId = ++startSequence
+        startupProgress.begin(startId)
+        serverLogBuffer.expectNewFile(startId)
+        return startId
+    }
+
     /** Reserves and publishes a health restart under one lock so stop cannot be overtaken. */
     private fun reserveHealthRestart(url: String): HealthRestartReservation? {
         return synchronized(lock) {
             if (starting || disposed || !allowHealthRestart || serverUrl != url)
                 return@synchronized null
             starting = true
-            val startId = ++startSequence
-            startupProgress.begin(startId)
+            val startId = beginLaunch()
             val resources = detachServerResources()
             // Keep the outer lock through publication. Otherwise stopServer can publish STOPPED
             // between reservation and this call, leaving the final visible state RESTARTING.
@@ -675,6 +685,8 @@ class SharedOpenCodeServerManager(
         try {
             if (!isCurrentStart(startId)) return
             lastStartFailureDetail = null
+            // View Log is already available during MCP startup. Never show the previous attempt.
+            serverLogBuffer.startNewFile(startId = startId)
             if (!waitForIntellijMcpServerIfNeeded(startId)) {
                 // MCP wait CANCELLED covers both supersession and thread interrupt. Only the
                 // still-current case must finishStart — otherwise starting stays true forever.
@@ -710,7 +722,6 @@ class SharedOpenCodeServerManager(
                     httpProxy = OpenCodeProcessProxyEnvironment.resolveFromSettings(settings),
                     stripInheritedProxy = settings.proxyModeValue() == OpenCodeProxyMode.NONE,
                 )
-            serverLogBuffer.startNewFile()
             process = startProcess(processBuilder)
 
             if (!setStartedProcess(startId, process, password)) {
@@ -732,7 +743,7 @@ class SharedOpenCodeServerManager(
                                     // at debug so idea.log does not mirror every server line.
                                     val safeLine = line.replace(password, "[redacted]")
                                     thisLogger().debug(safeLine)
-                                    serverLogBuffer.append(safeLine)
+                                    serverLogBuffer.append(safeLine, startId)
                                     startupProgress.output(startId, safeLine)
                                     OpenCodeServerProtocol.parseServerUrl(line)?.let { url ->
                                         if (setServerUrlForStart(startId, url)) {
@@ -743,7 +754,10 @@ class SharedOpenCodeServerManager(
                             }
                         } catch (e: Exception) {
                             thisLogger().info("Stopped reading OpenCode output: ${e.message}")
-                            serverLogBuffer.append("Stopped reading OpenCode output: ${e.message}")
+                            serverLogBuffer.append(
+                                "Stopped reading OpenCode output: ${e.message}",
+                                startId,
+                            )
                         }
                         outputEnded.countDown()
                         if (isCurrentStart(startId)) {

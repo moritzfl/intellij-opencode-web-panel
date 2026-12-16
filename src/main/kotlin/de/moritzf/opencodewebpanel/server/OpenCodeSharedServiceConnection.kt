@@ -69,7 +69,7 @@ internal class OpenCodeSharedServiceConnection(
             transition(
                 backend,
                 State(
-                    if (reconnect) OpenCodeServerLifecycleState.RESTARTING
+                    if (reconnect) state.lifecycle.manualStartState(shared = true)
                     else OpenCodeServerLifecycleState.STARTING,
                     state.generation + 1,
                 ),

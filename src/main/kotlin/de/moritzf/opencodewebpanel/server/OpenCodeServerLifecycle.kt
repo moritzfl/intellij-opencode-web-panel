@@ -59,6 +59,17 @@ private fun OpenCodeServerLifecycleState.label(shared: Boolean) =
             OpenCodeServerLifecycleState.FAILED -> "Connection failed"
         }
 
+/** A manual retry starts a new process, but rechecks an existing Shared Service binding. */
+internal fun OpenCodeServerLifecycleState.manualStartState(shared: Boolean = false) =
+    when (this) {
+        OpenCodeServerLifecycleState.STOPPED,
+        OpenCodeServerLifecycleState.STARTING -> OpenCodeServerLifecycleState.STARTING
+        OpenCodeServerLifecycleState.FAILED ->
+            if (shared) OpenCodeServerLifecycleState.RESTARTING
+            else OpenCodeServerLifecycleState.STARTING
+        else -> OpenCodeServerLifecycleState.RESTARTING
+    }
+
 internal fun formatElapsedMillis(elapsedMillis: Long): String {
     val totalSeconds = (elapsedMillis / 1000L).coerceAtLeast(0L)
     val hours = totalSeconds / 3600L

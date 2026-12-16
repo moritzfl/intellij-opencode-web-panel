@@ -321,7 +321,7 @@ internal class SbxOpenCodeServerBackend(
         return result
     }
 
-    override fun getServerLogFile(): Path? = serverLogBuffer.currentOrLatestFile()
+    override fun hasCurrentServerLog(): Boolean = serverLogBuffer.hasCurrentFile()
 
     override fun getCurrentServerLogFile(): Path? = serverLogBuffer.currentFile()
 
@@ -336,19 +336,7 @@ internal class SbxOpenCodeServerBackend(
             project,
             OpenCodeStartCallback(callbackActive, onStarted, onFailed),
             OpenCodeServerLifecycleState.STARTING,
-        ) { startId ->
-            val url = getServerUrl()
-            if (url != null && checkServerResponding(url)) {
-                finishStart(startId, success = true)
-                false
-            } else {
-                // A RUNNING state that no longer answers restarts: say so, and let the RUNNING
-                // transition after it re-point the event stream at the new mapping.
-                setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
-                stopOwnedServe(stopVm = false)
-                true
-            }
-        }
+        )
     }
 
     override fun isServerReadyForAuth(): Boolean =
@@ -518,11 +506,8 @@ internal class SbxOpenCodeServerBackend(
         enqueueStart(
             project,
             OpenCodeStartCallback(callbackActive, onStarted, onFailed),
-            OpenCodeServerLifecycleState.RESTARTING,
-        ) {
-            stopOwnedServe(stopVm = false)
-            true
-        }
+            getLifecycleState().manualStartState(),
+        )
     }
 
     /**
@@ -541,8 +526,6 @@ internal class SbxOpenCodeServerBackend(
             OpenCodeServerLifecycleState.RESTARTING,
             replaceCurrent = true,
         ) { startId ->
-            stopOwnedServe(stopVm = false)
-            if (!isCurrentStart(startId)) return@enqueueStart false
             val executable = sbxExecutable()
             val listed =
                 parseSandboxList(
@@ -586,7 +569,6 @@ internal class SbxOpenCodeServerBackend(
                 OpenCodeServerLifecycleState.RESTARTING,
             ) {
                 val name = recordStore().recordFor(canonicalDirectory)?.name
-                stopOwnedServe(stopVm = false)
                 removeOwnedSandbox()
                 synchronized(lock) { pendingRecreateReasons = emptyList() }
                 if (name != null) SbxCli.deleteLegacyGuestOpenCode(name)
@@ -640,7 +622,7 @@ internal class SbxOpenCodeServerBackend(
         callback: OpenCodeStartCallback,
         state: OpenCodeServerLifecycleState,
         replaceCurrent: Boolean = false,
-        prepare: (Long) -> Boolean,
+        prepare: (Long) -> Boolean = { true },
     ) {
         synchronized(lock) {
             if (disposed) {
@@ -659,11 +641,17 @@ internal class SbxOpenCodeServerBackend(
             if (starting) return
             starting = true
             allowHealthRestart = true
+            lastFailure = SbxFailureKind.NONE
             lastFailureDetails = null
+            lastForeignSandbox = null
             pendingRecreateReasons = emptyList()
             val startId = ++startSequence
             startupProgress.begin(startId)
             startupStage = null
+            val validating =
+                state == OpenCodeServerLifecycleState.STARTING &&
+                    lifecycleState == OpenCodeServerLifecycleState.RUNNING
+            if (!validating) serverLogBuffer.expectNewFile(startId)
             runOnLifecycle(
                 onReject = {
                     starting = false
@@ -674,8 +662,24 @@ internal class SbxOpenCodeServerBackend(
             ) {
                 if (!isCurrentStart(startId)) return@runOnLifecycle
                 try {
+                    if (validating) {
+                        if (getServerUrl()?.let(::checkServerResponding) == true) {
+                            finishStart(startId, success = true)
+                            return@runOnLifecycle
+                        }
+                        synchronized(lock) {
+                            if (startId != startSequence) return@runOnLifecycle
+                            serverLogBuffer.expectNewFile(startId)
+                            setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
+                        }
+                    }
+                    // Reset and upgrade can fail in prepare, before serve is launched.
+                    serverLogBuffer.startNewFile(startId = startId)
+                    stopOwnedServe(stopVm = false)
+                    if (!isCurrentStart(startId)) return@runOnLifecycle
                     if (prepare(startId) && isCurrentStart(startId)) startServe(project, startId)
                 } catch (e: SbxCommandFailure) {
+                    if (!isCurrentStart(startId)) return@runOnLifecycle
                     recordCommandFailure(e)
                     fail(startId, SbxFailureKind.COMMAND_FAILED)
                 } catch (e: Exception) {
@@ -684,12 +688,7 @@ internal class SbxOpenCodeServerBackend(
                 }
             }
             // A healthy ensureStarted call should not interrupt the running page/event stream.
-            if (
-                state != OpenCodeServerLifecycleState.STARTING ||
-                    lifecycleState != OpenCodeServerLifecycleState.RUNNING
-            ) {
-                setLifecycleState(state)
-            }
+            if (!validating) setLifecycleState(state)
         }
     }
 
@@ -758,7 +757,6 @@ internal class SbxOpenCodeServerBackend(
     private fun runStart(startId: Long, indicator: ProgressIndicator?) {
         try {
             if (!isCurrentStart(startId)) return
-            serverLogBuffer.startNewFile()
             val upgrade = consumePendingBinaryUpgrade(startId)
             if (upgrade != null && !runOpenCodeBinaryUpgrade(startId, upgrade, indicator)) return
             noteStartupStage("Checking Docker Sandboxes…")
@@ -1110,7 +1108,7 @@ internal class SbxOpenCodeServerBackend(
                                                 serveOutput.delete(0, serveOutput.length - 8192)
                                         }
                                         thisLogger().debug(safeLine)
-                                        serverLogBuffer.append(safeLine)
+                                        serverLogBuffer.append(safeLine, startId)
                                         startupProgress.output(startId, safeLine)
                                     }
                                 }
@@ -1494,7 +1492,7 @@ internal class SbxOpenCodeServerBackend(
                 }
             startupProgress.step(id, title, startupStageExplanation(stage), timeoutMillis)
             ProgressManager.getGlobalProgressIndicator()?.text = title
-            serverLogBuffer.append("[$stage]")
+            serverLogBuffer.append("[$stage]", id)
         }
         // JSON inventory/diagnostics belong to parsers, not the human activity feed.
         val streamOutput =
@@ -1508,7 +1506,7 @@ internal class SbxOpenCodeServerBackend(
                 if (result.exitCode == 0) "$stage completed"
                 else "$stage exited (${result.exitCode})"
             startupProgress.output(id, outcome)
-            serverLogBuffer.append(outcome)
+            serverLogBuffer.append(outcome, id)
         }
         return result
     }
@@ -1517,7 +1515,7 @@ internal class SbxOpenCodeServerBackend(
         val password = getAuthPassword()
         val safeLine = if (password.isNullOrBlank()) line else line.replace(password, "[redacted]")
         startupProgress.output(startId, safeLine)
-        serverLogBuffer.append(safeLine)
+        serverLogBuffer.append(safeLine, startId)
     }
 
     private fun parseSandboxList(result: SbxCommandResult): List<SbxSandboxListEntry> =
@@ -1727,10 +1725,7 @@ internal class SbxOpenCodeServerBackend(
                 null,
                 OpenCodeStartCallback({ false }, {}, {}),
                 OpenCodeServerLifecycleState.RESTARTING,
-            ) {
-                stopOwnedServe(stopVm = false)
-                true
-            }
+            )
         }
     }
 

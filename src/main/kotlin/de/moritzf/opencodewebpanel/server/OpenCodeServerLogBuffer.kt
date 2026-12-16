@@ -10,7 +10,6 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.time.Duration
 import java.time.Instant
-import java.util.Comparator
 
 internal class OpenCodeServerLogBuffer(
     private val logDir: Path = OpenCodeLogPaths.serverDirectory(),
@@ -19,56 +18,43 @@ internal class OpenCodeServerLogBuffer(
     private val maxLogFileBytes: Long = DEFAULT_MAX_LOG_FILE_BYTES,
     private val enabled: () -> Boolean = { OpenCodeSettingsState.getInstance().enableServerLogs },
 ) {
+    private data class Log(val startId: Long, val file: Path?)
+
     private val fileLock = Any()
-    private var currentLogFile: Path? = null
+    @Volatile private var expectedStart = 0L
+    @Volatile private var log = Log(0, null)
     private var currentLogFileBytes = 0L
 
-    fun startNewFile(startedAt: Instant = Instant.now()): Path? {
+    /** Hide the previous log immediately, even while the worker is still stopping its process. */
+    fun expectNewFile(startId: Long) {
+        expectedStart = startId
+    }
+
+    fun startNewFile(startedAt: Instant = Instant.now(), startId: Long = 0): Path? {
         return synchronized(fileLock) {
-            if (!enabled()) {
-                currentLogFile = null
-                return@synchronized null
-            }
+            if (startId != expectedStart) return@synchronized null
+            if (!enabled()) return@synchronized setCurrentFile(null, startId)
             pruneOldLogs()
             setCurrentFile(
                 createLogFile(
                     "========== OpenCode server start/restart via OpenCode Web Panel at $startedAt ==========" +
                         System.lineSeparator(),
                 ),
+                startId,
             )
-            currentLogFile
         }
     }
 
-    /** This buffer's own file of the current or last start; never another run's file. */
-    fun currentFile(): Path? =
-        synchronized(fileLock) { currentLogFile?.takeIf { Files.isRegularFile(it) } }
+    /** The EDT can show availability without waiting for log rotation or touching the disk. */
+    fun hasCurrentFile(): Boolean = currentPath() != null
 
-    fun currentOrLatestFile(): Path? {
-        synchronized(fileLock) {
-            currentLogFile
-                ?.takeIf { Files.isRegularFile(it) }
-                ?.let {
-                    return it
-                }
-        }
-        if (!Files.isDirectory(logDir)) return null
-        return try {
-            Files.list(logDir).use { entries ->
-                entries
-                    .filter(Files::isRegularFile)
-                    .filter { it.fileName.toString().endsWith(LOG_FILE_EXTENSION) }
-                    .max(Comparator.comparingLong(::lastModifiedMillis))
-                    .orElse(null)
-            }
-        } catch (_: IOException) {
-            null
-        }
-    }
+    private fun currentPath(): Path? = log.takeIf { it.startId == expectedStart }?.file
 
-    fun append(line: String) {
+    fun currentFile(): Path? = currentPath()?.takeIf(Files::isRegularFile)
+
+    fun append(line: String, startId: Long? = null) {
         if (!enabled()) return
-        appendToCurrentFile(line)
+        appendToCurrentFile(line, startId)
     }
 
     /**
@@ -128,12 +114,14 @@ internal class OpenCodeServerLogBuffer(
         }
     }
 
-    private fun appendToCurrentFile(line: String) {
+    private fun appendToCurrentFile(line: String, startId: Long?) {
         val lineBytes =
             line.toByteArray(StandardCharsets.UTF_8).size + System.lineSeparator().length
         val file =
             synchronized(fileLock) {
-                var target = currentLogFile ?: setCurrentFile(createLogFile())
+                // An old process can flush its last lines after its replacement has started.
+                if (startId != null && startId != log.startId) return
+                var target = log.file ?: setCurrentFile(createLogFile())
                 // A single long-running server process would otherwise grow one file without
                 // bound; age/count retention only ever sees whole files.
                 if (target != null && currentLogFileBytes + lineBytes > maxLogFileBytes) {
@@ -151,8 +139,8 @@ internal class OpenCodeServerLogBuffer(
     }
 
     /** Must be called under [fileLock]; tracks the byte budget of the active file. */
-    private fun setCurrentFile(file: Path?): Path? {
-        currentLogFile = file
+    private fun setCurrentFile(file: Path?, startId: Long = log.startId): Path? {
+        log = Log(startId, file)
         currentLogFileBytes = file?.let { runCatching { Files.size(it) }.getOrDefault(0L) } ?: 0L
         return file
     }
