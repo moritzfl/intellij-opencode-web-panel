@@ -19,7 +19,7 @@ data class OpenCodeGlobalEvent(
 
 /**
  * Application-level stream of OpenCode server events, read from `/global/event` or `/api/event` on
- * the JVM by [OpenCodeGlobalEventStream] and published on the application message bus. Both
+ * the JVM by [OpenCodeGlobalEventStream] and published on the application message bus. All
  * callbacks run on the stream's reader thread; implementations must dispatch to the EDT themselves
  * and return quickly, or they stall event delivery to every other subscriber.
  */
@@ -30,6 +30,11 @@ interface OpenCodeGlobalEventListener {
      * when this fires.
      */
     fun connected(backendId: String) {}
+
+    /**
+     * A shared session may be on screen outside its destination Location. Invalidate by ID only.
+     */
+    fun sessionMoved(backendId: String, sessionID: String) {}
 
     fun eventReceived(event: OpenCodeGlobalEvent)
 

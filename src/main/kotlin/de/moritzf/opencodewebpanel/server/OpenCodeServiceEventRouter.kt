@@ -43,8 +43,13 @@ internal class OpenCodeServiceEventRouter(
     override fun eventReceived(event: OpenCodeGlobalEvent) {
         sessionID(event.properties)?.let { id ->
             when (event.type) {
-                "session.deleted",
-                "session.moved" -> sessions.remove(id)
+                "session.deleted" -> sessions.remove(id)
+                "session.moved" -> {
+                    sessions.remove(id)
+                    // CLI 2.5 sends only data.location (the destination). The old panel can
+                    // still be showing the session, even with no binding for the new Location.
+                    targets().values.forEach { publish().sessionMoved(it, id) }
+                }
                 "session.created",
                 "session.status",
                 "permission.asked" -> sessions[id] = event.directory

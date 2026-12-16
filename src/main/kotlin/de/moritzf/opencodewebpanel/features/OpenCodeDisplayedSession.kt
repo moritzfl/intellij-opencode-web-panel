@@ -1,14 +1,17 @@
 package de.moritzf.opencodewebpanel.features
 
 import com.intellij.openapi.diagnostic.thisLogger
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Opt-in warning when the displayed conversation's directory is not this panel's workspace.
+ * One session.get supplies both OpenCode 2's native permission scope and the opt-in workspace
+ * warning. Selection changes and result delivery run on the EDT, REST and file checks off it.
  *
  * Fires on a session change (SPA route, including a restored tab), not on every address flicker of
  * the same `ses_`. Does not block navigation. A missing directory or a failed lookup is not a
@@ -20,64 +23,106 @@ import java.util.concurrent.atomic.AtomicLong
  * soon as it is not. A reload of the same `ses_` reapplies the panel border without posting another
  * notification.
  */
-internal class OpenCodeForeignSessionWarning(
-    private val enabled: () -> Boolean,
+internal class OpenCodeDisplayedSession(
+    private val warningEnabled: () -> Boolean,
+    private val connection: () -> OpenCodeServerConnection?,
     private val workspaceDirectory: () -> String?,
-    private val loadSession: (sessionID: String) -> OpenCodeSessionInfo?,
+    private val loadSession: (OpenCodeServerConnection, String) -> OpenCodeSessionInfo?,
     private val guestToHostPrefixes: () -> List<Pair<String, String>> = { emptyList() },
     private val sandboxGuestPath: (workspace: String) -> String? = { null },
     private val executeAsync: (Runnable) -> Unit,
+    private val deliver: (Runnable) -> Unit,
+    private val retry: (delayMillis: Int, Runnable) -> Unit,
+    private val onResolved: (OpenCodeServerConnection, OpenCodeSessionInfo) -> Unit,
     private val notify: (title: String, content: String) -> Unit,
     private val clearWarning: () -> Unit,
     private val onOutline: (sessionID: String?) -> Unit = {},
 ) {
     private val generation = AtomicLong()
 
-    @Volatile private var displayedSessionID: String? = null
+    @Volatile
+    var displayedSessionID: String? = null
+        private set
 
-    @Volatile private var outlinedSessionID: String? = null
+    private var outlinedSessionID: String? = null
 
     fun onDisplayedSessionChanged(sessionID: String?, force: Boolean = false) {
-        if (!force && sessionID == displayedSessionID) {
-            // Repaint the panel border when this session is already foreign. A replaced host would
-            // otherwise have none.
-            if (outlinedSessionID != null) reapplyOutline()
-            return
-        }
+        val changed = sessionID != displayedSessionID
+        if (!force && !changed) return
         displayedSessionID = sessionID
         val token = generation.incrementAndGet()
-        // Drop the previous warning immediately. A new one is posted only after the lookup
-        // confirms this session is outside the workspace.
-        outlinedSessionID = null
-        clearWarning()
-        onOutline(null)
-        if (!enabled() || sessionID == null || !OpenCodeServerProtocol.isSessionId(sessionID))
-            return
-        val workspace = workspaceDirectory()?.takeIf { it.isNotBlank() } ?: return
+        if (changed || !warningEnabled()) suppress()
+        if (sessionID == null || !OpenCodeServerProtocol.isSessionId(sessionID)) return
+        val server = connection() ?: return
+        if (!warningEnabled() && server.wireProtocol != OpenCodeWireProtocol.V2_CLI) return
+        resolve(server, sessionID, token, 0)
+    }
+
+    private fun resolve(
+        server: OpenCodeServerConnection,
+        sessionID: String,
+        token: Long,
+        attempt: Int,
+    ) {
+        fun current() =
+            token == generation.get() &&
+                server.sameProcess(connection()) &&
+                (server.wireProtocol == OpenCodeWireProtocol.V2_CLI || warningEnabled())
+        if (!current()) return
         executeAsync {
-            if (!stillCurrent(token)) return@executeAsync
+            if (!current()) return@executeAsync
             val info = runCatching {
-                loadSession(sessionID)
+                loadSession(server, sessionID)?.takeIf { it.id == sessionID }
             }
                 .onFailure { error ->
                     thisLogger()
                         .debug("Could not load session $sessionID to check its directory", error)
                 }
                 .getOrNull()
-            if (!stillCurrent(token)) return@executeAsync
-            val prefixes = guestToHostPrefixes()
-            val guestPath = sandboxGuestPath(workspace)
-            if (!stillCurrent(token)) return@executeAsync
-            val directory = info?.directory
-            if (!OpenCodeForeignSessionPolicy.isForeign(directory, workspace, prefixes, guestPath))
-                return@executeAsync
-            if (!stillCurrent(token)) return@executeAsync
-            outlinedSessionID = sessionID
-            notify(
-                OpenCodeForeignSessionPolicy.TITLE,
-                OpenCodeForeignSessionPolicy.message(info?.title.orEmpty(), directory!!, workspace),
-            )
-            onOutline(sessionID)
+            if (!current()) return@executeAsync
+            val workspace =
+                if (warningEnabled() && !info?.directory.isNullOrBlank())
+                    workspaceDirectory()?.takeIf { it.isNotBlank() }
+                else null
+            val foreign =
+                workspace != null &&
+                    try {
+                        OpenCodeForeignSessionPolicy.isForeign(
+                            info?.directory,
+                            workspace,
+                            guestToHostPrefixes(),
+                            sandboxGuestPath(workspace),
+                        )
+                    } catch (error: IllegalArgumentException) {
+                        // A mount in an edited spec may no longer resolve. The session itself is
+                        // valid.
+                        thisLogger().debug("Could not resolve workspace mappings", error)
+                        false
+                    }
+            deliver {
+                if (!current()) return@deliver
+                // The SPA can select a generated ID before session.create has committed it.
+                if (info?.directory.isNullOrBlank() && attempt < RETRY_DELAYS.size) {
+                    retry(RETRY_DELAYS[attempt]) { resolve(server, sessionID, token, attempt + 1) }
+                    return@deliver
+                }
+                if (info == null) return@deliver
+                onResolved(server, info)
+                if (!warningEnabled() || workspace == null || info.directory.isNullOrBlank())
+                    return@deliver
+                if (!foreign) {
+                    if (outlinedSessionID != null) suppress()
+                    return@deliver
+                }
+                if (outlinedSessionID != sessionID) {
+                    outlinedSessionID = sessionID
+                    notify(
+                        OpenCodeForeignSessionPolicy.TITLE,
+                        OpenCodeForeignSessionPolicy.message(info.title, info.directory, workspace),
+                    )
+                }
+                onOutline(sessionID)
+            }
         }
     }
 
@@ -86,24 +131,16 @@ internal class OpenCodeForeignSessionWarning(
         onDisplayedSessionChanged(displayedSessionID, force = true)
     }
 
-    /** Paint the panel border again after a reload of the session already confirmed foreign. */
-    fun reapplyOutline() {
-        if (!enabled()) {
-            onOutline(null)
-            return
-        }
-        onOutline(outlinedSessionID)
-    }
-
-    /** Drop an in-flight check and the current warning. The displayed id is kept. */
+    /** Disabling the optional warning must not invalidate a pending permission-scope lookup. */
     fun suppress() {
-        generation.incrementAndGet()
         outlinedSessionID = null
         clearWarning()
         onOutline(null)
     }
 
-    private fun stillCurrent(token: Long): Boolean = token == generation.get() && enabled()
+    private companion object {
+        val RETRY_DELAYS = intArrayOf(200, 750, 2000)
+    }
 }
 
 internal object OpenCodeForeignSessionPolicy {
@@ -117,9 +154,11 @@ internal object OpenCodeForeignSessionPolicy {
     ): Boolean {
         val session = sessionDirectory?.trim()?.takeIf { it.isNotBlank() } ?: return false
         val workspace = workspaceDirectory?.trim()?.takeIf { it.isNotBlank() } ?: return false
-        if (sameFolder(session, workspace)) return false
-        if (sandboxGuestPath != null && sameFolder(session, sandboxGuestPath)) return false
-        val translated = translateGuestPath(session, guestToHostPrefixes) ?: session
+        // An extra mount can shadow a path that also exists on the host. Translate first.
+        val mapped = translateGuestPath(session, guestToHostPrefixes)
+        if (mapped == null && sandboxGuestPath != null && sameFolder(session, sandboxGuestPath))
+            return false
+        val translated = mapped ?: session
         if (sameFolder(translated, workspace)) return false
         val sessionWorktree = gitWorktreeRoot(translated) ?: return true
         val workspaceWorktree = gitWorktreeRoot(workspace) ?: return true
@@ -143,10 +182,12 @@ internal object OpenCodeForeignSessionPolicy {
         val posix = path.replace('\\', '/').trimEnd('/')
         if (posix.isEmpty()) return null
         val match =
-            prefixes.firstOrNull { (guest, _) ->
-                val prefix = guest.replace('\\', '/').trimEnd('/')
-                prefix.isNotEmpty() && pathHasPrefix(posix, prefix)
-            } ?: return null
+            prefixes
+                .filter { (guest, _) ->
+                    val prefix = guest.replace('\\', '/').trimEnd('/')
+                    prefix.isNotEmpty() && pathHasPrefix(posix, prefix)
+                }
+                .maxByOrNull { it.first.trimEnd('/', '\\').length } ?: return null
         val guest = match.first.replace('\\', '/').trimEnd('/')
         val host = match.second.replace('\\', '/').trimEnd('/')
         val suffix = if (posix.length == guest.length) "" else posix.substring(guest.length)
@@ -154,7 +195,10 @@ internal object OpenCodeForeignSessionPolicy {
     }
 
     private fun sameFolder(first: String, second: String): Boolean {
-        return OpenCodeServerProtocol.isSameFilesystemPath(first, second)
+        // Resolve current links/junctions on the worker, including Windows paths (the general
+        // protocol key folds their case lexically). A symlink can be retargeted between visits.
+        return runCatching { Files.isSameFile(Path.of(first), Path.of(second)) }
+            .getOrElse { OpenCodeServerProtocol.isSameFilesystemPath(first, second) }
     }
 
     /** A linked worktree's `.git` is a file; stop there instead of finding the parent's `.git`. */

@@ -40,8 +40,8 @@ import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusTracker
 import de.moritzf.opencodewebpanel.features.OpenCodeCefFileDialogHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeDiffNavigation
+import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
 import de.moritzf.opencodewebpanel.features.OpenCodeFileDropHandler
-import de.moritzf.opencodewebpanel.features.OpenCodeForeignSessionWarning
 import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
 import de.moritzf.opencodewebpanel.features.OpenCodeInterruptedSessionRecovery
 import de.moritzf.opencodewebpanel.features.OpenCodeLocalStorageBridge
@@ -80,6 +80,7 @@ import de.moritzf.opencodewebpanel.server.shouldHideEmbeddedPage
 import de.moritzf.opencodewebpanel.server.shouldShowPageOpeningStatus
 import de.moritzf.opencodewebpanel.server.shouldShowStartupError
 import de.moritzf.opencodewebpanel.server.shouldTickLifecycleStrip
+import de.moritzf.opencodewebpanel.server.stringMember
 import de.moritzf.opencodewebpanel.server.visibleRecoveryNotice
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsTab
@@ -234,15 +235,19 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             backendId = { serverManager.backendId },
         )
     private var foreignSessionNotification: Notification? = null
-    private val foreignSessionWarning =
-        OpenCodeForeignSessionWarning(
-            enabled = { OpenCodeSettingsState.getInstance().warnForeignSession },
-            workspaceDirectory = ::openCodeProjectDirectory,
-            loadSession = { sessionID -> loadDisplayedSession(sessionID) },
+    private val sessionRetryAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    private val displayedSession =
+        OpenCodeDisplayedSession(
+            warningEnabled = { OpenCodeSettingsState.getInstance().warnForeignSession },
+            connection = serverManager::getConnection,
+            // Compare the current link target, not a cached realpath from the initial launch.
+            workspaceDirectory = {
+                SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory())
+            },
+            loadSession = ::loadDisplayedSession,
             guestToHostPrefixes = {
                 OpenCodeHostPaths.guestToHostPrefixes(
                     serverManager.backendId,
-                    openCodeProjectDirectory(),
                     sandboxWorkspaceDirectory(),
                 )
             },
@@ -253,9 +258,21 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             executeAsync = { task ->
                 ApplicationManager.getApplication().executeOnPooledThread(task)
             },
-            notify = ::showForeignSessionWarning,
-            clearWarning = ::clearForeignSessionWarning,
-            onOutline = ::applyForeignSessionOutline,
+            deliver = { task ->
+                ApplicationManager.getApplication().invokeLater {
+                    if (!isContentDisposed() && host.isCurrent(this)) task.run()
+                }
+            },
+            retry = { delay, task -> addAlarmRequest(sessionRetryAlarm, delay, task::run) },
+            onResolved = { connection, info ->
+                if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
+                    nativeAutoAcceptSession = OpenCodeAutoAcceptSession(info, connection.generation)
+                    refreshNativeAutoAcceptState()
+                }
+            },
+            notify = ::publishForeignSessionWarning,
+            clearWarning = ::expireForeignSessionWarning,
+            onOutline = ::paintForeignSessionOutline,
         )
     @Suppress("UnstableApiUsage")
     private val openProjectAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
@@ -267,7 +284,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val panelRecoveryAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     @Suppress("UnstableApiUsage")
     private val repaintAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
-    private val nativeAutoAcceptAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private val scriptScheduler = OpenCodeBrowserScriptScheduler(project, browser, openProjectAlarm)
     private val repaintScheduler = OpenCodeBrowserScriptScheduler(project, browser, repaintAlarm)
     private val browserFocusSync =
@@ -489,7 +505,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     syncBrowserColorScheme()
                     scheduleFlushPendingChatInput()
                     interruptedSessionRecovery.checkAndContinue()
-                    onDisplayedSessionChanged(completedUrl)
+                    // The SPA can already have replaced the completed document's initial URL.
+                    onDisplayedSessionChanged(currentPageUrl(), force = true)
                 }
             }
 
@@ -556,10 +573,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         thisLogger().info("jcef onAddressChange url=$url")
                         pageLifecycle.addressChanged()
                         systemNotifications.browserAddressChanged()
-                        onDisplayedSessionChanged(url)
                         scheduleBrowserRepaintNudges()
                         ApplicationManager.getApplication().invokeLater {
-                            if (!isContentDisposed()) dismissPageOpeningStatus(url)
+                            if (isContentDisposed()) return@invokeLater
+                            onDisplayedSessionChanged(url)
+                            dismissPageOpeningStatus(url)
                         }
                         // CEF OSR can drop Chromium-level focus on SPA redirects/route changes
                         // (CEF #3870), which hides the text caret while typing still works.
@@ -627,8 +645,28 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             .subscribe(
                 OpenCodeGlobalEventListener.TOPIC,
                 object : OpenCodeGlobalEventListener {
+                    override fun connected(backendId: String) {
+                        if (backendId == serverManager.backendId) recheckDisplayedSession()
+                    }
+
+                    override fun sessionMoved(backendId: String, sessionID: String) {
+                        if (
+                            backendId == serverManager.backendId &&
+                                sessionID == displayedSession.displayedSessionID
+                        )
+                            recheckDisplayedSession()
+                    }
+
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
                         if (event.backendId != serverManager.backendId) return
+                        if (
+                            (event.type == "session.moved" && serverManager.ownsProcess) ||
+                                event.type == "session.created"
+                        ) {
+                            val id = event.properties.stringMember("sessionID") ?: return
+                            if (id == displayedSession.displayedSessionID) recheckDisplayedSession()
+                            return
+                        }
                         if (!OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent(event.type)) return
                         if (isContentDisposed()) return
                         val directory = openCodeServerDirectory() ?: return
@@ -761,8 +799,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             OpenCodeUiSetting.AGENT_STATUS_BADGE -> applyAgentStatusBadge(enabled)
                             OpenCodeUiSetting.FOREIGN_SESSION_WARNING -> {
                                 if (!isContentDisposed()) {
-                                    if (enabled) foreignSessionWarning.recheck()
-                                    else foreignSessionWarning.suppress()
+                                    if (enabled) displayedSession.recheck()
+                                    else displayedSession.suppress()
                                 }
                             }
                         }
@@ -1724,9 +1762,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             return
         }
         loadedServerRootUrl = null
-        nativeAutoAcceptSession = null
-        nativeAutoAcceptState = false
-        nativeAutoAcceptAlarm.cancelAllRequests()
+        clearDisplayedSession()
         pageLifecycle.reset()
         pageLoadWatchdogAlarm.cancelAllRequests()
         openProjectAlarm.cancelAllRequests()
@@ -2238,26 +2274,23 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             serverManager.backendId
     }
 
-    private fun loadDisplayedSession(sessionID: String): OpenCodeSessionInfo? {
-        val connection = serverManager.getConnection() ?: return null
-        val directory = openCodeServerDirectory() ?: return null
+    private fun loadDisplayedSession(
+        connection: OpenCodeServerConnection,
+        sessionID: String,
+    ): OpenCodeSessionInfo? {
+        val directory =
+            OpenCodeHostPaths.serverDirectory(
+                serverManager.backendId,
+                openCodeProjectDirectory(),
+                connection.locationDirectory,
+            ) ?: return null
         return OpenCodeServerProtocol.fetchSessionInfo(
-                connection.url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
-                directory,
-                sessionID,
-                wireProtocol = connection.wireProtocol,
-            )
-            ?.takeIf { connection.sameProcess(serverManager.getConnection()) }
-    }
-
-    private fun showForeignSessionWarning(title: String, content: String) {
-        val application = ApplicationManager.getApplication()
-        if (application.isDispatchThread) {
-            publishForeignSessionWarning(title, content)
-        } else {
-            application.invokeLater { publishForeignSessionWarning(title, content) }
-        }
+            connection.url,
+            OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+            directory,
+            sessionID,
+            wireProtocol = connection.wireProtocol,
+        )
     }
 
     private fun publishForeignSessionWarning(title: String, content: String) {
@@ -2276,85 +2309,60 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         notification.notify(project)
     }
 
-    private fun clearForeignSessionWarning() {
-        val application = ApplicationManager.getApplication()
-        if (application.isDispatchThread) {
-            expireForeignSessionWarning()
-        } else {
-            application.invokeLater { expireForeignSessionWarning() }
-        }
-    }
-
     private fun expireForeignSessionWarning() {
         foreignSessionNotification?.expire()
         foreignSessionNotification = null
     }
 
-    private fun applyForeignSessionOutline(sessionID: String?) {
-        val application = ApplicationManager.getApplication()
-        if (application.isDispatchThread) {
-            paintForeignSessionOutline(sessionID)
-        } else {
-            application.invokeLater { paintForeignSessionOutline(sessionID) }
-        }
-    }
-
     private fun paintForeignSessionOutline(sessionID: String?) {
         if (isContentDisposed()) return
-        host.component.border =
+        // The controller's container survives browser replacement. Keep the border on this panel.
+        contentPanel.border =
             if (sessionID == null) {
                 null
             } else {
                 BorderFactory.createLineBorder(Color(0xFF1744), 2)
             }
-        host.component.revalidate()
-        host.component.repaint()
+        contentPanel.revalidate()
+        contentPanel.repaint()
     }
 
-    private fun onDisplayedSessionChanged(url: String?) {
+    private fun clearDisplayedSession() {
+        sessionRetryAlarm.cancelAllRequests()
+        nativeAutoAcceptSession = null
+        nativeAutoAcceptState = false
+        displayedSession.onDisplayedSessionChanged(null, force = true)
+    }
+
+    private fun recheckDisplayedSession() {
+        val id = displayedSession.displayedSessionID ?: return
+        ApplicationManager.getApplication().invokeLater {
+            if (isContentDisposed() || displayedSession.displayedSessionID != id) return@invokeLater
+            onDisplayedSessionChanged(currentPageUrl(), force = true)
+        }
+    }
+
+    private fun onDisplayedSessionChanged(url: String?, force: Boolean = false) {
+        val connection = serverManager.getConnection()
+        if (
+            connection == null ||
+                !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url)
+        ) {
+            clearDisplayedSession()
+            return
+        }
         val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(url)
-        // Prepare the legacy gear action's inherited state before the menu opens.
-        if (OpenCodeServerProtocol.isOpenCodeServerPage(serverManager.getBrowserUrl(), url)) {
+        val changed = sessionID != displayedSession.displayedSessionID
+        if (!changed && !force) return
+        sessionRetryAlarm.cancelAllRequests()
+        nativeAutoAcceptSession = null
+        if (changed) nativeAutoAcceptState = false
+        if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
+            if (sessionID == null) refreshNativeAutoAcceptState()
+        } else {
             sessionID?.let(permissionAutoResponder::prepareSession)
         }
-        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            scheduleNativeAutoAcceptRefresh()
-        }
-        foreignSessionWarning.onDisplayedSessionChanged(sessionID)
-    }
-
-    private fun scheduleNativeAutoAcceptRefresh(retry: Boolean = false) {
-        nativeAutoAcceptAlarm.cancelAllRequests()
-        addAlarmRequest(nativeAutoAcceptAlarm, if (retry) 750 else 0) {
-            val connection = serverManager.getConnection() ?: return@addAlarmRequest
-            val revision = pageLifecycle.browserRevision
-            val sessionID = displayedPermissionAutoAcceptSessionID()
-            nativeAutoAcceptSession = null
-            nativeAutoAcceptState = false
-            if (sessionID == null) {
-                refreshNativeAutoAcceptState()
-                return@addAlarmRequest
-            }
-            // The SPA can switch projects without reloading. Never block the EDT on session.get.
-            ApplicationManager.getApplication().executeOnPooledThread {
-                val info = loadDisplayedSession(sessionID)
-                ApplicationManager.getApplication().invokeLater {
-                    if (
-                        isContentDisposed() ||
-                            revision != pageLifecycle.browserRevision ||
-                            !connection.sameProcess(serverManager.getConnection()) ||
-                            displayedPermissionAutoAcceptSessionID() != sessionID
-                    )
-                        return@invokeLater
-                    nativeAutoAcceptSession = info?.let {
-                        OpenCodeAutoAcceptSession(it, connection.generation)
-                    }
-                    refreshNativeAutoAcceptState()
-                    // The SPA can navigate optimistically before session.create completes.
-                    if (info == null && !retry) scheduleNativeAutoAcceptRefresh(retry = true)
-                }
-            }
-        }
+        displayedSession.onDisplayedSessionChanged(sessionID, force)
     }
 
     /**
@@ -2444,13 +2452,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     override fun dispose() {
         disposed = true
         pageLifecycle.reset()
-        foreignSessionWarning.suppress()
+        clearDisplayedSession()
         permissionAutoResponder.dispose()
         openProjectAlarm.cancelAllRequests()
         pageLoadWatchdogAlarm.cancelAllRequests()
         panelRecoveryAlarm.cancelAllRequests()
         repaintAlarm.cancelAllRequests()
-        nativeAutoAcceptAlarm.cancelAllRequests()
         systemNotifications.dispose()
         if (isApplicationShutdownInProgress()) return
         Disposer.dispose(browser)

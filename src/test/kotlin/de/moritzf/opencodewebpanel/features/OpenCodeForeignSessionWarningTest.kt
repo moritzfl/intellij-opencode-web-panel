@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
@@ -20,21 +22,44 @@ class OpenCodeForeignSessionWarningTest {
     private var clears = 0
     private var prefixes = emptyList<Pair<String, String>>()
     private var guestPath: String? = null
+    private var server =
+        OpenCodeServerConnection(
+            "http://localhost:1234",
+            "",
+            "1.18.0",
+            OpenCodeWireProtocol.V1_18,
+            1,
+            0,
+        )
+    private val retries = mutableListOf<Runnable>()
+    private val resolved = mutableListOf<OpenCodeSessionInfo>()
 
-    private val warning =
-        OpenCodeForeignSessionWarning(
-            enabled = { enabled },
-            workspaceDirectory = { workspace },
-            loadSession = { sessionID ->
+    private fun tracker(
+        workspaceDirectory: () -> String = { workspace },
+        executeAsync: (Runnable) -> Unit = { it.run() },
+        deliver: (Runnable) -> Unit = { it.run() },
+        onOutline: (String?) -> Unit = {},
+    ) =
+        OpenCodeDisplayedSession(
+            warningEnabled = { enabled },
+            connection = { server },
+            workspaceDirectory = workspaceDirectory,
+            loadSession = { _, sessionID ->
                 loaded.add(sessionID)
                 sessions[sessionID]
             },
             guestToHostPrefixes = { prefixes },
             sandboxGuestPath = { guestPath },
-            executeAsync = { it.run() },
+            executeAsync = executeAsync,
+            deliver = deliver,
+            retry = { _, task -> retries.add(task) },
+            onResolved = { _, info -> resolved.add(info) },
             notify = { _, content -> warnings.add(content) },
             clearWarning = { clears += 1 },
+            onOutline = onOutline,
         )
+
+    private val warning = tracker()
 
     @Test
     fun sameFolderIsNotForeign() {
@@ -127,26 +152,12 @@ class OpenCodeForeignSessionWarningTest {
         Files.writeString(linked.resolve(".git"), "gitdir: ../.git/worktrees/linked-worktree\n")
         val guestRoot = SbxCli.guestBindPath(root.toString())
         val outlines = mutableListOf<String?>()
-        val local =
-            OpenCodeForeignSessionWarning(
-                enabled = { true },
-                workspaceDirectory = { workdir.toString() },
-                loadSession = { id ->
-                    val directory =
-                        when (id) {
-                            "ses_here" -> "$guestRoot/app"
-                            "ses_root" -> guestRoot
-                            else -> "$guestRoot/linked-worktree"
-                        }
-                    info(id, directory, id)
-                },
-                guestToHostPrefixes = { listOf(guestRoot to root.toString()) },
-                sandboxGuestPath = { "$guestRoot/app" },
-                executeAsync = { it.run() },
-                notify = { _, _ -> },
-                clearWarning = {},
-                onOutline = { outlines.add(it) },
-            )
+        prefixes = listOf(guestRoot to root.toString())
+        guestPath = "$guestRoot/app"
+        sessions["ses_here"] = info("ses_here", "$guestRoot/app", "Here")
+        sessions["ses_root"] = info("ses_root", guestRoot, "Root")
+        sessions["ses_linked"] = info("ses_linked", "$guestRoot/linked-worktree", "Linked")
+        val local = tracker(workspaceDirectory = { workdir.toString() }, onOutline = outlines::add)
 
         local.onDisplayedSessionChanged("ses_here")
         local.onDisplayedSessionChanged("ses_root")
@@ -217,24 +228,17 @@ class OpenCodeForeignSessionWarningTest {
     @Test
     fun foreignSelectionOutlinesThatSessionAndClearsWhenLeft() {
         val outlines = mutableListOf<String?>()
-        val outlined =
-            OpenCodeForeignSessionWarning(
-                enabled = { true },
-                workspaceDirectory = { workspace },
-                loadSession = { sessions[it] },
-                executeAsync = { it.run() },
-                notify = { _, _ -> },
-                clearWarning = {},
-                onOutline = { outlines.add(it) },
-            )
+        val outlined = tracker(onOutline = outlines::add)
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
         sessions["ses_here"] = info("ses_here", workspace, "Here")
 
         outlined.onDisplayedSessionChanged("ses_other")
         outlined.onDisplayedSessionChanged("ses_other")
+        outlined.recheck()
         outlined.onDisplayedSessionChanged("ses_here")
 
         assertEquals(listOf(null, "ses_other", "ses_other", null), outlines)
+        assertEquals(1, warnings.size)
     }
 
     @Test
@@ -242,18 +246,10 @@ class OpenCodeForeignSessionWarningTest {
         val outlines = mutableListOf<String?>()
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
         val pending = mutableListOf<Runnable>()
-        val deferred =
-            OpenCodeForeignSessionWarning(
-                enabled = { true },
-                workspaceDirectory = { workspace },
-                loadSession = { sessions[it] },
-                executeAsync = { pending.add(it) },
-                notify = { _, _ -> },
-                clearWarning = {},
-                onOutline = { outlines.add(it) },
-            )
+        val deferred = tracker(executeAsync = pending::add, onOutline = outlines::add)
 
         deferred.onDisplayedSessionChanged("ses_other")
+        enabled = false
         deferred.suppress()
         pending.forEach { it.run() }
 
@@ -287,15 +283,7 @@ class OpenCodeForeignSessionWarningTest {
     fun staleLookupDoesNotWarnAfterTheUserLeaves() {
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
         val pending = mutableListOf<Runnable>()
-        val deferred =
-            OpenCodeForeignSessionWarning(
-                enabled = { true },
-                workspaceDirectory = { workspace },
-                loadSession = { sessions[it] },
-                executeAsync = { pending.add(it) },
-                notify = { _, content -> warnings.add(content) },
-                clearWarning = { clears += 1 },
-            )
+        val deferred = tracker(executeAsync = pending::add)
 
         deferred.onDisplayedSessionChanged("ses_other")
         deferred.onDisplayedSessionChanged("ses_here")
@@ -322,21 +310,121 @@ class OpenCodeForeignSessionWarningTest {
     fun suppressDropsAnInFlightWarning() {
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
         val pending = mutableListOf<Runnable>()
-        val deferred =
-            OpenCodeForeignSessionWarning(
-                enabled = { enabled },
-                workspaceDirectory = { workspace },
-                loadSession = { sessions[it] },
-                executeAsync = { pending.add(it) },
-                notify = { _, content -> warnings.add(content) },
-                clearWarning = { clears += 1 },
-            )
+        val deferred = tracker(executeAsync = pending::add)
 
         deferred.onDisplayedSessionChanged("ses_other")
+        enabled = false
         deferred.suppress()
         pending.forEach { it.run() }
 
         assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun optimisticRouteResolvesBothScopeAndWarningAfterCreation() {
+        server = server.copy(wireProtocol = OpenCodeWireProtocol.V2_CLI)
+        warning.onDisplayedSessionChanged("ses_new")
+        warning.onDisplayedSessionChanged("ses_new")
+        assertTrue(warnings.isEmpty())
+        assertTrue(resolved.isEmpty())
+        val created = info("ses_new", "/other", "Other").copy(projectID = "project")
+        sessions[created.id] = created
+        retries.single().run()
+        assertEquals(listOf(created), resolved)
+        assertEquals(1, warnings.size)
+        assertEquals(2, loaded.size)
+    }
+
+    @Test
+    fun movingAnOpenSessionRechecksWithoutNavigation() {
+        val outlines = mutableListOf<String?>()
+        val active = tracker(onOutline = outlines::add)
+        sessions["ses_1"] = info("ses_1", workspace, "Here")
+        active.onDisplayedSessionChanged("ses_1")
+        sessions["ses_1"] = info("ses_1", "/other", "There")
+        active.recheck()
+        assertEquals("ses_1", outlines.last())
+        sessions["ses_1"] = info("ses_1", workspace, "Here")
+        active.recheck()
+        assertEquals(null, outlines.last())
+        assertEquals(1, warnings.size)
+    }
+
+    @Test
+    fun delayedResultsCannotRestoreAnOldProjectOrConnection() {
+        val ui = mutableListOf<Runnable>()
+        val active = tracker(deliver = ui::add)
+        sessions["ses_a"] = info("ses_a", "/other", "Other")
+        active.onDisplayedSessionChanged("ses_a")
+        active.onDisplayedSessionChanged("ses_b")
+        ui.removeFirst().run()
+        ui.removeFirst().run()
+        active.onDisplayedSessionChanged("ses_a")
+        retries.single().run()
+        server = server.copy(generation = 2)
+        ui.single().run()
+        assertEquals(listOf("ses_a", "ses_b", "ses_a"), loaded)
+        assertTrue(resolved.isEmpty())
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun symlinkTargetsAreRecheckedAcrossWorktrees() {
+        val repo = temp.newFolder("repo").toPath()
+        Files.createDirectory(repo.resolve(".git"))
+        val app = Files.createDirectory(repo.resolve("app"))
+        val other = Files.createDirectory(repo.resolve("other"))
+        Files.writeString(other.resolve(".git"), "gitdir: ../.git/worktrees/other\n")
+        val link = temp.root.toPath().resolve("current")
+        try {
+            Files.createSymbolicLink(link, app)
+        } catch (error: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeNoException(error)
+        }
+        val active = tracker(workspaceDirectory = { link.toString() })
+        sessions["ses_repo"] = info("ses_repo", repo.toString(), "Workspace")
+        active.onDisplayedSessionChanged("ses_repo")
+        assertTrue(warnings.isEmpty())
+        Files.delete(link)
+        Files.createSymbolicLink(link, other)
+        active.recheck()
+        assertEquals(1, warnings.size)
+    }
+
+    @Test
+    fun missingSessionRetriesStopAndReconnectCanRecover() {
+        warning.onDisplayedSessionChanged("ses_new")
+        repeat(3) { retries.removeFirst().run() }
+        assertTrue(retries.isEmpty())
+        assertTrue(warnings.isEmpty())
+        sessions["ses_new"] = info("ses_new", "/other", "Other")
+        warning.recheck()
+        assertEquals(1, warnings.size)
+    }
+
+    @Test
+    fun disabledWarningStillResolvesTheNativeScopeWithoutReadingMounts() {
+        enabled = false
+        server = server.copy(wireProtocol = OpenCodeWireProtocol.V2_CLI)
+        val active = tracker(workspaceDirectory = { error("Unnecessary directory lookup") })
+        sessions["ses_other"] = info("ses_other", "/other", "Other")
+        active.onDisplayedSessionChanged("ses_other")
+        assertEquals("ses_other", resolved.single().id)
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun nestedMountOverridesHostSpellingAndParentMapping() {
+        val mounts = listOf("/work" to "/repo", "/work/nested" to "/other")
+        assertTrue(OpenCodeForeignSessionPolicy.isForeign("/work/nested", "/work/nested", mounts))
+        assertFalse(OpenCodeForeignSessionPolicy.isForeign("/work/nested", "/other", mounts))
+        assertFalse(
+            OpenCodeForeignSessionPolicy.isForeign(
+                "/work/nested-more",
+                "/repo/nested-more",
+                mounts,
+            ),
+        )
     }
 
     private fun info(

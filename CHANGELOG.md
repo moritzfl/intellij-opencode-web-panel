@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The optional workspace warning and red border now follow newly created
+  conversations, moves between projects and reconnects. Switching quickly
+  between conversations no longer lets a late result mark the wrong one.
+
 ## [2.15.0] - 2026-12-15
 
 ### Added

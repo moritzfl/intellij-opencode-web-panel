@@ -5,6 +5,35 @@ import org.junit.Test
 
 class OpenCodeServiceEventRouterTest {
     @Test
+    fun movesToUnboundLocationsInvalidateOpenPanelsWithoutPublishingForeignEvents() {
+        val invalidated = mutableListOf<String>()
+        val listener =
+            object : OpenCodeGlobalEventListener {
+                override fun sessionMoved(backendId: String, sessionID: String) {
+                    invalidated.add("$backendId:$sessionID")
+                }
+
+                override fun eventReceived(event: OpenCodeGlobalEvent) =
+                    error("Unexpected foreign event")
+            }
+        val router =
+            OpenCodeServiceEventRouter(
+                { mapOf("/one" to "a", "/two" to "b") },
+                { null },
+                { listener },
+            )
+        router.eventReceived(
+            checkNotNull(
+                OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_move","type":"session.moved","data":{"sessionID":"ses_1","location":{"directory":"/outside"}}}""",
+                    null,
+                ),
+            ),
+        )
+        assertEquals(listOf("a:ses_1", "b:ses_1"), invalidated)
+    }
+
+    @Test
     fun unlocatedTurnsAndFormsFollowSessionsAcrossMoveReconnectAndDetach() {
         val targets = mutableMapOf("/example" to "a", "/example/nested" to "b")
         val received = mutableListOf<String>()

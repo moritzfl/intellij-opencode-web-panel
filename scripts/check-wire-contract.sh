@@ -87,6 +87,10 @@ function operationFailures(candidate) {
   return failures;
 }
 const failures = operationFailures(doc);
+for (const type of ['session.created', 'session.moved']) {
+  const data = doc.components?.schemas?.[type]?.properties?.data;
+  if (!data?.properties?.sessionID) failures.push(`${type} missing data.sessionID`);
+}
 for (const [path, method] of operations) {
   const mutated = structuredClone(doc);
   delete mutated.paths?.[path]?.[method];
