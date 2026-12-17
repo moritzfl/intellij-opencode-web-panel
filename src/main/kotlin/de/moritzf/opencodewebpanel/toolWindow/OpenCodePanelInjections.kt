@@ -54,7 +54,13 @@ internal class OpenCodePanelInjections(
 
     private val openProjectSeedFeature = EarlyInjectedFeature(buildScript = ::buildOpenProjectSeed)
 
+    private fun isSolidWebUi(): Boolean =
+        !OpenCodeServerProtocol.isRuneWebUi(
+            serverManager.getConnection()?.version ?: serverManager.getServerVersion(),
+        )
+
     fun buildOpenProjectSeed(serverUrl: String): String? {
+        if (!isSolidWebUi()) return null
         val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
         val connection = serverManager.getConnection()?.takeIf { it.browserUrl == serverUrl }
         val usesProjectIds =
@@ -76,7 +82,9 @@ internal class OpenCodePanelInjections(
 
     val compactLayoutFeature =
         EarlyInjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().forceCompactLayout },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().forceCompactLayout && isSolidWebUi()
+            },
             buildScript = {
                 OpenCodeBrowserSnippets.buildCompactLayoutScript(
                     enabled = true,
@@ -86,14 +94,17 @@ internal class OpenCodePanelInjections(
         )
     val hideWebsiteButtonFeature =
         EarlyInjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().hideWebsiteButton },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().hideWebsiteButton && isSolidWebUi()
+            },
             buildScript = { OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = true) },
         )
     val hidePromotionalTipsFeature =
         EarlyInjectedFeature(
             enabledInSettings = {
                 OpenCodeSettingsState.getInstance().hidePromotionalTips &&
-                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
+                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
+                    isSolidWebUi()
             },
             buildScript = {
                 OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true)
@@ -101,7 +112,9 @@ internal class OpenCodePanelInjections(
         )
     val pathHoverPreviewFeature =
         EarlyInjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().fasterPathHoverPreview },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().fasterPathHoverPreview && isSolidWebUi()
+            },
             buildScript = {
                 OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
                     enabled = true,
@@ -113,7 +126,8 @@ internal class OpenCodePanelInjections(
         EarlyInjectedFeature(
             enabledInSettings = {
                 OpenCodeSettingsState.getInstance().showResponseModelInCompactLayout &&
-                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
+                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
+                    isSolidWebUi()
             },
             buildScript = { OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true) },
         )
@@ -132,7 +146,9 @@ internal class OpenCodePanelInjections(
         )
     val chunkLoadRecoveryFeature =
         EarlyInjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().recoverFailedChunkLoads },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().recoverFailedChunkLoads && isSolidWebUi()
+            },
             buildScript = {
                 // Signal-only callback: the message it carries is diagnostic, the JVM side just
                 // marks that this document raised a chunk failure and decides on reload.
@@ -158,7 +174,9 @@ internal class OpenCodePanelInjections(
 
     val fileLinkFeature =
         InjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().openFileLinksInIde },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().openFileLinksInIde && isSolidWebUi()
+            },
             buildScript = {
                 OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
                     openCodeServerDirectory(),
@@ -171,7 +189,9 @@ internal class OpenCodePanelInjections(
         )
     val externalLinkFeature =
         InjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().openExternalLinksInBrowser },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().openExternalLinksInBrowser && isSolidWebUi()
+            },
             buildScript = {
                 OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
                     enabled = true,
@@ -183,7 +203,8 @@ internal class OpenCodePanelInjections(
     val codeNavigationFeature =
         InjectedFeature(
             enabledInSettings = {
-                OpenCodeSettingsState.getInstance().effectiveCodeNavigationEnabled()
+                OpenCodeSettingsState.getInstance().effectiveCodeNavigationEnabled() &&
+                    isSolidWebUi()
             },
             buildScript = {
                 OpenCodeBrowserSnippets.buildCodeNavigationScript(
@@ -201,7 +222,7 @@ internal class OpenCodePanelInjections(
                     openDiffCallback =
                         query(OpenCodeUiSetting.DIFF_NAVIGATION)
                             .inject(
-                                "messageID + '\\n' + filePath + '\\n' + partID + '\\n' + (typeof vcsMode === 'string' ? vcsMode : '')",
+                                "messageID + '\\n' + filePath + '\\n' + partID + '\\n' + (typeof vcsMode === 'string' ? vcsMode : '') + '\\n' + (typeof frontend === 'string' ? frontend : '')",
                             ),
                 )
             },
@@ -209,7 +230,7 @@ internal class OpenCodePanelInjections(
     val projectSwitchPromptSuppressionFeature =
         InjectedFeature(
             enabledInSettings = {
-                OpenCodeSettingsState.getInstance().suppressProjectSwitchPrompts
+                OpenCodeSettingsState.getInstance().suppressProjectSwitchPrompts && isSolidWebUi()
             },
             buildScript = {
                 OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(enabled = true)
@@ -217,7 +238,9 @@ internal class OpenCodePanelInjections(
         )
     val cursorMirrorFeature =
         InjectedFeature(
-            enabledInSettings = { OpenCodeSettingsState.getInstance().mirrorBrowserCursor },
+            enabledInSettings = {
+                OpenCodeSettingsState.getInstance().mirrorBrowserCursor && isSolidWebUi()
+            },
             buildScript = {
                 OpenCodeBrowserSnippets.buildCursorMirrorScript(
                     enabled = true,

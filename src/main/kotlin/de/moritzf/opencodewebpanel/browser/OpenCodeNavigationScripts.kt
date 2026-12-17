@@ -837,6 +837,8 @@ internal object OpenCodeNavigationScripts {
               }, true);
             })();
         """
-        return script.trimIndent()
+        return script.trimIndent() +
+            "\n" +
+            OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
     }
 }

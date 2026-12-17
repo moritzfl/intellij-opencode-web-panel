@@ -200,6 +200,9 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("el.getAttribute('data-timeline-part-ids')"))
         assertTrue(script.contains("[data-component=\"collapsed-tool-group\"]"))
         assertTrue(script.contains("[data-slot=\"session-turn-diffs\"]"))
+        assertTrue(script.contains("canvas[data-rune-canvas]"))
+        assertTrue(script.contains("[data-rune-a11y]"))
+        assertTrue(script.contains("rune-summary"))
     }
 
     @Test

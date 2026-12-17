@@ -1555,7 +1555,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun loadProjectPageAt(connection: OpenCodeServerConnection, sessionId: String?) {
         if (isContentDisposed()) return
         val serverUrl = connection.browserUrl
-        val url = OpenCodeServerProtocol.buildServerSessionUrl(serverUrl, sessionId)
+        val url =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                serverUrl,
+                sessionId,
+                connection.version,
+                openCodeServerDirectory(),
+            )
         loadedServerRootUrl = url
         loadedServiceGeneration = connection.generation
         showCenterCard(BROWSER_CARD)

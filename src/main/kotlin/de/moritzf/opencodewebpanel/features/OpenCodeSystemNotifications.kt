@@ -202,6 +202,8 @@ internal class OpenCodeSystemNotifications(
             OpenCodeServerProtocol.buildServerSessionUrl(
                 serverUrl,
                 sessionID.takeIf(OpenCodeServerProtocol::isSessionId),
+                serverManager.getServerVersion(),
+                serverManager.getConnection()?.locationDirectory,
             )
         activatePanel {
             if (project.isDisposed || !isCurrentServer(identity)) return@activatePanel

@@ -421,6 +421,34 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun runeSessionRoutesUseQueryAndParseBothFrontendForms() {
+        assertTrue(OpenCodeServerProtocol.isRuneWebUi("2.6.1"))
+        assertFalse(OpenCodeServerProtocol.isRuneWebUi("2.5.1"))
+        assertFalse(OpenCodeServerProtocol.isRuneWebUi("development"))
+        val rune =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                "http://127.0.0.1:60482/",
+                "ses_abc123",
+                "2.6.1",
+            )
+        assertEquals("http://127.0.0.1:60482/?session=ses_abc123", rune)
+        assertEquals("ses_abc123", OpenCodeServerProtocol.sessionIdFromUrl(rune))
+        assertEquals(
+            "ses_abc123",
+            OpenCodeServerProtocol.sessionIdFromUrl(
+                "http://127.0.0.1:60482/server/key/session/ses_abc123",
+            ),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                "http://127.0.0.1:60482",
+                "http://127.0.0.1:60482/server/key/session/ses_abc123",
+                rune,
+            ),
+        )
+    }
+
+    @Test
     fun unsupportedOpenCodeVersionsAreDetectedAgainstTheCentralMinimum() {
         assertEquals("1.18.0", OpenCodeServerProtocol.MINIMUM_SUPPORTED_OPENCODE_VERSION)
         assertTrue(OpenCodeServerProtocol.isOpenCodeVersionUnsupported("1.17.9"))

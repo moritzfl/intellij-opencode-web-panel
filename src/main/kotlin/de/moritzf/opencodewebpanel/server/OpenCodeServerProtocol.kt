@@ -59,6 +59,14 @@ internal object OpenCodeServerProtocol {
 
     private val minimumSupportedOpenCodeVersion =
         requireNotNull(SemVer.parseFromText(MINIMUM_SUPPORTED_OPENCODE_VERSION))
+    private val runeWebUiVersion = requireNotNull(SemVer.parseFromText("2.6.0"))
+
+    /** Rune 2.6 replaced Solid's path router with query-based browser history. */
+    fun isRuneWebUi(version: String?): Boolean =
+        version?.let { candidate ->
+            runCatching { SemVer.parseFromText(candidate)?.let { it >= runeWebUiVersion } == true }
+                .getOrDefault(false)
+        } == true
 
     fun buildServerRootUrl(serverUrl: String): String =
         OpenCodeApiContract.buildServerRootUrl(serverUrl)
@@ -76,10 +84,30 @@ internal object OpenCodeServerProtocol {
      * `/<encodedDir>/session` project route is only kept as a redirect by the SPA and, without a
      * session id, crashes its error boundary, so the plugin no longer uses it.
      */
-    fun buildServerSessionUrl(serverUrl: String, sessionId: String? = null): String {
+    fun buildServerSessionUrl(serverUrl: String, sessionId: String? = null): String =
+        buildServerSessionUrl(serverUrl, sessionId, version = null, directory = null)
+
+    fun buildServerSessionUrl(
+        serverUrl: String,
+        sessionId: String?,
+        version: String?,
+        directory: String? = null,
+    ): String {
         // The id-less /server/<key>/session shell has no page content in OpenCode 1.18.29.
         // Home is a real landing page and lets OpenCode restore its own tabs/session selection.
         if (sessionId.isNullOrBlank()) return buildServerRootUrl(serverUrl) + "/"
+        if (isRuneWebUi(version)) {
+            val parameters = buildList {
+                add("session=" + java.net.URLEncoder.encode(sessionId, StandardCharsets.UTF_8))
+                if (!directory.isNullOrBlank()) {
+                    add(
+                        "directory=" +
+                            java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8),
+                    )
+                }
+            }
+            return buildServerRootUrl(serverUrl) + "/?" + parameters.joinToString("&")
+        }
         val base =
             "${buildServerRootUrl(serverUrl)}/server/${encodeDirectory(buildOrigin(serverUrl))}/session"
         return "$base/$sessionId"
@@ -206,11 +234,16 @@ internal object OpenCodeServerProtocol {
         // Same session under different path shapes (legacy directory route vs /server/.../session)
         // still counts as already open — notification clicks must not force a reload. A target that
         // pins a query (e.g. ?tab=) still requires an exact route match above.
-        if (targetRoute?.contains('?') == true) return false
+        if (targetRoute?.contains('?') == true && hasNonSessionQuery(route)) return false
         val targetSession =
             sessionIdFromUrl(route) ?: sessionIdFromUrl(absoluteRouteUrl(serverUrl, route))
         val currentSession = sessionIdFromUrl(currentUrl)
         return targetSession != null && currentSession != null && targetSession == currentSession
+    }
+
+    private fun hasNonSessionQuery(route: String?): Boolean {
+        val query = runCatching { URI(route).rawQuery }.getOrNull() ?: return false
+        return query.split('&').any { it.substringBefore('=') != "session" }
     }
 
     private fun absoluteRouteUrl(serverUrl: String?, route: String?): String? {
@@ -2041,12 +2074,29 @@ internal object OpenCodeServerProtocol {
      */
     fun sessionIdFromUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
         // rawPath keeps percent-encoding, so an encoded slash cannot split the segment early.
-        val path = runCatching { URI(url).rawPath }.getOrNull() ?: return null
-        val encoded = Regex("/session/([^/?#]+)").find(path)?.groupValues?.get(1) ?: return null
-        return runCatching { URLDecoder.decode(encoded, StandardCharsets.UTF_8) }
-            .getOrNull()
-            ?.takeIf { isSessionId(it) }
+        val pathID =
+            Regex("/session/([^/?#]+)")
+                .find(uri.rawPath.orEmpty())
+                ?.groupValues
+                ?.get(1)
+                ?.let { encoded ->
+                    runCatching { URLDecoder.decode(encoded, StandardCharsets.UTF_8) }.getOrNull()
+                }
+                ?.takeIf { isSessionId(it) }
+        if (pathID != null) return pathID
+        val queryID =
+            uri.rawQuery
+                .orEmpty()
+                .split('&')
+                .firstOrNull { it.substringBefore('=') == "session" }
+                ?.substringAfter('=', "")
+                ?.let { encoded ->
+                    runCatching { URLDecoder.decode(encoded, StandardCharsets.UTF_8) }.getOrNull()
+                }
+                ?.takeIf { isSessionId(it) }
+        return queryID
     }
 
     /** The last path segment of a project directory, for human-readable notification texts. */
