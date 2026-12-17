@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- Dragging a fresh macOS screenshot thumbnail into chat could still leave
+  the entire IDE without keyboard input, especially in full screen.
 - Shared Service recognizes equivalent Windows directory paths for Auto-Accept
   and retries missing project checks when the conversation becomes active or
   you open the gear menu. The menu explains when the toggle is unavailable.

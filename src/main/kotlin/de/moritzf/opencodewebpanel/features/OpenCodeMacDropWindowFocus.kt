@@ -1,46 +1,68 @@
 package de.moritzf.opencodewebpanel.features
 
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.mac.foundation.Foundation
+import com.intellij.ui.mac.foundation.ID
 import com.intellij.ui.mac.foundation.MacUtil
 import com.intellij.util.Alarm
+import java.awt.Component
 import java.awt.Container
 import java.awt.KeyboardFocusManager
-import javax.swing.JComponent
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
 
-/** A bounded check for the late window-focus loss delivered after a macOS screenshot drag. */
+/** EDT only. A successful focus request is asynchronous; check its effect before escalating. */
 internal class OpenCodeDropWindowFocusRecovery(
     private val isEligible: () -> Boolean,
     private val checkNativeFocus: ((Boolean) -> Unit) -> Unit,
     private val restoreFocus: () -> Unit,
+    private val resyncKeyWindow: () -> Unit,
     private val schedule: (Runnable, Int) -> Unit,
 ) {
-    fun afterDrop() {
-        // The native drag/Space handoff can finish after the immediate Swing/CEF round trip.
-        // Check twice, then stop. A healthy window never needs a native query or focus request.
-        for (delay in intArrayOf(100, 500)) {
-            schedule(
-                Runnable {
-                    if (isEligible())
-                        checkNativeFocus { isNativeKeyWindow ->
-                            // Focus, placement, the safeguard, or disposal may change during the
-                            // native hop.
-                            if (isNativeKeyWindow && isEligible()) restoreFocus()
-                        }
-                },
-                delay,
-            )
+    private var restoring = false
+
+    fun checkAfterHandoff() {
+        schedule(::check, 100)
+        schedule(::check, 500)
+    }
+
+    private fun check() {
+        if (restoring || !isEligible()) return
+        checkNativeFocus { key ->
+            // Focus, placement and the safeguard may change during the native hop.
+            if (!key || restoring || !isEligible()) return@checkNativeFocus
+            restoring = true
+            restoreFocus()
+            schedule(::verify, 100)
         }
+    }
+
+    private fun verify() {
+        restoring = false
+        if (isEligible()) resyncKeyWindow()
     }
 }
 
-internal object OpenCodeMacDropWindowFocus {
-    private val LOG = Logger.getInstance(OpenCodeMacDropWindowFocus::class.java)
+internal class OpenCodeMacDropWindowFocus(
+    parent: Disposable,
+    private val isEnabled: () -> Boolean,
+) {
+    private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, parent)
+    private var stopWatching: (() -> Unit)? = null
+
+    init {
+        Disposer.register(parent) { stopWatching?.invoke() }
+    }
 
     /** macOS only; called on the EDT after an accepted external drop. */
-    fun afterDrop(component: JComponent, alarm: Alarm, isEnabled: () -> Boolean) {
+    fun afterDrop(component: Component) {
+        stopWatching?.invoke()
+        alarm.cancelAllRequests()
         val window = SwingUtilities.getWindowAncestor(component) ?: return
         val nativeWindow =
             runCatching { MacUtil.getWindowFromJavaWindow(window) }
@@ -48,57 +70,97 @@ internal object OpenCodeMacDropWindowFocus {
                 .getOrNull() ?: return
         if (Foundation.isNil(nativeWindow)) return
 
-        OpenCodeDropWindowFocusRecovery(
+        val watching = AtomicBoolean(true)
+        val recovery =
+            OpenCodeDropWindowFocusRecovery(
                 isEligible = {
                     val focus = KeyboardFocusManager.getCurrentKeyboardFocusManager()
-                    isEnabled() &&
+                    watching.get() &&
+                        isEnabled() &&
                         component.isShowing &&
                         SwingUtilities.getWindowAncestor(component) === window &&
-                        focus.activeWindow == null &&
-                        focus.focusedWindow == null
+                        focus.focusOwner == null &&
+                        (focus.activeWindow == null || focus.activeWindow === window) &&
+                        (focus.focusedWindow == null || focus.focusedWindow === window)
                 },
                 checkNativeFocus = { callback ->
-                    runCatching {
-                        Foundation.executeOnMainThread(true, false) {
-                            val nativeKeyWindow = runCatching {
-                                val app = Foundation.invoke("NSApplication", "sharedApplication")
-                                Foundation.invoke(app, "isActive").toLong() != 0L &&
-                                    Foundation.invoke(app, "keyWindow") == nativeWindow
-                            }
-                                .onFailure {
-                                    LOG.debug(
-                                        "Could not check the screenshot drop window's native focus",
-                                        it,
-                                    )
-                                }
-                                .getOrDefault(false)
-                            ApplicationManager.getApplication().invokeLater {
-                                callback(nativeKeyWindow)
-                            }
-                        }
+                    onAppKit {
+                        val key = isKeyWindow(nativeWindow)
+                        ApplicationManager.getApplication().invokeLater { callback(key) }
                     }
-                        .onFailure {
-                            LOG.debug(
-                                "Could not schedule the screenshot drop window's native focus check",
-                                it,
-                            )
-                        }
                 },
                 restoreFocus = {
-                    // In the failure, Cocoa still has a key window but AWT's active/focused windows
-                    // are null. requestFocusInWindow() cannot repair that window-level mismatch.
-                    // This exact toFront/requestFocus pair restored typing in the affected IDE.
-                    window.toFront()
                     val target =
                         window.mostRecentFocusOwner?.takeIf {
                             it.isShowing &&
+                                it.isFocusable &&
                                 SwingUtilities.getWindowAncestor(it) === window &&
                                 !(it is Container && it.isAncestorOf(component))
                         } ?: component
+                    if (!window.isFocused) window.toFront()
                     target.requestFocus()
+                },
+                resyncKeyWindow = {
+                    if (!window.isFocused)
+                        onAppKit {
+                            if (watching.get() && isKeyWindow(nativeWindow))
+                                redeliverKeyWindow(nativeWindow)
+                        }
                 },
                 schedule = { request, delay -> alarm.addRequest(request, delay) },
             )
-            .afterDrop()
+        // The floating screenshot UI can finish its handoff seconds after a successful drop.
+        // Follow actual losses on this window only, including one already in progress.
+        val listener =
+            object : WindowAdapter() {
+                override fun windowLostFocus(event: WindowEvent) {
+                    if (event.oppositeWindow == null) recovery.checkAfterHandoff()
+                }
+            }
+        window.addWindowFocusListener(listener)
+        stopWatching = {
+            watching.set(false)
+            window.removeWindowFocusListener(listener)
+            stopWatching = null
+        }
+        alarm.addRequest({ stopWatching?.invoke() }, SCREENSHOT_HANDOFF_MILLIS)
+        recovery.checkAfterHandoff()
+    }
+
+    private fun onAppKit(action: () -> Unit) {
+        runCatching {
+            Foundation.executeOnMainThread(true, false) {
+                runCatching(action).onFailure {
+                    LOG.debug("Could not check screenshot drop focus", it)
+                }
+            }
+        }
+            .onFailure { LOG.debug("Could not schedule screenshot drop focus check", it) }
+    }
+
+    private fun isKeyWindow(window: ID): Boolean {
+        val app = Foundation.invoke("NSApplication", "sharedApplication")
+        return Foundation.invoke(app, "isActive").booleanValue() &&
+            Foundation.invoke(app, "keyWindow") == window
+    }
+
+    private fun redeliverKeyWindow(window: ID) {
+        // JBR's toFront only orders an already-key NSWindow. If the late resign reached AWT
+        // without a matching gain, even clicking another editor cannot restore typing. Notify
+        // just this window's delegate so JBR updates its peer and delivers WINDOW_GAINED_FOCUS.
+        val delegate = Foundation.invoke(window, "delegate")
+        val notification =
+            Foundation.invoke(
+                "NSNotification",
+                "notificationWithName:object:",
+                Foundation.nsString("NSWindowDidBecomeKeyNotification"),
+                window,
+            )
+        Foundation.safeInvoke(delegate, "windowDidBecomeKey:", notification)
+    }
+
+    private companion object {
+        const val SCREENSHOT_HANDOFF_MILLIS = 6_000
+        val LOG = Logger.getInstance(OpenCodeMacDropWindowFocus::class.java)
     }
 }

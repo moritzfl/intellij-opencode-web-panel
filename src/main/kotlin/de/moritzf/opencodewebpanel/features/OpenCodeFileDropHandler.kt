@@ -18,6 +18,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import java.awt.Component
 import java.awt.Image
 import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
@@ -31,6 +32,7 @@ import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import javax.swing.JComponent
+import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
 import org.cef.handler.CefDragHandler
 
@@ -59,6 +61,11 @@ internal class OpenCodeFileDropHandler(
     private val nextDropID = AtomicLong()
     private val pasteAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, parentDisposable)
     private val pendingPastes = mutableMapOf<String, PendingPaste>()
+    private val macDropFocus =
+        if (SystemInfo.isMac) OpenCodeMacDropWindowFocus(parentDisposable, ::dropEnabled) else null
+
+    private fun dropEnabled() =
+        !isDisposed() && OpenCodeSettingsState.getInstance().enableChatFileDrop
 
     internal companion object {
         private const val MAX_DROPPED_FILE_BYTES = 5L * 1024L * 1024L
@@ -197,7 +204,7 @@ internal class OpenCodeFileDropHandler(
         val handler =
             object : TransferHandler() {
                 override fun canImport(support: TransferSupport): Boolean {
-                    if (!OpenCodeSettingsState.getInstance().enableChatFileDrop) return false
+                    if (!dropEnabled()) return false
                     if (
                         !OpenCodeServerProtocol.isOpenCodeServerPage(
                             serverManager.getBrowserUrl(),
@@ -218,38 +225,25 @@ internal class OpenCodeFileDropHandler(
 
                 override fun importData(support: TransferSupport): Boolean {
                     if (!canImport(support)) return false
-                    try {
-                        val droppedFiles = runCatching {
-                            @Suppress("UNCHECKED_CAST")
-                            support.transferable.getTransferData(DataFlavor.javaFileListFlavor)
-                                as? List<File>
-                        }
-                            .getOrNull()
-                            .orEmpty()
-                        // File drops already carry a usable javaFileList. Reading the extra
-                        // image/text
-                        // flavors Finder and Project View attach happens inside the native drop
-                        // callback and is enough to leave macOS AWT without a key window — typing
-                        // then dies in every IDE text field until focus is fully reset.
-                        val pendingImages =
-                            if (shouldReadNonFileDropFlavors(droppedFiles)) {
-                                droppedImages(support.transferable)
-                            } else {
-                                emptyList()
-                            }
-                        val text =
-                            if (shouldReadNonFileDropFlavors(droppedFiles)) {
-                                droppedTextPayload(support.transferable)
-                            } else {
-                                null
-                            }
-                        val fileReferenceText = text?.takeIf { it.startsWith("file:") }
-                        val textToDispatch =
-                            if (pendingImages.isNotEmpty()) fileReferenceText else text
-                        return dispatchDroppedData(droppedFiles, textToDispatch, pendingImages)
-                    } finally {
-                        scheduleRestoreInputAfterExternalDrop()
+                    val droppedFiles = runCatching {
+                        @Suppress("UNCHECKED_CAST")
+                        support.transferable.getTransferData(DataFlavor.javaFileListFlavor)
+                            as? List<File>
                     }
+                        .getOrNull()
+                        .orEmpty()
+                    // Reading incidental flavors inside a native macOS drop can disturb AWT focus.
+                    val readOtherFlavors = shouldReadNonFileDropFlavors(droppedFiles)
+                    val pendingImages =
+                        if (readOtherFlavors) droppedImages(support.transferable) else emptyList()
+                    val text =
+                        if (readOtherFlavors) droppedTextPayload(support.transferable) else null
+                    val textToDispatch =
+                        if (pendingImages.isNotEmpty()) text?.takeIf { it.startsWith("file:") }
+                        else text
+                    val accepted = dispatchDroppedData(droppedFiles, textToDispatch, pendingImages)
+                    if (accepted && support.isDrop) scheduleRestoreInputAfterExternalDrop()
+                    return accepted
                 }
             }
         installTransferHandler(browser.component, handler)
@@ -282,65 +276,83 @@ internal class OpenCodeFileDropHandler(
         return isBrowserFocusOwner(focusOwner)
     }
 
-    private fun currentFocusOwner(): java.awt.Component? {
+    private fun currentFocusOwner(): Component? {
         val manager = KeyboardFocusManager.getCurrentKeyboardFocusManager()
         return manager.permanentFocusOwner ?: manager.focusOwner
     }
 
-    private fun isBrowserFocusOwner(focusOwner: java.awt.Component): Boolean {
+    private fun isBrowserFocusOwner(focusOwner: Component): Boolean {
         return browser.component == focusOwner || browser.component.isAncestorOf(focusOwner)
     }
 
     private fun scheduleRestoreInputAfterExternalDrop() {
-        ApplicationManager.getApplication().invokeLater {
-            restoreInputAfterExternalDrop()
-            if (
-                !isDisposed() &&
-                    SystemInfo.isMac &&
-                    OpenCodeSettingsState.getInstance().enableChatFileDrop
-            ) {
-                OpenCodeMacDropWindowFocus.afterDrop(browser.component, pasteAlarm) {
-                    !isDisposed() && OpenCodeSettingsState.getInstance().enableChatFileDrop
-                }
+        if (macDropFocus == null) {
+            ApplicationManager.getApplication().invokeLater {
+                if (dropEnabled()) restoreInputAfterExternalDrop()
             }
+            return
+        }
+        val target = browser.browserComponent ?: browser.component
+        val window = SwingUtilities.getWindowAncestor(target) ?: return
+        ApplicationManager.getApplication().invokeLater {
+            if (
+                !dropEnabled() ||
+                    !target.isShowing ||
+                    SwingUtilities.getWindowAncestor(target) !== window
+            )
+                return@invokeLater
+            macDropFocus.afterDrop(target)
+            if (window.isFocused) restoreInputAfterExternalDrop(macDropTarget = target)
         }
     }
 
-    private fun restoreInputAfterExternalDrop(onRestored: () -> Unit = {}) {
+    private fun restoreInputAfterExternalDrop(
+        macDropTarget: Component? = null,
+        onRestored: () -> Unit = {},
+    ) {
         if (isDisposed()) return
-        // Always detach JCEF IME first. Reading image/text flavors from a screenshot
-        // drop or paste can leave macOS without a key window; a still-bound IME then
-        // swallows typing in every IDE editor.
+        // Detach JCEF's input method even when the editor now owns focus.
         browser.cefBrowser.setFocus(false)
-        val owner = currentFocusOwner()
+        val focus = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+        val owner =
+            if (macDropTarget != null) focus.focusOwner ?: focus.permanentFocusOwner
+            else currentFocusOwner()
         if (
-            afterDropShouldRestoreBrowserFocus(
+            !afterDropShouldRestoreBrowserFocus(
                 owner != null && isBrowserFocusOwner(owner),
                 owner == null,
             )
         ) {
-            KeyboardFocusManager.getCurrentKeyboardFocusManager().clearGlobalFocusOwner()
-            // Briefly route focus to a non-browser Swing ancestor before returning to the
-            // browser. A pure `requestFocusInWindow()` on the browser component is a no-op
-            // when JCEF's OSR component still owns Swing focus (the transition never fires),
-            // which leaves Chromium's IME bound while macOS lost the key window. Moving
-            // focus away once and back produces a real transition and lets JBCef re-attach
-            // its IME peer.
-            val awayTarget = findFocusRoundTripTarget()
-            if (awayTarget != null) {
-                awayTarget.requestFocusInWindow()
-                ApplicationManager.getApplication().invokeLater {
-                    if (isDisposed()) return@invokeLater
-                    browser.component.requestFocusInWindow()
-                    browser.cefBrowser.setFocus(true)
-                    onRestored()
-                }
-            } else {
-                browser.component.requestFocusInWindow()
-                browser.cefBrowser.setFocus(true)
-                onRestored()
+            onRestored()
+            return
+        }
+
+        // During the macOS drag handoff, clearing the global owner can leave even a focused
+        // window discarding all keys. The move to the parent already forces a real transition.
+        if (macDropTarget == null) focus.clearGlobalFocusOwner()
+        val awayTarget = findFocusRoundTripTarget()
+        val host = macDropTarget?.let { SwingUtilities.getWindowAncestor(it) }
+        fun returnFocus() {
+            if (isDisposed()) return
+            if (macDropTarget != null) {
+                if (
+                    !dropEnabled() ||
+                        host?.isFocused != true ||
+                        SwingUtilities.getWindowAncestor(macDropTarget) !== host
+                )
+                    return
+                val current = focus.focusOwner
+                if (current != null && current !== awayTarget && !isBrowserFocusOwner(current))
+                    return
             }
-        } else onRestored()
+            (macDropTarget ?: browser.component).requestFocusInWindow()
+            browser.cefBrowser.setFocus(true)
+            onRestored()
+        }
+        if (awayTarget != null) {
+            awayTarget.requestFocusInWindow()
+            ApplicationManager.getApplication().invokeLater { returnFocus() }
+        } else returnFocus()
     }
 
     /**
@@ -349,7 +361,7 @@ internal class OpenCodeFileDropHandler(
      * after a macOS screenshot drop (IDE-wide typing freeze). The tool-window root panel is used
      * when available; otherwise the top-level ancestor's focus traversal root.
      */
-    private fun findFocusRoundTripTarget(): java.awt.Component? {
+    private fun findFocusRoundTripTarget(): Component? {
         val parent = browser.component.parent
         if (parent != null && parent.isShowing) return parent
         return browser.component.topLevelAncestor?.takeIf { it.isShowing }
@@ -570,7 +582,7 @@ internal class OpenCodeFileDropHandler(
                                 SystemInfo.isMac &&
                                 (data.files.isNotEmpty() || data.images.isNotEmpty())
                         ) {
-                            restoreInputAfterExternalDrop(dispatch)
+                            restoreInputAfterExternalDrop(onRestored = dispatch)
                         } else dispatch()
                     }
                 } else if (!isDisposed()) {
