@@ -133,6 +133,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, draft))
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
         assertFalse(available(OpenCodeBrowserCommand.FOCUS_INPUT, "$origin/"))
+        assertFalse(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
     }
 
     @Test
@@ -155,6 +156,9 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, draft))
         assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
         assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
+        assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, session))
+        assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
+        assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, "$origin/"))
         assertFalse(available(OpenCodeBrowserCommand.TOGGLE_HOME, session))
     }
 

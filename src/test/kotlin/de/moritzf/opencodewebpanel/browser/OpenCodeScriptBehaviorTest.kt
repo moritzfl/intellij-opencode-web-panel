@@ -234,6 +234,93 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
+    fun runeShortcutDispatcherMatchesNativeGrammarAndStoragePrecedence() {
+        runJavaScript(
+            mapOf(
+                "dispatch" to
+                    OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
+                        listOf("settings.open" to "mod+comma"),
+                    ),
+            ),
+            """
+            class KeyboardEvent extends Event {
+              constructor(type, init) {
+                super(type, { cancelable: init.cancelable, bubbles: init.bubbles, composed: init.composed });
+                for (const field of ['key', 'code', 'location', 'ctrlKey', 'metaKey', 'altKey', 'shiftKey', 'repeat', 'isComposing']) {
+                  this[field] = init[field];
+                }
+              }
+            }
+            class Element extends EventTarget {}
+            global.KeyboardEvent = KeyboardEvent;
+            global.Element = Element;
+            Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux' }, configurable: true });
+            global.location = { href: 'http://127.0.0.1:4096/' };
+            global.requestAnimationFrame = callback => { callback(); return 1; };
+            window.requestAnimationFrame = global.requestAnimationFrame;
+            const canvas = new Element();
+            const events = [];
+            canvas.addEventListener('keydown', event => {
+              events.push({ key: event.key, code: event.code, location: event.location, ctrlKey: event.ctrlKey,
+                metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey });
+              event.preventDefault();
+            });
+            document.querySelector = selector => selector.includes('canvas[data-rune-canvas]') ? canvas : null;
+            document.activeElement = null;
+            const namespaced = 'opencode.global.dat:settings.v3';
+            const settings = value => JSON.stringify({ keybinds: { 'settings.open': value } });
+            const dispatchWith = async (namespacedRaw, bareRaw = null) => {
+              localStorage.clear();
+              if (namespacedRaw !== null) localStorage.setItem(namespaced, namespacedRaw);
+              if (bareRaw !== null) localStorage.setItem('settings.v3', bareRaw);
+              events.length = 0;
+              await eval(scripts.dispatch);
+              return events.slice();
+            };
+            const check = (event, key, code, mods = {}) => {
+              assert.equal(event.key, key);
+              assert.equal(event.code, code);
+              for (const field of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) {
+                assert.equal(event[field], mods[field] || false, field);
+              }
+              if (mods.location !== undefined) assert.equal(event.location, mods.location);
+            };
+            (async () => {
+              for (const [spec, key, code, mods] of [
+                ['alt+,', ',', 'Comma', { altKey: true }],
+                ['mod++', '+', 'NumpadAdd', { ctrlKey: true, location: 3 }],
+                ['ctrl + j', 'j', 'KeyJ', { ctrlKey: true }],
+                ['mod+period', '.', 'Period', { ctrlKey: true }],
+                ['primary+j', 'j', 'KeyJ', { ctrlKey: true }],
+                ['opt+j', 'j', 'KeyJ', { altKey: true }],
+                ['alt+shift+=', '+', 'Equal', { altKey: true, shiftKey: true }],
+                ['alt+shift+[', '{', 'BracketLeft', { altKey: true, shiftKey: true }],
+              ]) {
+                const events = await dispatchWith(settings(spec));
+                assert.equal(events.length, 1, spec);
+                check(events[0], key, code, mods);
+              }
+              let events = await dispatchWith(settings('mod+alt+j mod+alt+k'));
+              assert.equal(events.length, 2);
+              check(events[0], 'j', 'KeyJ', { ctrlKey: true, altKey: true });
+              check(events[1], 'k', 'KeyK', { ctrlKey: true, altKey: true });
+              for (const spec of ['mod+alt+j,mod+notakey', 'mod+k+shift', 'mod+mod+k', ['mod+alt+j']]) {
+                events = await dispatchWith(settings(spec));
+                assert.equal(events.length, 1, JSON.stringify(spec));
+                check(events[0], ',', 'Comma', { ctrlKey: true });
+              }
+              events = await dispatchWith(JSON.stringify({ keybinds: {} }), settings('alt+j'));
+              check(events[0], ',', 'Comma', { ctrlKey: true });
+              events = await dispatchWith('{', settings('alt+j'));
+              check(events[0], ',', 'Comma', { ctrlKey: true });
+              events = await dispatchWith(null, settings('alt+j'));
+              check(events[0], 'j', 'KeyJ', { altKey: true });
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """,
+        )
+    }
+
+    @Test
     fun nativeAutoAcceptStaysOnItsOriginalPanel() {
         val snapshot =
             Gson()

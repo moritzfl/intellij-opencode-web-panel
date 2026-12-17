@@ -467,6 +467,8 @@ internal class OpenCodeBrowserShortcutHandler(
             val path = runCatching { URI(pageUrl.orEmpty()).path }.getOrNull() ?: return false
             val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl)
             if (OpenCodeServerProtocol.isRuneWebUi(version)) {
+                // Rune's MCP dialog resolves Session, Draft, and Home directories natively.
+                if (command == OpenCodeBrowserCommand.CHOOSE_MCP) return true
                 return when (command.scope) {
                     OpenCodeCommandScope.PANEL -> true
                     OpenCodeCommandScope.COMPOSER ->
