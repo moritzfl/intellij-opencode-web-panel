@@ -351,6 +351,21 @@ async (page, { origin, workspace, authorization, snippets }) => {
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review header target mismatch: ${JSON.stringify(call)}`);
+    await review.getByRole('button', { name: 'Change review scope' }).first().click({ force: true });
+    const lastTurn = review.locator('#popup-menu [role="menuitem"]').nth(1);
+    await lastTurn.waitFor({ timeout: 5000 });
+    const lastTurnPoint = await lastTurn.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    });
+    await review.mouse.click(...lastTurnPoint);
+    await review.waitForTimeout(300);
+    await reviewHeader.click({ modifiers: ['Alt'], force: true });
+    await review.waitForFunction(() => window.__diffCalls.length > 2, null, { timeout: 5000 });
+    call = await review.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.messageID === userID && call?.filePath === 'README.md' && call?.partID === '' &&
+      call?.vcsMode === '' && call?.frontend === 'rune-review',
+      `Rune last-turn target mismatch: ${JSON.stringify(call)}`);
     await reviewContext.close();
     step = 'auto-accept';
     const auto = await context.newPage();

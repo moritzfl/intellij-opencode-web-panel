@@ -13,6 +13,7 @@ internal object OpenCodeRuneNavigationScripts {
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
               const isMac = /Mac|iPhone|iPod|iPad/.test(navigator.platform);
               const isDiffGesture = (event) => event.altKey || (isMac ? event.metaKey : event.ctrlKey);
+              const reviewMode = () => window.__opencodeIntellijRuneReviewMode || 'working';
               const sessionFromLocation = () => {
                 const query = new URLSearchParams(location.search).get('session') || '';
                 if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
@@ -67,7 +68,7 @@ internal object OpenCodeRuneNavigationScripts {
                         parts.length = itemLevel;
                       }
                       const path = parts.filter(Boolean).join('/');
-                      if (path) return { kind: 'review', path, mode: 'working' };
+                      if (path) return { kind: 'review', path, mode: reviewMode() };
                     }
                   }
                 }
@@ -75,7 +76,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const headerButton = pane?.querySelector('button[aria-expanded]');
                 if (pane && headerButton && contains(headerButton.getBoundingClientRect(), event)) {
                   const path = reviewHeaderPath(pane);
-                  if (path) return { kind: 'review', path, mode: 'working' };
+                  if (path) return { kind: 'review', path, mode: reviewMode() };
                 }
                 return null;
               };
@@ -193,6 +194,14 @@ internal object OpenCodeRuneNavigationScripts {
                 window.__opencodeIntellijRuneDiffNavInstalled = true;
                 let activation = 0;
                 window.addEventListener('pointerdown', (event) => {
+                  const scopeItems = [...document.querySelectorAll('#popup-menu [role="menuitem"]')];
+                  const scopeIndex = scopeItems.findIndex(item => contains(item.getBoundingClientRect(), event));
+                  if (scopeIndex >= 0) {
+                    // Current Rune contract: 0 = Git changes, 1 = Last turn changes. No translated
+                    // labels are read; later scopes must be added explicitly rather than guessed.
+                    window.__opencodeIntellijRuneReviewMode = scopeIndex === 1 ? 'turn' : 'working';
+                    return;
+                  }
                   if (event.defaultPrevented || !isDiffGesture(event)) return;
                   const hit = hitTest(event);
                   if (!hit) return;
@@ -213,7 +222,14 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                   };
                   if (hit.kind === 'review') {
-                    finish('', hit.path, '', 'rune-review', hit.mode);
+                    if (hit.mode === 'turn') {
+                      if (!session) return;
+                      messagesFor(session).then(messages => {
+                        finish(userAfter(messages, -1), hit.path, '', 'rune-review', '');
+                      }).catch(() => finish('', hit.path, '', 'rune-review', ''));
+                    } else {
+                      finish('', hit.path, '', 'rune-review', hit.mode);
+                    }
                     return;
                   }
                   if (!session) return;
