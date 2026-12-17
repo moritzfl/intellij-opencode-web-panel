@@ -201,8 +201,7 @@ internal class OpenCodePanelInjections(
     val codeNavigationFeature =
         InjectedFeature(
             enabledInSettings = {
-                OpenCodeSettingsState.getInstance().effectiveCodeNavigationEnabled() &&
-                    isSolidWebUi()
+                OpenCodeSettingsState.getInstance().effectiveCodeNavigationEnabled()
             },
             buildScript = {
                 OpenCodeBrowserSnippets.buildCodeNavigationScript(

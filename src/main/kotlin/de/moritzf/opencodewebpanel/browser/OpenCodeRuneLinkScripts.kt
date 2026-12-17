@@ -42,7 +42,7 @@ internal object OpenCodeRuneLinkScripts {
           window.addEventListener(eventName, (event) => {
             if (event.defaultPrevented) return;
             const anchor = runeAnchorAt(event);
-            if (anchor) handler(anchor, event);
+            handler(anchor, event);
           }, true);
           return true;
         };
@@ -63,7 +63,7 @@ internal object OpenCodeRuneLinkScripts {
             (() => {
               $$KIT
               installRuneLinkWhenReady('file', (anchor, event) => {
-                if (event.altKey || event.ctrlKey || event.metaKey) return;
+                if (!anchor || event.altKey || event.ctrlKey || event.metaKey) return;
                 const rawHref = runeLocalHref(anchor);
                 if (!rawHref) return;
                 event.preventDefault();
@@ -84,6 +84,65 @@ internal object OpenCodeRuneLinkScripts {
         return script
     }
 
+    fun buildCodeNavigationScript(openCodeCallback: String): String {
+        @Language("JavaScript")
+        val script =
+            $$"""
+            (() => {
+              $$KIT
+              const referenceCandidate = (value) => {
+                const cleaned = value.trim().replace(/^[\u0060\u00B4'"]+/, '').replace(/[\u0060\u00B4'",;!?]+$/, '').replace(/\.$/, '');
+                if (!cleaned || cleaned.length > 512) return '';
+                const sourceExtension = /\.(?:kt|kts|java|ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|c|h|cc|cpp|hpp|cs|swift|m|mm|scala|groovy|gradle|xml|json|yml|yaml|md|txt|toml|properties|sql|sh|bash|zsh|xsd|xsl|xslt|wsdl|html|css|scss|vue|svelte|proto)(?::|$)/i;
+                const qualified = /^(?:[a-zA-Z_][a-zA-Z0-9_]*\.)+[A-Z][a-zA-Z0-9_]*(?:[.#][a-z_][a-zA-Z0-9_]*)?(?:\(.*\))?$/;
+                return cleaned.includes('/') || cleaned.includes('\\') || sourceExtension.test(cleaned) || qualified.test(cleaned) ? cleaned : '';
+              };
+              const referenceAt = (event) => {
+                const root = document.querySelector('[data-rune-a11y]');
+                if (!root) return '';
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                  const node = walker.currentNode;
+                  const text = node.nodeValue || '';
+                  const tokens = [...text.matchAll(/\S+/g)];
+                  for (let index = 0; index < tokens.length; index++) {
+                    const token = tokens[index];
+                    const start = token.index;
+                    // Include a following locator/token for Python's `File "…", line N` form.
+                    const end = index + 1 < tokens.length && /^File$/.test(token[0])
+                      ? tokens[Math.min(index + 3, tokens.length - 1)].index + tokens[Math.min(index + 3, tokens.length - 1)][0].length
+                      : start + token[0].length;
+                    const value = referenceCandidate(text.slice(start, end));
+                    if (!value) continue;
+                    const range = document.createRange();
+                    range.setStart(node, start);
+                    range.setEnd(node, end);
+                    if (runePointInRect(range.getBoundingClientRect(), event)) return value;
+                  }
+                }
+                return '';
+              };
+              installRuneLinkWhenReady('code', (anchor, event) => {
+                // Anchors are handled by the file/external adapters. This listener is only for
+                // plain text references; the anchor argument is intentionally unused.
+                const ref = referenceAt(event);
+                if (!ref) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                try {
+                  $${openCodeCallback};
+                } catch (error) {
+                  if (window.console && window.console.warn) {
+                    window.console.warn('Failed to forward Rune code reference to IntelliJ', error);
+                  }
+                }
+              });
+            })();
+            """
+                .trimIndent()
+        return script
+    }
+
     fun buildExternalLinkHandlerScript(openExternalCallback: String): String {
         @Language("JavaScript")
         val script =
@@ -91,6 +150,7 @@ internal object OpenCodeRuneLinkScripts {
             (() => {
               $$KIT
               installRuneLinkWhenReady('external', (anchor, event) => {
+                if (!anchor) return;
                 const target = runeAnchorHref(anchor);
                 if (!target.external || !/^https?:\/\//i.test(target.href)) return;
                 event.preventDefault();

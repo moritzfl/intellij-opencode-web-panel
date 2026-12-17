@@ -169,6 +169,12 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openExternalCallback = callback,
                         rune = true,
                     ),
+                "runeCodeNav" to
+                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                        enabled = true,
+                        openCodeCallback = callback,
+                        rune = true,
+                    ),
                 "runeDiffNav" to
                     OpenCodeBrowserSnippets.buildDiffNavigationScript(
                         enabled = true,

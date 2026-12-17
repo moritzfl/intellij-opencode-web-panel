@@ -117,7 +117,13 @@ internal object OpenCodeBrowserSnippets {
         enabled: Boolean,
         openCodeCallback: String?,
         rune: Boolean,
-    ): String? = OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
+    ): String? {
+        if (rune) {
+            if (!enabled || openCodeCallback == null) return null
+            return OpenCodeRuneLinkScripts.buildCodeNavigationScript(openCodeCallback)
+        }
+        return OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
+    }
 
     /**
      * Uses the available content width in CLI 2.x without changing responsive breakpoints. On 1.18

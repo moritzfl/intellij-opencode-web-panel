@@ -100,6 +100,12 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openCodeCallback = "window.__codeCalls.push(ref)",
                     ),
+                "runeCode" to
+                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                        enabled = true,
+                        openCodeCallback = "window.__codeCalls.push(ref)",
+                        rune = true,
+                    ),
                 "diffs" to
                     OpenCodeBrowserSnippets.buildDiffNavigationScript(
                         enabled = true,

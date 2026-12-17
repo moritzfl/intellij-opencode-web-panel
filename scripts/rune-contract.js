@@ -32,7 +32,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
           model: { providerID: 'test', id: 'test' }, finish: 'stop',
           time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
           content: [tool(editID, 'edit', 'src/Main.kt', 'edit'), tool(writeID, 'write', 'README.md', 'write'),
-            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3).' }] },
+            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3), and src/Main.kt:L1.' }] },
         { id: `msg_rune_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
       ] },
     });
@@ -99,6 +99,43 @@ async (page, { origin, workspace, authorization, snippets }) => {
         JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
     assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
       'Rune external link was not forwarded');
+    await rune.evaluate(() => { window.__codeCalls = []; });
+    await rune.evaluate(snippets.runeCode);
+    const codePoint = await rune.evaluate(() => {
+      const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const at = (node.nodeValue || '').indexOf('src/Main.kt:L1');
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + 'src/Main.kt:L1'.length);
+        const rect = range.getBoundingClientRect();
+        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+      }
+      throw new Error('inline reference not found');
+    });
+    await rune.mouse.click(...codePoint);
+    await rune.waitForFunction(() => window.__codeCalls.length > 0, null, { timeout: 5000 });
+    assert(await rune.evaluate(() => window.__codeCalls.at(-1)) === 'src/Main.kt:L1',
+      'Rune inline code reference was not forwarded');
+    const codeCalls = await rune.evaluate(() => window.__codeCalls.length);
+    const prosePoint = await rune.evaluate(() => {
+      const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        const at = (node.nodeValue || '').indexOf('Rune complete');
+        if (at < 0) continue;
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + 'Rune'.length);
+        const rect = range.getBoundingClientRect();
+        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
+      }
+      throw new Error('prose control not found');
+    });
+    await rune.mouse.click(...prosePoint);
+    await rune.waitForTimeout(250);
+    assert(await rune.evaluate(() => window.__codeCalls.length) === codeCalls,
+      'Rune prose triggered code navigation');
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await rune.keyboard.press('Escape');
