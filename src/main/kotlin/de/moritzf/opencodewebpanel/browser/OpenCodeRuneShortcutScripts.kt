@@ -97,6 +97,8 @@ internal object OpenCodeRuneShortcutScripts {
               };
               const target = document.querySelector('canvas[data-rune-canvas]') ||
                 (document.activeElement instanceof Element ? document.activeElement : document);
+              const eventKey = (binding) => binding.shiftKey && binding.key.length === 1
+                ? binding.key.toUpperCase() : binding.key;
               const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
               if (target.matches?.('canvas[data-rune-canvas]') && document.activeElement !== target) {
                 target.focus({ preventScroll: true });
@@ -121,15 +123,11 @@ internal object OpenCodeRuneShortcutScripts {
                   for (const chord of sequence) {
                     const binding = parse(chord);
                     const event = new KeyboardEvent('keydown', {
-                      ...binding, bubbles: true, cancelable: true, composed: true,
+                      ...binding, key: eventKey(binding), bubbles: true, cancelable: true, composed: true,
                       repeat: false, isComposing: false,
                     });
                     target.dispatchEvent(event);
                     handled = handled || event.defaultPrevented;
-                    target.dispatchEvent(new KeyboardEvent('keyup', {
-                      ...binding, bubbles: true, cancelable: true, composed: true,
-                      repeat: false, isComposing: false,
-                    }));
                     if (sequence.length > 1) await frame();
                   }
                   if (handled) return;

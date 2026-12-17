@@ -1,5 +1,6 @@
 async (page, { origin, workspace, authorization, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  let step = 'setup';
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
   });
@@ -37,6 +38,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       ] },
     });
     assert(imported.ok(), `Rune transcript import failed: ${await imported.text()}`);
+    step = 'boot';
     await rune.goto(origin);
     await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     const query = 'session=' + encodeURIComponent(id) + '&directory=' + encodeURIComponent(workspace);
@@ -44,6 +46,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const summary = rune.locator('[data-rune-a11y] button[aria-expanded]').filter({ hasText: 'Main.kt' })
       .filter({ hasText: 'README.md' }).first();
     await summary.waitFor({ timeout: 30000 });
+    step = 'diff';
     await rune.evaluate(() => { window.__diffCalls = []; });
     await rune.evaluate(snippets.runeDiffs);
     assert(await rune.evaluate(() => window.__opencodeIntellijRuneDiffNavInstalled === true),
@@ -73,6 +76,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
       .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
       null, { timeout: 5000 });
+    step = 'links';
     await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
     await rune.evaluate(snippets.runeFiles);
     await rune.evaluate(snippets.runeExternal);
@@ -99,6 +103,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
         JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
     assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
       'Rune external link was not forwarded');
+    step = 'code';
     await rune.evaluate(() => { window.__codeCalls = []; });
     await rune.evaluate(snippets.runeCode);
     const codePoint = await rune.evaluate(() => {
@@ -136,6 +141,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForTimeout(250);
     assert(await rune.evaluate(() => window.__codeCalls.length) === codeCalls,
       'Rune prose triggered code navigation');
+    step = 'input';
+    await rune.locator('#composer').waitFor({ timeout: 15000 });
     const composerPoint = await rune.evaluate(() => {
       const rect = document.querySelector('#composer').getBoundingClientRect();
       return [rect.left + rect.width / 2, rect.top + 20];
@@ -154,6 +161,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.drop);
     assert(await rune.evaluate(() => window.__dropResult) === true,
       'Rune file/reference drop was not acknowledged');
+    step = 'commands';
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await rune.keyboard.press('Escape');
@@ -170,6 +178,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       await rune.keyboard.press('Escape');
       await rune.waitForFunction(() => !location.search.includes('settings'), null, { timeout: 5000 });
     };
+    step = 'keybinds';
     const setKeybind = async spec => {
       await closeSettings();
       await rune.evaluate(value => {
@@ -197,10 +206,12 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await closeSettings();
+    step = 'features';
     await rune.evaluate(() => { window.__cursors = []; window.__heartbeats = []; window.__chunkCalls = []; });
     await rune.evaluate(snippets.cursor);
     await rune.evaluate(snippets.heartbeat);
     await rune.evaluate(snippets.chunks);
+    await rune.locator('#composer').waitFor({ timeout: 15000 });
     const cursorPoint = await rune.evaluate(() => {
       const rect = document.querySelector('#composer').getBoundingClientRect();
       return [rect.left + rect.width / 2, rect.top + 20];
@@ -270,6 +281,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
       'Rune promotional toggle-off did not restore native storage');
     await promo.close();
+    step = 'review';
     const reviewContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     });
@@ -278,9 +290,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await review.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     await review.evaluate(() => { window.__diffCalls = []; });
     await review.evaluate(snippets.runeDiffs);
-    await review.locator('canvas[data-rune-canvas]').focus();
-    const reviewModifier = (await review.evaluate(() => navigator.platform)).includes('Mac') ? 'Meta' : 'Control';
-    await review.keyboard.press(`${reviewModifier}+Shift+R`);
+    await review.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+    await review.evaluate(snippets.runeCommands.ToggleReviewPanel);
     await review.waitForTimeout(500);
     if (!await review.locator('#review-tree-rows').count()) {
       const reviewLauncher = review.getByRole('button', { name: 'Review', exact: true }).first();
@@ -300,6 +311,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review header target mismatch: ${JSON.stringify(call)}`);
     await reviewContext.close();
+    step = 'auto-accept';
     const auto = await context.newPage();
     await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
     await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -324,6 +336,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await auto.close();
     assert(errors.length === 0, `Rune page errors: ${errors.join('; ')}`);
     console.log('PASS Rune routes, diffs, links, input, commands, keybinds, and Auto-Accept');
+  } catch (error) {
+    throw new Error(`${step}: ${error.message}`);
   } finally {
     await context.close();
   }
