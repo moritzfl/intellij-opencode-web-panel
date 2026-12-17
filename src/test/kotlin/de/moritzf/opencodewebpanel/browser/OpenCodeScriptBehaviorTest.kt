@@ -108,6 +108,34 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
+    fun storageMirrorStripsPermissionsFromBothSettingsGenerations() {
+        runJavaScript(
+            mapOf(
+                "sync" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "reports.push(JSON.parse(payload))",
+                    ),
+            ),
+            """
+            const reports = [];
+            const value = () => JSON.stringify({
+              general: { locale: 'en' }, permissions: { autoApprove: true },
+            });
+            localStorage.setItem('settings.v3', value());
+            localStorage.setItem('opencode.global.dat:settings.v3', value());
+            eval(scripts.sync);
+            flushTimers();
+            const snapshot = reports.pop();
+            for (const key of ['settings.v3', 'opencode.global.dat:settings.v3']) {
+              const settings = JSON.parse(snapshot[key]);
+              assert.equal(settings.permissions, undefined, key + ' leaked permissions');
+              assert.equal(settings.general.locale, 'en');
+            }
+            """,
+        )
+    }
+
+    @Test
     fun autoAcceptStateReadsTheProjectOverrideAndReportsChanges() {
         runJavaScript(
             mapOf(

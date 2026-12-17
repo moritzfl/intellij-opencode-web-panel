@@ -93,12 +93,11 @@ internal object OpenCodeServerProtocol {
         version: String?,
         directory: String? = null,
     ): String {
-        // The id-less /server/<key>/session shell has no page content in OpenCode 1.18.29.
-        // Home is a real landing page and lets OpenCode restore its own tabs/session selection.
-        if (sessionId.isNullOrBlank()) return buildServerRootUrl(serverUrl) + "/"
         if (isRuneWebUi(version)) {
             val parameters = buildList {
-                add("session=" + java.net.URLEncoder.encode(sessionId, StandardCharsets.UTF_8))
+                if (!sessionId.isNullOrBlank()) {
+                    add("session=" + java.net.URLEncoder.encode(sessionId, StandardCharsets.UTF_8))
+                }
                 if (!directory.isNullOrBlank()) {
                     add(
                         "directory=" +
@@ -106,8 +105,12 @@ internal object OpenCodeServerProtocol {
                     )
                 }
             }
+            if (parameters.isEmpty()) return buildServerRootUrl(serverUrl) + "/"
             return buildServerRootUrl(serverUrl) + "/?" + parameters.joinToString("&")
         }
+        // The id-less /server/<key>/session shell has no page content in OpenCode 1.18.29.
+        // Home is a real landing page and lets OpenCode restore its own tabs/session selection.
+        if (sessionId.isNullOrBlank()) return buildServerRootUrl(serverUrl) + "/"
         val base =
             "${buildServerRootUrl(serverUrl)}/server/${encodeDirectory(buildOrigin(serverUrl))}/session"
         return "$base/$sessionId"

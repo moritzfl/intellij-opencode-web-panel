@@ -457,13 +457,16 @@ internal class OpenCodeBrowserShortcutHandler(
             if (command.classicBindings.isEmpty() && wireProtocol != OpenCodeWireProtocol.V2_CLI)
                 return false
             if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
+            // Rune's home.toggle opens session search, not the Home route handled by this action.
+            if (
+                OpenCodeServerProtocol.isRuneWebUi(version) &&
+                    command == OpenCodeBrowserCommand.TOGGLE_HOME
+            )
+                return false
             if (command.scope == OpenCodeCommandScope.PANEL) return true
             val path = runCatching { URI(pageUrl.orEmpty()).path }.getOrNull() ?: return false
             val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl)
             if (OpenCodeServerProtocol.isRuneWebUi(version)) {
-                // Rune's home.toggle opens session search, not the Home route handled by this
-                // action.
-                if (command == OpenCodeBrowserCommand.TOGGLE_HOME) return false
                 return when (command.scope) {
                     OpenCodeCommandScope.PANEL -> true
                     OpenCodeCommandScope.COMPOSER ->

@@ -30,7 +30,8 @@ internal object OpenCodeStorageScripts {
         $PERSISTED_STORAGE_KEY_FILTER_JS
         $PERMISSION_SETTINGS_JS
         const mirrorValue = (key, value) => rewriteLoopbackServerRefs(
-          key === settingsKey ? withoutPermissionSettings(value) : value
+          key === 'settings.v3' || key === 'opencode.global.dat:settings.v3'
+            ? withoutPermissionSettings(value) : value
         );
         """
             .trimIndent()

@@ -432,6 +432,23 @@ class OpenCodeServerProtocolTest {
                 "2.6.1",
             )
         assertEquals("http://127.0.0.1:60482/?session=ses_abc123", rune)
+        assertEquals(
+            "http://127.0.0.1:60482/?directory=%2Ftmp%2Fproject",
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                "http://127.0.0.1:60482/",
+                null,
+                "2.6.1",
+                "/tmp/project",
+            ),
+        )
+        assertEquals(
+            "http://127.0.0.1:60482/",
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                "http://127.0.0.1:60482/",
+                null,
+                "2.6.1",
+            ),
+        )
         assertEquals("ses_abc123", OpenCodeServerProtocol.sessionIdFromUrl(rune))
         assertEquals(
             "ses_abc123",
