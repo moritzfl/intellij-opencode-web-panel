@@ -147,10 +147,13 @@ try {
   }
   await startServer(origin);
   const env = { ...process.env, OPENCODE_SERVER_PASSWORD: password };
-  process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
+  const identity = await (await fetch(`${origin}/api/info`, { headers: { Authorization: authorization } })).json();
+  const version = identity.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [0, 0, 0];
+  const rune = version[0] > 2 || (version[0] === 2 && version[1] >= 6);
+  if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
   process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
-  const scenario = await readFile(path.join(repo, 'scripts/browser-contract.js'), 'utf8');
-  const stallOrigin = await stallingProxy(origin);
+  const scenario = await readFile(path.join(repo, rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
+  const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
   const code = `async (page) => { await (${scenario})(page, ${JSON.stringify({ origin, serverKey, workspace, authorization, snippets, stallOrigin })}); return 'OCWP_BROWSER_CONTRACT_OK'; }`;
   const filename = path.join(root, 'scenario.js');

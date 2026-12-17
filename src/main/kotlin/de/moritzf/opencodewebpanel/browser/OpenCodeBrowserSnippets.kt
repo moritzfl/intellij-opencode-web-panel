@@ -84,6 +84,12 @@ internal object OpenCodeBrowserSnippets {
             requiredPageUrl,
         )
 
+    /** Dispatches through Rune's live keymap instead of Solid's layout-specific chord lists. */
+    fun buildRuneShortcutDispatchScript(
+        bindings: List<Pair<String?, String>>,
+        requiredPageUrl: String? = null,
+    ): String = OpenCodeRuneShortcutScripts.buildShortcutDispatchScript(bindings, requiredPageUrl)
+
     fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String? =
         OpenCodeNavigationScripts.buildExternalLinkHandlerScript(enabled, openExternalCallback)
 
@@ -343,9 +349,9 @@ internal object OpenCodeBrowserSnippets {
      * multi-file patch rows also send the reconstructed relative path to pick the row.
      * Review/turn-summary rows and the whole-turn indicator still send the user `messageID` (+
      * optional file path) for `session.diff`. CLI 2.x Changes Git/Branch adds a fourth `vcsMode`
-     * line (`working`/`branch`). Forwards `messageID + "\n" + filePath + "\n" + partID + "\n" +
-     * vcsMode` (each may be empty) to the JVM via [openDiffCallback]. Returns null when disabled or
-     * without a callback.
+     * line (`working`/`branch`) and an optional fifth frontend line for Rune. Forwards these values
+     * (each may be empty) to the JVM via [openDiffCallback]. Returns null when disabled or without
+     * a callback.
      */
     fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String? =
         OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback)

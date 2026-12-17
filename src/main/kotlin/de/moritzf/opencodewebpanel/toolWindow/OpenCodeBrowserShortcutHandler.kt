@@ -309,6 +309,7 @@ internal class OpenCodeBrowserShortcutHandler(
                                 connection.browserUrl,
                                 browser.cefBrowser.url,
                                 connection.wireProtocol,
+                                connection.version,
                             )
                 }
 
@@ -345,7 +346,15 @@ internal class OpenCodeBrowserShortcutHandler(
             val connection = serverManager.getConnection() ?: return false
             val serverUrl = connection.browserUrl
             val pageUrl = browser.cefBrowser.url
-            if (!isCommandAvailable(command, serverUrl, pageUrl, connection.wireProtocol))
+            if (
+                !isCommandAvailable(
+                    command,
+                    serverUrl,
+                    pageUrl,
+                    connection.wireProtocol,
+                    connection.version,
+                )
+            )
                 return false
             // A delayed JCEF script must not turn a project toggle into a global toggle
             // after navigation to a draft or Home.
@@ -353,18 +362,32 @@ internal class OpenCodeBrowserShortcutHandler(
                 command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT && !serverManager.ownsProcess
             if (scoped && verifiedSession?.matchesSharedProject(connection, pageUrl) != true)
                 return false
-            val keybinds =
-                resolveOpenCodeKeybinds(
-                    command,
-                    OpenCodeSettingsState.getInstance()
-                        .localStorageSnapshot(serverManager.backendId),
-                )
             val script =
-                OpenCodeBrowserSnippets.buildShortcutDispatchScript(
-                    keybinds.newLayout,
-                    keybinds.classic,
-                    requiredPageUrl = if (scoped) pageUrl else null,
-                ) ?: return false
+                if (OpenCodeServerProtocol.isRuneWebUi(connection.version)) {
+                    val bindings =
+                        command.newLayoutBindings.map { binding ->
+                            val commandID =
+                                if (command == OpenCodeBrowserCommand.CANCEL_OR_STOP) "prompt.stop"
+                                else binding.commandID
+                            commandID to binding.defaultKeybind
+                        }
+                    OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
+                        bindings,
+                        requiredPageUrl = if (scoped) pageUrl else null,
+                    )
+                } else {
+                    val keybinds =
+                        resolveOpenCodeKeybinds(
+                            command,
+                            OpenCodeSettingsState.getInstance()
+                                .localStorageSnapshot(serverManager.backendId),
+                        )
+                    OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+                        keybinds.newLayout,
+                        keybinds.classic,
+                        requiredPageUrl = if (scoped) pageUrl else null,
+                    ) ?: return false
+                }
             browser.cefBrowser.executeJavaScript(
                 script,
                 OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
@@ -422,18 +445,44 @@ internal class OpenCodeBrowserShortcutHandler(
             serverUrl: String?,
             pageUrl: String?,
             wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
+        ): Boolean = isCommandAvailable(command, serverUrl, pageUrl, wireProtocol, version = null)
+
+        fun isCommandAvailable(
+            command: OpenCodeBrowserCommand,
+            serverUrl: String?,
+            pageUrl: String?,
+            wireProtocol: OpenCodeWireProtocol,
+            version: String?,
         ): Boolean {
             if (command.classicBindings.isEmpty() && wireProtocol != OpenCodeWireProtocol.V2_CLI)
                 return false
             if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
             if (command.scope == OpenCodeCommandScope.PANEL) return true
             val path = runCatching { URI(pageUrl.orEmpty()).path }.getOrNull() ?: return false
+            val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl)
+            if (OpenCodeServerProtocol.isRuneWebUi(version)) {
+                // Rune's home.toggle opens session search, not the Home route handled by this
+                // action.
+                if (command == OpenCodeBrowserCommand.TOGGLE_HOME) return false
+                return when (command.scope) {
+                    OpenCodeCommandScope.PANEL -> true
+                    OpenCodeCommandScope.COMPOSER ->
+                        sessionID != null ||
+                            path == "/new-session" ||
+                            pageUrl?.contains("directory=") == true
+                    OpenCodeCommandScope.SESSION -> sessionID != null
+                    OpenCodeCommandScope.DRAFT ->
+                        sessionID == null &&
+                            (path == "/new-session" ||
+                                pageUrl?.contains("directory=") == true ||
+                                pageUrl?.contains("draftId=") == true)
+                }
+            }
             return when (command.scope) {
                 OpenCodeCommandScope.PANEL -> true
                 OpenCodeCommandScope.COMPOSER ->
                     path == "/new-session" || Regex("/session(?:/|$)").containsMatchIn(path)
-                OpenCodeCommandScope.SESSION ->
-                    OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) != null
+                OpenCodeCommandScope.SESSION -> sessionID != null
                 OpenCodeCommandScope.DRAFT -> path == "/new-session"
             }
         }

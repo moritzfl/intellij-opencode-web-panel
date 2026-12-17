@@ -90,7 +90,7 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback =
-                            "window.__diffCalls.push({messageID, filePath, partID, vcsMode})",
+                            "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
                     ),
                 "chunks" to
                     OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
@@ -133,6 +133,19 @@ object OpenCodeBrowserContractExport {
                 "commands" to
                     OpenCodeBrowserCommand.entries.associate { command ->
                         command.intellijActionID.substringAfterLast('.') to dispatch(command)
+                    },
+                "runeCommands" to
+                    OpenCodeBrowserCommand.entries.associate { command ->
+                        val bindings =
+                            command.newLayoutBindings.map { binding ->
+                                val commandID =
+                                    if (command == OpenCodeBrowserCommand.CANCEL_OR_STOP)
+                                        "prompt.stop"
+                                    else binding.commandID
+                                commandID to binding.defaultKeybind
+                            }
+                        command.intellijActionID.substringAfterLast('.') to
+                            OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(bindings)
                     },
             )
         val target = Path.of(output)

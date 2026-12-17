@@ -1,0 +1,124 @@
+async (page, { origin, workspace, authorization, snippets }) => {
+  const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  const context = await page.context().browser().newContext({
+    extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+  });
+  const errors = [];
+  try {
+    const rune = await context.newPage();
+    rune.on('pageerror', error => errors.push(error.message));
+    const created = await rune.request.post(`${origin}/api/session`, {
+      data: { title: 'Rune contract', location: { directory: workspace } },
+    });
+    assert(created.ok(), `Rune session creation failed: ${created.status()}`);
+    const session = (await created.json()).data;
+    const suffix = Date.now().toString(36);
+    const id = session.id + 'rune' + suffix;
+    const userID = `msg_rune_user_${suffix}`;
+    const editID = `call_rune_edit_${suffix}`;
+    const writeID = `call_rune_write_${suffix}`;
+    const patchID = `call_rune_patch_${suffix}`;
+    const now = Date.now();
+    const patch = (file, text) => `--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+${text}\n`;
+    const tool = (toolID, name, path, text) => ({
+      type: 'tool', id: toolID, name, time: { created: now + 1, completed: now + 2 },
+      state: { status: 'completed', input: { path }, content: [{ type: 'text', text: 'Updated.' }],
+        metadata: { files: [{ file: path, additions: 1, deletions: 1, status: 'modified', patch: patch(path, text) }] } },
+    });
+    const imported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id, title: 'Rune diff contract' }, messages: [
+        { id: userID, type: 'user', text: 'Rune fixture', time: { created: now } },
+        { id: `msg_rune_assistant_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, finish: 'stop',
+          time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
+          content: [tool(editID, 'edit', 'src/Main.kt', 'edit'), tool(writeID, 'write', 'README.md', 'write'),
+            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete.' }] },
+        { id: `msg_rune_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
+      ] },
+    });
+    assert(imported.ok(), `Rune transcript import failed: ${await imported.text()}`);
+    await rune.goto(origin);
+    await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    const query = 'session=' + encodeURIComponent(id) + '&directory=' + encodeURIComponent(workspace);
+    await rune.goto(`${origin}/?${query}`);
+    const summary = rune.locator('[data-rune-a11y] button[aria-expanded]').filter({ hasText: 'Main.kt' })
+      .filter({ hasText: 'README.md' }).first();
+    await summary.waitFor({ timeout: 30000 });
+    await rune.evaluate(() => { window.__diffCalls = []; });
+    await rune.evaluate(snippets.diffs);
+    assert(await rune.evaluate(() => window.__opencodeIntellijRuneDiffNavInstalled === true),
+      'Rune diff adapter did not install');
+    await summary.click({ modifiers: ['Alt'], force: true });
+    await rune.waitForFunction(() => window.__diffCalls.length === 1, null, { timeout: 15000 });
+    let call = await rune.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.messageID === userID && call?.filePath === '' && call?.partID === '' &&
+      call?.frontend === 'rune-summary', `Rune summary target mismatch: ${JSON.stringify(call)}`);
+    assert(await summary.getAttribute('aria-expanded') === 'false', 'Alt+Click toggled the Rune summary');
+    await summary.click({ force: true });
+    const main = rune.getByRole('button', { name: 'src/Main.kt', exact: true }).first();
+    const readme = rune.getByRole('button', { name: 'README.md', exact: true }).first();
+    await main.waitFor();
+    await main.click({ modifiers: ['Alt'], force: true });
+    await rune.waitForFunction(() => window.__diffCalls.length === 2, null, { timeout: 15000 });
+    call = await rune.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === patchID &&
+      call?.frontend === 'rune', `Rune repeated-edit target mismatch: ${JSON.stringify(call)}`);
+    assert(await main.getAttribute('aria-expanded') === 'false', 'Alt+Click toggled the Rune file row');
+    await readme.click({ modifiers: ['Alt'], force: true });
+    await rune.waitForFunction(() => window.__diffCalls.length === 3, null, { timeout: 15000 });
+    call = await rune.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.messageID === userID && call?.filePath === 'README.md' && call?.partID === writeID &&
+      call?.frontend === 'rune', `Rune write target mismatch: ${JSON.stringify(call)}`);
+    await main.click({ force: true });
+    await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
+      .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
+      null, { timeout: 5000 });
+    await rune.evaluate(snippets.runeCommands.OpenSettings);
+    await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
+    await rune.keyboard.press('Escape');
+    await rune.waitForFunction(() => !location.search.includes('settings'), null, { timeout: 5000 });
+    await rune.evaluate(snippets.runeCommands.NewSession);
+    await rune.waitForFunction(oldID => !location.href.includes(oldID), id, { timeout: 8000 });
+    const existing = await rune.request.get(`${origin}/api/session/${id}`);
+    const existingJson = await existing.json();
+    const existingInfo = existingJson.data || existingJson;
+    assert(existing.ok() && existingInfo.time?.archived !== true,
+      'New Session archived the existing Rune conversation');
+    const closeSettings = async () => {
+      if (!rune.url().includes('settings')) return;
+      await rune.keyboard.press('Escape');
+      await rune.waitForFunction(() => !location.search.includes('settings'), null, { timeout: 5000 });
+    };
+    const setKeybind = async spec => {
+      await closeSettings();
+      await rune.evaluate(value => {
+        const key = 'opencode.global.dat:settings.v3';
+        let settings = {};
+        try { settings = JSON.parse(localStorage.getItem(key) || '{}'); } catch (_) {}
+        settings.keybinds = { ...(settings.keybinds || {}), 'settings.open': value };
+        localStorage.setItem(key, JSON.stringify(settings));
+      }, spec);
+      await rune.reload();
+      await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      await rune.waitForTimeout(400);
+    };
+    for (const spec of ['mod+alt+shift+j', 'alt+semicolon', 'mod+alt+j mod+alt+k']) {
+      await setKeybind(spec);
+      await rune.evaluate(snippets.runeCommands.OpenSettings);
+      await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 })
+        .catch(() => { throw new Error('Rune shortcut did not open Settings for ' + spec); });
+    }
+    await setKeybind('none');
+    await rune.evaluate(snippets.runeCommands.OpenSettings);
+    await rune.waitForTimeout(500);
+    assert(!rune.url().includes('settings'), 'Unbound Rune command still dispatched');
+    await setKeybind('mod+notakey');
+    await rune.evaluate(snippets.runeCommands.OpenSettings);
+    await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
+    await closeSettings();
+    assert(errors.length === 0, `Rune page errors: ${errors.join('; ')}`);
+    console.log('PASS Rune routes, diffs, commands, custom/unbound/invalid/multi-stroke keybinds');
+  } finally {
+    await context.close();
+  }
+}

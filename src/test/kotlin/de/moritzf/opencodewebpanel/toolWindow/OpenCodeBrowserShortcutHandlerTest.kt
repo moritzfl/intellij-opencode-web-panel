@@ -136,6 +136,29 @@ class OpenCodeBrowserShortcutHandlerTest {
     }
 
     @Test
+    fun runeQueryRoutesUseTheirOwnScopesAndRejectMismatchedHome() {
+        val origin = "http://127.0.0.1:4141"
+        val session = "$origin/?session=ses_123"
+        val draft = "$origin/?directory=%2Ftmp%2Fproject"
+        fun available(command: OpenCodeBrowserCommand, url: String) =
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                command,
+                origin,
+                url,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+            )
+
+        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
+        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, draft))
+        assertTrue(available(OpenCodeBrowserCommand.FIND_IN_SESSION, session))
+        assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, draft))
+        assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
+        assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
+        assertFalse(available(OpenCodeBrowserCommand.TOGGLE_HOME, session))
+    }
+
+    @Test
     fun unverifiedCommandsAreNotForwarded() {
         // tab.reopenClosed has two owners (side pane vs. tab) and did not reopen a tab when
         // dispatched; bottom.toggle only exists once the bottom pane has content. Neither is
