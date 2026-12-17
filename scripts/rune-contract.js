@@ -282,6 +282,28 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
       'Rune promotional toggle-off did not restore native storage');
     await promo.close();
+    step = 'path-hover';
+    const hoverContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+    });
+    const hover = await hoverContext.newPage();
+    await hover.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+    const hoverTab = hover.getByRole('tab').filter({ hasText: 'Rune diff contract' }).first();
+    await hoverTab.waitFor({ timeout: 30000 });
+    await hover.evaluate(snippets.runePathHover);
+    const hoverPoint = await hoverTab.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    });
+    await hover.mouse.move(...hoverPoint);
+    const pathPreview = hover.locator('[data-opencode-intellij-path-preview]');
+    await pathPreview.waitFor({ state: 'visible', timeout: 10000 });
+    const previewText = await pathPreview.textContent();
+    assert(previewText.includes('Rune diff contract') && previewText.includes(workspace),
+      'Rune path preview lost the session title or directory');
+    await hover.mouse.move(5, 500);
+    await pathPreview.waitFor({ state: 'hidden', timeout: 5000 });
+    await hoverContext.close();
     step = 'response-model';
     const responseContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',

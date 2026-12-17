@@ -264,11 +264,19 @@ internal object OpenCodeBrowserSnippets {
     fun buildPathHoverPreviewScript(
         enabled: Boolean,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.UNKNOWN,
-    ): String? =
-        OpenCodePathHoverScripts.buildPathHoverPreviewScript(
+    ): String? = buildPathHoverPreviewScript(enabled, wireProtocol, rune = false)
+
+    fun buildPathHoverPreviewScript(
+        enabled: Boolean,
+        wireProtocol: OpenCodeWireProtocol,
+        rune: Boolean,
+    ): String? {
+        if (rune) return if (enabled) OpenCodeRuneOverlays.buildPathHoverPreviewScript() else null
+        return OpenCodePathHoverScripts.buildPathHoverPreviewScript(
             enabled,
             clampTabPreviewDelay = wireProtocol != OpenCodeWireProtocol.V2_CLI,
         )
+    }
 
     /**
      * Signals the IDE that the page raised a failed lazy-chunk import — the error OpenCode's own

@@ -111,13 +111,12 @@ internal class OpenCodePanelInjections(
         )
     val pathHoverPreviewFeature =
         EarlyInjectedFeature(
-            enabledInSettings = {
-                OpenCodeSettingsState.getInstance().fasterPathHoverPreview && isSolidWebUi()
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().fasterPathHoverPreview },
             buildScript = {
                 OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
                     enabled = true,
                     wireProtocol = serverManager.getWireProtocol(),
+                    rune = !isSolidWebUi(),
                 )
             },
         )

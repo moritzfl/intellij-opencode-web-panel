@@ -150,6 +150,12 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
+                "runePathHover" to
+                    OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                        enabled = true,
+                        wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                        rune = true,
+                    ),
                 "compact" to
                     OpenCodeBrowserSnippets.buildCompactLayoutScript(
                         true,

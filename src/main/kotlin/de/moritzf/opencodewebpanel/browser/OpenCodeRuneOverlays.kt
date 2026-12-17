@@ -179,4 +179,121 @@ internal object OpenCodeRuneOverlays {
                 .trimIndent()
         return script
     }
+
+    fun buildPathHoverPreviewScript(): String {
+        @Language("JavaScript")
+        val script =
+            """
+
+            (() => {
+              if (window.__opencodeIntellijRunePathHoverInstalled) return;
+              if (document.querySelector('[data-component="session-composer-dock"], [data-slot="titlebar-v2"]')) return;
+              const canvas = document.querySelector('canvas[data-rune-canvas]');
+              if (!canvas) return;
+              window.__opencodeIntellijRunePathHoverInstalled = true;
+              const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+              const root = document.querySelector('[data-rune-a11y]');
+              if (!root) return;
+              const overlay = document.createElement('div');
+              overlay.setAttribute('data-opencode-intellij-path-preview', '');
+              overlay.style.cssText = 'display:none;position:fixed;z-index:2147483001;pointer-events:none;' +
+                'max-width:min(480px,calc(100vw - 16px));padding:8px 10px;border:1px solid #8884;' +
+                'border-radius:6px;background:Canvas;color:CanvasText;box-shadow:0 4px 16px #0002;' +
+                'font:12px/18px sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;';
+              document.body.appendChild(overlay);
+              let sessionsPromise;
+              let hovered = null;
+              let timer = 0;
+              let generation = 0;
+              const loadSessions = async () => {
+                const directory = new URLSearchParams(location.search).get('directory') || '';
+                const params = new URLSearchParams({ order: 'desc', limit: '500' });
+                if (directory) params.set('location[directory]', directory);
+                const response = await fetch('/api/session?' + params, {
+                  headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                });
+                if (!response.ok) throw new Error('session request failed: ' + response.status);
+                const json = await response.json();
+                const entries = json.data || json;
+                if (!Array.isArray(entries)) throw new Error('invalid session response');
+                const byTitle = new Map();
+                const ambiguous = new Set();
+                for (const session of entries) {
+                  const title = clean(session.title);
+                  if (!title) continue;
+                  if (byTitle.has(title)) ambiguous.add(title);
+                  else byTitle.set(title, session);
+                }
+                for (const title of ambiguous) byTitle.delete(title);
+                return byTitle;
+              };
+              const sessions = () => sessionsPromise ||= loadSessions().catch(() => new Map());
+              const hide = () => {
+                generation++;
+                clearTimeout(timer);
+                hovered = null;
+                overlay.style.display = 'none';
+              };
+              const position = (tab) => {
+                const rect = tab.getBoundingClientRect();
+                overlay.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - overlay.offsetWidth - 8)) + 'px';
+                overlay.style.top = Math.min(rect.bottom + 6, window.innerHeight - overlay.offsetHeight - 8) + 'px';
+              };
+              const preview = async (tab) => {
+                const title = clean(tab.textContent);
+                const current = ++generation;
+                clearTimeout(timer);
+                hovered = tab;
+                overlay.style.display = 'none';
+                if (!title) return;
+                timer = setTimeout(async () => {
+                  let byTitle = await sessions();
+                  let session = byTitle.get(title);
+                  if (!session) {
+                    // A tab created after the initial read gets one fresh lookup, never a guess.
+                    sessionsPromise = loadSessions().catch(() => new Map());
+                    byTitle = await sessions();
+                    session = byTitle.get(title);
+                  }
+                  if (current !== generation || hovered !== tab || !session) return;
+                  const directory = clean(session.location?.directory || session.directory);
+                  if (!directory) return;
+                  const project = directory.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || directory;
+                  overlay.replaceChildren();
+                  const heading = document.createElement('div');
+                  heading.style.fontWeight = '600';
+                  heading.textContent = clean(session.title) || title;
+                  const path = document.createElement('div');
+                  path.style.opacity = '0.75';
+                  path.textContent = project + '\n' + directory;
+                  overlay.append(heading, path);
+                  overlay.style.display = 'block';
+                  position(tab);
+                }, 250);
+              };
+              const tabAt = (event) => [...root.querySelectorAll('[role="tab"]')].find(tab => {
+                const rect = tab.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0 &&
+                  event.clientX >= rect.left && event.clientX <= rect.right &&
+                  event.clientY >= rect.top && event.clientY <= rect.bottom;
+              }) || null;
+              document.addEventListener('pointermove', (event) => {
+                const tab = tabAt(event);
+                if (tab === hovered) return;
+                if (!tab) {
+                  hide();
+                  return;
+                }
+                preview(tab).catch(() => hide());
+              }, true);
+              document.addEventListener('pointerdown', hide, true);
+              window.addEventListener('resize', hide);
+              document.addEventListener('scroll', hide, true);
+              document.addEventListener('visibilitychange', () => { if (document.hidden) hide(); });
+              sessions().catch(() => {});
+            })();
+            """
+                .trimIndent()
+        return script
+    }
 }

@@ -180,6 +180,12 @@ class OpenCodeInjectedScriptSyntaxTest {
                         enabled = true,
                         rune = true,
                     ),
+                "runePathHover" to
+                    OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                        enabled = true,
+                        wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                        rune = true,
+                    ),
                 "runeDiffNav" to
                     OpenCodeBrowserSnippets.buildDiffNavigationScript(
                         enabled = true,
