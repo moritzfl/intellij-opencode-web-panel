@@ -232,7 +232,7 @@ internal object OpenCodeBrowserSnippets {
         OpenCodeAppearanceScripts.buildHidePromotionalTipsScript(enabled)
 
     /**
-     * Shortens OpenCode 1.x's session-tab path popover (Kobalte `openDelay` 2000ms) to
+     * On Solid, shortens OpenCode 1.x's session-tab path popover (Kobalte `openDelay` 2000ms) to
      * [PATH_HOVER_PREVIEW_DELAY_MILLIS], and adds the same styled preview on home project rows and
      * home session rows so a session's git worktree is visible before it is opened.
      *
@@ -260,6 +260,11 @@ internal object OpenCodeBrowserSnippets {
      * even though their Kobalte popover is suppressed while the drawer is open, so they get the
      * same preview — placed above the row when the drawer sits at the viewport bottom. Must be
      * removable by reload (safeguard); the builder returns null when disabled.
+     *
+     * The Rune overload instead uses the canvas accessibility mirror. It reads session tabs by
+     * their accessible title, refreshes a bounded session/project index per hover, and shows a
+     * preview only for a globally unique title with a known directory. This avoids stale title
+     * cache entries and wrong-worktree guesses; Rune Home rows are not currently targeted.
      */
     fun buildPathHoverPreviewScript(
         enabled: Boolean,
