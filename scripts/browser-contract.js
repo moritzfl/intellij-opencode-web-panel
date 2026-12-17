@@ -565,6 +565,98 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await narrowContext.close();
     }
   }
+  if (v2 && version && (Number(version[1]) > 2 || Number(version[2]) > 3 ||
+      (Number(version[2]) === 3 && Number(version[3]) >= 1))) {
+    // Solid 2.3.1+ can collapse adjacent file tools into one row with comma-joined part IDs.
+    // Exercise both real timeline renderers, including their separate turn-diff rows.
+    for (const newTimeline of [false, true]) {
+      const context = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      });
+      try {
+        const grouped = await context.newPage();
+        await grouped.addInitScript(seed);
+        await grouped.addInitScript((variant) => {
+          const settings = JSON.parse(localStorage.getItem('settings.v3') || '{}');
+          settings.general = { ...settings.general, newTimeline: variant, showTurnDiffs: true };
+          localStorage.setItem('settings.v3', JSON.stringify(settings));
+        }, newTimeline);
+        const suffix = Date.now().toString(36);
+        const id = session.id + 'grouped' + suffix;
+        const userID = `msg_contract_group_user_${suffix}`;
+        const partIDs = ['edit', 'write', 'patch'].map(name => `call-contract-group-${name}-${suffix}`);
+        const now = Date.now();
+        const patch = (file, text) => `--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+${text}\n`;
+        const tool = (name, path, text) => ({
+          type: 'tool', id: partIDs[['edit', 'write', 'patch'].indexOf(name)], name,
+          time: { created: now + 1, completed: now + 2 },
+          state: { status: 'completed', input: { path }, content: [{ type: 'text', text: 'Updated.' }],
+            metadata: { files: [{ file: path, additions: 1, deletions: 1, status: 'modified', patch: patch(path, text) }] } },
+        });
+        const imported = await grouped.request.post(`${origin}/api/experimental/session/import`, {
+          headers: { Authorization: authorization },
+          data: { info: { ...session, id, title: 'Grouped diff contract' }, messages: [
+            { id: userID, type: 'user', text: 'Grouped fixture', time: { created: now } },
+            { id: `msg_contract_group_assistant_${suffix}`, type: 'assistant', agent: 'build',
+              model: { providerID: 'test', id: 'test' }, finish: 'stop',
+              time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
+              content: [tool('edit', 'src/Main.kt', 'edit'), tool('write', 'README.md', 'write'),
+                tool('patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Grouped complete.' }] },
+            { id: `msg_contract_group_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
+          ] },
+        });
+        assert(imported.ok(), `Grouped transcript import failed: ${await imported.text()}`);
+        // Imports have no server-side Git snapshot. Supply only the diff response so the real
+        // TurnDiff renderer keeps its rows; the wire gate checks the actual REST contract separately.
+        await grouped.route('**/api/session/*/diff*', route => route.fulfill({
+          status: 200, contentType: 'application/json', body: JSON.stringify({ data: [
+            { file: 'src/Main.kt', patch: patch('src/Main.kt', 'turn'), additions: 1, deletions: 1, status: 'modified' },
+            { file: 'README.md', patch: patch('README.md', 'turn'), additions: 1, deletions: 1, status: 'modified' },
+          ] }),
+        }));
+        await grouped.goto(`${origin}/server/${serverKey}/session/${id}`);
+        await grouped.locator('main [contenteditable=true]').waitFor();
+        await grouped.evaluate(() => { window.__diffCalls = []; });
+        await grouped.evaluate(snippets.diffs);
+        const expectedIDs = partIDs.join(',');
+        const group = grouped.locator('[data-component="collapsed-tool-group"]').first();
+        await group.waitFor();
+        assert(await grouped.locator('[data-timeline-part-ids]').first().getAttribute('data-timeline-part-ids') === expectedIDs,
+          'Grouped timeline did not expose its ordered part IDs');
+        await group.click({ modifiers: ['Alt'] });
+        let call = await grouped.evaluate(() => window.__diffCalls.at(-1));
+        assert(call?.messageID === userID && call?.filePath === '' && call?.partID === expectedIDs,
+          `Collapsed group lost its diff target: ${JSON.stringify(call)}`);
+        await group.click();
+        const rows = group.locator('[data-slot="apply-patch-trigger-content"]');
+        await rows.first().waitFor();
+        await rows.filter({ hasText: 'Main.kt' }).click({ modifiers: ['Alt'] });
+        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
+        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === expectedIDs,
+          `Grouped edit row lost its path or IDs: ${JSON.stringify(call)}`);
+        await rows.filter({ hasText: 'README.md' }).click({ modifiers: ['Alt'] });
+        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
+        assert(call?.filePath === 'README.md' && call?.partID === expectedIDs,
+          `Grouped write row lost its path or IDs: ${JSON.stringify(call)}`);
+        const turnRow = grouped.locator('[data-slot="session-turn-diffs"] [data-slot="apply-patch-trigger-content"]')
+          .filter({ hasText: 'Main.kt' }).first();
+        await turnRow.waitFor();
+        await turnRow.click({ modifiers: ['Alt'] });
+        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
+        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === '',
+          `Turn diff incorrectly used a tool part: ${JSON.stringify(call)}`);
+        await grouped.evaluate(() => { window.__fileCalls = []; });
+        await grouped.evaluate(snippets.files);
+        const icon = group.locator('[data-slot="opencode-intellij-open-file"]').first();
+        await icon.waitFor();
+        await icon.click();
+        const fileCall = await grouped.evaluate(() => window.__fileCalls.at(-1));
+        assert(fileCall?.href === 'src/Main.kt' && fileCall?.partID === expectedIDs,
+          `Grouped open-file icon lost its path or IDs: ${JSON.stringify(fileCall)}`);
+        console.log(`PASS grouped Solid diff/edit rows and turn-diff guard (newTimeline=${newTimeline})`);
+      } finally { await context.close(); }
+    }
+  }
   await page.evaluate(() => { window.__fileCalls = []; window.__codeCalls = []; window.__diffCalls = []; window.__chunkCalls = []; });
   await page.evaluate(snippets.diffs);
   await page.evaluate(snippets.files);

@@ -177,6 +177,7 @@ MARKERS_V2=(
   'composer-editor'
   'session-composer-dock'
   '"data-timeline-row"'
+  '"data-timeline-part-ids"'
   'session-preparing'
   'user-message'
   'new-session-wordmark'
@@ -228,6 +229,9 @@ try {
   fi
   if [ "$LEVEL" -ge 300 ]; then
     MARKERS_V2+=('tips.queue' 'shownAt' 'dismissedAt')
+  fi
+  if [ "$LEVEL" -ge 301 ]; then
+    MARKERS_V2+=('collapsed-tool-group' 'session-turn-diffs')
   fi
   if [ "$LEVEL" -ge 500 ]; then
     MARKERS_V2+=(
