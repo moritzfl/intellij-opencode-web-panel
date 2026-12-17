@@ -200,9 +200,47 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("el.getAttribute('data-timeline-part-ids')"))
         assertTrue(script.contains("[data-component=\"collapsed-tool-group\"]"))
         assertTrue(script.contains("[data-slot=\"session-turn-diffs\"]"))
+    }
+
+    @Test
+    fun buildDiffNavigationScriptSupportsRuneCanvas() {
+        val script =
+            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                enabled = true,
+                openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
+                rune = true,
+            )!!
+
         assertTrue(script.contains("canvas[data-rune-canvas]"))
         assertTrue(script.contains("[data-rune-a11y]"))
         assertTrue(script.contains("rune-summary"))
+        assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
+    }
+
+    @Test
+    fun runeBuildersRespectDisabledSafeguards() {
+        assertNull(
+            OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                "/tmp/project",
+                enabled = false,
+                openFileCallback = "callback(rawHref)",
+                rune = true,
+            ),
+        )
+        assertNull(
+            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                enabled = false,
+                openExternalCallback = "callback(href)",
+                rune = true,
+            ),
+        )
+        assertNull(
+            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                enabled = false,
+                openDiffCallback = "callback(messageID)",
+                rune = true,
+            ),
+        )
     }
 
     @Test

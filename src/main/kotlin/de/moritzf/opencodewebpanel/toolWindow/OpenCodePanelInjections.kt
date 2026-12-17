@@ -174,9 +174,7 @@ internal class OpenCodePanelInjections(
 
     val fileLinkFeature =
         InjectedFeature(
-            enabledInSettings = {
-                OpenCodeSettingsState.getInstance().openFileLinksInIde && isSolidWebUi()
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().openFileLinksInIde },
             buildScript = {
                 OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
                     openCodeServerDirectory(),
@@ -184,19 +182,19 @@ internal class OpenCodePanelInjections(
                     openFileCallback =
                         query(OpenCodeUiSetting.FILE_LINK_NAVIGATION)
                             .inject("rawHref + '\\n' + directory + '\\n' + partID"),
+                    rune = !isSolidWebUi(),
                 )
             },
         )
     val externalLinkFeature =
         InjectedFeature(
-            enabledInSettings = {
-                OpenCodeSettingsState.getInstance().openExternalLinksInBrowser && isSolidWebUi()
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().openExternalLinksInBrowser },
             buildScript = {
                 OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
                     enabled = true,
                     openExternalCallback =
                         query(OpenCodeUiSetting.EXTERNAL_LINK_NAVIGATION).inject("href"),
+                    rune = !isSolidWebUi(),
                 )
             },
         )
@@ -210,6 +208,7 @@ internal class OpenCodePanelInjections(
                 OpenCodeBrowserSnippets.buildCodeNavigationScript(
                     enabled = true,
                     openCodeCallback = query(OpenCodeUiSetting.CODE_NAVIGATION).inject("ref"),
+                    rune = !isSolidWebUi(),
                 )
             },
         )
@@ -224,6 +223,7 @@ internal class OpenCodePanelInjections(
                             .inject(
                                 "messageID + '\\n' + filePath + '\\n' + partID + '\\n' + (typeof vcsMode === 'string' ? vcsMode : '') + '\\n' + (typeof frontend === 'string' ? frontend : '')",
                             ),
+                    rune = !isSolidWebUi(),
                 )
             },
         )

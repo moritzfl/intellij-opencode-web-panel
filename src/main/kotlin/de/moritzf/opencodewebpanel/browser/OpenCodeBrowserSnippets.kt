@@ -91,10 +91,33 @@ internal object OpenCodeBrowserSnippets {
     ): String = OpenCodeRuneShortcutScripts.buildShortcutDispatchScript(bindings, requiredPageUrl)
 
     fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String? =
-        OpenCodeNavigationScripts.buildExternalLinkHandlerScript(enabled, openExternalCallback)
+        buildExternalLinkHandlerScript(enabled, openExternalCallback, rune = false)
+
+    fun buildExternalLinkHandlerScript(
+        enabled: Boolean,
+        openExternalCallback: String?,
+        rune: Boolean,
+    ): String? {
+        if (rune) {
+            if (!enabled) return null
+            return openExternalCallback?.let {
+                OpenCodeRuneLinkScripts.buildExternalLinkHandlerScript(it)
+            }
+        }
+        return OpenCodeNavigationScripts.buildExternalLinkHandlerScript(
+            enabled,
+            openExternalCallback,
+        )
+    }
 
     fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String? =
-        OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
+        buildCodeNavigationScript(enabled, openCodeCallback, rune = false)
+
+    fun buildCodeNavigationScript(
+        enabled: Boolean,
+        openCodeCallback: String?,
+        rune: Boolean,
+    ): String? = OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
 
     /**
      * Uses the available content width in CLI 2.x without changing responsive breakpoints. On 1.18
@@ -336,11 +359,24 @@ internal object OpenCodeBrowserSnippets {
         enabled: Boolean,
         openFileCallback: String? = null,
     ): String? =
-        OpenCodeNavigationScripts.buildFileLinkHandlerScript(
+        buildFileLinkHandlerScript(projectBasePath, enabled, openFileCallback, rune = false)
+
+    fun buildFileLinkHandlerScript(
+        projectBasePath: String?,
+        enabled: Boolean,
+        openFileCallback: String?,
+        rune: Boolean,
+    ): String? {
+        if (rune) {
+            if (!enabled || projectBasePath.isNullOrBlank()) return null
+            return openFileCallback?.let { OpenCodeRuneLinkScripts.buildFileLinkHandlerScript(it) }
+        }
+        return OpenCodeNavigationScripts.buildFileLinkHandlerScript(
             projectBasePath,
             enabled,
             openFileCallback,
         )
+    }
 
     /**
      * Installs a Ctrl/Cmd+Click (and Alt+Click) handler that opens the IDE diff viewer for a diff
@@ -354,5 +390,17 @@ internal object OpenCodeBrowserSnippets {
      * a callback.
      */
     fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String? =
-        OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback)
+        buildDiffNavigationScript(enabled, openDiffCallback, rune = false)
+
+    fun buildDiffNavigationScript(
+        enabled: Boolean,
+        openDiffCallback: String?,
+        rune: Boolean,
+    ): String? {
+        if (rune) {
+            if (!enabled || openDiffCallback == null) return null
+            return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
+        }
+        return OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback)
+    }
 }

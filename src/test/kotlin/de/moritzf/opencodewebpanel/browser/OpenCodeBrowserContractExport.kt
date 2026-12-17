@@ -81,6 +81,20 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openFileCallback = "window.__fileCalls.push({href: rawHref, partID})",
                     ),
+                "runeFiles" to
+                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                        directory,
+                        enabled = true,
+                        openFileCallback =
+                            "window.__fileCalls.push({href: rawHref, directory, partID})",
+                        rune = true,
+                    ),
+                "runeExternal" to
+                    OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                        enabled = true,
+                        openExternalCallback = "window.__externalCalls.push(href)",
+                        rune = true,
+                    ),
                 "code" to
                     OpenCodeBrowserSnippets.buildCodeNavigationScript(
                         enabled = true,
@@ -91,6 +105,13 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openDiffCallback =
                             "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
+                    ),
+                "runeDiffs" to
+                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                        enabled = true,
+                        openDiffCallback =
+                            "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
+                        rune = true,
                     ),
                 "chunks" to
                     OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(

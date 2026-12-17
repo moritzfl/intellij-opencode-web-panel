@@ -156,6 +156,29 @@ class OpenCodeInjectedScriptSyntaxTest {
                         listOf("Mod+Shift+'"),
                         listOf("Mod+N"),
                     ),
+                "runeFileLink" to
+                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                        "/tmp/$hostile",
+                        enabled = true,
+                        openFileCallback = callback,
+                        rune = true,
+                    ),
+                "runeExternalLink" to
+                    OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                        enabled = true,
+                        openExternalCallback = callback,
+                        rune = true,
+                    ),
+                "runeDiffNav" to
+                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                        enabled = true,
+                        openDiffCallback = callback,
+                        rune = true,
+                    ),
+                "runeShortcuts" to
+                    OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
+                        listOf("tab.new" to "mod+n,mod+t"),
+                    ),
             )
             .map { (name, script) ->
                 name to requireNotNull(script) { "Enabled injection missing: $name" }

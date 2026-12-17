@@ -32,7 +32,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
           model: { providerID: 'test', id: 'test' }, finish: 'stop',
           time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
           content: [tool(editID, 'edit', 'src/Main.kt', 'edit'), tool(writeID, 'write', 'README.md', 'write'),
-            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete.' }] },
+            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3).' }] },
         { id: `msg_rune_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
       ] },
     });
@@ -45,7 +45,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       .filter({ hasText: 'README.md' }).first();
     await summary.waitFor({ timeout: 30000 });
     await rune.evaluate(() => { window.__diffCalls = []; });
-    await rune.evaluate(snippets.diffs);
+    await rune.evaluate(snippets.runeDiffs);
     assert(await rune.evaluate(() => window.__opencodeIntellijRuneDiffNavInstalled === true),
       'Rune diff adapter did not install');
     await summary.click({ modifiers: ['Alt'], force: true });
@@ -73,6 +73,32 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
       .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
       null, { timeout: 5000 });
+    await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
+    await rune.evaluate(snippets.runeFiles);
+    await rune.evaluate(snippets.runeExternal);
+    const fileLink = rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt"]').first();
+    await fileLink.waitFor();
+    await fileLink.click({ force: true });
+    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/Main.kt',
+      'Rune relative Markdown file link was not forwarded');
+    await rune.locator('[data-rune-a11y] a[aria-description="/src/Main.kt"]').first().click({ force: true });
+    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === '/src/Main.kt',
+      'Rune absolute Markdown file link was not forwarded');
+    await rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt:2-3"]').first().click({ force: true });
+    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/Main.kt:2-3',
+      'Rune line-ranged Markdown link lost its locator');
+    const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
+    await fileLink.click({ modifiers: ['Alt'], force: true });
+    assert(await rune.evaluate(() => window.__fileCalls.length) === fileCalls,
+      'Modified Rune file click bypassed the diff gesture reservation');
+    await rune.waitForFunction(() => window.__opencodeIntellijRuneLinkHandlers?.external === true,
+      null, { timeout: 5000 });
+    await rune.locator('[data-rune-a11y] a[href="https://example.com"]').first().click({ force: true });
+    await rune.waitForFunction(() => window.__externalCalls.length > 0, null, { timeout: 5000 })
+      .catch(async () => { throw new Error('Rune external link was not forwarded: ' +
+        JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
+    assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
+      'Rune external link was not forwarded');
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await rune.keyboard.press('Escape');
