@@ -546,18 +546,20 @@ internal class OpenCodeAutoAcceptPermissionsAction :
         super.update(e)
         val content = openCodePanelContent(e)
         e.presentation.isVisible = content != null
-        e.presentation.isEnabled = content?.canTogglePermissionAutoAccept() == true
         val shared = content != null && OpenCodeServerBackend.isSharedService(content.backendId())
+        val reason = content?.autoAcceptUnavailableReason()
+        e.presentation.isEnabled = content != null && reason == null
         e.presentation.text =
             if (shared) "Auto-Accept for OpenCode Project" else "Auto-Accept Permissions"
         e.presentation.description =
-            if (shared) {
-                "OpenCode 2.0.28+ only. Applies to every worktree and folder with the same OpenCode project ID."
-            } else if (Toggleable.isSelected(e.presentation)) {
-                "Auto-allow is on. Click to ask again."
-            } else {
-                "Auto-allow tool prompts."
-            }
+            reason
+                ?: if (shared) {
+                    "OpenCode 2.0.28+ only. Applies to every worktree and folder with the same OpenCode project ID."
+                } else if (Toggleable.isSelected(e.presentation)) {
+                    "Auto-allow is on. Click to ask again."
+                } else {
+                    "Auto-allow tool prompts."
+                }
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT

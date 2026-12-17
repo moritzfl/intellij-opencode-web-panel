@@ -660,6 +660,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
                         if (event.backendId != serverManager.backendId) return
                         if (
+                            !serverManager.ownsProcess &&
+                                event.type == "session.status" &&
+                                event.properties.stringMember("sessionID") ==
+                                    displayedSession.displayedSessionID &&
+                                nativeAutoAcceptSession == null
+                        ) {
+                            retrySharedSessionLookup()
+                        }
+                        if (
                             (event.type == "session.moved" && serverManager.ownsProcess) ||
                                 event.type == "session.created"
                         ) {
@@ -2408,6 +2417,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      */
     internal fun togglePermissionAutoAccept() {
         if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
+            if (!serverManager.ownsProcess && autoAcceptUnavailableReason() != null) return
             val sent =
                 OpenCodeBrowserShortcutHandler.dispatch(
                     browser,
@@ -2477,15 +2487,47 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
     }
 
-    // A session's own override wins even if its parent lineage is still loading.
-    internal fun canTogglePermissionAutoAccept(): Boolean {
-        if (!serverManager.ownsProcess)
-            return nativeAutoAcceptSession?.matchesSharedProject(
-                serverManager.getConnection(),
-                currentPageUrl(),
-            ) == true
-        return displayedPermissionAutoAcceptSessionID() != null ||
-            serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
+    // Address callbacks can be missed, or a busy service can outlast the initial retry series.
+    // Re-read the route on the EDT. Never queue a permission change for a later conversation.
+    private fun retrySharedSessionLookup() {
+        ApplicationManager.getApplication().invokeLater {
+            if (isContentDisposed() || !host.isCurrent(this)) return@invokeLater
+            val connection = serverManager.getConnection() ?: return@invokeLater
+            val url = currentPageUrl()
+            if (!OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url))
+                return@invokeLater
+            val id = OpenCodeServerProtocol.sessionIdFromUrl(url) ?: return@invokeLater
+            if (
+                displayedSession.isResolving(id) ||
+                    nativeAutoAcceptSession?.isCurrent(connection, url) == true
+            )
+                return@invokeLater
+            onDisplayedSessionChanged(url, force = true)
+        }
+    }
+
+    internal fun autoAcceptUnavailableReason(): String? {
+        if (serverManager.ownsProcess) {
+            return if (
+                serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI ||
+                    displayedPermissionAutoAcceptSessionID() != null
+            )
+                null
+            else "Open a conversation first."
+        }
+        val connection = serverManager.getConnection() ?: return "Connect to OpenCode first."
+        val url = currentPageUrl()
+        if (
+            !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url) ||
+                OpenCodeServerProtocol.sessionIdFromUrl(url) == null
+        )
+            return "Open a conversation first. On Home or a draft, OpenCode changes the global default."
+        val session = nativeAutoAcceptSession
+        if (session?.isCurrent(connection, url) != true) {
+            retrySharedSessionLookup()
+            return "Checking the conversation’s OpenCode project."
+        }
+        return session.unavailableReason(connection)
     }
 
     private fun isContentDisposed(): Boolean {

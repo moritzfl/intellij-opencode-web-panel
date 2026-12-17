@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.util.SystemInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
@@ -45,16 +46,19 @@ internal class OpenCodeDisplayedSession(
         private set
 
     private var outlinedSessionID: String? = null
+    private var resolving: OpenCodeServerConnection? = null
 
     fun onDisplayedSessionChanged(sessionID: String?, force: Boolean = false) {
         val changed = sessionID != displayedSessionID
         if (!force && !changed) return
         displayedSessionID = sessionID
+        resolving = null
         val token = generation.incrementAndGet()
         if (changed || !warningEnabled()) suppress()
         if (sessionID == null || !OpenCodeServerProtocol.isSessionId(sessionID)) return
         val server = connection() ?: return
         if (!warningEnabled() && server.wireProtocol != OpenCodeWireProtocol.V2_CLI) return
+        resolving = server
         resolve(server, sessionID, token, 0)
     }
 
@@ -72,7 +76,9 @@ internal class OpenCodeDisplayedSession(
         executeAsync {
             if (!current()) return@executeAsync
             val info = runCatching {
-                loadSession(server, sessionID)?.takeIf { it.id == sessionID }
+                loadSession(server, sessionID)
+                    ?.takeIf { it.id == sessionID }
+                    ?.let { useLocationSpelling(server, it) }
             }
                 .onFailure { error ->
                     thisLogger()
@@ -102,10 +108,14 @@ internal class OpenCodeDisplayedSession(
             deliver {
                 if (!current()) return@deliver
                 // The SPA can select a generated ID before session.create has committed it.
-                if (info?.directory.isNullOrBlank() && attempt < RETRY_DELAYS.size) {
+                val incomplete =
+                    info?.directory.isNullOrBlank() ||
+                        (server.projectID != null && info?.projectID.isNullOrBlank())
+                if (incomplete && attempt < RETRY_DELAYS.size) {
                     retry(RETRY_DELAYS[attempt]) { resolve(server, sessionID, token, attempt + 1) }
                     return@deliver
                 }
+                resolving = null
                 if (info == null) return@deliver
                 onResolved(server, info)
                 if (!warningEnabled() || workspace == null || info.directory.isNullOrBlank())
@@ -126,6 +136,32 @@ internal class OpenCodeDisplayedSession(
         }
     }
 
+    // Windows path keys only fold case and separators. Resolve junctions and mapped drives
+    // here, off the EDT, and only accept the exact directory (not merely the same worktree).
+    private fun useLocationSpelling(
+        server: OpenCodeServerConnection,
+        info: OpenCodeSessionInfo,
+    ): OpenCodeSessionInfo {
+        val location = server.locationDirectory ?: return info
+        val directory = info.directory ?: return info
+        if (
+            directory == location ||
+                directory.isBlank() ||
+                server.projectID == null ||
+                server.projectID != info.projectID ||
+                server.projectID == "global"
+        )
+            return info
+        val path = if (SystemInfo.isWindows) windowsSessionPath(directory) else directory
+        return if (OpenCodeForeignSessionPolicy.sameFolder(path, location))
+            info.copy(directory = location)
+        else info
+    }
+
+    /** A menu refresh must not restart the lookup whose result it is waiting for. */
+    fun isResolving(sessionID: String): Boolean =
+        displayedSessionID == sessionID && resolving?.sameProcess(connection()) == true
+
     /** Re-evaluate the session already on screen, for example after the user opts in. */
     fun recheck() {
         onDisplayedSessionChanged(displayedSessionID, force = true)
@@ -138,8 +174,16 @@ internal class OpenCodeDisplayedSession(
         onOutline(null)
     }
 
-    private companion object {
-        val RETRY_DELAYS = intArrayOf(200, 750, 2000)
+    internal companion object {
+        // Same drive spellings as OpenCode's FSUtil.windowsPath. Never reinterpret Unix mounts.
+        private val WINDOWS_DRIVE = Regex("^/(?:cygdrive/|mnt/)?([a-zA-Z])(?::[\\\\/]|/|$)")
+
+        fun windowsSessionPath(path: String): String {
+            val drive = WINDOWS_DRIVE.find(path) ?: return path
+            return drive.groupValues[1] + ":/" + path.substring(drive.value.length)
+        }
+
+        private val RETRY_DELAYS = intArrayOf(200, 750, 2000)
     }
 }
 
@@ -194,7 +238,7 @@ internal object OpenCodeForeignSessionPolicy {
         return host + suffix
     }
 
-    private fun sameFolder(first: String, second: String): Boolean {
+    internal fun sameFolder(first: String, second: String): Boolean {
         // Resolve current links/junctions on the worker, including Windows paths (the general
         // protocol key folds their case lexically). A symlink can be retargeted between visits.
         return runCatching { Files.isSameFile(Path.of(first), Path.of(second)) }

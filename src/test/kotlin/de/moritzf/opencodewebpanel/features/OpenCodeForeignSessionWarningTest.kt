@@ -336,6 +336,64 @@ class OpenCodeForeignSessionWarningTest {
     }
 
     @Test
+    fun windowsSessionPathsFollowOpenCodeDriveAliases() {
+        for (path in
+            listOf(
+                "/C:/Projects/App",
+                "/C/Projects/App",
+                "/cygdrive/C/Projects/App",
+                "/mnt/C/Projects/App",
+            )) {
+            assertEquals("C:/Projects/App", OpenCodeDisplayedSession.windowsSessionPath(path))
+        }
+        for (path in listOf("//server/share", "/mnt/data/App", "D:/Projects/App")) {
+            assertEquals(path, OpenCodeDisplayedSession.windowsSessionPath(path))
+        }
+    }
+
+    @Test
+    fun sharedLookupRecognizesDirectoryAliasesButNotSiblingFolders() {
+        enabled = false
+        val repo = temp.newFolder("repo").toPath()
+        val alias = repo.resolveSibling("alias")
+        try {
+            Files.createSymbolicLink(alias, repo)
+        } catch (_: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeTrue("Symlinks unavailable", false)
+        }
+        server =
+            server.copy(
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                projectID = "project",
+                locationDirectory = repo.toString(),
+            )
+        val session = info("ses_alias", alias.toString(), "Alias").copy(projectID = "project")
+        sessions[session.id] = session
+        warning.onDisplayedSessionChanged(session.id)
+        assertEquals(repo.toString(), resolved.single().directory)
+        val nested = Files.createDirectory(repo.resolve("nested")).toString()
+        sessions[session.id] = session.copy(directory = nested)
+        warning.recheck()
+        assertEquals(nested, resolved.last().directory)
+    }
+
+    @Test
+    fun sharedLookupWaitsForProjectIdentityWithWarningsOff() {
+        enabled = false
+        server = server.copy(wireProtocol = OpenCodeWireProtocol.V2_CLI, projectID = "project")
+        val session = info("ses_new", workspace, "New")
+        sessions[session.id] = session
+        warning.onDisplayedSessionChanged(session.id)
+        assertTrue(warning.isResolving(session.id))
+        assertTrue(resolved.isEmpty())
+        val complete = session.copy(projectID = "project")
+        sessions[session.id] = complete
+        retries.single().run()
+        assertFalse(warning.isResolving(session.id))
+        assertEquals(listOf(complete), resolved)
+    }
+
+    @Test
     fun movingAnOpenSessionRechecksWithoutNavigation() {
         val outlines = mutableListOf<String?>()
         val active = tracker(onOutline = outlines::add)

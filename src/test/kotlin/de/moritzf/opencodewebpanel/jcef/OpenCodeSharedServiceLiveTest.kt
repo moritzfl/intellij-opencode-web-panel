@@ -134,7 +134,6 @@ class OpenCodeSharedServiceLiveTest {
                 binaryPath = cli
                 waitForIntellijMcpServer = false
                 notifyOpenCodeUpdates = false
-                warnForeignSession = true
             },
             disposable.disposable,
         )
@@ -370,13 +369,30 @@ class OpenCodeSharedServiceLiveTest {
                     action.update(event)
                     return Toggleable.isSelected(event.presentation)
                 }
-                app.invokeAndWait { client.cefBrowser.loadURL(url) }
+                fun enabled() = eventFor(action).also { action.update(it) }.presentation.isEnabled
+                assertTrue("draft must not toggle the global default", !enabled())
+                // Navigate from the draft without a document load, with workspace warnings off.
+                evaluate(
+                    beta,
+                    "(history.pushState({}, '', '$url'), window.dispatchEvent(new PopStateEvent('popstate')))",
+                )
                 OpenCodeJcefTestHelper.awaitCondition("verified project session") {
-                    panel.canTogglePermissionAutoAccept() &&
+                    enabled() &&
                         evaluate(
                             beta,
                             "!!document.querySelector('[data-component=composer-editor]') && !!window.__opencodeIntellijAutoAcceptStateReport",
                         ) == "true"
+                }
+                // Simulate losing the verified scope while the SPA stays on the same route.
+                app.invokeAndWait {
+                    panel.javaClass
+                        .getDeclaredMethod("clearDisplayedSession")
+                        .apply { isAccessible = true }
+                        .invoke(panel)
+                    assertTrue(!enabled())
+                }
+                OpenCodeJcefTestHelper.awaitCondition("gear menu recovers missing session scope") {
+                    enabled()
                 }
                 val keymap = KeymapManager.getInstance().activeKeymap
                 val shortcut = KeyboardShortcut(KeyStroke.getKeyStroke("ctrl alt shift F11"), null)
@@ -434,17 +450,14 @@ class OpenCodeSharedServiceLiveTest {
                         ),
                     )
                 }
+                OpenCodeSettingsState.getInstance().warnForeignSession = true
                 move(root.resolve("alpha").toString())
                 OpenCodeJcefTestHelper.awaitCondition("foreign border without a route change") {
-                    panel.component.border != null &&
-                        !panel.canTogglePermissionAutoAccept() &&
-                        !checked()
+                    panel.component.border != null && !enabled() && !checked()
                 }
                 move(checkNotNull(beta.basePath))
                 OpenCodeJcefTestHelper.awaitCondition("home project and checkbox restored") {
-                    panel.component.border == null &&
-                        panel.canTogglePermissionAutoAccept() &&
-                        checked()
+                    panel.component.border == null && enabled() && checked()
                 }
                 assertEquals(url, client.cefBrowser.url)
                 app.invokeAndWait {

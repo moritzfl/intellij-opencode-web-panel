@@ -33,22 +33,35 @@ internal class OpenCodeAutoAcceptSession(
     val info: OpenCodeSessionInfo,
     private val generation: Long,
 ) {
-    fun matchesSharedProject(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean {
+    fun isCurrent(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean {
         if (connection == null || connection.generation != generation) return false
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, pageUrl))
             return false
         return info.id == OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) &&
             !info.projectID.isNullOrBlank() &&
-            info.projectID != "global" &&
-            info.projectID == connection.projectID &&
-            OpenCodeServerProtocol.isSameFilesystemPath(
+            !info.directory.isNullOrBlank()
+    }
+
+    fun matchesSharedProject(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean =
+        connection != null &&
+            isCurrent(connection, pageUrl) &&
+            unavailableReason(connection) == null
+
+    fun unavailableReason(connection: OpenCodeServerConnection): String? =
+        when {
+            info.projectID == "global" ->
+                "OpenCode has no project-specific permission scope for this conversation."
+            info.projectID != connection.projectID ->
+                "This conversation belongs to a different OpenCode project."
+            !OpenCodeServerProtocol.isSameFilesystemPath(
                 info.directory,
                 connection.locationDirectory,
-            ) &&
+            ) -> "The conversation directory differs from this panel’s OpenCode directory."
             OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
                 it >= MINIMUM
-            } == true
-    }
+            } != true -> "Project Auto-Accept requires OpenCode 2.0.28 or later."
+            else -> null
+        }
 
     companion object {
         private val MINIMUM = requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion("2.0.28"))

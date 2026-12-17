@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Shared Service recognizes equivalent Windows directory paths for Auto-Accept
+  and retries missing project checks when the conversation becomes active or
+  you open the gear menu. The menu explains when the toggle is unavailable.
+
 ## [2.16.0] - 2026-12-16
 
 ### Added
