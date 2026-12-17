@@ -10,6 +10,11 @@
   and retries missing project checks when the conversation becomes active or
   you open the gear menu. The menu explains when the toggle is unavailable.
 
+### Changed
+
+- The password button now switches between **Show** with an eye and **Hide**
+  with a crossed-out eye.
+
 ## [2.16.0] - 2026-12-16
 
 ### Added

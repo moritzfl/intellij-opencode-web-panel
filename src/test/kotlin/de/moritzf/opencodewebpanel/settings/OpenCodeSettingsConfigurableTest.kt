@@ -191,12 +191,18 @@ class OpenCodeSettingsConfigurableTest {
             input.text = "example"
             assertTrue(copy.isEnabled)
             assertTrue(hint.isVisible && hint.text.contains("Apply"))
+            assertEquals("Show", show.text)
+            val maskedSize = show.preferredSize
             show.doClick(0)
+            assertEquals("Hide", show.text)
+            assertEquals(maskedSize, show.preferredSize)
+            assertTrue(show.selectedIcon != null && show.selectedIcon != show.icon)
             assertEquals(0, input.echoChar.code)
             configurable.selectTab(OpenCodeSettingsTab.PANEL)
             configurable.selectTab(OpenCodeSettingsTab.SERVER)
             assertTrue(input.echoCharIsSet())
             assertFalse(show.isSelected)
+            assertEquals("Show", show.text)
             show.doClick(0)
             input.text = ""
             assertTrue(input.echoCharIsSet())

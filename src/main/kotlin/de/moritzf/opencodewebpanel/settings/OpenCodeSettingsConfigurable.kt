@@ -69,9 +69,23 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             toolTipText = "Password used for the local OpenCode web server"
         }
     private val showPasswordButton =
-        JToggleButton(AllIcons.Actions.Show).apply {
+        JToggleButton("Show", AllIcons.Actions.Show).apply {
+            selectedIcon =
+                IconLoader.getIcon(
+                    "/icons/hidePassword.svg",
+                    OpenCodeSettingsConfigurable::class.java,
+                )
             toolTipText = "Show password"
             accessibleContext.accessibleName = "Show password"
+            // Reserve the larger native button size so Copy and Generate stay put.
+            val showSize = preferredSize
+            text = "Hide"
+            val hideSize = preferredSize
+            showSize.width = maxOf(showSize.width, hideSize.width)
+            showSize.height = maxOf(showSize.height, hideSize.height)
+            text = "Show"
+            preferredSize = showSize
+            minimumSize = showSize
         }
     private val copyPasswordButton = OpenCodeCopyButton("Copy", "Copy password")
     private val generatePasswordButton =
@@ -1303,6 +1317,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         val visible = showPasswordButton.isSelected
         passwordField.echoChar = if (visible) 0.toChar() else hiddenPasswordEchoChar
         val action = if (visible) "Hide" else "Show"
+        showPasswordButton.text = action
         showPasswordButton.toolTipText = "$action password"
         showPasswordButton.accessibleContext.accessibleName = "$action password"
     }
