@@ -136,6 +136,21 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForTimeout(250);
     assert(await rune.evaluate(() => window.__codeCalls.length) === codeCalls,
       'Rune prose triggered code navigation');
+    const composerPoint = await rune.evaluate(() => {
+      const rect = document.querySelector('#composer').getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + 20];
+    });
+    await rune.mouse.click(...composerPoint);
+    await rune.evaluate(snippets.capturePaste);
+    await rune.evaluate(snippets.paste);
+    assert(await rune.evaluate(() => window.__pasteResult) === 'accepted',
+      'Rune plain-text paste was not accepted');
+    assert(await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
+      'Rune plain-text paste did not reach the Prompt proxy');
+    await rune.evaluate(() => { window.__dropResult = null; });
+    await rune.evaluate(snippets.drop);
+    assert(await rune.evaluate(() => window.__dropResult) === true,
+      'Rune file/reference drop was not acknowledged');
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await rune.keyboard.press('Escape');

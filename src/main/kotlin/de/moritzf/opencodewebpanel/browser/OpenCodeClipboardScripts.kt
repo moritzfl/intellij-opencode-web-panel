@@ -89,17 +89,26 @@ internal object OpenCodeClipboardScripts {
                 report(false);
                 return;
               }
-              const target = Array.from(document.querySelectorAll(
+              const solidTarget = Array.from(document.querySelectorAll(
                 '[data-component="prompt-input"][contenteditable="true"], [data-component="composer-editor"][contenteditable="true"], [data-slot="composer-editor"][contenteditable="true"]',
               ))
                 .find((element) => {
                   const style = window.getComputedStyle(element);
                   return element.isConnected && style.display !== 'none' && style.visibility !== 'hidden';
                 });
-              if (!target) {
+              const runePrompt = document.querySelector('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]');
+              const runeCanvas = document.querySelector('canvas[data-rune-canvas]');
+              const target = solidTarget || runePrompt || runeCanvas;
+              const dropTarget = runeCanvas || target;
+              if (!target || !dropTarget) {
                 report(false);
                 return;
               }
+              const dropPoint = () => {
+                const composer = document.querySelector('#composer');
+                const rect = (composer || dropTarget).getBoundingClientRect();
+                return { clientX: rect.left + rect.width / 2, clientY: rect.top + Math.min(20, rect.height / 2) };
+              };
               const decode = (base64) => {
                 const binary = atob(base64);
                 const bytes = new Uint8Array(binary.length);
@@ -111,10 +120,10 @@ internal object OpenCodeClipboardScripts {
               const dispatchDrop = (fill) => {
                 const transfer = new DataTransfer();
                 fill(transfer);
-                const options = { bubbles: true, cancelable: true, dataTransfer: transfer };
-                target.dispatchEvent(new DragEvent('dragover', options));
+                const options = { bubbles: true, cancelable: true, dataTransfer: transfer, ...dropPoint() };
+                dropTarget.dispatchEvent(new DragEvent('dragover', options));
                 const event = new DragEvent('drop', options);
-                target.dispatchEvent(event);
+                dropTarget.dispatchEvent(event);
                 if (focusPrompt) {
                   requestAnimationFrame(() => { if (document.contains(target)) target.focus(); });
                 }
@@ -195,7 +204,7 @@ internal object OpenCodeClipboardScripts {
                 return;
               }
               const composer = target.matches(
-                '[data-component="prompt-input"][contenteditable="true"], [data-component="composer-editor"][contenteditable="true"], [data-slot="composer-editor"][contenteditable="true"]'
+                '[data-component="prompt-input"][contenteditable="true"], [data-component="composer-editor"][contenteditable="true"], [data-slot="composer-editor"][contenteditable="true"], textarea[aria-label="Prompt"], textarea[aria-label="Text input"]'
               );
               const editable = target.isContentEditable ||
                 ((target instanceof HTMLTextAreaElement ||
@@ -215,14 +224,20 @@ internal object OpenCodeClipboardScripts {
                 return;
               }
               let handled = false;
+              const dropTarget = document.querySelector('canvas[data-rune-canvas]') || target;
+              const dropPoint = () => {
+                const composer = document.querySelector('#composer');
+                const rect = (composer || dropTarget).getBoundingClientRect();
+                return { clientX: rect.left + rect.width / 2, clientY: rect.top + Math.min(20, rect.height / 2) };
+              };
               try {
                 for (const reference of references) {
                   const transfer = new DataTransfer();
                   transfer.setData('text/plain', reference);
-                  const options = { bubbles: true, cancelable: true, dataTransfer: transfer };
-                  target.dispatchEvent(new DragEvent('dragover', options));
+                  const options = { bubbles: true, cancelable: true, dataTransfer: transfer, ...dropPoint() };
+                  dropTarget.dispatchEvent(new DragEvent('dragover', options));
                   const event = new DragEvent('drop', options);
-                  target.dispatchEvent(event);
+                  dropTarget.dispatchEvent(event);
                   if (!event.defaultPrevented) { report(handled ? 'rejected' : 'native'); return; }
                   handled = true;
                 }

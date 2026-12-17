@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.GsonBuilder
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserShortcutHandler
@@ -50,6 +51,20 @@ object OpenCodeBrowserContractExport {
                         origin,
                         selectLegacyProject = false,
                         backendId = "native:browser-contract",
+                    ),
+                "drop" to
+                    OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+                        listOf(
+                            OpenCodeServerProtocol.DroppedFilePayload(
+                                name = "hello.txt",
+                                mime = "text/plain",
+                                lastModified = 123,
+                                base64 = "aGVsbG8=",
+                            ),
+                        ),
+                        textPlain = listOf("file:src/Main.kt"),
+                        batchId = "drop-contract",
+                        resultCallback = "window.__dropResult = accepted",
                     ),
                 "capturePaste" to
                     OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(
