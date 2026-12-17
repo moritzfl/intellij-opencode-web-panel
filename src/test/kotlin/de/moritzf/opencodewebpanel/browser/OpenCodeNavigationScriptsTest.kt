@@ -189,6 +189,20 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
+    fun buildDiffNavigationScriptSupportsGroupedTimelineVariants() {
+        val script =
+            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                enabled = true,
+                openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
+            )!!
+
+        assertTrue(script.contains("[data-timeline-part-id], [data-timeline-part-ids]"))
+        assertTrue(script.contains("el.getAttribute('data-timeline-part-ids')"))
+        assertTrue(script.contains("[data-component=\"collapsed-tool-group\"]"))
+        assertTrue(script.contains("[data-slot=\"session-turn-diffs\"]"))
+    }
+
+    @Test
     fun fileLinkHandlerReservesDiffGesture() {
         val script =
             OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!

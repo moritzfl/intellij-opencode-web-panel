@@ -199,18 +199,23 @@ internal class OpenCodeIdeNavigation(
         val sessionID =
             OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ?: return null
         val directory = serverDirectory()?.takeIf { it.isNotBlank() } ?: return null
+        val partIDs = OpenCodeDiffNavigation.partIds(partID)
+        if (partIDs.isEmpty()) return null
         val result =
-            OpenCodeServerProtocol.fetchToolPartChange(
+            OpenCodeServerProtocol.fetchToolPartChanges(
                 connection.url,
                 OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                 directory,
                 sessionID,
-                partID,
+                partIDs,
                 wireProtocol = connection.wireProtocol,
             )
         if (!connection.sameProcess(serverManager.getConnection())) return null
-        val change = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
-        val diffs = OpenCodeDiffNavigation.resolvePartDiffs(change.diffs, fileHint)
+        val changes = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
+        val diffs =
+            if (partIDs.size == 1)
+                OpenCodeDiffNavigation.resolvePartDiffs(changes.single().diffs, fileHint)
+            else OpenCodeDiffNavigation.resolveGroupedPartDiffs(changes, fileHint)
         return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }
     }
 

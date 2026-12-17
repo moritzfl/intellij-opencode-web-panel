@@ -1956,6 +1956,28 @@ internal object OpenCodeServerProtocol {
     fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> =
         OpenCodeSessionApi.parseSessionDiff(json)
 
+    /** Loads grouped tool parts in one message-page walk, preserving the requested ID order. */
+    fun fetchToolPartChanges(
+        serverUrl: String,
+        basicAuthHeader: String,
+        directory: String,
+        sessionID: String,
+        partIDs: List<String>,
+        connectTimeoutMillis: Int = 5000,
+        readTimeoutMillis: Int = 5000,
+        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+    ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> =
+        OpenCodeSessionApi.fetchToolPartChanges(
+            serverUrl,
+            basicAuthHeader,
+            directory,
+            sessionID,
+            partIDs,
+            connectTimeoutMillis,
+            readTimeoutMillis,
+            wireProtocol,
+        )
+
     /**
      * Loads the tool part [partID] (`prt_…`) from `GET /session/{sessionID}/message` and returns
      * its file changes. There is no GET-by-part; pages of 50 messages are walked via

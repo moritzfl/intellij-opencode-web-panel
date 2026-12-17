@@ -20,13 +20,14 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
+import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
 
 /**
  * Opens the IDE's native diff viewer for a diff target the user Ctrl/Cmd+Clicked or Alt+Clicked in
  * the OpenCode page (see `OpenCodeBrowserSnippets.buildDiffNavigationScript`). The page sends
- * `messageID\nfilePath\npartID` (each optional). Chat edit/write/patch uses `partID` (`prt_…`) and
- * the tool part's own patch; review/turn-summary uses `messageID` + `session.diff`. Session id and
- * directory are derived here.
+ * `messageID\nfilePath\npartID` (each optional). Chat edit/write/patch uses `partID` (`prt_…`, or a
+ * comma-joined group from newer Solid timelines) and the tool parts' own patches;
+ * review/turn-summary uses `messageID` + `session.diff`. Session id and directory are derived here.
  */
 internal class OpenCodeDiffNavigation(
     private val project: Project,
@@ -116,22 +117,49 @@ internal class OpenCodeDiffNavigation(
             return selectDiffs((result as OpenCodeProtocolResult.Success).value, filePath)
         }
         if (sessionID == null) return emptyList()
-        if (partID != null) {
+        val partIDs = partIds(partID)
+        if (partIDs.isNotEmpty()) {
+            if (partIDs.size == 1) {
+                val partResult =
+                    OpenCodeServerProtocol.fetchToolPartChange(
+                        serverUrl,
+                        auth,
+                        directory,
+                        sessionID,
+                        partIDs.single(),
+                        wireProtocol = connection.wireProtocol,
+                    )
+                if (partResult is OpenCodeProtocolResult.Failure) return null
+                val change = (partResult as OpenCodeProtocolResult.Success).value
+                if (change.diffs.isNotEmpty()) {
+                    return resolvePartDiffs(change.diffs, filePath)
+                }
+                val hint = change.fileHint ?: return emptyList()
+                val snapshot =
+                    OpenCodeServerProtocol.fetchSessionDiffResult(
+                        serverUrl,
+                        auth,
+                        directory,
+                        sessionID,
+                        messageID,
+                        wireProtocol = connection.wireProtocol,
+                    )
+                if (snapshot is OpenCodeProtocolResult.Failure) return null
+                return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, hint)
+            }
             val partResult =
-                OpenCodeServerProtocol.fetchToolPartChange(
+                OpenCodeServerProtocol.fetchToolPartChanges(
                     serverUrl,
                     auth,
                     directory,
                     sessionID,
-                    partID,
+                    partIDs,
                     wireProtocol = connection.wireProtocol,
                 )
             if (partResult is OpenCodeProtocolResult.Failure) return null
-            val change = (partResult as OpenCodeProtocolResult.Success).value
-            if (change.diffs.isNotEmpty()) {
-                return resolvePartDiffs(change.diffs, filePath)
-            }
-            val hint = change.fileHint ?: return emptyList()
+            val changes = (partResult as OpenCodeProtocolResult.Success).value
+            val direct = resolveGroupedPartDiffs(changes, filePath)
+            if (direct.isNotEmpty()) return direct
             val snapshot =
                 OpenCodeServerProtocol.fetchSessionDiffResult(
                     serverUrl,
@@ -142,7 +170,11 @@ internal class OpenCodeDiffNavigation(
                     wireProtocol = connection.wireProtocol,
                 )
             if (snapshot is OpenCodeProtocolResult.Failure) return null
-            return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, hint)
+            return resolveGroupedSnapshotDiffs(
+                (snapshot as OpenCodeProtocolResult.Success).value,
+                changes,
+                filePath,
+            )
         }
         val snapshot =
             OpenCodeServerProtocol.fetchSessionDiffResult(
@@ -158,6 +190,35 @@ internal class OpenCodeDiffNavigation(
     }
 
     companion object {
+        /** Singular and comma-joined timeline part IDs share the existing payload field. */
+        internal fun partIds(value: String?): List<String> =
+            value.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+
+        /**
+         * Group rows own several tools. Filter their combined diffs globally: applying the
+         * singleton mismatch leniency to each member could return an unrelated file.
+         */
+        internal fun resolveGroupedPartDiffs(
+            changes: List<OpenCodeToolPartChange>,
+            filePath: String?,
+            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+        ): List<OpenCodeSnapshotFileDiff> =
+            selectDiffs(changes.flatMap { it.diffs }.distinct(), filePath, caseSensitive)
+
+        /** Fall back only to snapshot entries belonging to the clicked path or write hints. */
+        internal fun resolveGroupedSnapshotDiffs(
+            snapshot: List<OpenCodeSnapshotFileDiff>,
+            changes: List<OpenCodeToolPartChange>,
+            filePath: String?,
+            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+        ): List<OpenCodeSnapshotFileDiff> {
+            val paths =
+                if (filePath != null) listOf(filePath)
+                else changes.mapNotNull { it.fileHint }.distinct()
+            if (paths.isEmpty()) return selectDiffs(snapshot, null, caseSensitive)
+            return paths.flatMap { selectDiffs(snapshot, it, caseSensitive) }.distinct()
+        }
+
         /** Working-tree clicks whose file Git status lists but `git diff` omits. */
         internal fun workspaceFileFallback(
             vcsMode: String?,

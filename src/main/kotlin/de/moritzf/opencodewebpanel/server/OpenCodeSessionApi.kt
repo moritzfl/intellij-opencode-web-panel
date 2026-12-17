@@ -307,21 +307,26 @@ internal object OpenCodeSessionApi {
         return results
     }
 
-    fun fetchToolPartChange(
+    /** Loads several tool parts in one message-page walk, preserving the requested ID order. */
+    fun fetchToolPartChanges(
         serverUrl: String,
         basicAuthHeader: String,
         directory: String,
         sessionID: String,
-        partID: String,
+        partIDs: List<String>,
         connectTimeoutMillis: Int = 5000,
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<OpenCodeToolPartChange> {
+    ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
+        val requested = partIDs.distinct()
+        if (requested.isEmpty()) return OpenCodeProtocolResult.Success(emptyList())
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
-        val validPart = if (usesCliHttpApi(wireProtocol)) partID.isNotBlank() else isPartId(partID)
-        if (!isSessionId(sessionID) || !validPart || directory.isBlank()) {
+        val validParts = requested.all { partID ->
+            if (usesCliHttpApi(wireProtocol)) partID.isNotBlank() else isPartId(partID)
+        }
+        if (!isSessionId(sessionID) || !validParts || directory.isBlank()) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
@@ -329,6 +334,32 @@ internal object OpenCodeSessionApi {
         val root = buildServerRootUrl(serverUrl)
         val directoryParam =
             "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+        val found = mutableMapOf<String, OpenCodeToolPartChange>()
+        val remaining = requested.toMutableSet()
+
+        fun collect(array: JsonArray) {
+            for (element in array) {
+                val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val parts =
+                    message.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
+                        ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
+                        ?: continue
+                for (partElement in parts) {
+                    val part = partElement.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val id = part.stringMember("id") ?: continue
+                    if (id in remaining) {
+                        found[id] = parseToolPartChange(part)
+                        remaining.remove(id)
+                    }
+                }
+            }
+        }
+
+        fun result() =
+            OpenCodeProtocolResult.Success(
+                requested.map { id -> found[id] ?: OpenCodeToolPartChange(emptyList()) },
+            )
+
         if (usesCliHttpApi(wireProtocol)) {
             var cursor: String? = null
             repeat(MESSAGE_PAGE_MAX) {
@@ -356,22 +387,17 @@ internal object OpenCodeSessionApi {
                                 ?: return OpenCodeProtocolResult.Failure(
                                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                                 )
-                        val part = toolPartFromMessages(array, partID)
-                        if (part != null)
-                            return OpenCodeProtocolResult.Success(parseToolPartChange(part))
+                        collect(array)
+                        if (remaining.isEmpty()) return result()
                         cursor =
                             parsed.objectMember("cursor")?.stringMember("next")?.takeIf {
                                 it.isNotBlank()
                             }
-                        if (cursor == null) {
-                            return OpenCodeProtocolResult.Success(
-                                OpenCodeToolPartChange(emptyList()),
-                            )
-                        }
+                        if (cursor == null) return result()
                     }
                 }
             }
-            return OpenCodeProtocolResult.Success(OpenCodeToolPartChange(emptyList()))
+            return result()
         }
         var before: String? = null
         repeat(MESSAGE_PAGE_MAX) {
@@ -397,17 +423,44 @@ internal object OpenCodeSessionApi {
                             ?: return OpenCodeProtocolResult.Failure(
                                 OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                             )
-                    val part = toolPartFromMessages(array, partID)
-                    if (part != null)
-                        return OpenCodeProtocolResult.Success(parseToolPartChange(part))
+                    collect(array)
+                    if (remaining.isEmpty()) return result()
                     before = page.value.second?.takeIf { it.isNotBlank() }
-                    if (before == null) {
-                        return OpenCodeProtocolResult.Success(OpenCodeToolPartChange(emptyList()))
-                    }
+                    if (before == null) return result()
                 }
             }
         }
-        return OpenCodeProtocolResult.Success(OpenCodeToolPartChange(emptyList()))
+        return result()
+    }
+
+    fun fetchToolPartChange(
+        serverUrl: String,
+        basicAuthHeader: String,
+        directory: String,
+        sessionID: String,
+        partID: String,
+        connectTimeoutMillis: Int = 5000,
+        readTimeoutMillis: Int = 5000,
+        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+    ): OpenCodeProtocolResult<OpenCodeToolPartChange> {
+        val result =
+            fetchToolPartChanges(
+                serverUrl,
+                basicAuthHeader,
+                directory,
+                sessionID,
+                listOf(partID),
+                connectTimeoutMillis,
+                readTimeoutMillis,
+                wireProtocol,
+            )
+        return when (result) {
+            is OpenCodeProtocolResult.Failure -> result
+            is OpenCodeProtocolResult.Success ->
+                OpenCodeProtocolResult.Success(
+                    result.value.firstOrNull() ?: OpenCodeToolPartChange(emptyList()),
+                )
+        }
     }
 
     fun parseToolPartChange(json: String): OpenCodeToolPartChange {

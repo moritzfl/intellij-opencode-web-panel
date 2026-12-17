@@ -3338,6 +3338,42 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun fetchToolPartChangesLoadsGroupedIdsInOnePageWalk() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
+        server.createContext("/api/session/ses_abc123/message") { exchange ->
+            seen.add(exchange.requestURI.rawQuery.orEmpty())
+            val body =
+                """{"data":[{"id":"msg_asst","type":"assistant","content":[
+                  {"id":"call-a","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"A.kt","patch":"a","additions":1,"deletions":0}]}}},
+                  {"id":"call-b","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"B.kt","patch":"b","additions":1,"deletions":0}]}}}
+                ]}],"cursor":{}}"""
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val result =
+                OpenCodeServerProtocol.fetchToolPartChanges(
+                    "http://127.0.0.1:${server.address.port}",
+                    OpenCodeServerProtocol.buildBasicAuthHeader("test"),
+                    "/tmp/project",
+                    "ses_abc123",
+                    listOf("call-b", "call-a", "call-missing"),
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                )
+            assertTrue(result is OpenCodeProtocolResult.Success)
+            val changes = (result as OpenCodeProtocolResult.Success).value
+            assertEquals(listOf("B.kt", "A.kt"), changes.take(2).map { it.diffs.single().file })
+            assertTrue(changes[2].diffs.isEmpty())
+            assertEquals(1, seen.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun fetchToolPartChangeRejectsInvalidPartId() {
         val result =
             OpenCodeServerProtocol.fetchToolPartChange(

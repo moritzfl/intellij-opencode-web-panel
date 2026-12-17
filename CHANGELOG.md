@@ -4,18 +4,17 @@
 
 ## [Unreleased]
 
+## [2.16.1] - 2026-12-17
+
 ### Fixed
 
-- Dragging a fresh macOS screenshot thumbnail into chat could still leave
-  the entire IDE without keyboard input, especially in full screen.
+- The IDE regains keyboard focus after you drag a macOS screenshot thumbnail
+  into chat, including in full screen.
 - Shared Service recognizes equivalent Windows directory paths for Auto-Accept
   and retries missing project checks when the conversation becomes active or
   you open the gear menu. The menu explains when the toggle is unavailable.
-
-### Changed
-
-- The password button now switches between **Show** with an eye and **Hide**
-  with a crossed-out eye.
+- The password button keeps its width when switching between **Show** and
+  **Hide**. A crossed-out eye now marks **Hide**.
 
 ## [2.16.0] - 2026-12-16
 
@@ -1546,7 +1545,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...HEAD
+[2.16.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...2.16.1
 [2.16.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...2.16.0
 [2.15.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...2.15.0
 [2.14.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.0...2.14.1

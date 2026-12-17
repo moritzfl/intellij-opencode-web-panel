@@ -526,8 +526,8 @@ internal object OpenCodeNavigationScripts {
                 return { element: element, href: rawHref };
               };
               const partIdOf = (node) => {
-                const el = node && node.closest ? node.closest('[data-timeline-part-id]') : null;
-                return el ? (el.getAttribute('data-timeline-part-id') || '') : '';
+                const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
+                return el ? (el.getAttribute('data-timeline-part-id') || el.getAttribute('data-timeline-part-ids') || '') : '';
               };
               const insertToolOpenIcons = (roots) => {
                 for (const root of roots) {
@@ -696,8 +696,8 @@ internal object OpenCodeNavigationScripts {
                 return el ? (el.getAttribute('data-message-id') || '') : '';
               };
               const partIdOf = (node) => {
-                const el = node && node.closest ? node.closest('[data-timeline-part-id]') : null;
-                return el ? (el.getAttribute('data-timeline-part-id') || '') : '';
+                const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
+                return el ? (el.getAttribute('data-timeline-part-id') || el.getAttribute('data-timeline-part-ids') || '') : '';
               };
               const pathFrom = (root, dirSel, nameSel) => {
                 if (!root || !root.querySelector) return '';
@@ -801,7 +801,11 @@ internal object OpenCodeNavigationScripts {
                 const turnRow = start.closest('[data-slot="session-turn-diff-trigger"]');
                 if (turnRow) return { messageID: messageIdOf(turnRow), filePath: pathFrom(turnRow, '[data-slot="session-turn-diff-directory"]', '[data-slot="session-turn-diff-filename"]'), partID: '' };
                 const patchRow = start.closest('[data-slot="apply-patch-trigger-content"]');
-                if (patchRow) return { messageID: messageIdOf(patchRow), filePath: pathFrom(patchRow, '[data-slot="apply-patch-directory"]', '[data-slot="apply-patch-filename"]'), partID: partIdOf(patchRow) };
+                if (patchRow) return { messageID: messageIdOf(patchRow), filePath: pathFrom(patchRow, '[data-slot="apply-patch-directory"]', '[data-slot="apply-patch-filename"]'), partID: start.closest('[data-slot="session-turn-diffs"]') ? '' : partIdOf(patchRow) };
+                // Newer Solid timelines collapse adjacent file tools into one row. The row owns
+                // several part IDs, but no single file path; open all of their changes in order.
+                const groupedTools = start.closest('[data-component="collapsed-tool-group"]');
+                if (groupedTools) return { messageID: messageIdOf(groupedTools), filePath: '', partID: partIdOf(groupedTools) };
                 const editBlock = start.closest('[data-component="edit-tool"], [data-component="write-tool"], [data-component="apply-patch-tool"]');
                 if (editBlock) return { messageID: messageIdOf(editBlock), filePath: '', partID: partIdOf(editBlock) };
                 const indicator = start.closest('[data-component="diff-changes"]');
