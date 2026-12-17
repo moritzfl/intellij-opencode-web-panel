@@ -11,9 +11,11 @@ internal object OpenCodeRuneNavigationScripts {
             (() => {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
-              const isMac = /Mac|iPhone|iPod|iPad/.test(navigator.platform);
+              const platform = (navigator.userAgentData?.platform || navigator.platform || '').trim();
+              const isMac = /^(?:mac|iphone|ipad|ipod|ios)/i.test(platform);
               const isDiffGesture = (event) => event.altKey || (isMac ? event.metaKey : event.ctrlKey);
-              const reviewMode = () => window.__opencodeIntellijRuneReviewMode || 'working';
+              const reviewModes = new Map();
+              const reviewMode = (session) => reviewModes.get(session) || 'working';
               const sessionFromLocation = () => {
                 const query = new URLSearchParams(location.search).get('session') || '';
                 if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
@@ -45,12 +47,40 @@ internal object OpenCodeRuneNavigationScripts {
                 // deliberately irrelevant and may be localized.
                 return /\.[A-Za-z0-9]{1,8}(?:\s*,\s*[^,]*\.[A-Za-z0-9]{1,8})*$/.test(clean(button.textContent));
               };
+              const treePath = (items, index) => {
+                const parts = [];
+                for (let i = 0; i <= index; i++) {
+                  const itemLevel = Number(items[i].getAttribute('aria-level') || 1);
+                  parts[itemLevel - 1] = clean(items[i].textContent);
+                  parts.length = itemLevel;
+                }
+                return parts.filter(Boolean).join('/');
+              };
+              const selectedTreePath = () => {
+                const tree = document.querySelector('#review-tree-rows');
+                if (!tree) return '';
+                const items = [...tree.querySelectorAll('button[role="treeitem"]')];
+                const selected = items.findIndex(item => item.getAttribute('aria-selected') === 'true');
+                if (selected >= 0) return treePath(items, selected);
+                const files = items.map((item, index) => ({ item, index })).filter(({ item }) =>
+                  Number(item.getAttribute('aria-level') || 1) > 1 || !item.hasAttribute('aria-expanded'));
+                return files.length === 1 ? treePath(items, files[0].index) : '';
+              };
               const reviewHeaderPath = (pane) => {
-                const heading = pane?.querySelector('h2');
-                const match = /^(.*?), \d+ (?:added|removed)(?:, \d+ (?:added|removed))?$/.exec(clean(heading?.textContent));
-                return match ? clean(match[1]) : '';
+                const structural = selectedTreePath();
+                if (structural) return structural;
+                const heading = clean(pane?.querySelector('h2')?.textContent);
+                // Only one comma gives an unambiguous one-stat split. Multiple comma/numeric
+                // segments can be filename text or stats; without a structural row, do not guess.
+                const firstComma = heading.indexOf(',');
+                if (firstComma > 0 && heading.indexOf(',', firstComma + 1) < 0 &&
+                    /^\s*\d+(?:\s|$)/.test(heading.slice(firstComma + 1))) {
+                  return clean(heading.slice(0, firstComma));
+                }
+                return '';
               };
               const reviewHit = (event) => {
+                const session = sessionFromLocation();
                 const tree = document.querySelector('#review-tree-rows');
                 if (tree) {
                   const items = [...tree.querySelectorAll('button[role="treeitem"]')];
@@ -61,14 +91,8 @@ internal object OpenCodeRuneNavigationScripts {
                     const name = clean(target.textContent);
                     // Directory rows expand the tree; only file rows are diff targets.
                     if (level > 1 || /\.[A-Za-z0-9]{1,8}$/.test(name)) {
-                      const parts = [];
-                      for (let i = 0; i <= index; i++) {
-                        const itemLevel = Number(items[i].getAttribute('aria-level') || 1);
-                        parts[itemLevel - 1] = clean(items[i].textContent);
-                        parts.length = itemLevel;
-                      }
-                      const path = parts.filter(Boolean).join('/');
-                      if (path) return { kind: 'review', path, mode: reviewMode() };
+                      const path = treePath(items, index);
+                      if (path) return { kind: 'review', path, mode: reviewMode(session) };
                     }
                   }
                 }
@@ -76,7 +100,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const headerButton = pane?.querySelector('button[aria-expanded]');
                 if (pane && headerButton && contains(headerButton.getBoundingClientRect(), event)) {
                   const path = reviewHeaderPath(pane);
-                  if (path) return { kind: 'review', path, mode: reviewMode() };
+                  if (path) return { kind: 'review', path, mode: reviewMode(session) };
                 }
                 return null;
               };
@@ -193,15 +217,41 @@ internal object OpenCodeRuneNavigationScripts {
                 if (!canvas) return false;
                 window.__opencodeIntellijRuneDiffNavInstalled = true;
                 let activation = 0;
+                let scopeAnchor = null;
+                const scopeButtonAt = (event) => {
+                  const panel = document.querySelector('#side-panel');
+                  if (!panel) return null;
+                  const panelRect = panel.getBoundingClientRect();
+                  return [...panel.querySelectorAll('button')].find(button => {
+                    if (!contains(button.getBoundingClientRect(), event) || button.hasAttribute('aria-expanded')) {
+                      return false;
+                    }
+                    const rect = button.getBoundingClientRect();
+                    // The scope selector is in the Review toolbar above the filter and tree.
+                    return rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
+                  }) || null;
+                };
+                const scopeMode = (count, index) => {
+                  // Rune exposes Git/Turn, or Git/Branch/Turn when a non-default branch exists.
+                  // These are structural positions, never translated menu labels.
+                  if (count === 2) return index === 0 ? 'working' : index === 1 ? 'turn' : '';
+                  if (count === 3) return ['working', 'branch', 'turn'][index] || '';
+                  return '';
+                };
+                window.addEventListener('keydown', (event) => {
+                  if (event.key === 'Escape') scopeAnchor = null;
+                }, true);
                 window.addEventListener('pointerdown', (event) => {
                   const scopeItems = [...document.querySelectorAll('#popup-menu [role="menuitem"]')];
                   const scopeIndex = scopeItems.findIndex(item => contains(item.getBoundingClientRect(), event));
-                  if (scopeIndex >= 0) {
-                    // Current Rune contract: 0 = Git changes, 1 = Last turn changes. No translated
-                    // labels are read; later scopes must be added explicitly rather than guessed.
-                    window.__opencodeIntellijRuneReviewMode = scopeIndex === 1 ? 'turn' : 'working';
+                  const mode = scopeMode(scopeItems.length, scopeIndex);
+                  if (scopeIndex >= 0 && scopeAnchor && mode) {
+                    reviewModes.set(sessionFromLocation(), mode);
+                    scopeAnchor = null;
                     return;
                   }
+                  scopeAnchor = scopeButtonAt(event);
+                  if (scopeAnchor) return;
                   if (event.defaultPrevented || !isDiffGesture(event)) return;
                   const hit = hitTest(event);
                   if (!hit) return;
