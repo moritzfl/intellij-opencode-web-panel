@@ -150,6 +150,7 @@ internal object OpenCodeRuneNavigationScripts {
               };
               const install = () => {
                 if (window.__opencodeIntellijRuneDiffNavInstalled) return true;
+                if (document.querySelector('[data-component="session-composer-dock"], [data-slot="titlebar-v2"]')) return true;
                 const canvas = document.querySelector('canvas[data-rune-canvas]');
                 if (!canvas) return false;
                 window.__opencodeIntellijRuneDiffNavInstalled = true;

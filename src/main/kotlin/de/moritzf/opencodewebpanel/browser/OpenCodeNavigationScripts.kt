@@ -827,6 +827,7 @@ internal object OpenCodeNavigationScripts {
                 const filePath = target.filePath || '';
                 const partID = target.partID || '';
                 const vcsMode = target.vcsMode || '';
+                const frontend = '';
                 try {
                   $${openDiffCallback};
                 } catch (error) {
