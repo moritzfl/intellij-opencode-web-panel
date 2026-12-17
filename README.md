@@ -31,6 +31,8 @@
 
 OpenCode Web Panel brings the official OpenCode web UI into JetBrains IDEs. Use it in a right-side tool window or move the live panel into an editor tab. It stays focused on the project you are working on and adds small IDE conveniences on top of the normal OpenCode experience. Host CLI and Docker Sandbox work with **OpenCode 1.x (1.18+)** and **CLI 2.x**; sandboxes use Docker's published OpenCode kits.
 
+> **Frontend compatibility:** Solid (through **2.5.1**) and Rune (**2.6+**) are both supported. Rune uses query-based project/session routes and its live, remappable keymap. Solid-only layout, Markdown, toast, and cursor injections are disabled automatically on Rune, leaving its native UI behavior intact. Real-browser gates cover both frontends; the headful JCEF integration lane currently covers Solid.
+
 > **Note:** This is an unofficial community plugin for OpenCode and is not affiliated with OpenCode.
 
 ### Why use it
@@ -212,7 +214,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 Most of these options change OpenCode's page in the panel. If one clashes with an OpenCode update, turn it off: the page reloads without it. **Restore panel defaults** resets just this tab.
 
 - **Appearance**: zoom; use the full available width for chat, composer, and Home in OpenCode 2, or keep the compact (mobile) layout at any width in OpenCode 1. OpenCode 2 keeps its responsive tabs, sidebar, and review panel; turn the option off to restore OpenCode's own content width. Other options show agent and model on narrow responses, hide OpenCode's floating website button, hide promotional tips for Browse, Voice, and other tools (on by default, preserves saved tip history and normal notifications), show path previews faster, match OpenCode's color scheme to the IDE theme, and show the page's mouse cursors.
-- **Navigation and Input**: open file links in the IDE, optionally also file, class, and code references in chat; open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click; open web links in the system browser; drop and paste files into chat, using `@relative/path` for project files.
+- **Navigation and Input**: open file links in the IDE, optionally also file, class, and code references in chat; open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click, including grouped edit/write/patch rows in classic and New Solid timelines; open web links in the system browser; drop and paste files into chat, using `@relative/path` for project files.
 - **Notifications and Status**: show OpenCode notifications in the IDE, optionally with Allow and Deny buttons on permission requests; show agent status on the tool window icon; hide prompts to switch to another session or project; warn when a conversation belongs to another folder or workspace (off by default).
   The optional warning adds a red border to the panel, including when a conversation moves while open. It compares the conversation's directory with the configured OpenCode working directory. Folders in the same Git worktree count as one workspace; linked worktrees are separate. Outside Git, the folders must match.
 - **Recovery**: continue interrupted conversations after a restart (Dedicated Server and Docker Sandbox); reconnect after sleep or a network change (OpenCode 1.x); reload the page when part of it fails to load; reload the panel when the embedded browser stops responding.
@@ -442,11 +444,8 @@ Run `ktfmtFormat` before committing Kotlin changes. For IDE formatting, install 
 The Gradle formatter is authoritative; `.editorconfig` aligns basic editor indentation and line width.
 
 The **OpenCode compatibility** GitHub Actions workflow runs every Monday and supports manual runs.
-It installs the latest stable OpenCode 1.x and 2.x releases and checks DOM markers, API contracts,
-browser behavior, real JCEF callbacks, browser replacement, editor transfers, and IDE clipboard
-delivery. The 2.x lane also exercises two IDE projects on one isolated service and an external restart. Installed versions are logged on each run; skipped JCEF tests fail the workflow.
-Push and pull-request builds also check DOM, API, and browser behavior against both latest releases
-and a pinned 1.18 baseline. Ordinary
+It installs the latest stable OpenCode 1.x, the last Solid 2.x release (2.5.1), and the latest Rune 2.x release. Solid lanes check DOM markers, API contracts, browser behavior, real JCEF callbacks, browser replacement, editor transfers, and IDE clipboard delivery. A separate Rune lane checks API contracts, query routes, canvas diff/edit targets, native disclosure behavior, and live keybind remapping. Installed versions are logged on each run; skipped JCEF tests fail the Solid workflow.
+Push and pull-request builds also check all three frontend lanes and a pinned 1.18 baseline. Ordinary
 `check` stays headless; run `./gradlew test -Pjcef` locally with a display and OpenCode installed.
 Use `-PlocalIdePath="/path/to/IntelliJ IDEA"` to test an installed IDE/JCEF version.
 
