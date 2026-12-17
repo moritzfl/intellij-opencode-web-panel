@@ -103,8 +103,7 @@ internal class OpenCodePanelInjections(
         EarlyInjectedFeature(
             enabledInSettings = {
                 OpenCodeSettingsState.getInstance().hidePromotionalTips &&
-                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
-                    isSolidWebUi()
+                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
             },
             buildScript = {
                 OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true)
@@ -146,9 +145,7 @@ internal class OpenCodePanelInjections(
         )
     val chunkLoadRecoveryFeature =
         EarlyInjectedFeature(
-            enabledInSettings = {
-                OpenCodeSettingsState.getInstance().recoverFailedChunkLoads && isSolidWebUi()
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().recoverFailedChunkLoads },
             buildScript = {
                 // Signal-only callback: the message it carries is diagnostic, the JVM side just
                 // marks that this document raised a chunk failure and decides on reload.
@@ -237,9 +234,7 @@ internal class OpenCodePanelInjections(
         )
     val cursorMirrorFeature =
         InjectedFeature(
-            enabledInSettings = {
-                OpenCodeSettingsState.getInstance().mirrorBrowserCursor && isSolidWebUi()
-            },
+            enabledInSettings = { OpenCodeSettingsState.getInstance().mirrorBrowserCursor },
             buildScript = {
                 OpenCodeBrowserSnippets.buildCursorMirrorScript(
                     enabled = true,

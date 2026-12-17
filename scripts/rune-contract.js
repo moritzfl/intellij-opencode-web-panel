@@ -141,6 +141,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
       return [rect.left + rect.width / 2, rect.top + 20];
     });
     await rune.mouse.click(...composerPoint);
+    await rune.locator('textarea[aria-label="Prompt"]').focus();
+    await rune.waitForFunction(() => document.activeElement?.matches('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]'),
+      null, { timeout: 5000 });
     await rune.evaluate(snippets.capturePaste);
     await rune.evaluate(snippets.paste);
     assert(await rune.evaluate(() => window.__pasteResult) === 'accepted',
@@ -194,6 +197,79 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await closeSettings();
+    await rune.evaluate(() => { window.__cursors = []; window.__heartbeats = []; window.__chunkCalls = []; });
+    await rune.evaluate(snippets.cursor);
+    await rune.evaluate(snippets.heartbeat);
+    await rune.evaluate(snippets.chunks);
+    const cursorPoint = await rune.evaluate(() => {
+      const rect = document.querySelector('#composer').getBoundingClientRect();
+      return [rect.left + rect.width / 2, rect.top + 20];
+    });
+    await rune.mouse.move(...cursorPoint);
+    await rune.waitForFunction(() => window.__cursors.includes('text'), null, { timeout: 5000 });
+    assert(await rune.evaluate(() => window.__heartbeats.includes('visible')),
+      'Rune renderer heartbeat did not fire');
+    await rune.evaluate(() => {
+      const reason = new Error('Failed to fetch https://example.com/snippets/session-view/inline0.js');
+      window.dispatchEvent(new PromiseRejectionEvent('unhandledrejection', {
+        promise: Promise.resolve(), reason,
+      }));
+    });
+    await rune.waitForFunction(() => window.__chunkCalls.length === 1, null, { timeout: 5000 });
+    await rune.evaluate(() => {
+      const reason = new Error('Failed to fetch https://example.com/snippets/other/inline1.js');
+      window.dispatchEvent(new PromiseRejectionEvent('unhandledrejection', {
+        promise: Promise.resolve(), reason,
+      }));
+    });
+    await rune.waitForTimeout(150);
+    assert(await rune.evaluate(() => window.__chunkCalls.length) === 1,
+      'Rune chunk recovery notified more than once');
+    const mirror = await context.newPage();
+    await mirror.goto(origin);
+    await mirror.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    await mirror.evaluate(() => { window.__storageReports = []; });
+    await mirror.evaluate(snippets.syncStorage);
+    await mirror.evaluate(() => {
+      localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({
+        general: { locale: 'en' }, permissions: { autoApprove: true },
+      }));
+    });
+    await mirror.waitForFunction(() => window.__storageReports.length >= 2, null, { timeout: 5000 });
+    const mirrored = await mirror.evaluate(() => window.__storageReports.at(-1));
+    const mirroredSettings = JSON.parse(mirrored['opencode.global.dat:settings.v3']);
+    assert(mirroredSettings.general.locale === 'en' && mirroredSettings.permissions === undefined,
+      'Rune settings mirror leaked permissions or lost preferences');
+    await mirror.close();
+    const promo = await context.newPage();
+    await promo.goto(origin);
+    await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    const savedTips = await promo.evaluate(() => {
+      const key = 'opencode.global.dat:tips.queue';
+      const saved = JSON.stringify({ current: 'browse', shownAt: 123, dismissed: ['hex'], dismissedAt: 456, firstSeen: 789 });
+      localStorage.setItem(key, saved);
+      localStorage.setItem('promo-other', 'kept');
+      window.__nativeGet = Storage.prototype.getItem;
+      return saved;
+    });
+    await promo.evaluate(snippets.promotions);
+    const promoResult = await promo.evaluate(() => {
+      const key = 'opencode.global.dat:tips.queue';
+      const view = JSON.parse(localStorage.getItem(key));
+      const raw = window.__nativeGet.call(localStorage, key);
+      localStorage.setItem(key, '{"current":"hex"}');
+      localStorage.removeItem(key);
+      return { view, raw, after: window.__nativeGet.call(localStorage, key), other: localStorage.getItem('promo-other') };
+    });
+    assert(promoResult.view.current === '' && promoResult.view.shownAt === Number.MAX_SAFE_INTEGER,
+      'Rune promotional queue was not snoozed');
+    assert(promoResult.raw === savedTips && promoResult.after === savedTips && promoResult.other === 'kept',
+      'Rune promotional suppression changed saved history or unrelated storage');
+    await promo.reload();
+    await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
+      'Rune promotional toggle-off did not restore native storage');
+    await promo.close();
     const reviewContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     });
@@ -202,7 +278,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await review.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     await review.evaluate(() => { window.__diffCalls = []; });
     await review.evaluate(snippets.runeDiffs);
-    await review.evaluate(snippets.runeCommands.ToggleReviewPanel);
+    await review.locator('canvas[data-rune-canvas]').focus();
+    const reviewModifier = (await review.evaluate(() => navigator.platform)).includes('Mac') ? 'Meta' : 'Control';
+    await review.keyboard.press(`${reviewModifier}+Shift+R`);
     await review.waitForTimeout(500);
     if (!await review.locator('#review-tree-rows').count()) {
       const reviewLauncher = review.getByRole('button', { name: 'Review', exact: true }).first();

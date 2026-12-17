@@ -151,10 +151,13 @@ internal object OpenCodeRecoveryScripts {
                 try { return String(reason ?? ''); } catch (_) { return ''; }
               };
               const isAssetUrl = (value) => /\/_?assets\/[\w.-]+\.js(?:$|[?#])/i.test(value) ||
-                /\/_?assets\/[\w.-]+\.js:\d+/i.test(value);
+                /\/_?assets\/[\w.-]+\.js:\d+/i.test(value) ||
+                /\/snippets\/[\w./-]+\.js(?:$|[?#])/i.test(value) ||
+                /\/[\w.-]+\.wasm(?:$|[?#])/i.test(value) ||
+                /\/(?:app|boot|chunk-loader)\.js(?:$|[?#])/i.test(value);
               const isChunkFailure = (text) =>
                 /failed to fetch dynamically imported module/i.test(text) ||
-                (/failed to fetch/i.test(text) && isAssetUrl(text));
+                (/failed to fetch|failed to load|instantiate/i.test(text) && isAssetUrl(text));
               let observer = null;
               const notify = (message) => {
                 if (notified) return;

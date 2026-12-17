@@ -462,11 +462,21 @@ internal object OpenCodeAppearanceScripts {
                 const el = document.elementFromPoint(lastX, lastY);
                 if (el) send(effectiveCursor(lastX, lastY, el));
               };
+              let moveRecomputeQueued = false;
               document.addEventListener('pointermove', (event) => {
                 lastX = event.clientX;
                 lastY = event.clientY;
                 if (event.buttons !== 0) return;
                 send(effectiveCursor(event.clientX, event.clientY, event.target));
+                // Rune updates the canvas cursor after hit-testing the event. Re-read once on
+                // the next frame; send() deduplicates an unchanged cursor on every frontend.
+                if (!moveRecomputeQueued) {
+                  moveRecomputeQueued = true;
+                  window.requestAnimationFrame(() => {
+                    moveRecomputeQueued = false;
+                    recomputeAtPointer();
+                  });
+                }
               }, true);
               document.addEventListener('pointerdown', (event) => {
                 send(effectiveCursor(event.clientX, event.clientY, event.target));

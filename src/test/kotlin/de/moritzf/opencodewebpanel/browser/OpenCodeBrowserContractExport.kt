@@ -52,6 +52,10 @@ object OpenCodeBrowserContractExport {
                         selectLegacyProject = false,
                         backendId = "native:browser-contract",
                     ),
+                "syncStorage" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "window.__storageReports.push(JSON.parse(payload))",
+                    ),
                 "drop" to
                     OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
                         listOf(
@@ -158,6 +162,16 @@ object OpenCodeBrowserContractExport {
                     ),
                 "promotions" to
                     OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true),
+                "cursor" to
+                    OpenCodeBrowserSnippets.buildCursorMirrorScript(
+                        enabled = true,
+                        cursorCallback = "window.__cursors.push(payload)",
+                    ),
+                "heartbeat" to
+                    OpenCodeBrowserSnippets.buildRendererHeartbeatScript(
+                        enabled = true,
+                        heartbeatCallback = "window.__heartbeats.push(visibility)",
+                    ),
                 "responseModel" to
                     OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true),
                 "nativeWatchdog" to
