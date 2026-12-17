@@ -174,6 +174,11 @@ object OpenCodeBrowserContractExport {
                     ),
                 "responseModel" to
                     OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true),
+                "runeResponseModel" to
+                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(
+                        enabled = true,
+                        rune = true,
+                    ),
                 "nativeWatchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(
                         enabled = true,

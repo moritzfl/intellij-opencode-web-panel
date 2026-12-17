@@ -125,10 +125,14 @@ internal class OpenCodePanelInjections(
         EarlyInjectedFeature(
             enabledInSettings = {
                 OpenCodeSettingsState.getInstance().showResponseModelInCompactLayout &&
-                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
-                    isSolidWebUi()
+                    serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI
             },
-            buildScript = { OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true) },
+            buildScript = {
+                OpenCodeBrowserSnippets.buildResponseModelLabelScript(
+                    enabled = true,
+                    rune = !isSolidWebUi(),
+                )
+            },
         )
     val eventStreamWatchdogFeature =
         EarlyInjectedFeature(

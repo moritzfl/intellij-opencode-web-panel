@@ -157,7 +157,12 @@ internal object OpenCodeBrowserSnippets {
      * keeps the model in the line at every width.
      */
     fun buildResponseModelLabelScript(enabled: Boolean): String? =
-        OpenCodeAppearanceScripts.buildResponseModelLabelScript(enabled)
+        buildResponseModelLabelScript(enabled, rune = false)
+
+    fun buildResponseModelLabelScript(enabled: Boolean, rune: Boolean): String? {
+        if (rune) return if (enabled) OpenCodeRuneOverlays.buildResponseModelLabelScript() else null
+        return OpenCodeAppearanceScripts.buildResponseModelLabelScript(enabled)
+    }
 
     /**
      * Gives the SPA's `/global/event` reader the stall detection it does not have, so a socket the

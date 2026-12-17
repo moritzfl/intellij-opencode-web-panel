@@ -33,7 +33,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
           model: { providerID: 'test', id: 'test' }, finish: 'stop',
           time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
           content: [tool(editID, 'edit', 'src/Main.kt', 'edit'), tool(writeID, 'write', 'README.md', 'write'),
-            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3), and src/Main.kt:L1.' }] },
+            tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3), and src/Main.kt:L1.' },
+            { type: 'text', text: 'Plain response.' }] },
         { id: `msg_rune_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
       ] },
     });
@@ -281,6 +282,24 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
       'Rune promotional toggle-off did not restore native storage');
     await promo.close();
+    step = 'response-model';
+    const responseContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const response = await responseContext.newPage();
+    await response.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+    await response.getByText('Plain response.', { exact: true }).waitFor({ timeout: 30000 });
+    await response.evaluate(snippets.runeResponseModel);
+    const responseLabel = response.locator('[data-opencode-intellij-response-model]');
+    await responseLabel.waitFor({ timeout: 15000 });
+    assert((await responseLabel.textContent()).includes('Build') &&
+      (await responseLabel.textContent()).includes('test'),
+      'Rune response model label is missing agent or model');
+    await response.setViewportSize({ width: 1500, height: 1000 });
+    await response.waitForFunction(() => document.querySelectorAll('[data-opencode-intellij-response-model]').length === 0,
+      null, { timeout: 5000 });
+    await responseContext.close();
     step = 'review';
     const reviewContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',

@@ -175,6 +175,11 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openCodeCallback = callback,
                         rune = true,
                     ),
+                "runeResponseModel" to
+                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(
+                        enabled = true,
+                        rune = true,
+                    ),
                 "runeDiffNav" to
                     OpenCodeBrowserSnippets.buildDiffNavigationScript(
                         enabled = true,
