@@ -6,6 +6,17 @@
 
 ## [2.16.1] - 2026-12-17
 
+### Added
+
+- OpenCode 2.6 Rune support: query-based navigation, timeline and Review diffs
+  (working tree, branch, and last turn), file/code/external links, paste and file
+  drops, and live keybind remapping with Rune's literal, named, aliased, unbound,
+  and multi-stroke chord forms.
+- Rune also gains namespaced settings and Auto-Accept, session-tab path previews,
+  response-model labels for unique plain-text responses, promotional-tip
+  suppression, cursor mirroring, and chunk recovery, with a dedicated
+  real-browser compatibility lane.
+
 ### Fixed
 
 - The IDE regains keyboard focus after you drag a macOS screenshot thumbnail
@@ -15,6 +26,13 @@
   you open the gear menu. The menu explains when the toggle is unavailable.
 - The password button keeps its width when switching between **Show** and
   **Hide**. A crossed-out eye now marks **Hide**.
+- Grouped diff/edit navigation works again in OpenCode's classic and New Solid
+  timelines (through 2.5.1), including collapsed file-tool groups and turn-level
+  changed-file rows. Repeated file changes open as an ordered diff chain.
+- Rune shortcuts preserve composer focus and Stop behavior, honor namespaced
+  settings precedence, and reject malformed remaps instead of firing the wrong
+  command. Response and path overlays now survive early installation, new turns,
+  and session navigation without stale or ambiguous labels.
 
 ## [2.16.0] - 2026-12-16
 
