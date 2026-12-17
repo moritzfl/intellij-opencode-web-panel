@@ -38,9 +38,11 @@ internal fun parseOpenCodeSoundSettings(snapshot: String?): OpenCodeSoundSetting
             val snapshotObject =
                 JsonParser.parseString(snapshot.orEmpty()).takeIf { it.isJsonObject }?.asJsonObject
                     ?: return defaults
+            val settingsElement =
+                snapshotObject.get("opencode.global.dat:settings.v3")
+                    ?: snapshotObject.get("settings.v3")
             val settingsValue =
-                snapshotObject
-                    .get("settings.v3")
+                settingsElement
                     ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }
                     ?.asString ?: return defaults
             val settings =

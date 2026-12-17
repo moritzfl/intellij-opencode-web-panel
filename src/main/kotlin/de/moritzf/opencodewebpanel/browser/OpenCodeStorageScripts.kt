@@ -9,7 +9,8 @@ internal object OpenCodeStorageScripts {
     @Language("JavaScript")
     private val PERMISSION_SETTINGS_JS =
         """
-        const settingsKey = 'settings.v3';
+        const settingsKey = window.localStorage.getItem('opencode.global.dat:settings.v3') !== null
+          ? 'opencode.global.dat:settings.v3' : 'settings.v3';
         const withoutPermissionSettings = (value) => {
           try {
             const settings = JSON.parse(value);
@@ -258,9 +259,11 @@ internal object OpenCodeStorageScripts {
               // Each SPA selection gets its own project and JVM revision, even in one document.
               const projectID = $project;
               const scope = 'local';
+              const settingsKey = window.localStorage.getItem('opencode.global.dat:settings.v3') !== null
+                ? 'opencode.global.dat:settings.v3' : 'settings.v3';
               const read = () => {
                 try {
-                  const raw = window.localStorage.getItem('settings.v3');
+                  const raw = window.localStorage.getItem(settingsKey);
                   const settings = raw ? JSON.parse(raw) : undefined;
                   const permissions = settings?.permissions;
                   const enabled = projectID
@@ -282,14 +285,14 @@ internal object OpenCodeStorageScripts {
               if (installed) return;
               const refresh = () => window.__opencodeIntellijAutoAcceptStateReport();
               window.addEventListener('storage', (event) => {
-                if (event.key === 'settings.v3' || event.key === null) refresh();
+                if (event.key === settingsKey || event.key === null) refresh();
               });
               for (const method of ['setItem', 'removeItem', 'clear']) {
                 const previous = Storage.prototype[method];
                 Storage.prototype[method] = function(key) {
                   const result = previous.apply(this, arguments);
                   try {
-                    if (this === window.localStorage && (method === 'clear' || key === 'settings.v3')) refresh();
+                    if (this === window.localStorage && (method === 'clear' || key === settingsKey)) refresh();
                   } catch (_) {}
                   return result;
                 };

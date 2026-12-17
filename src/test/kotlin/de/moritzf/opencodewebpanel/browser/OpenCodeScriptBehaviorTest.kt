@@ -177,6 +177,35 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
+    fun autoAcceptStatePrefersRuneNamespacedSettings() {
+        runJavaScript(
+            mapOf(
+                "state" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                        "window.states.push(state)",
+                        projectID = "proj_1",
+                    )!!,
+            ),
+            """
+            window.states = [];
+            const settings = permissions => JSON.stringify({ general: {}, permissions });
+            localStorage.setItem('settings.v3', settings({ autoApprove: false }));
+            localStorage.setItem('opencode.global.dat:settings.v3', settings({
+              autoApprove: false, autoApproveProjects: { 'local\u0000proj_1': true },
+            }));
+            eval(scripts.state);
+            assert.equal(window.states.at(-1), '1');
+            localStorage.setItem('opencode.global.dat:settings.v3', settings({ autoApprove: false }));
+            assert.equal(window.states.at(-1), '0');
+            const reports = window.states.length;
+            localStorage.setItem('settings.v3', settings({ autoApprove: true }));
+            assert.equal(window.states.at(-1), '0');
+            assert.equal(window.states.length, reports, 'Legacy bare settings overrode Rune state');
+            """,
+        )
+    }
+
+    @Test
     fun nativeAutoAcceptStaysOnItsOriginalPanel() {
         val snapshot =
             Gson()

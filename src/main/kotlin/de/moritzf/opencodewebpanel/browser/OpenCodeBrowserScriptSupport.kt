@@ -117,6 +117,7 @@ internal object OpenCodeBrowserScriptSupport {
           'opencode-theme-css-light',
           'opencode-theme-css-dark',
           'settings.v3',
+          'opencode.global.dat:settings.v3',
         ]);
         const globalKeys = /^opencode\.global\.dat:(language|model)$/;
         const shouldPersistKey = (key) => typeof key === 'string' && (exactKeys.has(key) || globalKeys.test(key));
