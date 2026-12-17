@@ -77,7 +77,7 @@ internal object OpenCodeRuneLinkScripts {
                     window.console.warn('Failed to forward Rune file link to IntelliJ', error);
                   }
                 }
-              });
+              }, 'pointerdown');
             })();
             """
                 .trimIndent()

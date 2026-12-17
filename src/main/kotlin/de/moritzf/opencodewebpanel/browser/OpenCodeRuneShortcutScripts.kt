@@ -95,8 +95,12 @@ internal object OpenCodeRuneShortcutScripts {
                 if (!binding.key) return null;
                 return { ...binding, code: codeFor(binding.key) };
               };
-              const target = document.activeElement instanceof Element ? document.activeElement : document;
+              const target = document.querySelector('canvas[data-rune-canvas]') ||
+                (document.activeElement instanceof Element ? document.activeElement : document);
               const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
+              if (target.matches?.('canvas[data-rune-canvas]') && document.activeElement !== target) {
+                target.focus({ preventScroll: true });
+              }
               for (const config of configs) {
                 const override = readOverride(config.id);
                 let keybind = override === undefined ? config.default : String(override);

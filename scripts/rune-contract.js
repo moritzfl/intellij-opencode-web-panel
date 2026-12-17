@@ -194,6 +194,34 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await closeSettings();
+    const reviewContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+    });
+    const review = await reviewContext.newPage();
+    await review.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+    await review.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    await review.evaluate(() => { window.__diffCalls = []; });
+    await review.evaluate(snippets.runeDiffs);
+    await review.evaluate(snippets.runeCommands.ToggleReviewPanel);
+    await review.waitForTimeout(500);
+    if (!await review.locator('#review-tree-rows').count()) {
+      const reviewLauncher = review.getByRole('button', { name: 'Review', exact: true }).first();
+      if (await reviewLauncher.count()) await reviewLauncher.evaluate(element => element.click());
+    }
+    const reviewRow = review.locator('#review-tree-rows button[role="treeitem"]').filter({ hasText: 'README.md' }).first();
+    await reviewRow.waitFor({ timeout: 15000 });
+    await reviewRow.click({ modifiers: ['Alt'], force: true });
+    await review.waitForFunction(() => window.__diffCalls.length > 0, null, { timeout: 5000 });
+    call = await review.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
+      call?.frontend === 'rune-review', `Rune Review tree target mismatch: ${JSON.stringify(call)}`);
+    const reviewHeader = review.locator('section[aria-label="Review"] button[aria-expanded]').first();
+    await reviewHeader.click({ modifiers: ['Alt'], force: true });
+    await review.waitForFunction(() => window.__diffCalls.length > 1, null, { timeout: 5000 });
+    call = await review.evaluate(() => window.__diffCalls.at(-1));
+    assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
+      call?.frontend === 'rune-review', `Rune Review header target mismatch: ${JSON.stringify(call)}`);
+    await reviewContext.close();
     const auto = await context.newPage();
     await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
     await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });

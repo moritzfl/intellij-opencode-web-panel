@@ -44,7 +44,44 @@ internal object OpenCodeRuneNavigationScripts {
                 // deliberately irrelevant and may be localized.
                 return /\.[A-Za-z0-9]{1,8}(?:\s*,\s*[^,]*\.[A-Za-z0-9]{1,8})*$/.test(clean(button.textContent));
               };
+              const reviewHeaderPath = (pane) => {
+                const heading = pane?.querySelector('h2');
+                const match = /^(.*?), \d+ (?:added|removed)(?:, \d+ (?:added|removed))?$/.exec(clean(heading?.textContent));
+                return match ? clean(match[1]) : '';
+              };
+              const reviewHit = (event) => {
+                const tree = document.querySelector('#review-tree-rows');
+                if (tree) {
+                  const items = [...tree.querySelectorAll('button[role="treeitem"]')];
+                  const index = items.findIndex(item => contains(item.getBoundingClientRect(), event));
+                  if (index >= 0) {
+                    const target = items[index];
+                    const level = Number(target.getAttribute('aria-level') || 1);
+                    const name = clean(target.textContent);
+                    // Directory rows expand the tree; only file rows are diff targets.
+                    if (level > 1 || /\.[A-Za-z0-9]{1,8}$/.test(name)) {
+                      const parts = [];
+                      for (let i = 0; i <= index; i++) {
+                        const itemLevel = Number(items[i].getAttribute('aria-level') || 1);
+                        parts[itemLevel - 1] = clean(items[i].textContent);
+                        parts.length = itemLevel;
+                      }
+                      const path = parts.filter(Boolean).join('/');
+                      if (path) return { kind: 'review', path, mode: 'working' };
+                    }
+                  }
+                }
+                const pane = document.querySelector('section[aria-label="Review"]');
+                const headerButton = pane?.querySelector('button[aria-expanded]');
+                if (pane && headerButton && contains(headerButton.getBoundingClientRect(), event)) {
+                  const path = reviewHeaderPath(pane);
+                  if (path) return { kind: 'review', path, mode: 'working' };
+                }
+                return null;
+              };
               const hitTest = (event) => {
+                const review = reviewHit(event);
+                if (review) return review;
                 for (const button of rows()) {
                   if (!contains(button.getBoundingClientRect(), event)) continue;
                   const path = pathFor(button);
@@ -164,10 +201,9 @@ internal object OpenCodeRuneNavigationScripts {
                   const current = ++activation;
                   const session = sessionFromLocation();
                   const route = location.href;
-                  if (!session) return;
-                  const finish = (messageID, filePath, partID, frontend) => {
+                  const finish = (messageID, filePath, partID, frontend, mode = '') => {
                     if (current !== activation || route !== location.href) return;
-                    const vcsMode = '';
+                    const vcsMode = mode;
                     try {
                       $${openDiffCallback};
                     } catch (error) {
@@ -176,6 +212,11 @@ internal object OpenCodeRuneNavigationScripts {
                       }
                     }
                   };
+                  if (hit.kind === 'review') {
+                    finish('', hit.path, '', 'rune-review', hit.mode);
+                    return;
+                  }
+                  if (!session) return;
                   if (hit.kind === 'summary') {
                     messagesFor(session).then(messages => {
                       finish(userAfter(messages, -1), '', '', 'rune-summary');
