@@ -194,8 +194,30 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeCommands.OpenSettings);
     await rune.waitForFunction(() => location.search.includes('settings'), null, { timeout: 8000 });
     await closeSettings();
+    const auto = await context.newPage();
+    await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+    await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    await auto.evaluate(projectID => {
+      const key = 'opencode.global.dat:settings.v3';
+      let settings = {};
+      try { settings = JSON.parse(localStorage.getItem(key) || '{}'); } catch (_) {}
+      settings.permissions = { autoApprove: false, autoApproveProjects: {} };
+      localStorage.setItem(key, JSON.stringify(settings));
+    }, session.projectID);
+    await auto.reload();
+    await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    await auto.evaluate(() => { window.__states = []; });
+    await auto.evaluate(snippets.autoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
+    await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 5000 });
+    await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
+    await auto.waitForFunction(() => window.__states.at(-1) === '1', null, { timeout: 8000 })
+      .catch(() => { throw new Error('Rune Auto-Accept did not toggle on'); });
+    await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
+    await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 8000 })
+      .catch(() => { throw new Error('Rune Auto-Accept did not toggle off'); });
+    await auto.close();
     assert(errors.length === 0, `Rune page errors: ${errors.join('; ')}`);
-    console.log('PASS Rune routes, diffs, commands, custom/unbound/invalid/multi-stroke keybinds');
+    console.log('PASS Rune routes, diffs, links, input, commands, keybinds, and Auto-Accept');
   } finally {
     await context.close();
   }
