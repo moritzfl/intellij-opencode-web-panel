@@ -466,6 +466,143 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun runeRouteComparisonNormalizesQueryOrderAndEncoding() {
+        val server = "http://127.0.0.1:60482"
+        assertTrue(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?directory=%2Ftmp%2Fmy%20project&session=ses%5Fabc123",
+                "$server/?session=ses_abc123&directory=/tmp/my+project",
+            ),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?location%5Bdirectory%5D=%2Ftmp%2Fmy%20project&session=ses_abc123",
+                "/?session=ses%5Fabc123&directory=%2Ftmp%2Fmy+project",
+            ),
+        )
+    }
+
+    @Test
+    fun runeRouteComparisonRejectsDifferentSessionOrDirectory() {
+        val server = "http://127.0.0.1:60482"
+        val current = "$server/?session=ses_abc123&directory=%2Ftmp%2Fone"
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                current,
+                "$server/?directory=%2Ftmp%2Ftwo&session=ses_abc123",
+            ),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                current,
+                "$server/?directory=%2Ftmp%2Fone&session=ses_xyz789",
+            ),
+        )
+    }
+
+    @Test
+    fun runeRouteComparisonKeepsViewParamsExact() {
+        val server = "http://127.0.0.1:60482"
+        val current = "$server/?session=ses_abc123&directory=%2Ftmp%2Fproject"
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                current,
+                "$server/?session=ses_abc123&directory=%2Ftmp%2Fproject&view=settings",
+            ),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?session=ses_abc123&directory=%2Ftmp%2Fproject&view=settings",
+                "$server/?session=ses_abc123&directory=%2Ftmp%2Fproject&view=general",
+            ),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?session=ses_abc123&view=settings",
+                "$server/?session=ses_abc123",
+            ),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?session=ses_abc123&directory=%2Ftmp%2Fproject&view=settings",
+                "/?session=ses_abc123&directory=%2Ftmp%2Fproject&view=settings",
+            ),
+        )
+    }
+
+    @Test
+    fun solidLocationQueriesKeepExactRouteHandling() {
+        val server = "http://127.0.0.1:60482"
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/server/key/session/ses_abc123?location%5Bdirectory%5D=%2Ftmp%2Fone",
+                "/server/key/session/ses_abc123?location%5Bdirectory%5D=%2Ftmp%2Ftwo",
+            ),
+        )
+    }
+
+    @Test
+    fun runeRouteDirectoryUsesOnlyOneExactQueryDirectory() {
+        assertEquals(
+            "/tmp/project",
+            OpenCodeServerProtocol.routeDirectoryFromUrl(
+                "http://127.0.0.1:60482/?session=ses_one&directory=%2Ftmp%2Fproject",
+            ),
+        )
+        assertEquals(
+            "/tmp/project",
+            OpenCodeServerProtocol.routeDirectoryFromUrl(
+                "http://127.0.0.1:60482/?location%5Bdirectory%5D=%2Ftmp%2Fproject",
+            ),
+        )
+        assertNull(
+            OpenCodeServerProtocol.routeDirectoryFromUrl(
+                "http://127.0.0.1:60482/?directory=%2Fone&directory=%2Ftwo",
+            ),
+        )
+        assertNull(
+            OpenCodeServerProtocol.routeDirectoryFromUrl(
+                "http://127.0.0.1:60482/?notdirectory=%2Ftmp%2Fproject",
+            ),
+        )
+    }
+
+    @Test
+    fun duplicateRuneSessionQueriesFailClosed() {
+        val server = "http://127.0.0.1:60482"
+        val duplicate = "$server/?session=ses_one&session=ses_two"
+        assertNull(OpenCodeServerProtocol.sessionIdFromUrl(duplicate))
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(server, duplicate, duplicate),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                server,
+                "$server/?session=ses_one&session=ses_one",
+                "$server/?session=ses_one&session=ses_one",
+            ),
+        )
+        assertNull(
+            OpenCodeServerProtocol.sessionIdFromUrl(
+                "$server/?session=ses_one&directory=%2Fone&directory=%2Ftwo",
+            ),
+        )
+        assertEquals(
+            "ses_one",
+            OpenCodeServerProtocol.sessionIdFromUrl("$server/?%73ession=ses_one"),
+        )
+    }
+
+    @Test
     fun unsupportedOpenCodeVersionsAreDetectedAgainstTheCentralMinimum() {
         assertEquals("1.18.0", OpenCodeServerProtocol.MINIMUM_SUPPORTED_OPENCODE_VERSION)
         assertTrue(OpenCodeServerProtocol.isOpenCodeVersionUnsupported("1.17.9"))
@@ -853,18 +990,65 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun fetchPendingQuestionsOnCliTwoIsSkipped() {
-        val result =
-            OpenCodeServerProtocol.fetchPendingRequestsResult(
-                "http://127.0.0.1:1",
-                OpenCodeServerProtocol.buildBasicAuthHeader("test"),
-                OpenCodeServerProtocol.QUESTION_LIST_PATH,
-                "/tmp/project",
-                wireProtocol = OpenCodeWireProtocol.V2_CLI,
-            )
+    fun parsePendingRequestsReadsRuneFormEnvelope() {
+        assertEquals(
+            listOf(OpenCodePendingRequestSummary("frm_1", "ses_1")),
+            OpenCodeServerProtocol.parsePendingRequests(
+                """{"data":[{"id":"frm_1","sessionID":"ses_1","title":"Choose","fields":[]}]}""",
+            ),
+        )
+    }
+
+    @Test
+    fun formRoutesFollowCliVersionAndKeepV1Questions() {
+        assertEquals(
+            OpenCodeServerProtocol.CLI_FORM_REQUEST_LIST_PATH,
+            OpenCodeServerProtocol.cliFormListPath("2.0.3"),
+        )
+        assertEquals(
+            OpenCodeServerProtocol.CLI_FORM_LIST_PATH,
+            OpenCodeServerProtocol.cliFormListPath("2.0.4"),
+        )
+        assertEquals(
+            OpenCodeServerProtocol.CLI_FORM_LIST_PATH,
+            OpenCodeServerProtocol.cliFormListPath("2.5.1"),
+        )
+        assertEquals(
+            OpenCodeServerProtocol.CLI_FORM_LIST_PATH,
+            OpenCodeServerProtocol.cliFormListPath(null),
+        )
+    }
+
+    @Test
+    fun formParsingSkipsOnlyTheGlobalSentinel() {
+        val mixed =
+            """{"data":[{"id":"frm_global","sessionID":"global"},{"id":"frm_1","sessionID":"ses_1"}]}"""
+        assertEquals(
+            OpenCodeProtocolResult.Success(listOf(OpenCodePendingRequestSummary("frm_1", "ses_1"))),
+            OpenCodeServerProtocol.parsePendingRequestsResult(mixed, allowGlobalForms = true),
+        )
         assertEquals(
             OpenCodeProtocolResult.Success(emptyList<OpenCodePendingRequestSummary>()),
-            result,
+            OpenCodeServerProtocol.parsePendingRequestsResult(
+                """{"data":[{"id":"frm_global","sessionID":"global"}]}""",
+                allowGlobalForms = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.parsePendingRequestsResult(mixed)
+                is OpenCodeProtocolResult.Failure,
+        )
+        assertTrue(
+            OpenCodeServerProtocol.parsePendingRequestsResult(
+                """{"data":[{"id":"frm_global","sessionID":"global"},{"id":"bad/id","sessionID":"ses_1"}]}""",
+                allowGlobalForms = true,
+            ) is OpenCodeProtocolResult.Failure,
+        )
+        assertTrue(
+            OpenCodeServerProtocol.parsePendingRequestsResult(
+                """{"data":[{"id":"bad/id","sessionID":"global"}]}""",
+                allowGlobalForms = true,
+            ) is OpenCodeProtocolResult.Failure,
         )
     }
 
@@ -1456,6 +1640,55 @@ class OpenCodeServerProtocolTest {
         assertEquals(
             wanted.normalize(),
             OpenCodeServerProtocol.resolveFileLink("src/Main.kt", base.toString(), null)?.path,
+        )
+    }
+
+    @Test
+    fun resolveFileLinkGuessRejectsEqualBestMatches() {
+        val base = tempDir("opencode-guess-tie")
+        Files.createDirectories(base.resolve("a/src"))
+        Files.createDirectories(base.resolve("b/src"))
+        Files.writeString(base.resolve("a/src/Main.kt"), "x")
+        Files.writeString(base.resolve("b/src/Main.kt"), "x")
+
+        assertNull(OpenCodeServerProtocol.resolveFileLink("src/Main.kt", base.toString(), null))
+    }
+
+    @Test
+    fun resolveFileLinkGuessRejectsEqualBestMatchesAcrossBases() {
+        val first = tempDir("opencode-guess-tie-first")
+        val second = tempDir("opencode-guess-tie-second")
+        Files.createDirectories(first.resolve("a/src"))
+        Files.createDirectories(second.resolve("b/src"))
+        Files.writeString(first.resolve("a/src/Main.kt"), "x")
+        Files.writeString(second.resolve("b/src/Main.kt"), "x")
+
+        assertNull(
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                "Main.kt",
+                listOf(first.toString(), second.toString()),
+                caseSensitive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveFileLinkGuessRanksSpecificityAcrossBases() {
+        val first = tempDir("opencode-guess-rank-first")
+        val second = tempDir("opencode-guess-rank-second")
+        Files.createDirectories(first.resolve("src"))
+        Files.createDirectories(second.resolve("other/pkg/src"))
+        Files.writeString(first.resolve("src/Main.kt"), "x")
+        val wanted = Files.writeString(second.resolve("other/pkg/src/Main.kt"), "x")
+
+        assertEquals(
+            wanted.normalize(),
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    "pkg/src/Main.kt",
+                    listOf(first.toString(), second.toString()),
+                    caseSensitive = true,
+                )
+                ?.path,
         )
     }
 
@@ -2104,6 +2337,29 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun classifyWireProtocolPrefersEarlyCliVersionEvidence() {
+        val html = OpenCodeProtocolResult.Success("<!doctype html><html lang=\"en\"></html>")
+        val notFound = OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.HTTP, 404)
+        val earlyCli =
+            OpenCodeProtocolResult.Success("""{"healthy":true,"version":"2.0.3","pid":31649}""")
+        val v1WithPid =
+            OpenCodeProtocolResult.Success("""{"healthy":true,"version":"1.18.31","pid":42}""")
+
+        assertEquals(
+            OpenCodeWireProtocol.V2_CLI,
+            OpenCodeServerProtocol.classifyWireProtocolForTest(html, notFound, earlyCli),
+        )
+        assertEquals(
+            OpenCodeWireProtocol.V2_CLI,
+            OpenCodeServerProtocol.classifyWireProtocolForTest(earlyCli, notFound, notFound),
+        )
+        assertEquals(
+            OpenCodeWireProtocol.V1_18,
+            OpenCodeServerProtocol.classifyWireProtocolForTest(notFound, notFound, v1WithPid),
+        )
+    }
+
+    @Test
     fun fetchServerVersionRequiresRootStringField() {
         withSingleRequestHttpServer(
             body = """{"healthy":true,"version":"1.18.2"}""",
@@ -2178,6 +2434,21 @@ class OpenCodeServerProtocolTest {
     fun fetchServerVersionReadsCliStatusWhenGlobalHealthIsHtml() {
         withCliDualStackHttpServer { url ->
             assertEquals("2.0.5", OpenCodeServerProtocol.fetchServerVersion(url, null))
+        }
+    }
+
+    @Test
+    fun fetchServerVersionFallsBackToEarlyCliHealth() {
+        withCliDualStackHttpServer(
+            identityPath = OpenCodeServerProtocol.INFO_PATH,
+            identityStatus = 404,
+            apiHealthBody = """{"healthy":true,"version":"2.0.3","pid":31649}""",
+        ) { url ->
+            assertEquals("2.0.3", OpenCodeServerProtocol.fetchServerVersion(url, null))
+            assertEquals(
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeServerProtocol.detectWireProtocol(url, null),
+            )
         }
     }
 
@@ -2324,6 +2595,8 @@ class OpenCodeServerProtocolTest {
         identityPath: String = OpenCodeServerProtocol.STATUS_PATH,
         identityBody: String =
             """{"version":"2.0.5","pid":47000,"urls":["http://127.0.0.1:18732"]}""",
+        identityStatus: Int = 200,
+        apiHealthBody: String? = null,
         block: (String) -> Unit,
     ) {
         val html = "<!doctype html><html lang=\"en\"><title>OpenCode</title></html>"
@@ -2335,14 +2608,26 @@ class OpenCodeServerProtocolTest {
             exchange.responseBody.use { it.write(bytes) }
         }
         server.createContext("/api/health") { exchange ->
-            exchange.sendResponseHeaders(404, -1)
-            exchange.responseBody.close()
+            if (apiHealthBody == null) {
+                exchange.sendResponseHeaders(404, -1)
+                exchange.responseBody.close()
+            } else {
+                val bytes = apiHealthBody.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
         }
         server.createContext(identityPath) { exchange ->
-            val bytes = identityBody.toByteArray()
-            exchange.responseHeaders.add("Content-Type", "application/json")
-            exchange.sendResponseHeaders(200, bytes.size.toLong())
-            exchange.responseBody.use { it.write(bytes) }
+            if (identityStatus != 200) {
+                exchange.sendResponseHeaders(identityStatus, -1)
+                exchange.responseBody.close()
+            } else {
+                val bytes = identityBody.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
         }
         server.start()
         try {

@@ -202,7 +202,31 @@ internal object OpenCodeServerProtocol {
     fun routeDirectoryFromUrl(frameUrl: String?): String? {
         if (frameUrl.isNullOrBlank()) return null
         return try {
-            val path = URI(frameUrl).path?.takeIf { it.isNotBlank() } ?: return null
+            val uri = URI(frameUrl)
+            if (uri.rawPath.orEmpty().trimEnd('/').isEmpty()) {
+                val parameters =
+                    uri.rawQuery.orEmpty().split('&').map { parameter ->
+                        val name =
+                            URLDecoder.decode(
+                                parameter.substringBefore('='),
+                                StandardCharsets.UTF_8,
+                            )
+                        val value =
+                            URLDecoder.decode(
+                                parameter.substringAfter('=', ""),
+                                StandardCharsets.UTF_8,
+                            )
+                        name to value
+                    }
+                val directories = parameters.filter {
+                    it.first == "directory" || it.first == "location[directory]"
+                }
+                if (directories.size == 1) {
+                    return directories.single().second.takeIf(::looksLikeAbsoluteFilesystemPath)
+                }
+                if (directories.size > 1) return null
+            }
+            val path = uri.path?.takeIf { it.isNotBlank() } ?: return null
             // Directoryless 1.18 routes never encode a project directory.
             if (
                 path == "/new-session" ||
@@ -231,8 +255,24 @@ internal object OpenCodeServerProtocol {
                 ?: normalizedRoute(runCatching { URI(route).rawPathWithQuery() }.getOrNull())
         val currentRoute =
             normalizedRoute(runCatching { URI(currentUrl).rawPathWithQuery() }.getOrNull())
+        val targetRuneRoute = runeQueryRoute(route)
+        val currentRuneRoute = runeQueryRoute(currentUrl)
+        if (
+            hasRuneQueryParameters(route) &&
+                hasRuneQueryParameters(currentUrl) &&
+                (targetRuneRoute == null || currentRuneRoute == null)
+        ) {
+            // Duplicate or malformed Rune query keys are not a route match, even when the raw
+            // URLs are identical. Never fall through to the generic first-session comparison.
+            return false
+        }
         if (targetRoute != null && currentRoute != null && targetRoute == currentRoute) {
             return true
+        }
+        if (targetRuneRoute != null && currentRuneRoute != null) {
+            if (targetRuneRoute.hasViewParams || currentRuneRoute.hasViewParams) return false
+            return targetRuneRoute.sessionId == currentRuneRoute.sessionId &&
+                targetRuneRoute.directory == currentRuneRoute.directory
         }
         // Same session under different path shapes (legacy directory route vs /server/.../session)
         // still counts as already open — notification clicks must not force a reload. A target that
@@ -247,6 +287,67 @@ internal object OpenCodeServerProtocol {
     private fun hasNonSessionQuery(route: String?): Boolean {
         val query = runCatching { URI(route).rawQuery }.getOrNull() ?: return false
         return query.split('&').any { it.substringBefore('=') != "session" }
+    }
+
+    private fun hasRuneQueryParameters(url: String?): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return false
+        return uri.rawQuery.orEmpty().split('&').any { parameter ->
+            val name = runCatching {
+                URLDecoder.decode(parameter.substringBefore('='), StandardCharsets.UTF_8)
+            }
+                .getOrNull()
+            name == "session" || name == "directory" || name == "location[directory]"
+        }
+    }
+
+    private data class RuneQueryRoute(
+        val sessionId: String,
+        val directory: String?,
+        val hasViewParams: Boolean,
+    )
+
+    /**
+     * Rune puts the session and optional directory in the root query string. Only these route
+     * parameters are normalized; view-pinned queries require the exact match above. Solid paths and
+     * their shared-service location filters never enter this comparison.
+     */
+    private fun runeQueryRoute(url: String?): RuneQueryRoute? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return null
+        val parameters =
+            runCatching {
+                uri.rawQuery.orEmpty().split('&').map { parameter ->
+                    val name =
+                        URLDecoder.decode(
+                            parameter.substringBefore('='),
+                            StandardCharsets.UTF_8,
+                        )
+                    val value =
+                        URLDecoder.decode(
+                            parameter.substringAfter('=', ""),
+                            StandardCharsets.UTF_8,
+                        )
+                    name to value
+                }
+            }
+                .getOrNull() ?: return null
+        val session =
+            parameters.singleOrNull { it.first == "session" }?.second?.takeIf(::isSessionId)
+                ?: return null
+        val directories = parameters.filter {
+            it.first == "directory" || it.first == "location[directory]"
+        }
+        if (directories.size > 1) return null
+        return RuneQueryRoute(
+            session,
+            directories.singleOrNull()?.second,
+            parameters.any {
+                it.first != "session" &&
+                    it.first != "directory" &&
+                    it.first != "location[directory]"
+            },
+        )
     }
 
     private fun absoluteRouteUrl(serverUrl: String?, route: String?): String? {
@@ -1054,6 +1155,9 @@ internal object OpenCodeServerProtocol {
         val path = uri.rawPath ?: uri.rawSchemeSpecificPart.orEmpty()
         val decoded =
             when {
+                host.isNotEmpty() &&
+                    !host.equals("localhost", ignoreCase = true) &&
+                    path.trimStart('/').contains('/') -> "//$host/${path.trimStart('/')}"
                 host.isNotEmpty() && !host.equals("localhost", ignoreCase = true) ->
                     "$host/${path.trimStart('/')}"
                 else -> path
@@ -1172,6 +1276,8 @@ internal object OpenCodeServerProtocol {
      * Order: drop leading segments of the reference (cheap, no directory walk), then a bounded
      * search under each base for a file whose trailing segments match the reference.
      */
+    private data class SuffixMatch(val path: Path, val score: Int, val depth: Int)
+
     private fun bestGuessFileLinkPath(
         parsed: ParsedFileLink,
         basePaths: List<String>,
@@ -1179,28 +1285,47 @@ internal object OpenCodeServerProtocol {
     ): Pair<PathSpelling, Path>? {
         val references = parsed.paths.filter { it.path.nameCount > 0 }
         if (references.isEmpty()) return null
+        data class Candidate(
+            val spelling: PathSpelling,
+            val path: Path,
+            val score: Int,
+            val depth: Int,
+        )
+        val candidates = mutableListOf<Candidate>()
         // 1. The base may already sit inside the referenced path: try `a/b/c` → `b/c` → `c`.
         for (spelling in references) {
             val reference = spelling.path
             for (start in 1 until reference.nameCount) {
                 val suffix = reference.subpath(start, reference.nameCount)
-                val hit =
-                    basePaths
-                        .asSequence()
-                        .mapNotNull {
-                            runCatching { Path.of(it).resolve(suffix).normalize() }.getOrNull()
-                        }
-                        .firstOrNull { Files.isRegularFile(it) }
-                if (hit != null) return spelling to hit
+                for (base in basePaths) {
+                    val hit =
+                        runCatching { Path.of(base).resolve(suffix).normalize() }
+                            .getOrNull()
+                            ?.takeIf { Files.isRegularFile(it) } ?: continue
+                    candidates += Candidate(spelling, hit, suffix.nameCount, hit.nameCount)
+                }
             }
         }
-        // 2. The reference may be missing leading segments: search for a matching tail.
-        return references.firstNotNullOfOrNull { spelling ->
-            basePaths.firstNotNullOfOrNull { base ->
-                searchBySuffix(base, spelling.path, caseSensitive)?.let { spelling to it }
+        // 2. The reference may be missing leading segments: search every base and rank globally.
+        for (spelling in references) {
+            for (base in basePaths) {
+                for (match in searchBySuffix(base, spelling.path, caseSensitive)) {
+                    candidates += Candidate(spelling, match.path, match.score, match.depth)
+                }
             }
         }
+        val bestScore = candidates.maxOfOrNull { it.score } ?: return null
+        val bestDepth = candidates.filter { it.score == bestScore }.minOf { it.depth }
+        val best = candidates.filter { it.score == bestScore && it.depth == bestDepth }
+        val first = best.first()
+        // Aliases of one resolved file are safe; equal evidence for distinct files is not.
+        if (best.any { !sameResolvedFile(first.path, it.path) }) return null
+        return first.spelling to first.path
     }
+
+    private fun sameResolvedFile(left: Path, right: Path): Boolean =
+        left.toAbsolutePath().normalize() == right.toAbsolutePath().normalize() ||
+            runCatching { Files.isSameFile(left, right) }.getOrDefault(false)
 
     /** Directories that never hold sources but dominate a naive walk. */
     private val SEARCH_PRUNED_DIRECTORIES =
@@ -1227,20 +1352,22 @@ internal object OpenCodeServerProtocol {
     private const val SEARCH_MAX_DEPTH = 12
 
     /**
-     * Finds the file under [base] whose path ends with the segments of [reference]. Ranked by
-     * matched segments (most specific first), then by depth and path so the pick is stable; bounded
-     * in depth and visited files so a click can never hang on a huge tree.
+     * Finds files under [base] whose paths end with the segments of [reference], with their
+     * matched-segment score and depth. The caller ranks all bases together and rejects equal-best
+     * distinct files. Bounded in depth and visited files so a click cannot hang on a huge tree.
      */
-    private fun searchBySuffix(base: String, reference: Path, caseSensitive: Boolean): Path? {
+    private fun searchBySuffix(
+        base: String,
+        reference: Path,
+        caseSensitive: Boolean,
+    ): List<SuffixMatch> {
         val root =
             runCatching { Path.of(base) }.getOrNull()?.takeIf { Files.isDirectory(it) }
-                ?: return null
+                ?: return emptyList()
         val segments = (0 until reference.nameCount).map { reference.getName(it).toString() }
-        val fileName = segments.lastOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val fileName = segments.lastOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
         var visited = 0
-        var best: Path? = null
-        var bestScore = -1
-        var bestDepth = Int.MAX_VALUE
+        val matches = mutableListOf<SuffixMatch>()
         val stack = ArrayDeque(listOf(root to 0))
         while (stack.isNotEmpty()) {
             val (directory, depth) = stack.removeLast()
@@ -1249,7 +1376,7 @@ internal object OpenCodeServerProtocol {
                 runCatching { Files.newDirectoryStream(directory) }.getOrNull() ?: continue
             entries.use { directoryEntries ->
                 for (entry in directoryEntries) {
-                    if (++visited > SEARCH_MAX_VISITED_ENTRIES) return best
+                    if (++visited > SEARCH_MAX_VISITED_ENTRIES) return matches
                     val name = entry.fileName?.toString() ?: continue
                     if (Files.isDirectory(entry)) {
                         val prunedName = if (caseSensitive) name else name.lowercase(Locale.ROOT)
@@ -1259,24 +1386,16 @@ internal object OpenCodeServerProtocol {
                         continue
                     }
                     if (!fileNameMatches(name, fileName, caseSensitive)) continue
-                    val score = matchedSuffixSegments(entry, segments, caseSensitive)
-                    val entryDepth = entry.nameCount
-                    val better =
-                        score > bestScore ||
-                            (score == bestScore && entryDepth < bestDepth) ||
-                            (score == bestScore &&
-                                entryDepth == bestDepth &&
-                                best != null &&
-                                entry.toString() < best.toString())
-                    if (better) {
-                        best = entry
-                        bestScore = score
-                        bestDepth = entryDepth
-                    }
+                    matches +=
+                        SuffixMatch(
+                            entry,
+                            matchedSuffixSegments(entry, segments, caseSensitive),
+                            entry.nameCount,
+                        )
                 }
             }
         }
-        return best
+        return matches
     }
 
     /** How many trailing segments of [candidate] match [segments]; at least 1 (the file name). */
@@ -1555,9 +1674,9 @@ internal object OpenCodeServerProtocol {
     }
 
     /**
-     * 1.18: `/global/health` `{version}`. CLI 2.x: `/api/info` then `/api/status` `{version}`. HTML
-     * is ignored. Returns null when neither JSON body has a string version; that never blocks
-     * startup.
+     * 1.18: `/global/health` `{version}`. CLI 2.x: `/api/info`, `/api/status`, then `/api/health`
+     * `{version}` for early releases without identity routes. HTML is ignored. Returns null when no
+     * JSON body has a string version; that never blocks startup.
      */
     fun fetchServerVersion(
         serverUrl: String,
@@ -1573,12 +1692,28 @@ internal object OpenCodeServerProtocol {
                 connectTimeoutMillis,
                 readTimeoutMillis,
             )
-        jsonObject(global)?.let {
-            return it.stringMember("version")
-        }
-        return jsonObject(
+        jsonObject(global)
+            ?.stringMember("version")
+            ?.takeIf { it.isNotBlank() }
+            ?.let {
+                return it
+            }
+        jsonObject(
                 fetchCliIdentityResult(
                     root,
+                    basicAuthHeader,
+                    connectTimeoutMillis,
+                    readTimeoutMillis,
+                ),
+            )
+            ?.stringMember("version")
+            ?.takeIf { it.isNotBlank() }
+            ?.let {
+                return it
+            }
+        return jsonObject(
+                httpGetResult(
+                    root + HEALTH_PATH,
                     basicAuthHeader,
                     connectTimeoutMillis,
                     readTimeoutMillis,
@@ -1643,11 +1778,14 @@ internal object OpenCodeServerProtocol {
     }
 
     /**
-     * JSON-only wire detect. HTML 200 is not v1 and not CLI 2.x.
-     * 1. `/global/health` `{healthy:true}` → [OpenCodeWireProtocol.V1_18]
+     * JSON-only wire detect. HTML 200 is not v1 and not CLI 2.x. Explicit CLI `version` + numeric
+     * `pid` evidence wins over a generic `healthy` flag, including early CLI 2.0.x health bodies.
+     * 1. `/global/health` CLI `version` + `pid` → [OpenCodeWireProtocol.V2_CLI], else
+     *    `{healthy:true}` → [OpenCodeWireProtocol.V1_18]
      * 2. `/api/info` numeric `pid` + string `version` → [OpenCodeWireProtocol.V2_CLI] (CLI 2.0.8+)
      * 3. `/api/status` same shape → [OpenCodeWireProtocol.V2_CLI] (CLI 2.0.5)
-     * 4. `/api/health` `{healthy:true}` → [OpenCodeWireProtocol.V1_18]
+     * 4. `/api/health` CLI `version` + `pid` → [OpenCodeWireProtocol.V2_CLI], else `{healthy:true}`
+     *    → [OpenCodeWireProtocol.V1_18]
      * 5. `/api/health` numeric `pid` without `healthy` → [OpenCodeWireProtocol.V1_18_EMBEDDED_V2]
      * 6. else [OpenCodeWireProtocol.UNKNOWN]
      */
@@ -1665,6 +1803,7 @@ internal object OpenCodeServerProtocol {
                 connectTimeoutMillis,
                 readTimeoutMillis,
             )
+        if (isCliHealthJson(global)) return OpenCodeWireProtocol.V2_CLI
         if (isHealthyJson(global)) return OpenCodeWireProtocol.V1_18
         val cliIdentity =
             fetchCliIdentityResult(root, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
@@ -1691,8 +1830,10 @@ internal object OpenCodeServerProtocol {
         status: OpenCodeProtocolResult<String>?,
         api: OpenCodeProtocolResult<String>?,
     ): OpenCodeWireProtocol {
+        if (isCliHealthJson(global)) return OpenCodeWireProtocol.V2_CLI
         if (isHealthyJson(global)) return OpenCodeWireProtocol.V1_18
         if (isCliStatusJson(status, requireVersion = true)) return OpenCodeWireProtocol.V2_CLI
+        if (isCliHealthJson(api)) return OpenCodeWireProtocol.V2_CLI
         if (isHealthyJson(api)) return OpenCodeWireProtocol.V1_18
         if (isEmbeddedV2HealthJson(api)) return OpenCodeWireProtocol.V1_18_EMBEDDED_V2
         return OpenCodeWireProtocol.UNKNOWN
@@ -1705,6 +1846,13 @@ internal object OpenCodeServerProtocol {
 
     private fun isHealthyJson(result: OpenCodeProtocolResult<String>?): Boolean {
         return jsonObject(result)?.booleanMember("healthy") == true
+    }
+
+    /** Early CLI 2.x health includes version and pid alongside healthy; 1.18 does not. */
+    private fun isCliHealthJson(result: OpenCodeProtocolResult<String>?): Boolean {
+        if (!isCliStatusJson(result, requireVersion = true)) return false
+        val version = jsonObject(result)?.stringMember("version") ?: return false
+        return parseOpenCodeVersion(version)?.let { it.major >= 2 } == true
     }
 
     /** CLI 2.0.8+ serves identity at [INFO_PATH]; 2.0.5 used [STATUS_PATH]. Same JSON shape. */
@@ -2089,6 +2237,7 @@ internal object OpenCodeServerProtocol {
                 }
                 ?.takeIf { isSessionId(it) }
         if (pathID != null) return pathID
+        if (hasRuneQueryParameters(url)) return runeQueryRoute(url)?.sessionId
         val queryID =
             uri.rawQuery
                 .orEmpty()
@@ -2113,6 +2262,10 @@ internal object OpenCodeServerProtocol {
     const val PERMISSION_LIST_PATH = OpenCodeApiContract.PERMISSION_LIST_PATH
     const val QUESTION_LIST_PATH = OpenCodeApiContract.QUESTION_LIST_PATH
     const val CLI_PERMISSION_LIST_PATH = OpenCodeApiContract.CLI_PERMISSION_LIST_PATH
+    const val CLI_FORM_LIST_PATH = OpenCodeApiContract.CLI_FORM_LIST_PATH
+    const val CLI_FORM_REQUEST_LIST_PATH = OpenCodeApiContract.CLI_FORM_REQUEST_LIST_PATH
+
+    fun cliFormListPath(version: String?): String = OpenCodeApiContract.cliFormListPath(version)
 
     /**
      * Fetches the current session statuses for a project directory (`GET
@@ -2171,6 +2324,7 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        version: String? = null,
     ): List<String>? =
         OpenCodeSessionApi.fetchPendingRequestIds(
             serverUrl,
@@ -2180,6 +2334,7 @@ internal object OpenCodeServerProtocol {
             connectTimeoutMillis,
             readTimeoutMillis,
             wireProtocol,
+            version,
         )
 
     fun parsePendingRequestIds(json: String): List<String> =
@@ -2193,6 +2348,7 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        version: String? = null,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> =
         OpenCodeSessionApi.fetchPendingRequestsResult(
             serverUrl,
@@ -2202,6 +2358,7 @@ internal object OpenCodeServerProtocol {
             connectTimeoutMillis,
             readTimeoutMillis,
             wireProtocol,
+            version,
         )
 
     @TestOnly
@@ -2210,8 +2367,9 @@ internal object OpenCodeServerProtocol {
 
     fun parsePendingRequestsResult(
         json: String,
+        allowGlobalForms: Boolean = false,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> =
-        OpenCodeSessionApi.parsePendingRequestsResult(json)
+        OpenCodeSessionApi.parsePendingRequestsResult(json, allowGlobalForms)
 
     /**
      * Fetches recent sessions for a project directory from the v2 API (`GET

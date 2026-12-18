@@ -52,7 +52,8 @@ internal class OpenCodeServiceEventRouter(
                 }
                 "session.created",
                 "session.status",
-                "permission.asked" -> sessions[id] = event.directory
+                "permission.asked",
+                "question.asked" -> sessions[id] = event.directory
             }
         }
         val key = OpenCodeServerProtocol.filesystemPathKey(event.directory) ?: return

@@ -107,11 +107,18 @@ internal class OpenCodeGlobalEventStream(
                     ?: resolveLocation?.invoke(type, data)
                     ?: fallbackDirectory?.takeIf { it.isNotBlank() }
                     ?: return null
+            val properties = cliEventProperties(type, data)
+            // MCP elicitation uses the literal "global" owner. It is not a conversation and
+            // must not produce a session notification or poison reconciliation state. Do not
+            // discard other form owners here; endpoint parsing validates their identity.
+            if (type.startsWith("form.") && properties.stringMember("sessionID") == "global") {
+                return null
+            }
             return OpenCodeGlobalEvent(
                 directory,
                 mapCliEventType(type),
                 recordId,
-                cliEventProperties(type, data),
+                properties,
             )
         }
 
@@ -121,10 +128,26 @@ internal class OpenCodeGlobalEventStream(
                 "session.execution.succeeded",
                 "session.execution.failed",
                 "session.execution.interrupted" -> "session.status"
+                "form.created" -> "question.asked"
+                "form.replied" -> "question.replied"
+                "form.cancelled" -> "question.rejected"
                 else -> type
             }
 
         private fun cliEventProperties(type: String, data: JsonObject): JsonObject {
+            if (type == "form.created") {
+                val form = data.objectMember("form") ?: return JsonObject()
+                return JsonObject().apply {
+                    form.get("id")?.let { add("id", it) }
+                    form.get("sessionID")?.let { add("sessionID", it) }
+                }
+            }
+            if (type == "form.replied" || type == "form.cancelled") {
+                return JsonObject().apply {
+                    data.get("id")?.let { add("requestID", it) }
+                    data.get("sessionID")?.let { add("sessionID", it) }
+                }
+            }
             val sessionStatus =
                 when (type) {
                     "session.execution.started" -> "busy"

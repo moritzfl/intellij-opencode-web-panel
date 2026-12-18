@@ -34,6 +34,41 @@ class OpenCodeServiceEventRouterTest {
     }
 
     @Test
+    fun locatedFormCachesItsSessionForLaterUnlocatedEvents() {
+        val received = mutableListOf<String>()
+        var lookups = 0
+        val listener =
+            object : OpenCodeGlobalEventListener {
+                override fun eventReceived(event: OpenCodeGlobalEvent) {
+                    received.add("${event.type}:${event.backendId}")
+                }
+            }
+        val router =
+            OpenCodeServiceEventRouter(
+                { mapOf("/example" to "a") },
+                {
+                    lookups++
+                    "/example"
+                },
+                { listener },
+            )
+        fun emit(type: String, data: String, location: Boolean = false) {
+            val locationJson = if (location) ""","location":{"directory":"/example"}""" else ""
+            OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_1","type":"$type"$locationJson,"data":$data}""",
+                    null,
+                    router::resolveLocation,
+                )
+                ?.let(router::eventReceived)
+        }
+        router.connected("service")
+        emit("form.created", """{"form":{"id":"frm_1","sessionID":"ses_1"}}""", location = true)
+        emit("session.execution.started", """{"sessionID":"ses_1"}""")
+        assertEquals(0, lookups)
+        assertEquals(listOf("question.asked:a", "session.status:a"), received)
+    }
+
+    @Test
     fun unlocatedTurnsAndFormsFollowSessionsAcrossMoveReconnectAndDetach() {
         val targets = mutableMapOf("/example" to "a", "/example/nested" to "b")
         val received = mutableListOf<String>()
@@ -86,7 +121,7 @@ class OpenCodeServiceEventRouterTest {
                 "connected:a",
                 "connected:b",
                 "session.status:b",
-                "form.created:b",
+                "question.asked:b",
                 "session.moved:b",
                 "session.status:a",
                 "connected:b",

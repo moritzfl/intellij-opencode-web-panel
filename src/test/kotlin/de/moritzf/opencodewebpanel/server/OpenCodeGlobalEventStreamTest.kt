@@ -185,6 +185,41 @@ class OpenCodeGlobalEventStreamTest {
     }
 
     @Test
+    fun parseCliEventMapsSessionFormsToQuestionOutcomes() {
+        val created =
+            OpenCodeGlobalEventStream.parseCliEvent(
+                """{"id":"evt_form","type":"form.created","location":{"directory":"/tmp/project"},"data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Choose"}}}""",
+                fallbackDirectory = null,
+            )!!
+        assertEquals("question.asked", created.type)
+        assertEquals("frm_1", created.properties.get("id").asString)
+        assertEquals("ses_1", created.properties.get("sessionID").asString)
+
+        val replied =
+            OpenCodeGlobalEventStream.parseCliEvent(
+                """{"id":"evt_reply","type":"form.replied","data":{"id":"frm_1","sessionID":"ses_1","answer":{}}}""",
+                fallbackDirectory = "/tmp/project",
+            )!!
+        assertEquals("question.replied", replied.type)
+        assertEquals("frm_1", replied.properties.get("requestID").asString)
+
+        val cancelled =
+            OpenCodeGlobalEventStream.parseCliEvent(
+                """{"id":"evt_cancel","type":"form.cancelled","data":{"id":"frm_1","sessionID":"ses_1"}}""",
+                fallbackDirectory = "/tmp/project",
+            )!!
+        assertEquals("question.rejected", cancelled.type)
+        assertEquals("frm_1", cancelled.properties.get("requestID").asString)
+
+        assertNull(
+            OpenCodeGlobalEventStream.parseCliEvent(
+                """{"id":"evt_global","type":"form.created","data":{"form":{"id":"frm_global","sessionID":"global"}}}""",
+                fallbackDirectory = "/tmp/project",
+            ),
+        )
+    }
+
+    @Test
     fun parseCliEventMatchesCapturedPermissionFixtures() {
         val asked =
             OpenCodeGlobalEventStream.parseCliEvent(

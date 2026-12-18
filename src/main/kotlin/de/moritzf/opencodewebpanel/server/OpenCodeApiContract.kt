@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
+import com.intellij.util.text.SemVer
+
 enum class OpenCodeWireProtocol {
     V1_18,
     V2_CLI,
@@ -47,6 +49,21 @@ internal object OpenCodeApiContract {
     const val PERMISSION_LIST_PATH = "/permission"
     const val QUESTION_LIST_PATH = "/question"
     const val CLI_PERMISSION_LIST_PATH = "/api/permission/request"
+    const val CLI_FORM_LIST_PATH = "/api/form"
+    const val CLI_FORM_REQUEST_LIST_PATH = "/api/form/request"
+
+    private val formListRouteVersion = requireNotNull(SemVer.parseFromText("2.0.4"))
+
+    /** CLI 2.0.0–2.0.3 used the legacy form route; unknown versions use the current route. */
+    fun cliFormListPath(version: String?): String {
+        val parsed =
+            version?.trim()?.removePrefix("v")?.removePrefix("V")?.let(SemVer::parseFromText)
+        return if (parsed != null && parsed < formListRouteVersion) {
+            CLI_FORM_REQUEST_LIST_PATH
+        } else {
+            CLI_FORM_LIST_PATH
+        }
+    }
 
     /** Location middleware ignores the plain `directory` filter used by session.list. */
     fun locationQuery(directory: String): String =

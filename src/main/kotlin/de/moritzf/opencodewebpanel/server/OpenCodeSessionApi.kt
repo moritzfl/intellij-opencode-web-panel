@@ -3,6 +3,8 @@ package de.moritzf.opencodewebpanel.server
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_LIST_PATH
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_REQUEST_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_PERMISSION_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.PERMISSION_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.QUESTION_LIST_PATH
@@ -586,6 +588,7 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        version: String? = null,
     ): List<String>? {
         return when (
             val result =
@@ -597,6 +600,7 @@ internal object OpenCodeSessionApi {
                     connectTimeoutMillis,
                     readTimeoutMillis,
                     wireProtocol,
+                    version,
                 )
         ) {
             is OpenCodeProtocolResult.Success -> result.value.map { it.id }
@@ -630,22 +634,29 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        version: String? = null,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> {
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
-        if (usesCliHttpApi(wireProtocol) && listPath == QUESTION_LIST_PATH) {
-            return OpenCodeProtocolResult.Success(emptyList())
-        }
         val path =
-            if (usesCliHttpApi(wireProtocol) && listPath == PERMISSION_LIST_PATH) {
-                CLI_PERMISSION_LIST_PATH
-            } else {
-                listPath
+            when {
+                usesCliHttpApi(wireProtocol) && listPath == PERMISSION_LIST_PATH ->
+                    CLI_PERMISSION_LIST_PATH
+                usesCliHttpApi(wireProtocol) && listPath == QUESTION_LIST_PATH ->
+                    OpenCodeApiContract.cliFormListPath(version)
+                else -> listPath
             }
+        val locationScoped =
+            path == CLI_PERMISSION_LIST_PATH ||
+                path == CLI_FORM_LIST_PATH ||
+                path == CLI_FORM_REQUEST_LIST_PATH
         val query =
-            if (path == CLI_PERMISSION_LIST_PATH) OpenCodeApiContract.locationQuery(directory)
-            else "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+            if (locationScoped) {
+                OpenCodeApiContract.locationQuery(directory)
+            } else {
+                "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+            }
         val url = buildServerRootUrl(serverUrl) + path + "?" + query
         return when (
             val response =
@@ -653,7 +664,10 @@ internal object OpenCodeSessionApi {
         ) {
             is OpenCodeProtocolResult.Failure -> response
             is OpenCodeProtocolResult.Success -> {
-                parsePendingRequestsResult(response.value)
+                parsePendingRequestsResult(
+                    response.value,
+                    allowGlobalForms = locationScoped && path != CLI_PERMISSION_LIST_PATH,
+                )
             }
         }
     }
@@ -663,9 +677,10 @@ internal object OpenCodeSessionApi {
 
     fun parsePendingRequestsResult(
         json: String,
+        allowGlobalForms: Boolean = false,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> {
         val parsed =
-            parsePendingRequestsBody(json)
+            parsePendingRequestsBody(json, allowGlobalForms)
                 ?: return OpenCodeProtocolResult.Failure(
                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                 )
@@ -675,7 +690,10 @@ internal object OpenCodeSessionApi {
         return OpenCodeProtocolResult.Success(parsed.requests)
     }
 
-    private fun parsePendingRequestsBody(json: String): ParsedPendingRequests? {
+    private fun parsePendingRequestsBody(
+        json: String,
+        allowGlobalForms: Boolean = false,
+    ): ParsedPendingRequests? {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
         val requests =
             when {
@@ -690,6 +708,15 @@ internal object OpenCodeSessionApi {
                 .mapNotNull { request ->
                     val value = request.takeIf { it.isJsonObject }?.asJsonObject
                     val id = value?.stringMember("id")?.takeIf(::isOpenCodeRecordId)
+                    // MCP elicitation owns the literal global sentinel, not a conversation.
+                    // Validate its ID first; never hide a malformed entry behind the sentinel.
+                    if (
+                        allowGlobalForms &&
+                            id != null &&
+                            value.stringMember("sessionID") == "global"
+                    ) {
+                        return@mapNotNull null
+                    }
                     val sessionID = value?.stringMember("sessionID")?.takeIf(::isSessionId)
                     if (id == null || sessionID == null) {
                         malformedEntry = true
