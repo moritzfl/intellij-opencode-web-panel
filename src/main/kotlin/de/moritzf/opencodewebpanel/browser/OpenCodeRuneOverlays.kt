@@ -453,13 +453,12 @@ internal object OpenCodeRuneOverlays {
                     if (!anchor || claimedAnchors.has(anchor)) continue;
                     claimedCandidates.add(candidate);
                     claimedAnchors.add(anchor);
-                    const replyIndex = turn.indexOf(reply);
-                    const modelReply = [...turn.slice(0, replyIndex + 1)].reverse().find(message =>
-                      isAssistant(message) && message.model && (message.model.id || message.model.providerID)) || reply;
                     const items = [];
-                    const model = modelName(modelReply, names, catalogLoaded, strings);
+                    // Only the answering message can identify its model. Never borrow an earlier
+                    // step's model when this reply omitted its own metadata.
+                    const model = modelName(reply, names, catalogLoaded, strings);
                     if (model) items.push({ text: model, variant: false });
-                    const variant = variantName(modelReply);
+                    const variant = variantName(reply);
                     if (variant) items.push({ text: variant, variant: true });
                     const duration = durationFor(chronological, reply, strings);
                     if (duration) items.push({ text: duration, variant: false });

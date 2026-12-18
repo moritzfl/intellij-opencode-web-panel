@@ -125,6 +125,7 @@ internal object OpenCodeRuneLinkScripts {
         const runePrimaryEvent = (event) =>
           (event.type === 'click' || event.isPrimary !== false) &&
           (typeof event.button !== 'number' || event.button === 0);
+        const runeModifiedEvent = (event) => event.altKey || event.ctrlKey || event.metaKey;
         const runeRectOf = (value) => value?.getBoundingClientRect ? value.getBoundingClientRect() : value;
         const runeSameGeometry = (first, second) => {
           const a = runeRectOf(first);
@@ -142,26 +143,58 @@ internal object OpenCodeRuneLinkScripts {
           const target = runeAnchorHref(anchor);
           return {
             anchor, rect: runeRectOf(anchor), name: cleanRuneText(anchor.getAttribute('aria-label') || anchor.textContent),
-            description: target.described, raw: target.raw, opaque: target.opaque, external: target.external,
+            href: target.href, description: target.described, raw: target.raw,
+            opaque: target.opaque, external: target.external,
           };
         };
-        const runeAnchorExpectations = new WeakMap();
+        const runeAnchorIdentity = (candidate) => ({
+          href: candidate?.href || '', raw: candidate?.raw || '', description: candidate?.description || '',
+          name: candidate?.name || '', opaque: !!candidate?.opaque, external: !!candidate?.external,
+        });
+        const runeSameAnchorIdentity = (first, second) => {
+          const a = runeAnchorIdentity(first);
+          const b = runeAnchorIdentity(second);
+          return a.href === b.href && a.raw === b.raw && a.description === b.description &&
+            a.name === b.name && a.opaque === b.opaque && a.external === b.external;
+        };
+        const runeAnchorState = window.__opencodeIntellijRuneAnchorState ||= {
+          expectations: new WeakMap(), cache: [], cacheQueued: false,
+        };
+        const runeAnchorExpectations = runeAnchorState.expectations;
+        const runeAnchorCache = runeAnchorState.cache;
         const runeRememberAnchor = (candidate) => {
-          if (!candidate?.anchor || runeAnchorExpectations.has(candidate.anchor)) return candidate;
-          runeAnchorExpectations.set(candidate.anchor, {
-            raw: candidate.raw, description: candidate.description, name: candidate.name,
-            opaque: candidate.opaque, external: candidate.external,
-          });
+          if (!candidate?.anchor) return candidate;
+          if (!runeAnchorExpectations.has(candidate.anchor)) {
+            runeAnchorExpectations.set(candidate.anchor, runeAnchorIdentity(candidate));
+          }
+          return candidate;
+        };
+        // A new pointer/TAB intent establishes a new baseline. Mutations during that gesture do
+        // not re-baseline it, so a reused node cannot inherit an older destination unnoticed.
+        const runeRebaselineAnchor = (anchor) => {
+          if (!anchor) return null;
+          const candidate = runeAnchorCandidate(anchor);
+          runeAnchorExpectations.set(anchor, runeAnchorIdentity(candidate));
+          // Expectations and proxy-cache entries are one baseline. Update both synchronously so
+          // an immediate pointer -> Enter sequence cannot resolve the previous destination.
+          const entry = { ...candidate, at: Date.now(), route: location.href };
+          const index = runeAnchorCache.findIndex(item =>
+            item.anchor === anchor && item.route === location.href);
+          if (index >= 0) runeAnchorCache.splice(index, 1, entry);
+          else runeAnchorCache.push(entry);
+          if (runeAnchorCache.length > 256) {
+            runeAnchorCache.splice(0, runeAnchorCache.length - 256);
+          }
           return candidate;
         };
         const runeAnchorFresh = (anchor) => {
+          if (!anchor) return false;
           const expected = runeAnchorExpectations.get(anchor);
-          if (!expected) return true;
-          const current = runeAnchorCandidate(anchor);
-          return current.raw === expected.raw && current.description === expected.description &&
-            current.name === expected.name && current.opaque === expected.opaque &&
-            current.external === expected.external;
+          if (!expected) return anchor.isConnected === true;
+          return runeSameAnchorIdentity(expected, runeAnchorCandidate(anchor));
         };
+        const runeFreshAnchorCandidate = (candidate) =>
+          candidate?.anchor && runeAnchorFresh(candidate.anchor) ? runeAnchorCandidate(candidate.anchor) : null;
         const runeFocusCandidates = (candidates, proxy) => {
           const name = cleanRuneText(proxy.getAttribute('aria-label') || proxy.textContent);
           const description = cleanRuneText(proxy.getAttribute('aria-description'));
@@ -181,8 +214,6 @@ internal object OpenCodeRuneLinkScripts {
         };
         // Rune can clear and rebuild the mirror between Tab and Enter. Retain only a one-second,
         // route-scoped mapping of real anchors; never use the proxy's help text as a destination.
-        let runeAnchorCache = [];
-        let runeAnchorCacheQueued = false;
         const rememberRuneAnchors = () => {
           const anchors = [...document.querySelectorAll('[data-rune-a11y] a[href]')];
           if (!anchors.length) return;
@@ -198,13 +229,13 @@ internal object OpenCodeRuneLinkScripts {
             retained.push(candidate);
           }
           // Keep detached identities briefly so a replaced node cannot erase the old destination.
-          runeAnchorCache = retained.slice(-256);
+          runeAnchorCache.splice(0, runeAnchorCache.length, ...retained.slice(-256));
         };
         const queueRuneAnchorCache = () => {
-          if (runeAnchorCacheQueued) return;
-          runeAnchorCacheQueued = true;
+          if (runeAnchorState.cacheQueued) return;
+          runeAnchorState.cacheQueued = true;
           window.setTimeout(() => {
-            runeAnchorCacheQueued = false;
+            runeAnchorState.cacheQueued = false;
             rememberRuneAnchors();
           }, 0);
         };
@@ -230,7 +261,7 @@ internal object OpenCodeRuneLinkScripts {
             if (current.length === 1 && runeAnchorFresh(current[0].anchor)) {
               // A rebuilt node is valid only while its raw destination is unchanged. Never let a
               // replacement with a new href inherit the focused proxy's old identity.
-              if (cached.some(candidate => candidate.raw !== current[0].raw)) return null;
+              if (cached.some(candidate => !runeSameAnchorIdentity(candidate, current[0]))) return null;
               return current[0].anchor;
             }
             if (current.length > 0 || document.querySelector('[data-rune-a11y] a[href]')) return null;
@@ -256,42 +287,105 @@ internal object OpenCodeRuneLinkScripts {
           });
           observer.observe(document.documentElement || document, { childList: true, subtree: true });
         };
-        const installRuneActivation = (channel, handler, ownsPointer, onRejected) => {
+        const runeActivationState = () => window.__opencodeIntellijRuneActivationState ||= {
+          generation: 0, dispatchID: 0, gesture: null, dispatch: null, events: new WeakMap(),
+          keyboardReady: false,
+        };
+        const runeDispatchFor = (state, event, gesture) => {
+          const existing = state.events.get(event);
+          if (existing) return existing;
+          const dispatch = {
+            id: ++state.dispatchID, event, gesture, outcomes: {}, mode: 'neutral',
+          };
+          state.events.set(event, dispatch);
+          state.dispatch = dispatch;
+          // Keep ownership through bubble listeners and the default action. Microtasks can run
+          // between capture listeners; a generation-checked task cannot erase a newer dispatch.
+          window.setTimeout(() => {
+            if (state.dispatch === dispatch) state.dispatch = null;
+          }, 0);
+          return dispatch;
+        };
+        const runeRecordOutcome = (dispatch, gesture, channel, outcome) => {
+          dispatch.outcomes[channel] = outcome;
+          if (gesture) gesture.outcomes[channel] = outcome;
+          const outcomes = Object.values(dispatch.outcomes);
+          dispatch.mode = outcomes.some(value =>
+            value === 'pending' || value === 'handled' || value === 'rejected') ? 'block' :
+            outcomes.some(value => value === 'native') ? 'native' : 'neutral';
+        };
+        const runeGestureOutcome = (gesture) => {
+          const outcomes = Object.values(gesture?.outcomes || {});
+          return outcomes.some(value =>
+            value === 'pending' || value === 'handled' || value === 'rejected') ? 'block' :
+            outcomes.some(value => value === 'native') ? 'native' : 'neutral';
+        };
+        const runeNewGesture = (state, event, kind, anchor, rebaseline) => {
+          const candidate = anchor ? (rebaseline ? runeRebaselineAnchor(anchor) :
+            runeRememberAnchor(runeAnchorCandidate(anchor))) : null;
+          const gesture = {
+            id: ++state.generation, kind, route: location.href, pointerId: event.pointerId,
+            x: event.clientX, y: event.clientY, anchor, identity: runeAnchorIdentity(candidate),
+            rects: anchor ? runeVisibleRects(anchor) : [], owners: {}, outcomes: {},
+            moved: false, cancelled: false, clickConsumed: false, unresolved: false,
+          };
+          state.gesture = gesture;
+          return gesture;
+        };
+        const runePrepareIndependentKeyboard = (state, force = false) => {
+          if (!force && !state.keyboardReady) return;
+          // Enter/keyup completed the previous gesture, or a fresh click starts a new intent.
+          // Only now may a same-node change become the next independent baseline; active Enter
+          // resulting clicks keep their existing snapshot.
+          const anchors = [...document.querySelectorAll('[data-rune-a11y] a[href]')];
+          if (anchors.length) {
+            const now = Date.now();
+            const candidates = anchors.map(anchor => ({
+              ...runeRebaselineAnchor(anchor), at: now, route: location.href,
+            }));
+            runeAnchorCache.splice(0, runeAnchorCache.length, ...candidates);
+          }
+          state.keyboardReady = false;
+        };
+        const runeClickAnchor = (event, keyboardClick) => {
+          if (!keyboardClick) return runeAnchorAt(event);
+          // A real click target is positive evidence. A stale active-descendant proxy is only a
+          // fallback for canvas-originated keyboard clicks, never an override for a direct target.
+          return runeClosestAnchor(event.target) || runeAnchorAt(event) || runeFocusedAnchor(event);
+        };
+        const installRuneActivation = (channel, handler, ownsTarget) => {
           installRuneWhenReady(channel, () => {
+            const state = runeActivationState();
             rememberRuneAnchors();
             const anchorCacheObserver = new MutationObserver(queueRuneAnchorCache);
             anchorCacheObserver.observe(document.documentElement || document, { childList: true, subtree: true });
-            let gesture = null;
-            let keyboardAnchor = null;
-            let keyboardTimer = 0;
-            const clearKeyboard = () => {
-              if (keyboardTimer) window.clearTimeout(keyboardTimer);
-              keyboardTimer = 0;
-              keyboardAnchor = null;
-            };
             const notePointer = (event) => {
-              if (!gesture || (gesture.id != null && event.pointerId !== gesture.id)) return;
+              const gesture = state.gesture;
+              if (!gesture || gesture.kind !== 'pointer' ||
+                  (gesture.pointerId != null && event.pointerId !== gesture.pointerId)) return;
               if (Math.abs(event.clientX - gesture.x) > 8 || Math.abs(event.clientY - gesture.y) > 8) {
                 gesture.moved = true;
               }
             };
-            // Record intent only. Navigation waits for click after drag/pan recognition.
+            // File and external handlers share one gesture/dispatch record. The first owned
+            // outcome wins propagation, so a local-to-external mutation cannot fall between them.
             window.addEventListener('pointerdown', (event) => {
-              clearKeyboard();
-              if (!runePrimaryEvent(event)) {
-                gesture = { id: event.pointerId, anchor: null, moved: false, cancelled: true, owned: false };
-                return;
+              let dispatch = state.events.get(event);
+              let gesture = dispatch?.gesture;
+              if (!gesture) {
+                const anchor = runePrimaryEvent(event) ? runeAnchorAt(event) : null;
+                gesture = runeNewGesture(state, event, 'pointer', anchor, true);
+                gesture.cancelled = !runePrimaryEvent(event);
+                state.keyboardReady = false;
               }
-              const anchor = runeAnchorAt(event);
-              const owned = anchor ? ownsPointer(anchor, event) : false;
-              gesture = {
-                id: event.pointerId, x: event.clientX, y: event.clientY,
-                anchor, rects: anchor ? runeVisibleRects(anchor) : [], moved: false, cancelled: false,
-                route: location.href, href: anchor ? runeAnchorHref(anchor).raw : '', owned,
-              };
-              if (owned) {
-                // Rune may re-layout its mirror while handling pointerdown. Keep that canvas
-                // handler from moving the owned link before the click-time guards run.
+              dispatch = runeDispatchFor(state, event, gesture);
+              const targetOwned = gesture.anchor ? ownsTarget(gesture.anchor) : false;
+              gesture.owners[channel] = targetOwned;
+              const modified = runeModifiedEvent(event);
+              runeRecordOutcome(dispatch, gesture, channel,
+                !targetOwned ? 'neutral' : modified ? 'native' : 'pending');
+              if (targetOwned && !modified) {
+                // Isolate only plugin-owned, unmodified presses from Rune's canvas re-layout.
                 event.preventDefault();
                 event.stopPropagation();
               }
@@ -299,87 +393,168 @@ internal object OpenCodeRuneLinkScripts {
             window.addEventListener('pointermove', notePointer, true);
             window.addEventListener('pointerup', notePointer, true);
             window.addEventListener('pointercancel', (event) => {
-              if (gesture && (gesture.id == null || event.pointerId === gesture.id)) gesture.cancelled = true;
+              const gesture = state.gesture;
+              if (gesture?.kind === 'pointer' &&
+                  (gesture.pointerId == null || event.pointerId === gesture.pointerId)) {
+                gesture.cancelled = true;
+              }
             }, true);
             window.addEventListener('keydown', (event) => {
               if (event.key !== 'Tab') return;
-              // Keep the short-lived real-anchor cache fresh while Rune moves the active
-              // descendant. The post-event refresh also covers a mirror rebuilt by Tab.
+              if (state.gesture?.kind === 'keyboard') state.gesture = null;
+              state.keyboardReady = false;
+              // A new focus cycle establishes fresh baselines. Mutation observers never rewrite
+              // the active gesture's identity snapshot.
               rememberRuneAnchors();
+              for (const anchor of document.querySelectorAll('[data-rune-a11y] a[href]')) {
+                runeRebaselineAnchor(anchor);
+              }
               queueRuneAnchorCache();
             }, true);
             window.addEventListener('click', (event) => {
-              const current = gesture;
-              gesture = null;
               if (event.defaultPrevented || !runePrimaryEvent(event)) return;
-              const owned = current?.owned === true;
-              if (owned) event.preventDefault();
-              const reject = () => {
-                if (owned) {
-                  onRejected?.(current, event);
+              const keyboardClick = event.detail === 0 && !event.pointerType;
+              let dispatch = state.events.get(event);
+              let current = dispatch?.gesture;
+              if (!current && !state.gesture?.clickConsumed) current = state.gesture;
+              if (!current) {
+                // A fresh click is a new intent even when keyboardReady is false. Prepare the
+                // shared baseline before proxy/geometry resolution, never after it.
+                runePrepareIndependentKeyboard(state, true);
+                const proxy = keyboardClick ? runeFocusedProxy(event) : null;
+                const anchor = runeClickAnchor(event, keyboardClick);
+                current = runeNewGesture(state, event, keyboardClick ? 'keyboard' : 'pointer', anchor, true);
+                current.unresolved = keyboardClick && !!proxy && !anchor;
+              }
+              dispatch = runeDispatchFor(state, event, current);
+              if (!dispatch.clickRole) {
+                const priorOutcomes = Object.keys(current.outcomes).length > 0;
+                // Compute the role once before any channel marks the gesture consumed. Every
+                // channel must interpret the same native click as resulting or fresh.
+                dispatch.clickRole = current.kind === 'keyboard' && keyboardClick &&
+                  priorOutcomes && !current.clickConsumed ? 'resulting' : 'fresh';
+              }
+              const resultingKeyboardClick = dispatch.clickRole === 'resulting';
+              current.clickConsumed = true;
+              if (resultingKeyboardClick) {
+                // Enter ownership survives through its native click. Handled/rejected keydowns
+                // consume that click; native keydowns keep native behavior without a second IDE open.
+                const outcome = runeGestureOutcome(current);
+                const anchor = runeClickAnchor(event, true);
+                const targetOwned = anchor ? ownsTarget(anchor) : false;
+                const currentTargetOwned = current.anchor ? ownsTarget(current.anchor) : false;
+                const valid = anchor === current.anchor && current.route === location.href && anchor &&
+                  runeSameAnchorIdentity(current.identity, runeAnchorCandidate(anchor));
+                for (const [owner, value] of Object.entries(current.outcomes)) {
+                  runeRecordOutcome(dispatch, current, owner, value);
+                }
+                if (!valid) {
+                  // Zero-coordinate proxy fallback can fail after a mutation. Missing hit or
+                  // original identity is unresolved/owned, never proof of a neutral native click.
+                  const resolutionFailed = !anchor || !current.anchor;
+                  const owned = resolutionFailed || current.unresolved || targetOwned ||
+                    currentTargetOwned || Object.values(current.owners).some(Boolean);
+                  if (owned) {
+                    for (const owner of Object.keys(current.owners)) {
+                      if (current.owners[owner]) runeRecordOutcome(dispatch, current, owner, 'rejected');
+                    }
+                    runeRecordOutcome(dispatch, current, channel, 'rejected');
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                  } else {
+                    runeRecordOutcome(dispatch, current, channel, 'neutral');
+                  }
+                  return;
+                }
+                if (outcome === 'block') {
+                  event.preventDefault();
                   event.stopImmediatePropagation();
                 }
+                return;
+              }
+              const anchor = current.kind === 'pointer' ? runeAnchorAt(event) :
+                runeClickAnchor(event, keyboardClick);
+              const targetOwned = current.unresolved || (anchor ? ownsTarget(anchor) : false);
+              const downOwned = current.owners[channel] === true;
+              const modified = runeModifiedEvent(event);
+              const reject = () => {
+                const owned = downOwned || targetOwned || current.unresolved;
+                runeRecordOutcome(dispatch, current, channel, owned ? 'rejected' : 'neutral');
+                if (!owned) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
               };
-              const keyboardClick = !current && event.detail === 0 && !event.pointerType;
-              let anchor;
-              if (current && !keyboardClick) {
-                if (current.cancelled || current.moved || current.route !== location.href) {
-                  reject();
-                  return;
-                }
-                if (current.id != null && event.pointerId != null && current.id !== event.pointerId) {
-                  reject();
-                  return;
-                }
-                // Re-hit-test at click time. A replaced mirror node, changed destination, or route
-                // change cancels the gesture instead of resolving old intent in a new context.
-                anchor = runeAnchorAt(event);
-                if (anchor !== current.anchor) { reject(); return; }
-                if (anchor && runeAnchorHref(anchor).raw !== current.href) { reject(); return; }
-                if (anchor && current.rects.length > 0 &&
-                    !current.rects.some(rect => runePointInRect(rect, event))) { reject(); return; }
-              } else {
-                anchor = keyboardClick
-                  ? (runeFocusedAnchor(event) || runeClosestAnchor(event.target) || runeAnchorAt(event))
-                  : runeAnchorAt(event);
-              }
-              // Enter is handled on keydown. Consume its native click if the browser emits one.
-              if (keyboardAnchor && !current && anchor === keyboardAnchor) {
-                clearKeyboard();
-                event.preventDefault();
-                event.stopImmediatePropagation();
+              const valid = !current.unresolved && !current.cancelled && !current.moved &&
+                current.route === location.href && anchor === current.anchor && anchor &&
+                runeSameAnchorIdentity(current.identity, runeAnchorCandidate(anchor)) &&
+                (current.kind !== 'pointer' || current.pointerId == null || event.pointerId == null ||
+                  current.pointerId === event.pointerId) &&
+                (keyboardClick || current.rects.length === 0 ||
+                  current.rects.some(rect => runePointInRect(rect, event)));
+              if (!valid) { reject(); return; }
+              if (modified) {
+                // Modifier state is decided at click time, independently of pointerdown isolation.
+                runeRecordOutcome(dispatch, current, channel, targetOwned ? 'native' : 'neutral');
                 return;
               }
-              if (anchor && !runeAnchorFresh(anchor)) {
-                onRejected?.(current, event);
-                event.preventDefault();
-                event.stopImmediatePropagation();
+              if (!targetOwned) {
+                runeRecordOutcome(dispatch, current, channel, 'neutral');
                 return;
               }
+              runeRecordOutcome(dispatch, current, channel, 'pending');
+              event.preventDefault();
               handler(anchor, event);
-              if (owned) event.stopImmediatePropagation();
+              const handled = event.defaultPrevented;
+              runeRecordOutcome(dispatch, current, channel, handled ? 'handled' : 'neutral');
+              if (handled) event.stopImmediatePropagation();
             }, true);
             window.addEventListener('keydown', (event) => {
               if (event.defaultPrevented || event.key !== 'Enter' || event.repeat || !runePrimaryEvent(event)) return;
-              const anchor = runeFocusedAnchor(event);
-              if (!anchor) return;
-              const owned = ownsPointer(anchor, event);
-              if (owned) event.preventDefault();
-              gesture = null;
-              clearKeyboard();
-              if (!runeAnchorFresh(anchor)) {
-                onRejected?.(null, event);
+              let dispatch = state.events.get(event);
+              let current = dispatch?.gesture;
+              if (!current) {
+                runePrepareIndependentKeyboard(state);
+                const proxy = runeFocusedProxy(event);
+                const anchor = runeFocusedAnchor(event);
+                if (!anchor && !proxy) return;
+                current = runeNewGesture(state, event, 'keyboard', anchor, false);
+                current.unresolved = !anchor && !!proxy;
+              }
+              dispatch = runeDispatchFor(state, event, current);
+              const targetOwned = current.unresolved ||
+                (current.anchor ? ownsTarget(current.anchor) : false);
+              current.owners[channel] = targetOwned;
+              if (current.unresolved) {
+                runeRecordOutcome(dispatch, current, channel, 'rejected');
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 return;
               }
-              handler(anchor, event);
-              if (owned) event.stopImmediatePropagation();
-              if (!event.defaultPrevented) return;
-              keyboardAnchor = anchor;
-              keyboardTimer = window.setTimeout(() => {
-                if (keyboardAnchor === anchor) keyboardAnchor = null;
-                keyboardTimer = 0;
+              if (runeModifiedEvent(event)) {
+                runeRecordOutcome(dispatch, current, channel, targetOwned ? 'native' : 'neutral');
+                return;
+              }
+              if (!targetOwned) {
+                runeRecordOutcome(dispatch, current, channel, 'neutral');
+                return;
+              }
+              runeRecordOutcome(dispatch, current, channel, 'pending');
+              event.preventDefault();
+              handler(current.anchor, event);
+              const handled = event.defaultPrevented;
+              runeRecordOutcome(dispatch, current, channel, handled ? 'handled' : 'neutral');
+              if (handled) event.stopImmediatePropagation();
+            }, true);
+            window.addEventListener('keyup', (event) => {
+              if (event.key !== 'Enter') return;
+              const gesture = state.gesture;
+              if (gesture?.kind !== 'keyboard') return;
+              window.setTimeout(() => {
+                if (state.gesture !== gesture) return;
+                // The next independent Enter establishes a fresh baseline. Until then, the
+                // completed gesture's identity remains unchanged for its resulting native click.
+                state.gesture = null;
+                state.keyboardReady = true;
               }, 0);
             }, true);
           });
@@ -408,8 +583,7 @@ internal object OpenCodeRuneLinkScripts {
                     window.console.warn('Failed to forward Rune file link to IntelliJ', error);
                   }
                 }
-              }, (anchor, event) => !event.altKey && !event.ctrlKey && !event.metaKey &&
-                !!runeLocalHref(anchor));
+              }, (anchor) => !!runeLocalHref(anchor));
             })();
             """
                 .trimIndent()
@@ -600,49 +774,13 @@ internal object OpenCodeRuneLinkScripts {
             $$"""
             (() => {
               $$KIT
-              const openState = {
-                mode: 'neutral', event: null, pointerCandidate: null, keyboardProxy: null,
-                generation: 0, blockedGeneration: 0, blockedAt: 0,
-              };
               const externalTarget = (anchor) => {
                 if (!anchor) return false;
                 const target = runeAnchorHref(anchor);
                 return !target.opaque && target.external && /^https?:\/\//i.test(target.raw);
               };
-              const externalIdentity = (identity) => !!identity && !identity.opaque && identity.external &&
-                /^https?:\/\//i.test(identity.raw);
-              const externalCandidate = (candidate) => {
-                const expected = candidate?.anchor
-                  ? runeAnchorExpectations.get(candidate.anchor) : null;
-                return externalIdentity(expected) || externalIdentity(candidate);
-              };
-              const modifiedOpenEvent = (event) => event.altKey || event.ctrlKey || event.metaKey;
-              const clearOpenEvent = (event, clearProxy) => queueMicrotask(() => {
-                if (openState.event !== event) return;
-                openState.mode = 'neutral';
-                openState.event = null;
-                if (clearProxy) {
-                  openState.pointerCandidate = null;
-                  openState.keyboardProxy = null;
-                }
-              });
-              const prepareOpenEvent = (event, clearProxy) => {
-                openState.event = event;
-                clearOpenEvent(event, clearProxy);
-              };
-              const noteExternalGesture = (event) => {
-                if (modifiedOpenEvent(event)) return;
-                const generation = ++openState.generation;
-                openState.blockedGeneration = generation;
-                openState.blockedAt = Date.now();
-                openState.mode = 'block';
-                // Cover opens queued during this event and the next few tasks. The generation
-                // check prevents an older cleanup from erasing a newer gesture's guard.
-                queueMicrotask(() => setTimeout(() => {
-                  if (openState.blockedGeneration === generation) openState.blockedGeneration = 0;
-                }, 250));
-              };
               installRuneWhenReady('external-open-window', () => {
+                const state = runeActivationState();
                 const nativeWindowOpen = window.open;
                 window.open = function(url, target, features) {
                   const raw = typeof url === 'string' ? url : String(url == null ? '' : url);
@@ -650,14 +788,13 @@ internal object OpenCodeRuneLinkScripts {
                     const destination = new URL(raw, location.href);
                     if ((destination.protocol === 'http:' || destination.protocol === 'https:') &&
                         destination.origin !== location.origin) {
-                      if (openState.mode === 'native') {
+                      const mode = state.dispatch?.mode || 'neutral';
+                      if (mode === 'native') {
                         return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
                       }
-                      const cooling = openState.blockedGeneration &&
-                        Date.now() - openState.blockedAt < 250;
-                      if ((openState.mode === 'block' && openState.event) || cooling) return null;
-                      if (openState.blockedGeneration) openState.blockedGeneration = 0;
-                      if (openState.mode === 'block') openState.mode = 'neutral';
+                      if (mode === 'block') return null;
+                      // Neutral/no dispatch is an independent scripted open. Ownership ends after
+                      // bubble/default action; untagged later async work is not retroactively owned.
                       const href = destination.href;
                       try {
                         $${openExternalCallback};
@@ -671,20 +808,10 @@ internal object OpenCodeRuneLinkScripts {
                   } catch (_) {}
                   return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
                 };
-                window.addEventListener('click', event => prepareOpenEvent(event, true), true);
-                window.addEventListener('keydown', event => {
-                  if (event.key === 'Enter') prepareOpenEvent(event, false);
-                }, true);
-                window.addEventListener('keyup', event => {
-                  if (event.key === 'Enter') prepareOpenEvent(event, true);
-                }, true);
               });
               installRuneActivation('external', (anchor, event) => {
-                if (!anchor || event.altKey || event.ctrlKey || event.metaKey) return;
-                const target = runeAnchorHref(anchor);
-                const href = target.raw;
-                if (target.opaque || !target.external || !/^https?:\/\//i.test(href)) return;
-                noteExternalGesture(event);
+                if (!anchor || runeModifiedEvent(event) || !externalTarget(anchor)) return;
+                const href = runeAnchorHref(anchor).raw;
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 try {
@@ -694,62 +821,7 @@ internal object OpenCodeRuneLinkScripts {
                     window.console.warn('Failed to forward Rune external link to IntelliJ', error);
                   }
                 }
-              }, (anchor, event) => {
-                const target = runeAnchorHref(anchor);
-                return !event.altKey && !event.ctrlKey && !event.metaKey &&
-                  !target.opaque && target.external && /^https?:\/\//i.test(target.raw);
-              }, (current, event) => noteExternalGesture(event));
-              installRuneWhenReady('external-open-guard', () => {
-                const beginOpenEvent = (event, candidate, proxy) => {
-                  openState.event = event;
-                  clearOpenEvent(event, false);
-                  let external = externalCandidate(candidate);
-                  if (!external && proxy) {
-                    const candidates = [...document.querySelectorAll('[data-rune-a11y] a[href]')]
-                      .map(runeAnchorCandidate)
-                      .concat(runeAnchorCache.filter(item =>
-                        item.route === location.href && Date.now() - item.at < 1000));
-                    external = runeFocusCandidates(candidates, proxy).some(externalCandidate);
-                  }
-                  if (!external) {
-                    openState.mode = 'neutral';
-                    return;
-                  }
-                  if (!modifiedOpenEvent(event)) noteExternalGesture(event);
-                  openState.mode = modifiedOpenEvent(event) ? 'native' : 'block';
-                  if (!modifiedOpenEvent(event) && event.type !== 'pointerdown') {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                  }
-                };
-                window.addEventListener('pointerdown', event => {
-                  const anchor = runeAnchorAt(event);
-                  openState.keyboardProxy = null;
-                  openState.pointerCandidate = externalTarget(anchor)
-                    ? runeRememberAnchor(runeAnchorCandidate(anchor)) : null;
-                  beginOpenEvent(event, openState.pointerCandidate, null);
-                }, true);
-                window.addEventListener('click', event => {
-                  const current = openState.pointerCandidate ? null : runeAnchorAt(event);
-                  const candidate = openState.pointerCandidate ||
-                    (current ? runeAnchorCandidate(current) : null);
-                  const keyboardClick = event.detail === 0 && !event.pointerType;
-                  const proxy = keyboardClick ? (openState.keyboardProxy || runeFocusedProxy(event)) : null;
-                  beginOpenEvent(event, candidate, proxy);
-                }, true);
-                window.addEventListener('keydown', event => {
-                  if (event.key !== 'Enter' || event.repeat) return;
-                  const proxy = runeFocusedProxy(event);
-                  openState.keyboardProxy = proxy;
-                  beginOpenEvent(event, null, proxy);
-                }, true);
-                window.addEventListener('pointercancel', () => {
-                  openState.mode = 'neutral';
-                  openState.event = null;
-                  openState.pointerCandidate = null;
-                  openState.keyboardProxy = null;
-                }, true);
-              });
+              }, (anchor) => externalTarget(anchor));
             })();
             """
                 .trimIndent()
