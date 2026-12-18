@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- CLI 2.x form notifications and reconnect reconciliation now use the correct form route for
+  each OpenCode version, while ignoring only the global MCP elicitation sentinel.
+- Rune compact footers match native wide hover behavior: model and variant beside Copy response
+  with native duration/TPS values, clicked-turn boundaries, duplicate-label handling, and locale catalogs.
+- Rune link, code-reference, and Review navigation preserves clicked-turn ownership and the newest
+  equivalent edit, survives pointer and keyboard mirror rebuilds, and rejects opaque actions,
+  ambiguous paths, changed destinations, incomplete virtualized rows, unrelated disclosures, and
+  prose Python references. Modified Markdown links keep native behavior.
+- Async chat delivery is pinned to its originating page, file-only paste retains native fallback,
+  split and double-encoded settings restore without leaking permissions, and Rune boot failures
+  can trigger chunk recovery.
+- Rune shortcut dispatch no longer risks firing a stale remapped chord after Settings; reload
+  the panel after changing Settings before using IDE-dispatched shortcuts again.
+
 ## [2.16.1] - 2026-12-17
 
 ### Added
