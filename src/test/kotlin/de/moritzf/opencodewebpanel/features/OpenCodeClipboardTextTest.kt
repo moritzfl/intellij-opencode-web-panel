@@ -53,12 +53,22 @@ class OpenCodeClipboardTextTest {
                     super.close()
                 }
             }
-        assertNull(
-            OpenCodeClipboardText.read(
-                contents(DataFlavor("text/plain;class=java.io.Reader") to { reader }),
-            ),
+        val transferable = contents(DataFlavor("text/plain;class=java.io.Reader") to { reader })
+        assertEquals(
+            OpenCodeClipboardText.ReadResult.TooLarge,
+            OpenCodeClipboardText.readResult(transferable),
         )
         org.junit.Assert.assertTrue(closed)
+        assertNull(
+            OpenCodeClipboardText.read(
+                contents(
+                    DataFlavor("text/plain;class=java.io.Reader") to
+                        {
+                            StringReader("x".repeat(OpenCodeClipboardText.MAX_CHARS + 1))
+                        },
+                ),
+            ),
+        )
     }
 
     private fun contents(vararg values: Pair<DataFlavor, () -> Any>) =

@@ -18,6 +18,30 @@ import org.junit.Test
 
 class OpenCodeFileDropHandlerTest {
     @Test
+    fun payloadBudgetCoversReferencesFilesAndImagesTogether() {
+        assertArrayEquals(
+            intArrayOf(32, 0, 0),
+            OpenCodeFileDropHandler.payloadCounts(32, 0, 0),
+        )
+        assertArrayEquals(
+            intArrayOf(32, 0, 0),
+            OpenCodeFileDropHandler.payloadCounts(33, 0, 0),
+        )
+        assertArrayEquals(
+            intArrayOf(30, 2, 0),
+            OpenCodeFileDropHandler.payloadCounts(30, 4, 4),
+        )
+        assertArrayEquals(
+            intArrayOf(0, 32, 0),
+            OpenCodeFileDropHandler.payloadCounts(0, 33, 0),
+        )
+        assertArrayEquals(
+            intArrayOf(0, 0, 32),
+            OpenCodeFileDropHandler.payloadCounts(0, 0, 33),
+        )
+    }
+
+    @Test
     fun dropPreparationExecutorPreservesSubmissionOrder() {
         val executor = createOpenCodeDropPreparationExecutor()
         val firstStarted = CountDownLatch(1)

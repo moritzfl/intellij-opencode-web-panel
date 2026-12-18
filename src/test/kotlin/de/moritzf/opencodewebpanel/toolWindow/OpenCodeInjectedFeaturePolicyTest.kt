@@ -93,4 +93,67 @@ class OpenCodeInjectedFeaturePolicyTest {
         assertEquals(OpenCodeInjectedFeaturePolicy.Action.RELOAD, decision.action)
         assertNull(decision.script)
     }
+
+    @Test
+    fun unsupportedFrontendDisableIsNoOpInsteadOfReload() {
+        val decision =
+            OpenCodeInjectedFeaturePolicy.decide(
+                enabled = false,
+                enabledInSettings = false,
+                onOpenCodePage = true,
+                script = null,
+                frontendSupported = false,
+            )
+
+        assertEquals(OpenCodeInjectedFeaturePolicy.Action.NONE, decision.action)
+        assertNull(decision.script)
+        assertTrue(decision.clearScheduled)
+    }
+
+    @Test
+    fun unsupportedFrontendEnableIsNoOpEvenWithAScript() {
+        val decision =
+            OpenCodeInjectedFeaturePolicy.decide(
+                enabled = true,
+                enabledInSettings = true,
+                onOpenCodePage = true,
+                script = "should-not-run",
+                frontendSupported = false,
+            )
+
+        assertEquals(OpenCodeInjectedFeaturePolicy.Action.NONE, decision.action)
+        assertNull(decision.script)
+        assertEquals(false, decision.markScheduled)
+    }
+
+    @Test
+    fun previouslyInjectedFeatureStillReloadsWhenFrontendSupportDisappears() {
+        val decision =
+            OpenCodeInjectedFeaturePolicy.decide(
+                enabled = false,
+                enabledInSettings = false,
+                onOpenCodePage = true,
+                script = null,
+                frontendSupported = false,
+                wasInjected = true,
+            )
+
+        assertEquals(OpenCodeInjectedFeaturePolicy.Action.RELOAD, decision.action)
+        assertNull(decision.script)
+    }
+
+    @Test
+    fun supportedFrontendDisableStillReloadsWithoutPriorInjection() {
+        val decision =
+            OpenCodeInjectedFeaturePolicy.decide(
+                enabled = false,
+                enabledInSettings = false,
+                onOpenCodePage = true,
+                script = null,
+                frontendSupported = true,
+                wasInjected = false,
+            )
+
+        assertEquals(OpenCodeInjectedFeaturePolicy.Action.RELOAD, decision.action)
+    }
 }

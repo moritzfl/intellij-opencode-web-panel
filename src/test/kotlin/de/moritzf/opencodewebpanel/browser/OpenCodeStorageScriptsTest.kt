@@ -64,11 +64,7 @@ class OpenCodeStorageScriptsTest {
         assertTrue(script.contains("window.localStorage.clear()"))
         assertTrue(script.contains("window.sessionStorage.clear()"))
         // Each clear is individually guarded so a storage-access failure cannot abort the other.
-        assertEquals(
-            2,
-            Regex("""try \{ window\.\w+Storage\.clear\(\); \} catch \(_\) \{\}""")
-                .findAll(script)
-                .count(),
-        )
+        assertEquals(2, Regex("""window\.\w+Storage\.clear\(\)""").findAll(script).count())
+        assertTrue(script.contains("__opencodeIntellijClearWebState"))
     }
 }

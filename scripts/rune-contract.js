@@ -1,6 +1,50 @@
 async (page, { origin, workspace, authorization, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
+  const hoverElement = async (page, locator) => {
+    await locator.waitFor({ state: 'visible', timeout: 30000 });
+    // Wait for a stable mirror rectangle instead of guessing a layout delay. The bounded frame
+    // walk also covers a viewport change while the pointer is being positioned.
+    const point = await locator.evaluate(async element => {
+      let previous = element.getBoundingClientRect();
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (!element.isConnected) throw new Error('Rune hover target detached during layout');
+        const current = element.getBoundingClientRect();
+        if (current.x === previous.x && current.y === previous.y &&
+            current.width === previous.width && current.height === previous.height) {
+          return [current.left + current.width / 2, current.top + current.height / 2];
+        }
+        previous = current;
+      }
+      return [previous.left + previous.width / 2, previous.top + previous.height / 2];
+    });
+    await page.mouse.move(...point);
+    await page.waitForTimeout(50);
+  };
+  const appendSyntheticReply = async (page, text, sourceText = 'Plain response.') => {
+    await page.evaluate(({ text, sourceText }) => {
+      const root = document.querySelector('[data-rune-a11y]');
+      const copies = [...root.querySelectorAll('button')].filter(element => element.textContent === 'Copy response');
+      const copy = copies.at(-1);
+      const source = [...root.querySelectorAll('p')].filter(element => element.textContent === sourceText).at(-1);
+      if (!copy || !source) throw new Error('Synthetic reply source is missing');
+      const parent = copy.parentElement;
+      const left = parseFloat(copy.style.left) || 20;
+      const top = (parseFloat(copy.style.top) || 0) + 40;
+      const part = document.createElement('p');
+      part.textContent = text;
+      part.style.cssText = `position:absolute;left:${left}px;top:${top}px;width:300px;height:24px;` +
+        'margin:0;padding:0;border:0;pointer-events:none;';
+      parent.appendChild(part);
+      const secondCopy = copy.cloneNode(true);
+      secondCopy.style.left = `${left}px`;
+      secondCopy.style.top = `${top + 32}px`;
+      parent.appendChild(secondCopy);
+      window.__lastSyntheticPart = part;
+      if (text === 'Second plain response.') window.__secondPlainPart = part;
+    }, { text, sourceText });
+  };
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
   });
@@ -30,7 +74,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       data: { info: { ...session, id, title: 'Rune diff contract' }, messages: [
         { id: userID, type: 'user', text: 'Rune fixture', time: { created: now } },
         { id: `msg_rune_assistant_${suffix}`, type: 'assistant', agent: 'build',
-          model: { providerID: 'test', id: 'test' }, finish: 'stop',
+          model: { providerID: 'test', id: 'test', variant: 'high' }, finish: 'stop',
           time: { created: now + 1, completed: now + 2 }, snapshot: { files: ['src/Main.kt', 'README.md'] },
           content: [tool(editID, 'edit', 'src/Main.kt', 'edit'), tool(writeID, 'write', 'README.md', 'write'),
             tool(patchID, 'patch', 'src/Main.kt', 'patch'), { type: 'text', text: 'Rune complete. [Main.kt](src/Main.kt) [absolute](/src/Main.kt) [external](https://example.com) [lines](src/Main.kt#L2-L3), and src/Main.kt:L1.' },
@@ -52,6 +96,100 @@ async (page, { origin, workspace, authorization, snippets }) => {
       ] },
     });
     assert(duplicateImported.ok(), `Rune duplicate transcript import failed: ${await duplicateImported.text()}`);
+    const boundaryID = session.id + 'boundary' + suffix;
+    const boundaryImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: boundaryID, title: 'Rune boundary fixture' }, messages: [
+        { id: `msg_boundary_user_${suffix}`, type: 'user', text: 'Boundary fixture', time: { created: now - 40_000 } },
+        { id: `msg_boundary_a_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 39_000, firstToken: now - 38_000, streamed: now - 37_000, completed: now - 36_000 },
+          tokens: { input: 0, output: 10_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'Before shell.' }] },
+        { id: `msg_boundary_shell_${suffix}`, type: 'shell', shellID: `sh_boundary_${suffix}`,
+          command: 'echo boundary', status: 'exited', time: { created: now - 35_000, completed: now - 34_000 } },
+        { id: `msg_boundary_b_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 33_000, firstToken: now - 32_000, streamed: now - 31_000, completed: now - 30_000 },
+          tokens: { input: 0, output: 10_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'After shell.' }] },
+        { id: `msg_boundary_restart_${suffix}`, type: 'synthetic', text: 'restart',
+          metadata: { kind: 'restart' }, time: { created: now - 29_000 } },
+        { id: `msg_boundary_c_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 28_000, firstToken: now - 27_000, streamed: now - 26_000, completed: now - 25_000 },
+          tokens: { input: 0, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'After restart.' }] },
+        { id: `msg_boundary_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 24_000 } },
+      ] },
+    });
+    assert(boundaryImported.ok(), `Rune boundary transcript import failed: ${await boundaryImported.text()}`);
+    const shellBoundaryID = session.id + 'shellboundary' + suffix;
+    const shellBoundaryImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: shellBoundaryID, title: 'Rune shell-final fixture' }, messages: [
+        { id: `msg_shell_user_${suffix}`, type: 'user', text: 'Shell final fixture', time: { created: now - 40_000 } },
+        { id: `msg_shell_a_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 39_000, firstToken: now - 38_000, streamed: now - 37_000, completed: now - 36_000 },
+          tokens: { input: 0, output: 10_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'Before shell.' }] },
+        { id: `msg_shell_shell_${suffix}`, type: 'shell', shellID: `sh_shell_${suffix}`,
+          command: 'echo shell', status: 'exited', time: { created: now - 35_000, completed: now - 34_000 } },
+        { id: `msg_shell_b_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 33_000, firstToken: now - 32_000, streamed: now - 31_000, completed: now - 30_000 },
+          tokens: { input: 0, output: 10_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'After shell.' }] },
+        { id: `msg_shell_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 24_000 } },
+      ] },
+    });
+    assert(shellBoundaryImported.ok(), `Rune shell-final transcript import failed: ${await shellBoundaryImported.text()}`);
+    const syntheticBoundaryID = session.id + 'syntheticboundary' + suffix;
+    const syntheticBoundaryImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: syntheticBoundaryID, title: 'Rune synthetic-final fixture' }, messages: [
+        { id: `msg_synthetic_user_${suffix}`, type: 'user', text: 'Synthetic final fixture', time: { created: now - 40_000 } },
+        { id: `msg_synthetic_a_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 39_000, firstToken: now - 38_000, streamed: now - 37_000, completed: now - 36_000 },
+          tokens: { input: 0, output: 10_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'Before restart.' }] },
+        { id: `msg_synthetic_restart_${suffix}`, type: 'synthetic', text: 'restart',
+          metadata: { kind: 'restart' }, time: { created: now - 29_000 } },
+        { id: `msg_synthetic_c_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now - 28_000, firstToken: now - 27_000, streamed: now - 26_000, completed: now - 25_000 },
+          tokens: { input: 0, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'After restart.' }] },
+        { id: `msg_synthetic_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 24_000 } },
+      ] },
+    });
+    assert(syntheticBoundaryImported.ok(), `Rune synthetic-final transcript import failed: ${await syntheticBoundaryImported.text()}`);
+    const reasoningID = session.id + 'reasoning' + suffix;
+    const reasoningImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: reasoningID, title: 'Rune reasoning footer fixture' }, messages: [
+        { id: `msg_reasoning_user_hidden_${suffix}`, type: 'user', text: 'Hidden reasoning fixture', time: { created: now - 40_000 } },
+        { id: `msg_reasoning_hidden_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' },
+          time: { created: now - 39_000, firstToken: now - 38_000, streamed: now - 37_000, completed: now - 36_000 },
+          tokens: { input: 0, output: 0, reasoning: 100, cache: { read: 0, write: 0 } },
+          content: [{ type: 'reasoning', text: 'short' }, { type: 'text', text: 'Hidden reasoning.' }] },
+        { id: `msg_reasoning_idle_hidden_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 35_000 } },
+        { id: `msg_reasoning_user_visible_${suffix}`, type: 'user', text: 'Visible reasoning fixture', time: { created: now - 30_000 } },
+        { id: `msg_reasoning_visible_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' },
+          time: { created: now - 29_000, firstToken: now - 28_000, streamed: now - 27_000, completed: now - 26_000 },
+          tokens: { input: 0, output: 0, reasoning: 10, cache: { read: 0, write: 0 } },
+          content: [{ type: 'reasoning', text: 'This reasoning is visible.' }, { type: 'text', text: 'Visible reasoning.' }] },
+        { id: `msg_reasoning_idle_visible_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 25_000 } },
+        { id: `msg_reasoning_user_equal_${suffix}`, type: 'user', text: 'Threshold equality fixture', time: { created: now - 20_000 } },
+        { id: `msg_reasoning_equal_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' },
+          time: { created: now - 19_000, firstToken: now - 18_000, streamed: now - 16_000, completed: now - 15_000 },
+          tokens: { input: 0, output: 6_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          content: [{ type: 'text', text: 'Threshold equality.' }] },
+        { id: `msg_reasoning_idle_equal_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 14_000 } },
+        { id: `msg_reasoning_user_legacy_${suffix}`, type: 'user', text: 'Legacy reasoning fixture', time: { created: now - 10_000 } },
+        { id: `msg_reasoning_legacy_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' },
+          time: { created: now - 9_000, firstToken: now - 8_000, streamed: now - 7_000, completed: now - 6_000 },
+          tokens: { input: 0, output: 0, reasoning: 100, cache: { read: 0, write: 0 } },
+          content: [{ type: 'reasoning', text: 'short' }, { type: 'text', text: 'Legacy reasoning.' }] },
+        { id: `msg_reasoning_idle_legacy_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now - 5_000 } },
+      ] },
+    });
+    assert(reasoningImported.ok(), `Rune reasoning transcript import failed: ${await reasoningImported.text()}`);
     const busyID = session.id + 'busy' + suffix;
     const busyImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
       data: { info: { ...session, id: busyID, title: 'Rune busy fixture',
@@ -80,6 +218,45 @@ async (page, { origin, workspace, authorization, snippets }) => {
       ] },
     });
     assert(secondImported.ok(), `Rune second transcript import failed: ${await secondImported.text()}`);
+    const modifierID = session.id + 'modifier' + suffix;
+    const modifierUserID = `msg_modifier_user_${suffix}`;
+    const modifierEditID = `call_modifier_edit_${suffix}`;
+    const modifierWriteID = `call_modifier_write_${suffix}`;
+    const modifierPatchID = `call_modifier_patch_${suffix}`;
+    const modifierImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: modifierID, title: 'Rune modifier contract' }, messages: [
+        { id: modifierUserID, type: 'user', text: 'Modifier fixture', time: { created: now + 50 } },
+        { id: `msg_modifier_assistant_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now + 51, completed: now + 52 },
+          snapshot: { files: ['src/Edit.kt', 'README.md', 'src/Patch.kt'] },
+          content: [tool(modifierEditID, 'edit', 'src/Edit.kt', 'edit'),
+            tool(modifierWriteID, 'write', 'README.md', 'write'),
+            tool(modifierPatchID, 'patch', 'src/Patch.kt', 'patch'),
+            { type: 'text', text: 'Modifier response. [Edit.kt](src/Edit.kt)' }] },
+        { id: `msg_modifier_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 53 } },
+      ] },
+    });
+    assert(modifierImported.ok(), `Rune modifier transcript import failed: ${await modifierImported.text()}`);
+    const turnsID = session.id + 'turns' + suffix;
+    const turnEditA = `call_turn_a_${suffix}`;
+    const turnEditOld = `call_turn_old_${suffix}`;
+    const turnEditNew = `call_turn_new_${suffix}`;
+    const turnsImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: turnsID, title: 'Rune turn ownership' }, messages: [
+        { id: `msg_turn_user_a_${suffix}`, type: 'user', text: 'First turn', time: { created: now + 70 } },
+        { id: `msg_turn_assistant_a_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now + 71, completed: now + 72 },
+          content: [tool(turnEditA, 'edit', 'src/Main.kt', 'first'), { type: 'text', text: 'First turn response.' }] },
+        { id: `msg_turn_idle_a_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 73 } },
+        { id: `msg_turn_user_b_${suffix}`, type: 'user', text: 'Second turn', time: { created: now + 80 } },
+        { id: `msg_turn_assistant_b_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now + 81, completed: now + 82 },
+          content: [tool(turnEditOld, 'edit', 'src/Main.kt', 'old'), tool(turnEditNew, 'edit', `${workspace}/src/Main.kt`, 'new'),
+            { type: 'text', text: 'Second turn response.' }] },
+        { id: `msg_turn_idle_b_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 83 } },
+      ] },
+    });
+    assert(turnsImported.ok(), `Rune turn-ownership transcript import failed: ${await turnsImported.text()}`);
     step = 'boot';
     await rune.goto(origin);
     await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -118,6 +295,762 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
       .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
       null, { timeout: 5000 });
+    step = 'turn-ownership';
+    const turnContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 1500, height: 1000 },
+    });
+    const turnPage = await turnContext.newPage();
+    await turnPage.goto(`${origin}/?session=${encodeURIComponent(turnsID)}&directory=${encodeURIComponent(workspace)}`);
+    const turnSummaries = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
+      .filter({ hasText: /^Edited .*Main\.kt/ });
+    await turnSummaries.first().waitFor({ timeout: 30000 });
+    assert(await turnSummaries.count() === 2,
+      `Rune repeated-turn summaries were not both visible: ${JSON.stringify(await turnPage.locator('[data-rune-a11y] button[aria-expanded]').allTextContents())}`);
+    const firstSummary = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
+      .filter({ hasText: /^Edited Main\.kt$/ });
+    const secondSummary = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
+      .filter({ hasText: /^Edited Main\.kt, Main\.kt$/ });
+    const setExpanded = async (handle, expanded) => {
+      if ((await handle.getAttribute('aria-expanded') === 'true') !== expanded) {
+        await handle.evaluate(element => element.click());
+      }
+    };
+    await turnPage.evaluate(() => { window.__diffCalls = []; });
+    await turnPage.evaluate(snippets.runeDiffs);
+    const waitTurnCalls = async (count, label) => {
+      try {
+        await turnPage.waitForFunction(expected => window.__diffCalls.length === expected, count, { timeout: 15000 });
+      } catch (error) {
+        const diagnostic = await turnPage.evaluate(() => ({
+          calls: window.__diffCalls,
+          buttons: [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')].map(element => ({
+            text: element.textContent, expanded: element.getAttribute('aria-expanded'),
+          })),
+        }));
+        throw new Error(`${label}: ${error.message}; ${JSON.stringify(diagnostic)}`);
+      }
+    };
+    await firstSummary.click({ modifiers: ['Alt'], force: true });
+    await waitTurnCalls(1, 'first summary');
+    let turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
+    assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.frontend === 'rune-summary',
+      `Rune older summary resolved to the newest turn: ${JSON.stringify(turnCall)}`);
+    await secondSummary.click({ modifiers: ['Alt'], force: true });
+    await waitTurnCalls(2, 'second summary');
+    turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
+    assert(turnCall?.messageID === `msg_turn_user_b_${suffix}`,
+      `Rune second summary lost its clicked identity: ${JSON.stringify(turnCall)}`);
+    await setExpanded(firstSummary, true);
+    const firstTurnRow = turnPage.locator('[data-rune-a11y] button[aria-expanded]:visible')
+      .filter({ hasText: 'src/Main.kt' }).first();
+    await firstTurnRow.waitFor({ timeout: 10000 });
+    await firstTurnRow.click({ modifiers: ['Alt'], force: true });
+    await waitTurnCalls(3, 'first-turn file row');
+    turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
+    assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.partID === turnEditA,
+      `Rune older file row used another turn's part: ${JSON.stringify(turnCall)}`);
+    await setExpanded(firstSummary, false);
+    await setExpanded(secondSummary, true);
+    const aliasedRowBox = await turnPage.evaluate(() => {
+      const buttons = [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
+      const summary = buttons.find(element => element.textContent === 'Edited Main.kt, Main.kt');
+      if (!summary) return null;
+      const summaryRect = summary.getBoundingClientRect();
+      const row = buttons.filter(element => element.textContent.includes('src/Main.kt') &&
+        element.getBoundingClientRect().top >= summaryRect.bottom)
+        .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
+      if (!row) return null;
+      const rect = row.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, top: rect.top };
+    });
+    assert(aliasedRowBox, 'Rune second-turn alias row was not found below its summary');
+    await turnPage.keyboard.down('Alt');
+    await turnPage.mouse.click(aliasedRowBox.x, aliasedRowBox.y);
+    await turnPage.keyboard.up('Alt');
+    await waitTurnCalls(4, 'aliased file row');
+    turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
+    assert(turnCall?.messageID === `msg_turn_user_b_${suffix}` && turnCall?.partID === turnEditNew,
+      `Rune canonical aliases did not preserve the newest equivalent call: ${JSON.stringify(turnCall)}`);
+    await turnContext.close();
+    step = 'modifiers';
+    const runModifierSuite = async (platform, primaryModifier, rejectedModifier) => {
+      const modifierContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+        viewport: { width: 1500, height: 1000 },
+      });
+      await modifierContext.addInitScript({ content: `
+        Object.defineProperty(navigator, 'platform', { configurable: true, get: () => ${JSON.stringify(platform)} });
+        Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => null });
+      ` });
+      const modifierPage = await modifierContext.newPage();
+      try {
+        assert(await modifierPage.evaluate(() => navigator.platform) === platform,
+          `Rune modifier platform emulation failed for ${platform}`);
+        await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
+        await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        const modifierSummary = modifierPage.locator('[data-rune-a11y] button[aria-expanded]')
+          .filter({ hasText: 'Edited 3 files' }).first();
+        await modifierSummary.waitFor({ timeout: 30000 });
+        await modifierPage.evaluate(() => { window.__diffCalls = []; });
+        await modifierPage.evaluate(snippets.runeDiffs);
+        const clickAndRead = async (locator, modifiers, expectedDelta = 1) => {
+          const before = await modifierPage.evaluate(() => window.__diffCalls.length);
+          const targetText = await locator.textContent();
+          await locator.click({ modifiers, force: true });
+          if (expectedDelta > 0) {
+            try {
+              await modifierPage.waitForFunction(count => window.__diffCalls.length >= count,
+                before + expectedDelta, { timeout: 15000 });
+            } catch (error) {
+              const diagnostic = await modifierPage.evaluate(() => ({
+                calls: window.__diffCalls,
+                buttons: [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
+                  .map(button => ({ text: button.textContent, expanded: button.getAttribute('aria-expanded') })),
+                text: document.body.innerText.slice(-3000),
+                url: location.href,
+              }));
+              throw new Error(`${platform} ${modifiers.join('+')} callback timeout on ${targetText}: ${JSON.stringify({ before, diagnostic })}`, { cause: error });
+            }
+          } else {
+            await modifierPage.waitForTimeout(400);
+          }
+          const calls = await modifierPage.evaluate(() => window.__diffCalls.slice());
+          return { before, calls, call: calls.at(-1), expanded: await locator.getAttribute('aria-expanded') };
+        };
+        for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
+          const result = await clickAndRead(modifierSummary, [modifier], 0);
+          assert(result.calls.length === result.before,
+            `${platform} ${modifier} guessed a diff from an unowned counted disclosure`);
+        }
+        // Control-click is a native context menu on macOS; dismiss it before the plain-click control.
+        await modifierPage.keyboard.press('Escape');
+        if (await modifierSummary.getAttribute('aria-expanded') !== 'true') {
+          await modifierSummary.click({ force: true });
+        }
+        await modifierPage.waitForFunction(() => ['src/Edit.kt', 'README.md', 'src/Patch.kt'].every(path =>
+          [...document.querySelectorAll('[data-rune-a11y] button')].some(button => button.textContent === path)),
+          null, { timeout: 10000 });
+        for (const target of [
+          { path: 'src/Edit.kt', partID: modifierEditID },
+          { path: 'README.md', partID: modifierWriteID },
+          { path: 'src/Patch.kt', partID: modifierPatchID },
+        ]) {
+          const row = modifierPage.getByRole('button', { name: target.path, exact: true }).first();
+          await row.waitFor({ timeout: 10000 });
+          for (const modifier of ['Alt', primaryModifier]) {
+            const result = await clickAndRead(row, [modifier]);
+            assert(result.calls.length === result.before + 1 && result.call?.messageID === modifierUserID &&
+              result.call?.filePath === target.path && result.call?.partID === target.partID &&
+              result.call?.frontend === 'rune',
+              `${platform} ${modifier} ${target.path} payload mismatch: ${JSON.stringify(result)}`);
+            assert(result.expanded === 'false', `${platform} ${modifier} toggled ${target.path}`);
+          }
+        }
+        await modifierPage.evaluate(snippets.runeCommands.ToggleReviewPanel);
+        await modifierPage.waitForTimeout(500);
+        if (!await modifierPage.locator('#review-tree-rows').count()) {
+          const launcher = modifierPage.getByRole('button', { name: 'Review', exact: true }).first();
+          if (await launcher.count()) await launcher.evaluate(element => element.click());
+        }
+        const reviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
+          .filter({ hasText: 'README.md' }).first();
+        await reviewRow.waitFor({ timeout: 15000 });
+        for (const modifier of ['Alt', primaryModifier]) {
+          const result = await clickAndRead(reviewRow, [modifier]);
+          assert(result.calls.length === result.before + 1 && result.call?.filePath === 'README.md' &&
+            result.call?.partID === '' && result.call?.vcsMode === 'working' &&
+            result.call?.frontend === 'rune-review',
+            `${platform} ${modifier} Review payload mismatch: ${JSON.stringify(result)}`);
+        }
+        const rejectedReview = await clickAndRead(reviewRow, [rejectedModifier], 0);
+        assert(rejectedReview.calls.length === rejectedReview.before,
+          `${platform} ${rejectedModifier} unexpectedly opened a Review diff`);
+      } finally {
+        await modifierContext.close();
+      }
+    };
+    await runModifierSuite('MacIntel', 'Meta', 'Control');
+    await runModifierSuite('Linux x86_64', 'Control', 'Meta');
+    const runModifierLinkSuite = async (platform, primaryModifier, rejectedModifier) => {
+      const linkContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+        viewport: { width: 1500, height: 1000 },
+      });
+      await linkContext.addInitScript({ content: `
+        Object.defineProperty(navigator, 'platform', { configurable: true, get: () => ${JSON.stringify(platform)} });
+        Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => null });
+      ` });
+      const linkPage = await linkContext.newPage();
+      try {
+        for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
+          await linkPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
+          await linkPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          const link = linkPage.locator('[data-rune-a11y] a[aria-description="src/Edit.kt"]').first();
+          await link.waitFor({ timeout: 30000 });
+          await linkPage.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+          await linkPage.evaluate(snippets.runeFiles);
+          await linkPage.evaluate(snippets.runeDiffs);
+          await link.click({ modifiers: [modifier], force: true });
+          await linkPage.waitForTimeout(400);
+          const outcome = await linkPage.evaluate(() => ({
+            files: window.__fileCalls.length,
+            diffs: window.__diffCalls.length,
+          }));
+          assert(outcome.files === 0 && outcome.diffs === 0,
+            `${platform} ${modifier} opened a file or diff for a native Markdown link: ${JSON.stringify(outcome)}`);
+        }
+      } finally {
+        await linkContext.close();
+      }
+    };
+    await runModifierLinkSuite('MacIntel', 'Meta', 'Control');
+    await runModifierLinkSuite('Linux x86_64', 'Control', 'Meta');
+    const runLinkProvenanceSuite = async () => {
+      const provenanceContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+        viewport: { width: 1500, height: 1000 },
+      });
+      const provenance = await provenanceContext.newPage();
+      try {
+        await provenance.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
+        await provenance.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        await provenance.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
+        await provenance.evaluate(snippets.runeFiles);
+        await provenance.evaluate(snippets.runeExternal);
+        const cases = [
+          { name: 'opaque action', href: '#', description: 'Retry', files: [], external: [] },
+          { name: 'opaque web help', href: '#', description: 'https://example.com', files: [], external: [] },
+          { name: 'route help', href: '#', description: '/chat/123', files: [], external: [] },
+          { name: 'scheme with numeric suffix', href: 'javascript:123', description: 'javascript:123', files: [], external: [] },
+          { name: 'slash prose', href: '#', description: 'and/or', files: [], external: [] },
+          { name: 'numeric prose', href: '#', description: '24/7', files: [], external: [] },
+          { name: 'extensionless prose', href: '#', description: 'src/Makefile', files: [], external: [] },
+          { name: 'real external beats description', href: 'https://example.com', description: 'src/Main.kt', files: [], external: ['https://example.com'] },
+          { name: 'real local beats description', href: '/src/Main.kt', description: 'https://example.com', files: ['/src/Main.kt'], external: [] },
+          { name: 'Windows drive', href: 'C:/work/Main.kt', description: 'C:/work/Main.kt', files: ['C:/work/Main.kt'], external: [] },
+          { name: 'Windows backslash drive', href: 'C:\\work\\Main.kt', description: 'C:\\work\\Main.kt', files: ['C:\\work\\Main.kt'], external: [] },
+          { name: 'numeric locator', href: 'README.md:12', description: 'README.md:12', files: ['README.md:12'], external: [] },
+          { name: 'explicit extensionless path', href: './Makefile', description: './Makefile', files: ['./Makefile'], external: [] },
+          { name: 'explicit file extensionless', href: 'file:Makefile', description: 'file:Makefile', files: ['file:Makefile'], external: [] },
+          { name: 'explicit sandbox extensionless', href: 'sandbox:Makefile', description: 'sandbox:Makefile', files: ['sandbox:Makefile'], external: [] },
+        ];
+        for (const [index, test] of cases.entries()) {
+          const point = await provenance.evaluate(({ test, index }) => {
+            document.querySelector('#__contract_link')?.remove();
+            const anchor = document.createElement('a');
+            anchor.id = '__contract_link';
+            anchor.setAttribute('href', test.href);
+            anchor.setAttribute('aria-description', test.description);
+            anchor.textContent = test.description;
+            anchor.style.cssText = `position:absolute;left:1200px;top:${100 + index * 40}px;` +
+              'width:180px;height:24px;pointer-events:none;color:transparent;';
+            (document.querySelector('[data-rune-a11y]') || document.body).appendChild(anchor);
+            const rect = anchor.getBoundingClientRect();
+            window.__fileCalls = [];
+            window.__externalCalls = [];
+            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+          }, { test, index });
+          await provenance.mouse.click(...point);
+          await provenance.waitForTimeout(120);
+          const outcome = await provenance.evaluate(() => ({
+            files: window.__fileCalls.map(call => call.href),
+            external: window.__externalCalls.slice(),
+          }));
+          assert(JSON.stringify(outcome.files) === JSON.stringify(test.files) &&
+            JSON.stringify(outcome.external) === JSON.stringify(test.external),
+            `${test.name} produced wrong navigation: ${JSON.stringify(outcome)}`);
+        }
+        const gestureRoute = provenance.url();
+        const gesturePoint = await provenance.evaluate(() => {
+          document.querySelector('#__contract_link')?.remove();
+          const anchor = document.createElement('a');
+          anchor.id = '__contract_link';
+          anchor.setAttribute('href', '#');
+          anchor.setAttribute('aria-description', '/src/Main.kt');
+          anchor.textContent = 'Main.kt';
+          anchor.style.cssText = 'position:absolute;left:1200px;top:800px;width:180px;height:24px;pointer-events:none;color:transparent;';
+          (document.querySelector('[data-rune-a11y]') || document.body).appendChild(anchor);
+          const rect = anchor.getBoundingClientRect();
+          window.__fileCalls = [];
+          return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        });
+        await provenance.mouse.move(...gesturePoint);
+        await provenance.mouse.down();
+        await provenance.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
+        await provenance.mouse.up();
+        await provenance.waitForTimeout(120);
+        assert(await provenance.evaluate(() => window.__fileCalls.length) === 0,
+          'Rune pointer gesture crossed a route change');
+        await provenance.evaluate(route => history.replaceState(history.state, '', route), gestureRoute);
+        await provenance.mouse.move(...gesturePoint);
+        await provenance.mouse.down();
+        await provenance.evaluate(() => document.querySelector('#__contract_link').setAttribute('aria-description', '/README.md'));
+        await provenance.mouse.up();
+        await provenance.waitForTimeout(120);
+        assert(await provenance.evaluate(() => window.__fileCalls.length) === 0,
+          'Rune pointer gesture reused a changed destination');
+        await provenance.evaluate(() => document.querySelector('#__contract_link')?.remove());
+        await provenance.evaluate(() => { window.__codeCalls = []; });
+        await provenance.evaluate(snippets.runeCode);
+        const codeCases = [
+          { name: 'prose and/or', tag: 'p', text: 'and/or', expected: '' },
+          { name: 'prose numeric slash', tag: 'p', text: '24/7', expected: '' },
+          { name: 'prose bare filename', tag: 'p', text: 'README.md', expected: '' },
+          { name: 'prose extensionless path', tag: 'p', text: 'src/Makefile', expected: '' },
+          { name: 'prose locator without path evidence', tag: 'p', text: 'Step:2', expected: '' },
+          { name: 'prose slash locator without file evidence', tag: 'p', text: 'and/or:2', expected: '' },
+          { name: 'fenced located reference', tag: 'pre', text: 'src/Main.kt:L1', expected: '' },
+          { name: 'tool bare filename', tag: 'div', attribute: 'data-component="tool-output"', text: 'README.md', expected: '' },
+          { name: 'tool located reference', tag: 'div', attribute: 'data-component="tool-output"', text: 'src/Main.kt:L1', expected: 'src/Main.kt:L1' },
+          { name: 'prose Python filename', tag: 'p', text: 'File "README.md", line 3', expected: '' },
+          { name: 'prose Python path', tag: 'p', text: 'File "src/Main.kt", line 3', expected: '' },
+          { name: 'tool Python bare filename', tag: 'div', attribute: 'data-component="tool-output"', text: 'File "README.md", line 3', expected: '' },
+          { name: 'tool Python path', tag: 'div', attribute: 'data-component="tool-output"', text: 'File "src/Main.kt", line 3', expected: 'src/Main.kt:3' },
+          { name: 'inline bare filename', tag: 'code', text: 'README.md', expected: 'README.md' },
+        ];
+        for (const [index, test] of codeCases.entries()) {
+          const point = await provenance.evaluate(({ test, index }) => {
+            document.querySelector('#__contract_link')?.remove();
+            document.querySelector('#__contract_code')?.remove();
+            const element = document.createElement(test.tag);
+            element.id = '__contract_code';
+            if (test.attribute) element.setAttribute('data-component', 'tool-output');
+            element.textContent = test.text;
+            element.style.cssText = `position:absolute;left:${index % 2 === 0 ? 900 : 1200}px;` +
+              `top:${500 + Math.floor(index / 2) * 55}px;` +
+              'width:280px;height:30px;margin:0;padding:0;pointer-events:none;color:transparent;';
+            (document.querySelector('[data-rune-a11y]') || document.body).appendChild(element);
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const rect = range.getBoundingClientRect();
+            window.__codeCalls = [];
+            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+          }, { test, index });
+          await provenance.mouse.click(...point);
+          await provenance.waitForTimeout(120);
+          const calls = await provenance.evaluate(() => window.__codeCalls.slice());
+          if (test.expected) {
+            assert(calls.length === 1 && calls[0] === test.expected,
+              `${test.name} was not forwarded exactly once: ${JSON.stringify(calls)}`);
+          } else {
+            assert(calls.length === 0, `${test.name} triggered code navigation: ${JSON.stringify(calls)}`);
+          }
+        }
+        const enterPoint = await provenance.evaluate(() => {
+          document.querySelector('#__contract_link')?.remove();
+          document.querySelector('#__contract_code')?.remove();
+          document.querySelector('#__contract_focus')?.remove();
+          const anchor = document.createElement('a');
+          anchor.id = '__contract_link';
+          anchor.setAttribute('href', '#');
+          anchor.setAttribute('aria-description', 'src/Main.kt');
+          anchor.textContent = 'Main.kt';
+          anchor.style.cssText = 'position:absolute;left:1200px;top:900px;width:180px;height:24px;pointer-events:none;';
+          const proxy = document.createElement('div');
+          proxy.id = '__contract_focus';
+          proxy.setAttribute('role', 'link');
+          proxy.setAttribute('aria-label', 'Main.kt');
+          proxy.setAttribute('aria-description', 'src/Main.kt');
+          proxy.style.cssText = 'position:absolute;left:1200px;top:900px;width:180px;height:24px;pointer-events:none;';
+          const root = document.querySelector('[data-rune-a11y]') || document.body;
+          root.appendChild(anchor);
+          document.body.appendChild(proxy);
+          const canvas = document.querySelector('canvas[data-rune-canvas]');
+          canvas.setAttribute('aria-activedescendant', proxy.id);
+          canvas.focus();
+          window.__fileCalls = [];
+          return [1200, 900];
+        });
+        await provenance.keyboard.press('Enter');
+        await provenance.waitForTimeout(150);
+        assert(await provenance.evaluate(() => window.__fileCalls.length) === 1 &&
+          await provenance.evaluate(() => window.__fileCalls[0].href) === 'src/Main.kt',
+          'Canvas active-descendant Enter did not forward exactly one file link');
+        await provenance.evaluate(() => {
+          const first = document.querySelector('#__contract_link');
+          const second = first.cloneNode(true);
+          second.id = '__contract_link_duplicate';
+          first.parentElement.appendChild(second);
+          window.__fileCalls = [];
+        });
+        await provenance.keyboard.press('Enter');
+        await provenance.waitForTimeout(150);
+        assert(await provenance.evaluate(() => window.__fileCalls.length) === 0,
+          'Ambiguous active-descendant anchors opened an arbitrary file');
+      } finally {
+        await provenanceContext.close();
+      }
+    };
+    await runLinkProvenanceSuite();
+    const runScriptedExternalSuite = async () => {
+      const scriptedContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      });
+      await scriptedContext.addInitScript(() => {
+        window.__nativeOpenCalls = [];
+        window.open = (...args) => {
+          window.__nativeOpenCalls.push(args);
+          return 'native';
+        };
+      });
+      const scripted = await scriptedContext.newPage();
+      try {
+        await scripted.goto(origin);
+        await scripted.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        await scripted.evaluate(() => { window.__externalCalls = []; });
+        await scripted.evaluate(snippets.runeExternal);
+        const outcome = await scripted.evaluate(() => {
+          const externalResult = window.open('https://example.com/scripted', '_blank');
+          const sameOriginResult = window.open('/?session=ses_native', '_self');
+          return {
+            calls: window.__externalCalls.slice(),
+            externalResult,
+            sameOriginResult,
+            nativeCalls: window.__nativeOpenCalls,
+          };
+        });
+        assert(outcome.calls.length === 1 && outcome.calls[0] === 'https://example.com/scripted' &&
+          outcome.externalResult === null && outcome.sameOriginResult === 'native' &&
+          outcome.nativeCalls.length === 1 && outcome.nativeCalls[0][0] === '/?session=ses_native',
+          `Rune scripted external handling was wrong: ${JSON.stringify(outcome)}`);
+      } finally {
+        await scriptedContext.close();
+      }
+    };
+    await runScriptedExternalSuite();
+    const runExternalGestureSuite = async () => {
+      for (const scenario of ['alt', 'ctrl', 'meta', 'route', 'destination', 'node', 'scheme', 'localized', 'async']) {
+        const externalContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        await externalContext.addInitScript(() => {
+          window.__nativeOpenCalls = [];
+          window.open = (...args) => {
+            window.__nativeOpenCalls.push(args);
+            return 'native';
+          };
+        });
+        await externalContext.route('https://example.com/**', route => route.fulfill({
+          status: 200, contentType: 'text/html', body: 'external',
+        }));
+        const external = await externalContext.newPage();
+        const pages = [];
+        externalContext.on('page', opened => pages.push(opened.url()));
+        try {
+          await external.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+          await external.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          const anchor = external.locator(scenario === 'localized'
+            ? '[data-rune-a11y] a[href="/src/Main.kt"]' : '[data-rune-a11y] a[href="https://example.com"]').first();
+          await anchor.waitFor({ timeout: 30000 });
+          await external.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
+          await external.evaluate(snippets.runeFiles);
+          await external.evaluate(snippets.runeExternal);
+          const modifier = scenario === 'alt' ? 'Alt' : scenario === 'ctrl' ? 'Control' :
+            scenario === 'meta' ? 'Meta' : null;
+          if (modifier) {
+            await anchor.click({ modifiers: [modifier], force: true });
+          } else {
+            const box = await anchor.boundingBox();
+            await external.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await external.mouse.down();
+            if (scenario === 'async') {
+              await external.evaluate(() => setTimeout(() => window.open('https://example.com/async'), 0));
+              await external.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
+            }
+            if (scenario === 'route') {
+              await external.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
+            }
+            if (scenario === 'destination') {
+              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="https://example.com"]')
+                .setAttribute('href', 'https://example.com/changed'));
+            }
+            if (scenario === 'scheme') {
+              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="https://example.com"]')
+                .setAttribute('href', '/src/Main.kt'));
+            }
+            if (scenario === 'localized') {
+              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="/src/Main.kt"]')
+                .setAttribute('href', 'https://example.com/changed'));
+            }
+            if (scenario === 'node') {
+              await external.evaluate(() => {
+                const old = document.querySelector('[data-rune-a11y] a[href="https://example.com"]');
+                const replacement = old.cloneNode(true);
+                replacement.setAttribute('href', 'https://example.com/replaced');
+                old.replaceWith(replacement);
+              });
+            }
+            await external.mouse.up();
+          }
+          await external.waitForTimeout(scenario === 'async' ? 500 : 200);
+          const outcome = await external.evaluate(() => ({
+            calls: window.__externalCalls.slice(), native: window.__nativeOpenCalls.slice(),
+          }));
+          const externalPages = pages.filter(url => url.startsWith('https://example.com'));
+          if (modifier) {
+            assert(outcome.calls.length === 0,
+              `Rune modified external click reached the IDE: ${scenario} ${JSON.stringify({ outcome, externalPages })}`);
+          } else {
+            assert(outcome.calls.length === 0 && outcome.native.length === 0 && externalPages.length === 0,
+              `Rune rejected external gesture fell through: ${scenario} ${JSON.stringify({ outcome, externalPages })}`);
+          }
+          if (scenario === 'async') {
+            await external.evaluate(() => window.open('https://example.com/later', '_blank'));
+            await external.waitForTimeout(50);
+            const later = await external.evaluate(() => window.__externalCalls.slice());
+            assert(later.length === 1 && later[0] === 'https://example.com/later',
+              `Rune external generation did not expire for a later scripted open: ${JSON.stringify(later)}`);
+          }
+        } finally {
+          await externalContext.close();
+        }
+      }
+    };
+    await runExternalGestureSuite();
+    const runKeyboardLinkSuite = async () => {
+      for (const target of [
+        { description: 'src/Main.kt', file: 'src/Main.kt' },
+        { description: '/src/Main.kt', file: '/src/Main.kt' },
+        { description: 'example.com', external: 'https://example.com' },
+        { description: 'src/Main.kt:2-3', file: 'src/Main.kt:2-3' },
+      ]) {
+        const keyboardContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        const keyboard = await keyboardContext.newPage();
+        try {
+          await keyboard.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+          await keyboard.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          await keyboard.locator(`[data-rune-a11y] a[aria-description="${target.description}"]`).first()
+            .waitFor({ timeout: 30000 });
+          await keyboard.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
+          await keyboard.evaluate(snippets.runeFiles);
+          await keyboard.evaluate(snippets.runeExternal);
+          await keyboard.locator('canvas[data-rune-canvas]').focus();
+          let found = false;
+          for (let index = 0; index < 100; index++) {
+            await keyboard.keyboard.press('Tab');
+            const state = await keyboard.evaluate(() => {
+              const canvas = document.querySelector('canvas[data-rune-canvas]');
+              const id = canvas?.getAttribute('aria-activedescendant') || '';
+              const proxy = id ? document.getElementById(id) : null;
+              return {
+                role: proxy?.getAttribute('role') || '',
+                description: proxy?.getAttribute('aria-description') || '',
+              };
+            });
+            if (state.role === 'link' && state.description === target.description) {
+              found = true;
+              break;
+            }
+          }
+          assert(found, `Rune Tab traversal did not reach ${target.description}`);
+          await keyboard.keyboard.press('Enter');
+          const property = target.external ? '__externalCalls' : '__fileCalls';
+          await keyboard.waitForFunction(name => window[name].length === 1, property, { timeout: 5000 })
+            .catch(async () => {
+              throw new Error(`Rune Tab+Enter did not deliver ${target.description}: ` + JSON.stringify({
+                calls: await keyboard.evaluate(() => ({
+                  files: window.__fileCalls, external: window.__externalCalls,
+                })),
+                active: await keyboard.evaluate(() => document.activeElement?.outerHTML?.slice(0, 1000)),
+                flags: await keyboard.evaluate(() => window.__opencodeIntellijRuneLinkHandlers),
+              }));
+            });
+          const calls = await keyboard.evaluate(() => ({
+            files: window.__fileCalls.slice(), external: window.__externalCalls.slice(),
+          }));
+          if (target.external) {
+            assert(calls.external.length === 1 && calls.external[0] === target.external && calls.files.length === 0,
+              `Rune external keyboard link was wrong: ${JSON.stringify(calls)}`);
+          } else {
+            assert(calls.files.length === 1 && calls.files[0].href === target.file && calls.external.length === 0,
+              `Rune file keyboard link was wrong for ${target.description}: ${JSON.stringify(calls)}`);
+          }
+        } finally {
+          await keyboardContext.close();
+        }
+      }
+    };
+    await runKeyboardLinkSuite();
+    const runKeyboardMirrorSuite = async () => {
+      for (const changeDestination of [false, true]) {
+        const mirrorContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        const mirror = await mirrorContext.newPage();
+        try {
+          await mirror.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
+          await mirror.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          await mirror.locator('[data-rune-a11y] a[aria-description="src/Edit.kt"]').first()
+            .waitFor({ timeout: 30000 });
+          // Let the first real mirror generation reach the injected cache observer.
+          await mirror.waitForTimeout(250);
+          await mirror.evaluate(() => { window.__fileCalls = []; });
+          await mirror.evaluate(snippets.runeFiles);
+          await mirror.locator('canvas[data-rune-canvas]').focus();
+          let found = false;
+          for (let index = 0; index < 100; index++) {
+            await mirror.keyboard.press('Tab');
+            const state = await mirror.evaluate(() => {
+              const canvas = document.querySelector('canvas[data-rune-canvas]');
+              const id = canvas?.getAttribute('aria-activedescendant') || '';
+              const proxy = id ? document.getElementById(id) : null;
+              return {
+                role: proxy?.getAttribute('role') || '',
+                description: proxy?.getAttribute('aria-description') || '',
+              };
+            });
+            if (state.role === 'link' && state.description === 'src/Edit.kt') {
+              found = true;
+              break;
+            }
+          }
+          assert(found, 'Rune mirror rebuild suite did not reach the real Markdown link');
+          await mirror.evaluate(change => {
+            const canvas = document.querySelector('canvas[data-rune-canvas]');
+            const id = canvas?.getAttribute('aria-activedescendant') || '';
+            const proxy = id ? document.getElementById(id) : null;
+            if (change) proxy?.setAttribute('aria-description', '/README.md');
+            // Model Rune's transient clear between Tab and Enter. The focused proxy remains,
+            // but no current anchor may be used as a destination until it is re-established.
+            for (const anchor of document.querySelectorAll('[data-rune-a11y] a[href]')) anchor.remove();
+            window.__fileCalls = [];
+          }, changeDestination);
+          await mirror.keyboard.press('Enter');
+          await mirror.waitForTimeout(250);
+          const calls = await mirror.evaluate(() => window.__fileCalls.slice());
+          if (changeDestination) {
+            assert(calls.length === 0,
+              `Rune keyboard cache opened a changed destination: ${JSON.stringify(calls)}`);
+          } else {
+            assert(calls.length === 1 && calls[0].href === 'src/Edit.kt',
+              `Rune keyboard cache lost a real anchor during mirror rebuild: ${JSON.stringify(calls)}`);
+          }
+        } finally {
+          await mirrorContext.close();
+        }
+      }
+    };
+    await runKeyboardMirrorSuite();
+    const runKeyboardEdgeSuite = async () => {
+      const cases = [
+        ['duplicate-destinations', []],
+        ['same-destination', ['https://example.com']],
+        ['detached-mutation', []],
+        ['detached-unchanged', ['https://example.com']],
+        ['node-replacement', []],
+        ['node-same', ['https://example.com']],
+      ];
+      for (const [scenario, expected] of cases) {
+        const edgeContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        await edgeContext.addInitScript(() => {
+          window.__nativeOpenCalls = [];
+          window.open = (...args) => {
+            window.__nativeOpenCalls.push(args);
+            return 'native';
+          };
+        });
+        await edgeContext.route('https://example.com/**', route => route.fulfill({
+          status: 200, contentType: 'text/html', body: 'external',
+        }));
+        const edge = await edgeContext.newPage();
+        const pages = [];
+        edgeContext.on('page', opened => pages.push(opened.url()));
+        try {
+          await edge.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+          await edge.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          await edge.locator('[data-rune-a11y] a[href="https://example.com"]').first()
+            .waitFor({ timeout: 30000 });
+          await edge.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
+          await edge.evaluate(snippets.runeFiles);
+          await edge.evaluate(snippets.runeExternal);
+          await edge.evaluate(scenario => {
+            for (const id of ['__edge_a', '__edge_b', '__edge_proxy']) document.getElementById(id)?.remove();
+            const root = document.querySelector('[data-rune-a11y]');
+            const makeAnchor = (id, top, href) => {
+              const anchor = document.createElement('a');
+              anchor.id = id;
+              anchor.setAttribute('href', href);
+              anchor.setAttribute('aria-description', 'shared');
+              anchor.textContent = 'shared';
+              anchor.style.cssText = `position:absolute;left:1200px;top:${top}px;width:100px;height:24px;` +
+                'pointer-events:none;color:transparent;';
+              root.appendChild(anchor);
+              return anchor;
+            };
+            const first = makeAnchor('__edge_a', 800,
+              scenario === 'duplicate-destinations' ? 'https://example.com/a' : 'https://example.com');
+            const second = scenario === 'duplicate-destinations' || scenario === 'same-destination'
+              ? makeAnchor('__edge_b', 850,
+                scenario === 'duplicate-destinations' ? 'https://example.com/b' : 'https://example.com')
+              : null;
+            const rect = first.getBoundingClientRect();
+            const proxy = document.createElement('div');
+            proxy.id = '__edge_proxy';
+            proxy.setAttribute('role', 'link');
+            proxy.setAttribute('aria-label',
+              scenario === 'duplicate-destinations' || scenario === 'same-destination' ? 'translated' : 'shared');
+            proxy.setAttribute('aria-description', 'shared');
+            proxy.style.cssText = `position:absolute;left:${rect.left}px;top:${rect.top}px;` +
+              `width:${rect.width}px;height:${rect.height}px;pointer-events:none;color:transparent;`;
+            document.body.appendChild(proxy);
+            window.__edgeFixture = { first, second, proxy };
+            const canvas = document.querySelector('canvas[data-rune-canvas]');
+            canvas.setAttribute('aria-activedescendant', proxy.id);
+            canvas.focus();
+          }, scenario);
+          await edge.waitForTimeout(150);
+          await edge.evaluate(scenario => {
+            const fixture = window.__edgeFixture;
+            const root = document.querySelector('[data-rune-a11y]');
+            const detached = scenario === 'detached-mutation' || scenario === 'detached-unchanged';
+            if (!detached) {
+              if (!fixture.first.isConnected) root.appendChild(fixture.first);
+              if (fixture.second && !fixture.second.isConnected) root.appendChild(fixture.second);
+            }
+            if (!fixture.proxy.isConnected) document.body.appendChild(fixture.proxy);
+            if (detached) {
+              for (const current of document.querySelectorAll('[data-rune-a11y] a[href]')) current.remove();
+              if (scenario === 'detached-mutation') {
+                fixture.first.setAttribute('href', 'https://example.com/changed');
+              }
+            } else if (scenario === 'node-replacement' || scenario === 'node-same') {
+              const old = fixture.first;
+              const replacement = old.cloneNode(true);
+              if (scenario === 'node-replacement') replacement.setAttribute('href', 'https://example.com/replaced');
+              if (old.isConnected) old.replaceWith(replacement);
+              else root.appendChild(replacement);
+              fixture.first = replacement;
+            }
+            const canvas = document.querySelector('canvas[data-rune-canvas]');
+            canvas.setAttribute('aria-activedescendant', '__edge_proxy');
+            canvas.focus();
+            canvas.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Enter', bubbles: true, cancelable: true, composed: true,
+            }));
+          }, scenario);
+          await edge.waitForTimeout(100);
+          const outcome = await edge.evaluate(() => ({
+            calls: window.__externalCalls.slice(), native: window.__nativeOpenCalls.slice(),
+          }));
+          const externalPages = pages.filter(url => url.startsWith('https://example.com'));
+          assert(JSON.stringify(outcome.calls) === JSON.stringify(expected) &&
+            outcome.native.length === 0 && externalPages.length === 0,
+            `Rune keyboard edge ${scenario} was wrong: ${JSON.stringify({ outcome, externalPages, expected })}`);
+        } finally {
+          await edgeContext.close();
+        }
+      }
+    };
+    await runKeyboardEdgeSuite();
     step = 'links';
     await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
     await rune.evaluate(snippets.runeFiles);
@@ -134,9 +1067,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/Main.kt:2-3',
       'Rune line-ranged Markdown link lost its locator');
     const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
+    const diffCalls = await rune.evaluate(() => window.__diffCalls.length);
     await fileLink.click({ modifiers: ['Alt'], force: true });
-    assert(await rune.evaluate(() => window.__fileCalls.length) === fileCalls,
-      'Modified Rune file click bypassed the diff gesture reservation');
+    assert(await rune.evaluate(() => window.__fileCalls.length) === fileCalls &&
+      await rune.evaluate(() => window.__diffCalls.length) === diffCalls,
+      'Modified Rune Markdown link did not keep native file-link behavior');
     await rune.waitForFunction(() => window.__opencodeIntellijRuneLinkHandlers?.external === true,
       null, { timeout: 5000 });
     await rune.locator('[data-rune-a11y] a[href="https://example.com"]').first().click({ force: true });
@@ -148,6 +1083,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
     step = 'code';
     await rune.evaluate(() => { window.__codeCalls = []; });
     await rune.evaluate(snippets.runeCode);
+    await rune.waitForFunction(() => document.body.innerText.includes('src/Main.kt:L1'), null, { timeout: 10000 });
+    await rune.waitForTimeout(250);
     const codePoint = await rune.evaluate(() => {
       const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
@@ -162,7 +1099,14 @@ async (page, { origin, workspace, authorization, snippets }) => {
       throw new Error('inline reference not found');
     });
     await rune.mouse.click(...codePoint);
-    await rune.waitForFunction(() => window.__codeCalls.length > 0, null, { timeout: 5000 });
+    await rune.waitForFunction(() => window.__codeCalls.length > 0, null, { timeout: 5000 })
+      .catch(async () => {
+        throw new Error('Rune code reference was not forwarded: ' + JSON.stringify({
+          calls: await rune.evaluate(() => window.__codeCalls),
+          text: (await rune.locator('body').innerText()).slice(-2500),
+          flags: await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers),
+        }));
+      });
     assert(await rune.evaluate(() => window.__codeCalls.at(-1)) === 'src/Main.kt:L1',
       'Rune inline code reference was not forwarded');
     const codeCalls = await rune.evaluate(() => window.__codeCalls.length);
@@ -199,10 +1143,99 @@ async (page, { origin, workspace, authorization, snippets }) => {
       'Rune plain-text paste was not accepted');
     assert(await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
       'Rune plain-text paste did not reach the Prompt proxy');
+    await rune.evaluate(() => {
+      window.__pasteResult = null;
+      const canvas = document.querySelector('canvas[data-rune-canvas]');
+      const field = document.activeElement;
+      window.__acceptReference = event => {
+        if (event.dataTransfer?.getData('text/plain') === 'file:src/Main.kt') event.preventDefault();
+      };
+      window.__rejectFilePaste = event => event.stopImmediatePropagation();
+      canvas.addEventListener('drop', window.__acceptReference, true);
+      field.addEventListener('paste', window.__rejectFilePaste, true);
+      window.__cleanupMixedPaste = () => {
+        canvas.removeEventListener('drop', window.__acceptReference, true);
+        field.removeEventListener('paste', window.__rejectFilePaste, true);
+      };
+    });
+    await rune.evaluate(snippets.capturePaste);
+    await rune.evaluate(snippets.mixedPaste);
+    assert(await rune.evaluate(() => window.__pasteResult) === 'rejected',
+      'Rune mixed reference/rejected-file paste reported acceptance or native fallback');
+    await rune.evaluate(() => window.__cleanupMixedPaste());
+    await rune.evaluate(() => {
+      window.__pasteResult = null;
+      const field = document.activeElement;
+      window.__rejectFileOnlyPaste = event => event.stopImmediatePropagation();
+      field.addEventListener('paste', window.__rejectFileOnlyPaste, true);
+      window.__cleanupFileOnlyPaste = () =>
+        field.removeEventListener('paste', window.__rejectFileOnlyPaste, true);
+    });
+    await rune.evaluate(snippets.capturePaste);
+    await rune.evaluate(snippets.filePaste);
+    assert(await rune.evaluate(() => window.__pasteResult) === 'native',
+      'Rune unhandled file-only paste did not retain native fallback');
+    await rune.evaluate(() => window.__cleanupFileOnlyPaste());
+    await rune.evaluate(() => {
+      window.__pasteResult = null;
+      const canvas = document.querySelector('canvas[data-rune-canvas]');
+      const field = document.activeElement;
+      window.__acceptTextReference = event => {
+        if (event.dataTransfer?.getData('text/plain') === 'file:src/Main.kt') event.preventDefault();
+      };
+      window.__stopTextPaste = event => event.stopImmediatePropagation();
+      canvas.addEventListener('drop', window.__acceptTextReference, true);
+      field.addEventListener('paste', window.__stopTextPaste, true);
+      window.__cleanupTextFallback = () => {
+        canvas.removeEventListener('drop', window.__acceptTextReference, true);
+        field.removeEventListener('paste', window.__stopTextPaste, true);
+      };
+    });
+    await rune.evaluate(snippets.capturePaste);
+    await rune.evaluate(snippets.referenceTextPaste);
+    assert(await rune.evaluate(() => window.__pasteResult) === 'accepted' &&
+      await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
+      'Rune successful text fallback after an accepted reference reported rejection');
+    await rune.evaluate(() => window.__cleanupTextFallback());
     await rune.evaluate(() => { window.__dropResult = null; });
     await rune.evaluate(snippets.drop);
     assert(await rune.evaluate(() => window.__dropResult) === true,
       'Rune file/reference drop was not acknowledged');
+    const capturedRoute = rune.url();
+    const staleRoute = `${origin}/?session=ses_stale`;
+    const guardedDrop = snippets.guardedDrop.split('FIXTURE_URL').join(capturedRoute);
+    await rune.evaluate(() => {
+      window.__dropResult = null;
+      window.__guardedDropEvents = 0;
+      document.querySelector('canvas[data-rune-canvas]').addEventListener('drop', () => {
+        window.__guardedDropEvents++;
+      }, true);
+    });
+    await rune.evaluate(() => history.replaceState(history.state, '', '/?session=ses_stale'));
+    await rune.evaluate(guardedDrop);
+    const staleDrop = await rune.evaluate(() => ({
+      result: window.__dropResult, events: window.__guardedDropEvents,
+    }));
+    await rune.evaluate(route => history.replaceState(history.state, '', route), capturedRoute);
+    assert(staleDrop.result === false && staleDrop.events === 0,
+      `Rune stale drop crossed its captured route: ${JSON.stringify(staleDrop)}`);
+    await rune.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first().focus();
+    const guardedCapture = snippets.guardedCapturePaste.split('FIXTURE_URL').join(capturedRoute);
+    const guardedPaste = snippets.guardedPaste.split('FIXTURE_URL').join(capturedRoute);
+    await rune.evaluate(() => {
+      window.__pasteResult = null;
+      window.__guardedPasteEvents = 0;
+      document.activeElement.addEventListener('paste', () => { window.__guardedPasteEvents++; }, true);
+    });
+    await rune.evaluate(guardedCapture);
+    await rune.evaluate(() => history.replaceState(history.state, '', '/?session=ses_stale'));
+    await rune.evaluate(guardedPaste);
+    const stalePaste = await rune.evaluate(() => ({
+      result: window.__pasteResult, events: window.__guardedPasteEvents,
+    }));
+    await rune.evaluate(route => history.replaceState(history.state, '', route), capturedRoute);
+    assert(stalePaste.result === 'stale' && stalePaste.events === 0,
+      `Rune stale paste crossed its captured route: ${JSON.stringify(stalePaste)}`);
     await rune.evaluate(() => {
       const field = document.activeElement;
       window.__focusProxy = field;
@@ -465,24 +1498,76 @@ async (page, { origin, workspace, authorization, snippets }) => {
       const raw = window.__nativeGet.call(localStorage, key);
       localStorage.setItem(key, '{"current":"hex"}');
       localStorage.removeItem(key);
-      return { view, raw, after: window.__nativeGet.call(localStorage, key), other: localStorage.getItem('promo-other') };
+      const after = window.__nativeGet.call(localStorage, key);
+      const other = localStorage.getItem('promo-other');
+      localStorage.clear();
+      return {
+        view, raw, after, other,
+        afterClear: window.__nativeGet.call(localStorage, key),
+        otherAfterClear: window.__nativeGet.call(localStorage, 'promo-other'),
+      };
     });
     assert(promoResult.view.current === '' && promoResult.view.shownAt === Number.MAX_SAFE_INTEGER,
       'Rune promotional queue was not snoozed');
-    assert(promoResult.raw === savedTips && promoResult.after === savedTips && promoResult.other === 'kept',
+    assert(promoResult.raw === savedTips && promoResult.after === savedTips && promoResult.other === 'kept' &&
+      promoResult.afterClear === savedTips && promoResult.otherAfterClear === null,
       'Rune promotional suppression changed saved history or unrelated storage');
     await promo.reload();
     await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
       'Rune promotional toggle-off did not restore native storage');
+    await promo.evaluate(snippets.clearStorage);
+    assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === null,
+      'Explicit Reset Web State did not clear saved promotional history');
     await promo.close();
+    step = 'permission-owner';
+    const ownerContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+    });
+    const owner = await ownerContext.newPage();
+    await owner.goto(origin);
+    await owner.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    const sameOwner = await owner.evaluate(({ guard, directory }) => {
+      const key = 'opencode.global.dat:settings.v3';
+      const bareKey = 'settings.v3';
+      const value = JSON.stringify({ permissions: { autoApprove: true }, general: { locale: 'en' } });
+      localStorage.setItem(key, value);
+      localStorage.setItem(bareKey, value);
+      localStorage.setItem('opencode-intellij-permission-owner',
+        JSON.stringify({ backend: 'native:browser-contract', directory }));
+      localStorage.removeItem('opencode-intellij-project');
+      eval(guard);
+      return {
+        namespaced: JSON.parse(localStorage.getItem(key)),
+        bare: JSON.parse(localStorage.getItem(bareKey)),
+        solidMarker: localStorage.getItem('opencode-intellij-project'),
+      };
+    }, { guard: snippets.runePermissionOwnerGuard, directory: workspace });
+    assert(sameOwner.namespaced.permissions?.autoApprove === true &&
+      sameOwner.bare.permissions?.autoApprove === true && sameOwner.solidMarker === null,
+      `Rune same-owner guard changed permissions or wrote Solid state: ${JSON.stringify(sameOwner)}`);
+    await ownerContext.addInitScript({ content: snippets.runePermissionOwnerGuardOther });
+    await owner.reload();
+    await owner.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    const changedOwner = await owner.evaluate(() => {
+      const read = key => JSON.parse(localStorage.getItem(key) || '{}');
+      return {
+        namespaced: read('opencode.global.dat:settings.v3'),
+        bare: read('settings.v3'),
+        owner: JSON.parse(localStorage.getItem('opencode-intellij-permission-owner') || '{}'),
+      };
+    });
+    assert(changedOwner.namespaced.permissions === undefined && changedOwner.bare.permissions === undefined &&
+      changedOwner.namespaced.general?.locale === 'en' && changedOwner.owner.backend === 'native:other-contract',
+      `Rune owner change retained permissions or lost unrelated settings: ${JSON.stringify(changedOwner)}`);
+    await ownerContext.close();
     step = 'early-overlays';
     const earlyContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
       viewport: { width: 1500, height: 1000 },
     });
     await earlyContext.addInitScript({
-      content: snippets.runePathHover + '\n' + snippets.runeResponseModel,
+      content: snippets.runeResponseModel,
     });
     const early = await earlyContext.newPage();
     await early.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -495,8 +1580,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
       return [rect.left + rect.width / 2, rect.top + rect.height / 2];
     });
     await early.mouse.move(...earlyPoint);
-    await early.locator('[data-opencode-intellij-path-preview]').waitFor({ state: 'visible', timeout: 10000 });
+    await early.waitForTimeout(1000);
+    assert(await early.locator('[data-opencode-intellij-path-preview]').count() === 0,
+      'Rune received a duplicate plugin path-preview card');
     await early.setViewportSize({ width: 650, height: 900 });
+    await hoverElement(early, early.getByText('Plain response.', { exact: true }).first());
     const earlyLabel = early.locator('[data-opencode-intellij-response-model]');
     await earlyLabel.waitFor({ timeout: 15000 });
     assert(await earlyLabel.count() === 1, 'Rune early response overlay duplicated or missed its label');
@@ -509,11 +1597,178 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const duplicate = await duplicateContext.newPage();
     await duplicate.goto(`${origin}/?session=${encodeURIComponent(duplicateID)}&directory=${encodeURIComponent(workspace)}`);
     await duplicate.getByText('Plain response.', { exact: true }).first().waitFor({ timeout: 30000 });
+    await duplicate.evaluate(() => {
+      const nativeFetch = window.fetch;
+      window.__contractFetch = { pending: 0, successfulMessages: 0 };
+      window.fetch = (...args) => {
+        const url = String(args[0]?.url || args[0]);
+        const message = url.includes('/message');
+        window.__contractFetch.pending++;
+        return nativeFetch.apply(window, args).then(response => {
+          if (message && response.ok) window.__contractFetch.successfulMessages++;
+          return response;
+        }).finally(() => { window.__contractFetch.pending--; });
+      };
+    });
     await duplicate.evaluate(snippets.runeResponseModel);
-    await duplicate.waitForTimeout(1200);
+    await hoverElement(duplicate, duplicate.getByText('Plain response.', { exact: true }).first());
+    await duplicate.waitForFunction(() => window.__contractFetch.successfulMessages > 0 &&
+      window.__contractFetch.pending === 0, null, { timeout: 15000 });
+    await duplicate.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert(await duplicate.locator('[data-opencode-intellij-response-model]').count() === 0,
       'Rune ambiguous duplicate responses received an arbitrary model label');
     await duplicateContext.close();
+    step = 'response-boundaries';
+    const boundaryContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const boundary = await boundaryContext.newPage();
+    await boundary.goto(`${origin}/?session=${encodeURIComponent(boundaryID)}&directory=${encodeURIComponent(workspace)}`);
+    await boundary.getByText('After restart.', { exact: true }).first().waitFor({ timeout: 30000 });
+    await boundary.evaluate(snippets.runeResponseModel);
+    const boundaryLabel = async (text, id) => {
+      await hoverElement(boundary, boundary.getByText(text, { exact: true }).first());
+      const label = boundary.locator(`[data-opencode-intellij-response-model="${id}"]`);
+      try {
+        await label.waitFor({ state: 'attached', timeout: 15000 });
+      } catch (error) {
+        const diagnostic = await boundary.evaluate(() => ({
+          labels: [...document.querySelectorAll('[data-opencode-intellij-response-model]')].map(element => ({
+            id: element.getAttribute('data-opencode-intellij-response-model'), text: element.textContent,
+          })),
+          copies: [...document.querySelectorAll('[data-rune-a11y] button')]
+            .filter(element => element.textContent === 'Copy response').length,
+          text: document.querySelector('[data-rune-a11y]')?.textContent?.slice(-3000),
+        }));
+        throw new Error(`${text}/${id}: ${error.message}; ${JSON.stringify(diagnostic)}`);
+      }
+      return label.textContent();
+    };
+    const beforeShell = await boundaryLabel('Before shell.', `msg_boundary_a_${suffix}`);
+    assert(beforeShell.includes('4s') && beforeShell.includes('5,000.0 tok/s') &&
+      !beforeShell.includes('10,000.0 tok/s'),
+      `Rune first turn duration/TPS crossed a boundary or used the wrong rate: ${beforeShell}`);
+    await hoverElement(boundary, boundary.getByText('After shell.', { exact: true }).first());
+    assert(await boundary.locator(`[data-opencode-intellij-response-model="msg_boundary_b_${suffix}"]`).count() === 0,
+      'Rune intermediate reply stole the later reply’s shared Copy response anchor');
+    const afterRestart = await boundaryLabel('After restart.', `msg_boundary_c_${suffix}`);
+    assert(afterRestart.includes('4s') && afterRestart.includes('20.0 tok/s'),
+      `Rune synthetic metadata input was not honored: ${afterRestart}`);
+    await boundaryContext.close();
+    step = 'response-shell-final';
+    const shellContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const shellFinal = await shellContext.newPage();
+    await shellFinal.goto(`${origin}/?session=${encodeURIComponent(shellBoundaryID)}&directory=${encodeURIComponent(workspace)}`);
+    await shellFinal.getByText('After shell.', { exact: true }).first().waitFor({ timeout: 30000 });
+    await shellFinal.evaluate(snippets.runeResponseModel);
+    await hoverElement(shellFinal, shellFinal.getByText('After shell.', { exact: true }).first());
+    const shellLabel = shellFinal.locator(`[data-opencode-intellij-response-model="msg_shell_b_${suffix}"]`);
+    await shellLabel.waitFor({ state: 'attached', timeout: 15000 });
+    const shellText = await shellLabel.textContent();
+    assert(shellText.includes('3s') && shellText.includes('5,000.0 tok/s') &&
+      !shellText.includes('10,000.0 tok/s'),
+      `Rune shell became a duration/TPS input or used the wrong rate: ${shellText}`);
+    await shellContext.close();
+    step = 'response-synthetic-final';
+    const syntheticContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const syntheticFinal = await syntheticContext.newPage();
+    await syntheticFinal.goto(`${origin}/?session=${encodeURIComponent(syntheticBoundaryID)}&directory=${encodeURIComponent(workspace)}`);
+    await syntheticFinal.getByText('After restart.', { exact: true }).first().waitFor({ timeout: 30000 });
+    await syntheticFinal.evaluate(snippets.runeResponseModel);
+    await hoverElement(syntheticFinal, syntheticFinal.getByText('After restart.', { exact: true }).first());
+    const syntheticLabel = syntheticFinal.locator(`[data-opencode-intellij-response-model="msg_synthetic_c_${suffix}"]`);
+    await syntheticLabel.waitFor({ state: 'attached', timeout: 15000 });
+    const syntheticText = await syntheticLabel.textContent();
+    assert(syntheticText.includes('4s') && syntheticText.includes('20.0 tok/s') &&
+      !syntheticText.includes('5,010.0 tok/s'),
+      `Rune synthetic boundary was overwritten by an older user turn: ${syntheticText}`);
+    await syntheticContext.close();
+    step = 'response-reasoning';
+    const reasoningContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const reasoning = await reasoningContext.newPage();
+    await reasoning.goto(`${origin}/?session=${encodeURIComponent(reasoningID)}&directory=${encodeURIComponent(workspace)}`);
+    for (const text of ['Hidden reasoning.', 'Visible reasoning.', 'Threshold equality.', 'Legacy reasoning.']) {
+      await reasoning.getByText(text, { exact: true }).first().waitFor({ timeout: 30000 });
+    }
+    await reasoning.route(`**/api/session/${reasoningID}/message*`, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      const entries = json.data || json;
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (entry.id !== `msg_reasoning_legacy_${suffix}`) continue;
+          entry.parts = entry.content;
+          delete entry.content;
+        }
+      }
+      await route.fulfill({ contentType: 'application/json', body: JSON.stringify(json) });
+    });
+    await reasoning.evaluate(snippets.runeResponseModel);
+    const reasoningLabel = async (text, id) => {
+      await hoverElement(reasoning, reasoning.getByText(text, { exact: true }).first());
+      const label = reasoning.locator(`[data-opencode-intellij-response-model="${id}"]`);
+      await label.waitFor({ state: 'attached', timeout: 15000 });
+      return label.textContent();
+    };
+    const hiddenReasoning = await reasoningLabel('Hidden reasoning.', `msg_reasoning_hidden_${suffix}`);
+    assert(hiddenReasoning.includes('4s') && hiddenReasoning.includes('50.0 tok/s') &&
+      !hiddenReasoning.includes('100.0 tok/s'),
+      `Rune hidden reasoning did not use request time: ${hiddenReasoning}`);
+    const visibleReasoning = await reasoningLabel('Visible reasoning.', `msg_reasoning_visible_${suffix}`);
+    assert(visibleReasoning.includes('4s') && visibleReasoning.includes('10.0 tok/s') &&
+      !visibleReasoning.includes('5.0 tok/s'),
+      `Rune visible reasoning did not use decode time: ${visibleReasoning}`);
+    const thresholdEquality = await reasoningLabel('Threshold equality.', `msg_reasoning_equal_${suffix}`);
+    assert(thresholdEquality.includes('5s') && thresholdEquality.includes('3,000.0 tok/s') &&
+      !thresholdEquality.includes('2,000.0 tok/s'),
+      `Rune threshold equality did not use decode time: ${thresholdEquality}`);
+    const legacyReasoning = await reasoningLabel('Legacy reasoning.', `msg_reasoning_legacy_${suffix}`);
+    assert(legacyReasoning.includes('4s') && legacyReasoning.includes('100.0 tok/s') &&
+      !legacyReasoning.includes('50.0 tok/s'),
+      `Rune omitted content was treated as hidden reasoning: ${legacyReasoning}`);
+    await reasoningContext.close();
+    step = 'response-locale';
+    for (const [language, catalog] of [['pt-BR', 'br'], ['he-IL', 'he'], ['nb-NO', 'no']]) {
+      const localeContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: language, serviceWorkers: 'block',
+        viewport: { width: 650, height: 900 },
+      });
+      const localized = await localeContext.newPage();
+      await localized.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+      await localized.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      const requests = [];
+      await localized.route('**/i18n/*.json', route => {
+        requests.push(route.request().url());
+        return route.fulfill({ contentType: 'application/json', body: '{}' });
+      });
+      await localized.evaluate(language => {
+        window.opencodeInitialLocale = undefined;
+        document.documentElement.lang = language;
+      }, language);
+      const catalogResponse = localized.waitForResponse(
+        response => response.url().endsWith(`/i18n/${catalog}.json`), { timeout: 15000 },
+      );
+      await localized.evaluate(snippets.runeResponseModel);
+      try {
+        await catalogResponse;
+      } catch (error) {
+        throw new Error(`Rune late locale ${language} did not request ${catalog}: ${requests.join(', ')}`);
+      }
+      assert(!requests.some(url => url.endsWith(`/i18n/${language}.json`)),
+        `Rune late locale used a BCP47 catalog filename: ${requests.join(', ')}`);
+      await localeContext.close();
+    }
     step = 'path-hover';
     const hoverContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -531,26 +1786,19 @@ async (page, { origin, workspace, authorization, snippets }) => {
         return previous.apply(window, args);
       };
     });
-    await hover.evaluate(snippets.runePathHover);
     const hoverPoint = await hoverTab.evaluate(element => {
       const rect = element.getBoundingClientRect();
       return [rect.left + rect.width / 2, rect.top + rect.height / 2];
     });
     await hover.mouse.move(...hoverPoint);
-    const pathPreview = hover.locator('[data-opencode-intellij-path-preview]');
-    await pathPreview.waitFor({ state: 'visible', timeout: 10000 });
-    const previewText = await pathPreview.textContent();
-    assert(previewText.includes('Rune diff contract') && previewText.includes(workspace),
-      'Rune path preview lost the session title or directory');
+    await hover.waitForTimeout(1000);
+    assert(await hover.locator('[data-opencode-intellij-path-preview]').count() === 0,
+      'Rune installed the disabled duplicate path-preview adapter');
     const pathRequests = await hover.evaluate(() => window.__pathRequests);
-    assert(pathRequests.some(url => url.includes('/api/session?')) &&
-      pathRequests.some(url => url.includes('/api/project')),
-      'Rune path preview did not read session and project metadata');
-    assert(!pathRequests.some(url => url.includes('/api/session?') && url.includes('cursor=')),
-      'Rune path preview fetched an unnecessary empty cursor page');
+    assert(!pathRequests.some(url => url.includes('/api/session?') || url.includes('/api/project')),
+      'Disabled Rune path preview fetched session or project metadata');
     await hover.evaluate(() => { window.fetch = window.__previousPathFetch; });
     await hover.mouse.move(5, 500);
-    await pathPreview.waitFor({ state: 'hidden', timeout: 5000 });
     await hoverContext.close();
     step = 'response-model';
     const responseContext = await page.context().browser().newContext({
@@ -561,13 +1809,28 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await response.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
     await response.getByText('Plain response.', { exact: true }).waitFor({ timeout: 30000 });
     await response.evaluate(snippets.runeResponseModel);
+    await hoverElement(response, response.getByText('Plain response.', { exact: true }).first());
     const responseLabel = response.locator('[data-opencode-intellij-response-model]');
     await responseLabel.waitFor({ timeout: 15000 });
     assert(await responseLabel.count() === 1,
       'Rune response overlay labeled Markdown-rich or duplicate text');
-    assert((await responseLabel.textContent()).includes('Build') &&
-      (await responseLabel.textContent()).includes('test'),
-      'Rune response model label is missing agent or model');
+    const responseText = await responseLabel.textContent();
+    assert(responseText.includes('test (unavailable)') && responseText.includes('High') && responseText.includes('0s') &&
+      !responseText.includes('Build') && !responseText.includes('(High)'),
+      `Rune footer metadata has wrong model, variant, duration, or agent: ${responseText}`);
+    const footerGeometry = await response.evaluate(() => {
+      const label = document.querySelector('[data-opencode-intellij-response-model]');
+      const copy = [...document.querySelectorAll('[data-rune-a11y] button')]
+        .find(element => element.textContent === 'Copy response');
+      const labelRect = label.getBoundingClientRect();
+      const copyRect = copy.getBoundingClientRect();
+      return { labelLeft: labelRect.left, labelTop: labelRect.top, labelBottom: labelRect.bottom,
+        copyRight: copyRect.right, copyTop: copyRect.top, copyBottom: copyRect.bottom,
+        display: getComputedStyle(label).display };
+    });
+    assert(footerGeometry.display === 'flex' && footerGeometry.labelLeft >= footerGeometry.copyRight &&
+      footerGeometry.labelTop >= footerGeometry.copyTop && footerGeometry.labelBottom <= footerGeometry.copyBottom,
+      `Rune footer metadata is not beside Copy response: ${JSON.stringify(footerGeometry)}`);
     let augmentedBody = null;
     let messageRequests = 0;
     await response.route(`**/api/session/${id}/message*`, async route => {
@@ -583,21 +1846,19 @@ async (page, { origin, workspace, authorization, snippets }) => {
       const apiResponse = await route.fetch();
       const json = await apiResponse.json();
       const entries = json.data || json;
-      if (Array.isArray(entries)) entries.push({
-        id: `msg_rune_second_${suffix}`, type: 'assistant', agent: 'build',
-        model: { providerID: 'test', id: 'test' }, time: { created: now + 40, completed: now + 41 },
-        content: [{ type: 'text', text: 'Second plain response.' }],
-      });
+      if (Array.isArray(entries)) entries.unshift(
+        { id: `msg_rune_second_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 43 } },
+        { id: `msg_rune_second_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test' }, time: { created: now + 41, completed: now + 42 },
+          content: [{ type: 'text', text: 'Second plain response.' }] },
+        { id: `msg_rune_second_user_${suffix}`, type: 'user', text: 'Second fixture',
+          time: { created: now + 40 } },
+      );
       augmentedBody = JSON.stringify(json);
       await route.fulfill({ contentType: 'application/json', body: augmentedBody });
     });
-    await response.evaluate(() => {
-      const part = document.createElement('p');
-      part.textContent = 'Second plain response.';
-      part.style.cssText = 'position:absolute;left:20px;top:600px;width:300px;height:24px;';
-      document.querySelector('[data-rune-a11y]').appendChild(part);
-      window.__secondPlainPart = part;
-    });
+    await appendSyntheticReply(response, 'Second plain response.');
+    await hoverElement(response, response.getByText('Second plain response.', { exact: true }).first());
     await response.locator(`[data-opencode-intellij-response-model="msg_rune_second_${suffix}"]`)
       .waitFor({ timeout: 15000 })
       .catch(async () => {
@@ -636,22 +1897,23 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await response.waitForTimeout(500);
     assert(messageRequests === afterFirstMutation + 1,
       `Rune mutation burst did not coalesce into one trailing read: ${afterFirstMutation} -> ${messageRequests}`);
+    await appendSyntheticReply(response, 'Second session response.', 'Second plain response.');
     await response.evaluate(({ secondID, workspace }) => {
       // Query-route fixture: Rune's own popstate handler requires app-owned numeric history
       // entries. Change the route and supply the corresponding accessibility text directly;
       // the overlay must still invalidate the old session and read the new one.
-      const part = document.createElement('p');
-      part.textContent = 'Second session response.';
-      part.style.cssText = 'position:absolute;left:20px;top:650px;width:300px;height:24px;';
-      document.querySelector('[data-rune-a11y]').appendChild(part);
       history.replaceState(history.state, '', `/?session=${encodeURIComponent(secondID)}&directory=${encodeURIComponent(workspace)}`);
       window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }, { secondID, workspace });
     await response.getByText('Second session response.', { exact: true }).waitFor({ state: 'attached', timeout: 15000 });
+    await hoverElement(response, response.getByText('Second session response.', { exact: true }).first());
     await response.locator(`[data-opencode-intellij-response-model="msg_second_assistant_${suffix}"]`)
       .waitFor({ timeout: 15000 });
     assert(await response.locator(`[data-opencode-intellij-response-model="msg_rune_assistant_${suffix}"]`).count() === 0,
       'Rune response overlay kept the previous session label after navigation');
+    await response.mouse.move(5, 500);
+    await response.waitForFunction(() => [...document.querySelectorAll('[data-opencode-intellij-response-model]')]
+      .every(element => getComputedStyle(element).display === 'none'), null, { timeout: 5000 });
     await response.setViewportSize({ width: 1500, height: 1000 });
     await response.waitForFunction(() => document.querySelectorAll('[data-opencode-intellij-response-model]').length === 0,
       null, { timeout: 5000 });
@@ -747,6 +2009,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
           selected.setAttribute('role', 'treeitem');
           selected.setAttribute('aria-level', '1');
           selected.setAttribute('aria-selected', 'true');
+          selected.setAttribute('aria-posinset', '1');
+          selected.setAttribute('aria-setsize', '1');
           selected.textContent = structuralPath;
           tree.appendChild(selected);
           (document.querySelector('[data-rune-a11y]') || document.body).appendChild(tree);
@@ -793,7 +2057,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
       await assertHeader('review extensionless comma filename', 'reports, 2026 final');
     }
     await installHeader('README.md, 1');
-    await assertHeader('review unambiguous single-stat heading', 'README.md');
+    const numericHeadingBefore = await review.evaluate(() => window.__diffCalls.length);
+    await clickReviewHeader('review numeric heading without structural evidence');
+    await review.waitForTimeout(300);
+    assert(await review.evaluate(() => window.__diffCalls.length) === numericHeadingBefore,
+      'Numeric heading text opened a guessed Review target');
     await installHeader('README.md, 1, 2', 'README.md');
     await assertHeader('review structural numeric heading', 'README.md');
     for (const heading of ['README.md, 1, 2', 'reports, 2026, 1']) {
@@ -806,6 +2074,153 @@ async (page, { origin, workspace, authorization, snippets }) => {
     }
     await review.evaluate(() => window.__syntheticReviewNodes?.forEach(node => node.remove()));
     await reviewContext.close();
+    const geometryContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 1500, height: 1000 },
+    });
+    const geometry = await geometryContext.newPage();
+    try {
+      await geometry.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+      await geometry.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      await geometry.evaluate(() => { window.__diffCalls = []; });
+      await geometry.evaluate(snippets.runeDiffs);
+      await geometry.evaluate(snippets.runeCommands.ToggleReviewPanel);
+      await geometry.waitForTimeout(400);
+      const installTree = async rows => {
+        await geometry.evaluate(rows => {
+          document.querySelector('#__contract_review_tree')?.remove();
+          const tree = document.createElement('div');
+          tree.id = '__contract_review_tree';
+          tree.setAttribute('role', 'tree');
+          tree.style.cssText = 'position:fixed;left:1200px;top:500px;width:280px;height:180px;';
+          for (const row of rows) {
+            const button = document.createElement('button');
+            button.setAttribute('role', 'treeitem');
+            button.setAttribute('aria-level', String(row.level));
+            button.setAttribute('aria-posinset', String(row.position));
+            button.setAttribute('aria-setsize', String(row.size));
+            if (row.expanded) button.setAttribute('aria-expanded', 'true');
+            button.textContent = row.text;
+            button.style.cssText = `position:absolute;left:${row.left || 0}px;top:${row.top || 0}px;` +
+              `width:${row.width || 280}px;height:28px;margin:0;padding:0;pointer-events:none;`;
+            if (row.clip) {
+              const clip = document.createElement('div');
+              clip.style.cssText = 'position:absolute;left:0;top:0;width:40px;height:28px;overflow:hidden;';
+              clip.appendChild(button);
+              tree.appendChild(clip);
+            } else {
+              tree.appendChild(button);
+            }
+          }
+          // Use the production tree id while keeping the fixture outside native Review geometry.
+          document.querySelector('#review-tree-rows')?.remove();
+          tree.id = 'review-tree-rows';
+          (document.querySelector('[data-rune-a11y]') || document.body).appendChild(tree);
+          window.__diffCalls = [];
+        }, rows);
+      };
+      const clickTree = async (x, y) => {
+        await geometry.keyboard.down('Alt');
+        await geometry.mouse.click(x, y);
+        await geometry.keyboard.up('Alt');
+        await geometry.waitForTimeout(180);
+        return geometry.evaluate(() => window.__diffCalls.slice());
+      };
+      await installTree([
+        { text: 'folder.kt', level: 1, position: 1, size: 2, expanded: true, top: 0 },
+        { text: 'Makefile', level: 2, position: 2, size: 2, top: 30 },
+      ]);
+      let calls = await clickTree(1340, 514);
+      assert(calls.length === 0, `Dotted directory opened a diff: ${JSON.stringify(calls)}`);
+      calls = await clickTree(1340, 544);
+      assert(calls.length === 1 && calls[0].filePath === 'folder.kt/Makefile',
+        `Extensionless file lost its structural path: ${JSON.stringify(calls)}`);
+      await geometry.evaluate(() => {
+        let pane = document.querySelector('section[aria-label="Review"]');
+        if (!pane) {
+          pane = document.createElement('section');
+          pane.setAttribute('aria-label', 'Review');
+          (document.querySelector('[data-rune-a11y]') || document.body).appendChild(pane);
+        }
+        pane.id = '__contract_review_pane';
+        let button = pane.querySelector('button[aria-expanded]');
+        if (!button) {
+          button = document.createElement('button');
+          button.setAttribute('aria-expanded', 'true');
+          pane.appendChild(button);
+        }
+        button.textContent = 'Collapse file';
+        button.style.cssText = 'position:fixed;left:1200px;top:700px;width:280px;height:28px;pointer-events:none;';
+      });
+      await installTree([
+        { text: 'dir', level: 1, position: 1, size: 2, expanded: true, top: 0 },
+        { text: 'Main.kt', level: 2, position: 2, size: 2, top: 30 },
+      ]);
+      calls = await clickTree(1340, 714);
+      assert(calls.length === 1 && calls[0].filePath === 'dir/Main.kt',
+        `Valid flattened Review rows were rejected: ${JSON.stringify(calls)}`);
+      await installTree([{ text: 'Main.kt', level: 2, position: 2, size: 2, top: 0 }]);
+      calls = await clickTree(1340, 514);
+      assert(calls.length === 0, `Virtualized leaf guessed missing ancestors: ${JSON.stringify(calls)}`);
+      await installTree([{ text: 'Clipped.kt', level: 1, position: 1, size: 1, left: 30, width: 200, clip: true }]);
+      calls = await clickTree(1300, 514);
+      assert(calls.length === 0, `Clipped-out row opened a diff: ${JSON.stringify(calls)}`);
+      calls = await clickTree(1235, 514);
+      assert(calls.length === 1 && calls[0].filePath === 'Clipped.kt',
+        `Visible clipped row was not targetable: ${JSON.stringify(calls)}`);
+    } finally {
+      await geometryContext.close();
+    }
+    step = 'boot-recovery';
+    const runBootRecoverySuite = async () => {
+      for (const asset of ['app.js', 'app_bg.wasm', 'chunk-loader.js']) {
+        const bootContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+        });
+        const boot = await bootContext.newPage();
+        try {
+          await bootContext.addInitScript(() => { window.__chunkCalls = []; });
+          await bootContext.addInitScript({ content: snippets.chunks });
+          const assetPattern = asset === 'app.js' ? /\/app\.js(?:$|\?)/ :
+            asset === 'app_bg.wasm' ? /\/app_bg\.wasm(?:$|\?)/ : /\/chunk-loader\.js(?:$|\?)/;
+          await boot.route(assetPattern, route => route.abort('failed'));
+          await boot.goto(origin).catch(() => {});
+          await boot.waitForFunction(() => window.__chunkCalls.length > 0, null, { timeout: 15000 })
+            .catch(async () => {
+              throw new Error(`Rune ${asset} boot failure was not reported: ` + JSON.stringify({
+                calls: await boot.evaluate(() => window.__chunkCalls),
+                text: await boot.locator('body').innerText().catch(() => ''),
+              }));
+            });
+        } finally {
+          await bootContext.close();
+        }
+      }
+      const negativeContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      });
+      const negative = await negativeContext.newPage();
+      try {
+        await negativeContext.addInitScript(() => { window.__chunkCalls = []; });
+        await negativeContext.addInitScript({ content: snippets.chunks });
+        await negative.goto(origin);
+        await negative.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        await negative.evaluate(() => {
+          for (const reason of [new Error('Failed to fetch'), new Error('WebAssembly.compile()')]) {
+            const event = new Event('unhandledrejection');
+            Object.defineProperty(event, 'reason', { value: reason });
+            window.dispatchEvent(event);
+          }
+          window.dispatchEvent(new ErrorEvent('error', { message: 'Failed to fetch' }));
+        });
+        await negative.waitForTimeout(400);
+        assert(await negative.evaluate(() => window.__chunkCalls.length) === 0,
+          'Bare non-boot fetch/Wasm errors triggered Rune recovery');
+      } finally {
+        await negativeContext.close();
+      }
+    };
+    await runBootRecoverySuite();
     step = 'auto-accept';
     const auto = await context.newPage();
     await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -820,7 +2235,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await auto.reload();
     await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     await auto.evaluate(() => { window.__states = []; });
-    await auto.evaluate(snippets.autoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
+    await auto.evaluate(snippets.runeAutoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
     await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 5000 });
     await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
     await auto.waitForFunction(() => window.__states.at(-1) === '1', null, { timeout: 8000 })

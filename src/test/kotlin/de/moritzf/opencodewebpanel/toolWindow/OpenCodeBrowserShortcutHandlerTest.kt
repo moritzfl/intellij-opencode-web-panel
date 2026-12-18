@@ -70,6 +70,259 @@ class OpenCodeBrowserShortcutHandlerTest {
     }
 
     @Test
+    fun ownedRuneAutoAcceptRequiresCurrentSessionOrIntentionalGlobalToggle() {
+        val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "fixture",
+                "2.6.1",
+                OpenCodeWireProtocol.V2_CLI,
+                2,
+                0,
+                locationDirectory = "/project/nested",
+                projectID = "project",
+                browserUrl = "http://ocwp-a.localhost:4096",
+            )
+        val info = OpenCodeSessionInfo("Test", null, "ses_test", "/project/nested", "project")
+        val verified = OpenCodeAutoAcceptSession(info, connection.generation)
+        val sessionUrl =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                connection.browserUrl,
+                info.id,
+                connection.version,
+                connection.locationDirectory,
+            )
+        val homeUrl =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                connection.browserUrl,
+                null,
+                connection.version,
+                connection.locationDirectory,
+            )
+        val draftUrl = "${connection.browserUrl}/new-session?draftId=example"
+        fun allowed(
+            url: String,
+            session: OpenCodeAutoAcceptSession?,
+            owned: Boolean = true,
+        ) =
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                url,
+                owned,
+                session,
+            )
+
+        assertTrue(allowed(sessionUrl, verified))
+        assertFalse(allowed(sessionUrl, null))
+        assertFalse(allowed(sessionUrl.replace("ses_test", "ses_other"), verified))
+        assertFalse(
+            allowed(sessionUrl, OpenCodeAutoAcceptSession(info, connection.generation + 1)),
+        )
+        assertTrue(allowed(homeUrl, null))
+        assertFalse(allowed(homeUrl, verified))
+        assertTrue(allowed(draftUrl, null))
+        assertFalse(allowed(draftUrl, verified))
+
+        // Shared Service never uses the owned global-toggle branch.
+        assertTrue(allowed(sessionUrl, verified, owned = false))
+        assertFalse(allowed(sessionUrl, null, owned = false))
+        assertFalse(allowed(homeUrl, null, owned = false))
+    }
+
+    @Test
+    fun ownedSolidAutoAcceptKeepsItsExistingSessionSemantics() {
+        val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "fixture",
+                "2.5.1",
+                OpenCodeWireProtocol.V2_CLI,
+                2,
+                0,
+                locationDirectory = "/project/nested",
+                projectID = "project",
+            )
+        val info = OpenCodeSessionInfo("Test", null, "ses_test", "/project/nested", "project")
+        val verified = OpenCodeAutoAcceptSession(info, connection.generation)
+        val sessionUrl =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                connection.browserUrl,
+                info.id,
+                connection.version,
+                connection.locationDirectory,
+            )
+        val homeUrl =
+            OpenCodeServerProtocol.buildServerSessionUrl(
+                connection.browserUrl,
+                null,
+                connection.version,
+                connection.locationDirectory,
+            )
+
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                sessionUrl,
+                ownsProcess = true,
+                verifiedSession = null,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                homeUrl,
+                ownsProcess = true,
+                verifiedSession = verified,
+            ),
+        )
+    }
+
+    @Test
+    fun dispatchPinsEveryCommandToItsInvokingRoute() {
+        val url = "http://127.0.0.1:4141/?session=ses_123"
+        OpenCodeBrowserCommand.entries.forEach { command ->
+            assertEquals(
+                command.name,
+                url,
+                OpenCodeBrowserShortcutHandler.dispatchRequiredPageUrl(command, url),
+            )
+        }
+    }
+
+    @Test
+    fun runeSettingsBarrierBlocksOnlyRuneDispatchUntilReload() {
+        val origin = "http://127.0.0.1:4141"
+        val session = "$origin/?session=ses_123"
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.OPEN_FILE,
+                origin,
+                session,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+            ),
+        )
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.OPEN_FILE,
+                origin,
+                session,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+                settingsBarrier = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.OPEN_FILE,
+                origin,
+                "$origin/server/key/session/ses_123",
+                OpenCodeWireProtocol.V2_CLI,
+                "2.5.1",
+                settingsBarrier = true,
+            ),
+        )
+        assertTrue(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&settings="))
+        assertFalse(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&settings=0"))
+        assertFalse(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&notsettings="))
+    }
+
+    @Test
+    fun nullVersionReconnectFailsClosedAndKeepsFrontendIdentity() {
+        val origin = "http://127.0.0.1:4141"
+        val session = "$origin/?session=ses_123"
+        assertNull(OpenCodeBrowserShortcutHandler.resolveRuneFrontend(null))
+        assertEquals(false, OpenCodeBrowserShortcutHandler.resolveRuneFrontend("2.5.1"))
+        assertEquals(true, OpenCodeBrowserShortcutHandler.resolveRuneFrontend(null, true))
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.OPEN_FILE,
+                origin,
+                session,
+                OpenCodeWireProtocol.V2_CLI,
+                version = null,
+                settingsBarrier = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.OPEN_FILE,
+                origin,
+                session,
+                OpenCodeWireProtocol.V2_CLI,
+                version = null,
+                runeFrontend = true,
+            ),
+        )
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.COMMAND_PALETTE,
+                origin,
+                "$session&settings=",
+                OpenCodeWireProtocol.V2_CLI,
+                version = null,
+                settingsRoute = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.COMMAND_PALETTE,
+                origin,
+                "$session&settings=",
+                OpenCodeWireProtocol.V2_CLI,
+                version = null,
+                runeFrontend = false,
+                settingsRoute = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.COMMAND_PALETTE,
+                origin,
+                "$session&settings=",
+                OpenCodeWireProtocol.V2_CLI,
+                version = "2.5.1",
+                settingsRoute = true,
+            ),
+        )
+        val connection =
+            OpenCodeServerConnection(
+                origin,
+                "fixture",
+                null,
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+            )
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                session,
+                ownsProcess = true,
+                verifiedSession = null,
+            ),
+        )
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                session,
+                ownsProcess = true,
+                verifiedSession = null,
+                runeFrontend = true,
+            ),
+        )
+        assertTrue(
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                session,
+                ownsProcess = true,
+                verifiedSession = null,
+                runeFrontend = false,
+            ),
+        )
+    }
+
+    @Test
     fun navigationCommandsForwardOpenCodesOwnChordsOnlyToItsLayout() {
         // Each entry is the OpenCode command's own default chord, forwarded only to the CLI 2.x
         // layout; OpenCode 1.x has none of these commands.
@@ -140,7 +393,8 @@ class OpenCodeBrowserShortcutHandlerTest {
     fun runeQueryRoutesUseTheirOwnScopesAndRejectMismatchedHome() {
         val origin = "http://127.0.0.1:4141"
         val session = "$origin/?session=ses_123"
-        val draft = "$origin/?directory=%2Ftmp%2Fproject"
+        val directoryOnly = "$origin/?directory=%2Ftmp%2Fproject"
+        val draft = "$directoryOnly&draft_id=example"
         fun available(command: OpenCodeBrowserCommand, url: String) =
             OpenCodeBrowserShortcutHandler.isCommandAvailable(
                 command,
@@ -151,15 +405,105 @@ class OpenCodeBrowserShortcutHandlerTest {
             )
 
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
-        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, draft))
+        assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, directoryOnly))
         assertTrue(available(OpenCodeBrowserCommand.FIND_IN_SESSION, session))
-        assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, draft))
+        assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, directoryOnly))
         assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
+        assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, directoryOnly))
         assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, session))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, "$origin/"))
         assertFalse(available(OpenCodeBrowserCommand.TOGGLE_HOME, session))
+    }
+
+    @Test
+    fun runeSessionCommandsRejectDraftsAndSettings() {
+        val origin = "http://127.0.0.1:4141"
+        val session = "$origin/?session=ses_123"
+        val draft = "$origin/?directory=%2Ftmp%2Fproject&draftId=example"
+        val settings = "$session&settings="
+        val notSettings = "$session&notsettings="
+        fun available(command: OpenCodeBrowserCommand, url: String) =
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                command,
+                origin,
+                url,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+            )
+
+        listOf(OpenCodeBrowserCommand.OPEN_FILE, OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL)
+            .forEach { command ->
+                assertTrue(command.name, available(command, session))
+                assertFalse(command.name, available(command, draft))
+                assertFalse(command.name, available(command, "$origin/"))
+                assertFalse(command.name, available(command, settings))
+                assertTrue(command.name, available(command, notSettings))
+            }
+    }
+
+    @Test
+    fun runeDraftLocationsRequireExactPositiveDraftEvidence() {
+        val origin = "http://127.0.0.1:4141"
+        val commands =
+            listOf(
+                OpenCodeBrowserCommand.SELECT_WORKTREE,
+                OpenCodeBrowserCommand.CYCLE_LOCATION,
+                OpenCodeBrowserCommand.CHOOSE_BRANCH,
+            )
+        fun available(command: OpenCodeBrowserCommand, url: String) =
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                command,
+                origin,
+                url,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+            )
+
+        commands.forEach { command ->
+            assertTrue(command.name, available(command, "$origin/?draft_id=example"))
+            assertTrue(command.name, available(command, "$origin/?draftId=example"))
+            assertTrue(command.name, available(command, "$origin/new-session"))
+            assertFalse(command.name, available(command, "$origin/?directory=%2Ftmp%2Fproject"))
+            assertFalse(command.name, available(command, "$origin/?notdirectory=%2Ftmp%2Fproject"))
+            assertFalse(command.name, available(command, "$origin/?notdraftId=example"))
+            assertFalse(command.name, available(command, "$origin/?draftId="))
+            assertFalse(
+                command.name,
+                available(command, "$origin/?session=ses_123&draftId=example"),
+            )
+        }
+        assertFalse(
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                OpenCodeBrowserCommand.FOCUS_INPUT,
+                origin,
+                "$origin/?notdirectory=%2Ftmp%2Fproject",
+                OpenCodeWireProtocol.V2_CLI,
+                "2.6.1",
+            ),
+        )
+    }
+
+    @Test
+    fun solidRouteGatesKeepTheirPathSemantics() {
+        val origin = "http://127.0.0.1:4141"
+        fun available(command: OpenCodeBrowserCommand, url: String) =
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                command,
+                origin,
+                url,
+                OpenCodeWireProtocol.V2_CLI,
+                "2.5.1",
+            )
+
+        assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, "$origin/new-session"))
+        assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, "$origin/?draftId=example"))
+        assertFalse(
+            available(OpenCodeBrowserCommand.FOCUS_INPUT, "$origin/?directory=%2Ftmp%2Fproject"),
+        )
+        assertTrue(available(OpenCodeBrowserCommand.OPEN_FILE, "$origin/new-session"))
+        assertTrue(available(OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL, "$origin/"))
     }
 
     @Test
@@ -338,6 +682,20 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(script.contains("'escape'"))
         assertTrue(script.contains("escape: 'Escape'"))
         assertTrue(script.contains("\"'\": 'Quote'"))
+    }
+
+    @Test
+    fun pinnedSolidShortcutNeedsOnlyTheCapturedUrlNotAComposer() {
+        val url = "http://127.0.0.1:4141/"
+        val script =
+            OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+                newLayoutKeybinds = listOf("mod+shift+a"),
+                classicKeybinds = emptyList(),
+                requiredPageUrl = url,
+            )!!
+
+        assertTrue(script.contains("if (location.href !== '$url') return;"))
+        assertFalse(script.contains("composer-editor"))
     }
 
     @Test

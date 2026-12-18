@@ -42,18 +42,28 @@ if [ "$PROTOCOL" = "v2" ]; then
   curl -fsu "$AUTH" "$BASE_URL/api/location?$LOCATION" -o "$WORKDIR/location.json"
   curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
   curl -fsu "$AUTH" "$BASE_URL/api/permission/request?$LOCATION" -o "$WORKDIR/permission.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/form?$LOCATION" -o "$WORKDIR/form.json"
+  FORM_PATH="$(python3 - "$WORKDIR/status.json" <<'PY'
+import json, re, sys
+version = json.load(open(sys.argv[1])).get('version', '').lstrip('vV')
+match = re.match(r'^2\.0\.(\d+)', version)
+legacy = bool(match and int(match.group(1)) < 4)
+print('/api/form/request' if legacy else '/api/form')
+PY
+)"
+  curl -fsu "$AUTH" "$BASE_URL$FORM_PATH?$LOCATION" -o "$WORKDIR/form.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
-  node --input-type=module - "$WORKDIR" "$IDENTITY" <<'JS'
+  node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
 import { readFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 
-const [, , root, identity] = process.argv;
+const [, , root, identity, formPath] = process.argv;
 const load = name => JSON.parse(readFileSync(join(root, `${name}.json`), 'utf8'));
 const doc = load('doc');
 const status = load('status');
-const version = /^2\.(\d+)\.(\d+)/.exec(status?.version);
+const version = /^v?2\.(\d+)\.(\d+)/i.exec(status?.version);
 const shared = version && (Number(version[1]) > 0 || Number(version[2]) >= 17);
+const rune = version && Number(version[1]) >= 6;
+const legacyForm = version && Number(version[1]) === 0 && Number(version[2]) < 4;
 const operations = [
   [identity, 'get'],
   ...(shared ? [
@@ -73,6 +83,7 @@ const operations = [
   ['/api/vcs/diff', 'get'],
   ['/api/session/{sessionID}/prompt', 'post'],
   ['/api/permission/request', 'get'],
+  [formPath, 'get', legacyForm ? 'v2.form.request.list' : 'form.list'],
   ['/api/session/{sessionID}/permission/{requestID}/reply', 'post'],
 ];
 function operationFailures(candidate) {
@@ -90,6 +101,11 @@ const failures = operationFailures(doc);
 for (const type of ['session.created', 'session.moved']) {
   const data = doc.components?.schemas?.[type]?.properties?.data;
   if (!data?.properties?.sessionID) failures.push(`${type} missing data.sessionID`);
+}
+if (rune) {
+  for (const type of ['form.created', 'form.replied', 'form.cancelled']) {
+    if (!doc.components?.schemas?.[type]) failures.push(`missing event schema ${type}`);
+  }
 }
 for (const [path, method] of operations) {
   const mutated = structuredClone(doc);
@@ -116,7 +132,7 @@ if (!active || typeof active !== 'object' || Array.isArray(active)) {
 }
 for (const [name, path] of [
   ['permission', '/api/permission/request'],
-  ['form', '/api/form'],
+  ['form', formPath],
   ['vcs-diff', '/api/vcs/diff'],
 ]) {
   if (!Array.isArray(load(name)?.data)) failures.push(`${path} envelope changed`);

@@ -52,6 +52,16 @@ object OpenCodeBrowserContractExport {
                         selectLegacyProject = false,
                         backendId = "native:browser-contract",
                     ),
+                "runePermissionOwnerGuard" to
+                    OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
+                        "native:browser-contract",
+                        directory,
+                    ),
+                "runePermissionOwnerGuardOther" to
+                    OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
+                        "native:other-contract",
+                        directory,
+                    ),
                 "syncStorage" to
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
                         "window.__storageReports.push(JSON.parse(payload))",
@@ -75,6 +85,20 @@ object OpenCodeBrowserContractExport {
                         "paste-contract",
                         enabled = true,
                     ),
+                "guardedCapturePaste" to
+                    OpenCodeBrowserSnippets.buildCaptureClipboardPasteScriptAtPage(
+                        "paste-contract",
+                        enabled = true,
+                        requiredPageUrl = "FIXTURE_URL",
+                    ),
+                "guardedDrop" to
+                    OpenCodeBrowserSnippets.buildDispatchDroppedFilesScriptAtPage(
+                        emptyList(),
+                        textPlain = listOf("file:src/Main.kt"),
+                        batchId = "drop-contract",
+                        resultCallback = "window.__dropResult = accepted",
+                        requiredPageUrl = "FIXTURE_URL",
+                    ),
                 "paste" to
                     OpenCodeBrowserSnippets.buildClipboardPasteScript(
                         emptyList(),
@@ -83,6 +107,57 @@ object OpenCodeBrowserContractExport {
                         "paste-contract",
                         "window.__pasteResult = result",
                         enabled = true,
+                    ),
+                "mixedPaste" to
+                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
+                        listOf(
+                            OpenCodeServerProtocol.DroppedFilePayload(
+                                name = "hello.txt",
+                                mime = "text/plain",
+                                lastModified = 123,
+                                base64 = "aGVsbG8=",
+                            ),
+                        ),
+                        null,
+                        listOf("file:src/Main.kt"),
+                        "paste-contract",
+                        "window.__pasteResult = result",
+                        enabled = true,
+                    ),
+                "filePaste" to
+                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
+                        listOf(
+                            OpenCodeServerProtocol.DroppedFilePayload(
+                                name = "hello.txt",
+                                mime = "text/plain",
+                                lastModified = 123,
+                                base64 = "aGVsbG8=",
+                            ),
+                        ),
+                        null,
+                        emptyList(),
+                        "paste-contract",
+                        "window.__pasteResult = result",
+                        enabled = true,
+                    ),
+                "referenceTextPaste" to
+                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
+                        emptyList(),
+                        "NEW",
+                        listOf("file:src/Main.kt"),
+                        "paste-contract",
+                        "window.__pasteResult = result",
+                        enabled = true,
+                    ),
+                "guardedPaste" to
+                    OpenCodeBrowserSnippets.buildClipboardPasteScriptAtPage(
+                        emptyList(),
+                        "NEW",
+                        emptyList(),
+                        "paste-contract",
+                        "window.__pasteResult = result",
+                        enabled = true,
+                        requiredPageUrl = "FIXTURE_URL",
                     ),
                 "nativePaste" to
                     OpenCodeBrowserSnippets.buildClipboardPasteScript(
@@ -150,12 +225,6 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
-                "runePathHover" to
-                    OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
-                        enabled = true,
-                        wireProtocol = OpenCodeWireProtocol.V2_CLI,
-                        rune = true,
-                    ),
                 "compact" to
                     OpenCodeBrowserSnippets.buildCompactLayoutScript(
                         true,
@@ -168,6 +237,7 @@ object OpenCodeBrowserContractExport {
                     ),
                 "promotions" to
                     OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true),
+                "clearStorage" to OpenCodeBrowserSnippets.buildClearOpenCodeWebStateScript(),
                 "cursor" to
                     OpenCodeBrowserSnippets.buildCursorMirrorScript(
                         enabled = true,
@@ -196,6 +266,12 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
+                    ),
+                "runeAutoAcceptState" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                        "window.__states.push(state)",
+                        projectID = "FIXTURE_PROJECT_ID",
+                        rune = true,
                     ),
                 "commands" to
                     OpenCodeBrowserCommand.entries.associate { command ->

@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -215,6 +216,17 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("[data-rune-a11y]"))
         assertTrue(script.contains("rune-summary"))
         assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
+    }
+
+    @Test
+    fun runePathHoverUsesNativePreviewInsteadOfDuplicateAdapter() {
+        assertNull(
+            OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                enabled = true,
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                rune = true,
+            ),
+        )
     }
 
     @Test

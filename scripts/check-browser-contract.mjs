@@ -147,9 +147,29 @@ try {
   }
   await startServer(origin);
   const env = { ...process.env, OPENCODE_SERVER_PASSWORD: password };
-  const identity = await (await fetch(`${origin}/api/info`, { headers: { Authorization: authorization } })).json();
-  const version = identity.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [0, 0, 0];
-  const rune = version[0] > 2 || (version[0] === 2 && version[1] >= 6);
+  // CLI 2.x serves SPA HTML at /global/health; 1.x can do the same at /api/info.
+  // Accept only the documented JSON shapes, never a successful HTML response.
+  const readJson = async path => {
+    const response = await fetch(`${origin}${path}`, { headers: { Authorization: authorization } });
+    if (!response.ok) return null;
+    try {
+      return await response.json();
+    } catch {
+      return null;
+    }
+  };
+  const readCliIdentity = async path => {
+    const value = await readJson(path);
+    return typeof value?.version === 'string' && Number.isInteger(value?.pid) ? value : null;
+  };
+  const globalHealth = await readJson('/global/health');
+  const legacy = globalHealth?.healthy === true;
+  const identity = legacy
+    ? null
+    : (await readCliIdentity('/api/info')) ?? (await readCliIdentity('/api/status'));
+  if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
+  const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
+  const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
   if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
   process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   const scenario = await readFile(path.join(repo, rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');

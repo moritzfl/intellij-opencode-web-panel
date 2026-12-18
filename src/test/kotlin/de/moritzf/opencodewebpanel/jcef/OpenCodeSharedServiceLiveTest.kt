@@ -288,7 +288,7 @@ class OpenCodeSharedServiceLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("form delivered to beta") {
                 events.any {
                     it.backendId == b.backendId &&
-                        it.type.startsWith("form.") &&
+                        it.type == "question.asked" &&
                         it.properties.toString().contains(id)
                 }
             }

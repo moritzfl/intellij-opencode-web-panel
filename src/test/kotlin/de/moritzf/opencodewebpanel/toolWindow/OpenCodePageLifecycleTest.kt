@@ -63,7 +63,13 @@ class OpenCodePageLifecycleTest {
         page.begin("target")
         val pending = page.invalidatePendingLoad()
         val watchdog = page.armWatchdog()
+        val documentRevision = page.documentRevision
+        val browserRevision = page.browserRevision
         page.reset()
+        assertEquals(documentRevision + 1, page.documentRevision)
+        assertEquals(browserRevision + 1, page.browserRevision)
+        val currentPending = page.invalidatePendingLoad()
+        assertFalse(page.acceptsPendingLoad(currentPending, documentRevision))
         assertFalse(page.acceptsPendingLoad(pending))
         now += 20_000
         assertEquals(OpenCodePageLifecycle.Timeout.NONE, page.timeout(watchdog))

@@ -108,7 +108,145 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
-    fun storageMirrorStripsPermissionsFromBothSettingsGenerations() {
+    fun storageRestoreTreatsBothSettingsGenerationsAsOneLogicalValue() {
+        val bare = """{"general":{"locale":"bare-snapshot"}}"""
+        val namespaced = """{"general":{"locale":"namespaced-snapshot"}}"""
+        val liveBare = """{"general":{"locale":"live-bare"}}"""
+        val liveNamespaced = """{"general":{"locale":"live-namespaced"}}"""
+        runJavaScript(
+            mapOf(
+                "restoreBoth" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson()
+                            .toJson(
+                                mapOf(
+                                    "settings.v3" to bare,
+                                    "opencode.global.dat:settings.v3" to namespaced,
+                                ),
+                            ),
+                        rune = true,
+                    ),
+                "restoreBare" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson().toJson(mapOf("settings.v3" to bare)),
+                        rune = true,
+                    ),
+                "restoreSolidBoth" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson()
+                            .toJson(
+                                mapOf(
+                                    "settings.v3" to bare,
+                                    "opencode.global.dat:settings.v3" to namespaced,
+                                ),
+                            ),
+                        rune = false,
+                    ),
+            ),
+            """
+            const bareKey = 'settings.v3';
+            const namespacedKey = 'opencode.global.dat:settings.v3';
+            eval(scripts.restoreBoth);
+            assert.equal(localStorage.getItem(bareKey), null);
+            assert.equal(localStorage.getItem(namespacedKey), '$namespaced');
+
+            localStorage.clear();
+            localStorage.setItem(bareKey, '$liveBare');
+            eval(scripts.restoreBoth);
+            assert.equal(localStorage.getItem(bareKey), '$liveBare');
+            assert.equal(localStorage.getItem(namespacedKey), null,
+              'A namespaced snapshot resurrected beside live bare settings');
+
+            localStorage.clear();
+            localStorage.setItem(namespacedKey, '$liveNamespaced');
+            eval(scripts.restoreBoth);
+            assert.equal(localStorage.getItem(namespacedKey), '$liveNamespaced');
+            assert.equal(localStorage.getItem(bareKey), null,
+              'A bare snapshot resurrected beside live namespaced settings');
+
+            localStorage.clear();
+            eval(scripts.restoreBare);
+            assert.equal(localStorage.getItem(bareKey), '$bare');
+            assert.equal(localStorage.getItem(namespacedKey), null);
+
+            localStorage.setItem(bareKey, '$liveBare');
+            localStorage.setItem(namespacedKey, '$liveNamespaced');
+            eval(scripts.restoreBoth);
+            assert.equal(localStorage.getItem(bareKey), '$liveBare');
+            assert.equal(localStorage.getItem(namespacedKey), '$liveNamespaced');
+
+            localStorage.clear();
+            eval(scripts.restoreSolidBoth);
+            assert.equal(localStorage.getItem(bareKey), '$bare',
+              'Solid restore dropped the bare settings generation');
+            assert.equal(localStorage.getItem(namespacedKey), '$namespaced');
+            """,
+        )
+    }
+
+    @Test
+    fun storageRestoreCompletesSplitRuneDocumentsWithoutReplacingLiveValues() {
+        val namespacedKey = "opencode.global.dat:settings.v3"
+        val runeKey = "opencode.global.dat:rune.settings"
+        val v3 = """{"general":{"locale":"v3"},"permissions":{"autoApprove":true}}"""
+        val rune =
+            """{"keybinds":{"settings.open":"alt+j"},"permissions":{"projects":{"local\u0000proj_1":true}}}"""
+        val preSplit =
+            """{"showAgentPicker":true,"general":{"locale":"pre"},"permissions":{"autoApprove":true}}"""
+        runJavaScript(
+            mapOf(
+                "restoreSplit" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson().toJson(mapOf(namespacedKey to v3, runeKey to rune)),
+                        rune = true,
+                    ),
+                "restorePreSplit" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson().toJson(mapOf(namespacedKey to v3, runeKey to preSplit)),
+                        rune = true,
+                    ),
+                "restoreMalformed" to
+                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                        Gson().toJson(mapOf(namespacedKey to v3, runeKey to "{")),
+                        rune = true,
+                    ),
+            ),
+            """
+            const namespacedKey = '$namespacedKey';
+            const runeKey = '$runeKey';
+            eval(scripts.restoreSplit);
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).general.locale, 'v3');
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).keybinds['settings.open'], 'alt+j');
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).permissions, undefined);
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).permissions, undefined);
+
+            localStorage.clear();
+            localStorage.setItem(namespacedKey, '{"general":{"locale":"live"}}');
+            eval(scripts.restoreSplit);
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).general.locale, 'live');
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).keybinds['settings.open'], 'alt+j');
+
+            localStorage.clear();
+            localStorage.setItem(runeKey, '{"keybinds":{"live":"alt+l"}}');
+            eval(scripts.restoreSplit);
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).keybinds.live, 'alt+l');
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).general.locale, 'v3');
+
+            localStorage.clear();
+            eval(scripts.restorePreSplit);
+            assert.equal(localStorage.getItem(namespacedKey), null);
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).showAgentPicker, true);
+
+            localStorage.clear();
+            eval(scripts.restoreMalformed);
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).general.locale, 'v3');
+            assert.equal(localStorage.getItem(runeKey), null);
+            """,
+        )
+    }
+
+    @Test
+    fun storageMirrorStripsPermissionsFromSettingsDocuments() {
         runJavaScript(
             mapOf(
                 "sync" to
@@ -123,14 +261,125 @@ class OpenCodeScriptBehaviorTest {
             });
             localStorage.setItem('settings.v3', value());
             localStorage.setItem('opencode.global.dat:settings.v3', value());
+            localStorage.setItem('opencode.global.dat:rune.settings', value());
             eval(scripts.sync);
             flushTimers();
             const snapshot = reports.pop();
-            for (const key of ['settings.v3', 'opencode.global.dat:settings.v3']) {
+            for (const key of ['settings.v3', 'opencode.global.dat:settings.v3', 'opencode.global.dat:rune.settings']) {
               const settings = JSON.parse(snapshot[key]);
               assert.equal(settings.permissions, undefined, key + ' leaked permissions');
               assert.equal(settings.general.locale, 'en');
             }
+            """,
+        )
+    }
+
+    @Test
+    fun storageMirrorStripsDoubleEncodedPermissionsAndPreservesTheStringLayer() {
+        runJavaScript(
+            mapOf(
+                "sync" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "reports.push(JSON.parse(payload))",
+                    ),
+            ),
+            """
+            const reports = [];
+            const value = JSON.stringify({
+              general: { locale: 'en' }, permissions: { autoApprove: true },
+            });
+            const doubleEncoded = JSON.stringify(value);
+            for (const key of ['settings.v3', 'opencode.global.dat:settings.v3', 'opencode.global.dat:rune.settings']) {
+              localStorage.setItem(key, doubleEncoded);
+            }
+            eval(scripts.sync);
+            flushTimers();
+            const snapshot = reports.pop();
+            for (const key of ['settings.v3', 'opencode.global.dat:settings.v3', 'opencode.global.dat:rune.settings']) {
+              const inner = JSON.parse(snapshot[key]);
+              assert.equal(typeof inner, 'string', key + ' lost its encoding layer');
+              const settings = JSON.parse(inner);
+              assert.equal(settings.permissions, undefined, key + ' leaked double-encoded permissions');
+              assert.equal(settings.general.locale, 'en');
+            }
+            """,
+        )
+    }
+
+    @Test
+    fun storageMirrorFlushesPendingAndLateWritesDuringPagehide() {
+        runJavaScript(
+            mapOf(
+                "sync" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "reports.push(JSON.parse(payload))",
+                    ),
+            ),
+            """
+            const reports = [];
+            const key = 'opencode.global.dat:settings.v3';
+            const value = locale => JSON.stringify({ general: { locale } });
+            const locales = () => reports.map(report => JSON.parse(report[key]).general.locale);
+            localStorage.setItem(key, value('initial'));
+            eval(scripts.sync);
+            reports.length = 0;
+            localStorage.setItem(key, value('pending'));
+            assert.equal(reports.length, 0);
+
+            // Rune's write-behind flush runs after the panel's pagehide listener.
+            window.addEventListener('pagehide', () => localStorage.setItem(key, value('rune-pagehide')));
+            window.dispatchEvent(new Event('pagehide'));
+            assert.deepEqual(locales(), ['pending', 'rune-pagehide']);
+            flushTimers();
+            assert.equal(reports.length, 2, 'A stale debounced timer fired after pagehide');
+
+            window.addEventListener('beforeunload', () => localStorage.setItem(key, value('rune-unload')));
+            const beforeUnloadReports = reports.length;
+            window.dispatchEvent(new Event('beforeunload'));
+            assert.equal(reports.length, beforeUnloadReports + 2);
+            assert.equal(locales().at(-1), 'rune-unload');
+            """,
+        )
+    }
+
+    @Test
+    fun storageMirrorResumesDebouncingWhenAnUnloadIsCanceled() {
+        runJavaScript(
+            mapOf(
+                "sync" to
+                    OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                        "reports.push(JSON.parse(payload))",
+                    ),
+            ),
+            """
+            const reports = [];
+            const key = 'opencode.global.dat:settings.v3';
+            const value = locale => JSON.stringify({ general: { locale } });
+            localStorage.setItem(key, value('initial'));
+            eval(scripts.sync);
+            reports.length = 0;
+
+            window.dispatchEvent(new Event('beforeunload'));
+            assert.equal(reports.length, 1);
+            window.dispatchEvent(new Event('pageshow'));
+            reports.length = 0;
+            localStorage.setItem(key, value('one'));
+            localStorage.setItem(key, value('two'));
+            assert.equal(reports.length, 0, 'A surviving page sent every write synchronously');
+            flushTimers();
+            assert.equal(reports.length, 1);
+            assert.equal(JSON.parse(reports[0][key]).general.locale, 'two');
+
+            window.dispatchEvent(new Event('pagehide'));
+            document.visibilityState = 'visible';
+            document.dispatchEvent(new Event('visibilitychange'));
+            reports.length = 0;
+            localStorage.setItem(key, value('three'));
+            localStorage.setItem(key, value('four'));
+            assert.equal(reports.length, 0, 'A bfCache-restored page lost debouncing');
+            flushTimers();
+            assert.equal(reports.length, 1);
+            assert.equal(JSON.parse(reports[0][key]).general.locale, 'four');
             """,
         )
     }
@@ -205,7 +454,7 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
-    fun autoAcceptStatePrefersRuneNamespacedSettings() {
+    fun autoAcceptSolidIgnoresRuneDocumentsAndMalformedRuneJson() {
         runJavaScript(
             mapOf(
                 "state" to
@@ -216,19 +465,127 @@ class OpenCodeScriptBehaviorTest {
             ),
             """
             window.states = [];
-            const settings = permissions => JSON.stringify({ general: {}, permissions });
-            localStorage.setItem('settings.v3', settings({ autoApprove: false }));
-            localStorage.setItem('opencode.global.dat:settings.v3', settings({
-              autoApprove: false, autoApproveProjects: { 'local\u0000proj_1': true },
-            }));
+            const namespacedKey = 'opencode.global.dat:settings.v3';
+            const runeKey = 'opencode.global.dat:rune.settings';
+            const settings = enabled => JSON.stringify({ permissions: { autoApprove: enabled } });
+            localStorage.setItem(namespacedKey, settings(true));
+            localStorage.setItem(runeKey, '{');
             eval(scripts.state);
             assert.equal(window.states.at(-1), '1');
-            localStorage.setItem('opencode.global.dat:settings.v3', settings({ autoApprove: false }));
-            assert.equal(window.states.at(-1), '0');
             const reports = window.states.length;
-            localStorage.setItem('settings.v3', settings({ autoApprove: true }));
+            localStorage.setItem(runeKey, JSON.stringify({
+              showAgentPicker: true, permissions: { autoApprove: false },
+            }));
+            assert.equal(window.states.length, reports, 'Solid observed a Rune-only write');
+            assert.equal(window.states.at(-1), '1', 'Rune overrode authoritative Solid V3 state');
+            localStorage.setItem(namespacedKey, settings(false));
             assert.equal(window.states.at(-1), '0');
-            assert.equal(window.states.length, reports, 'Legacy bare settings overrode Rune state');
+            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: {
+              autoApprove: false, projects: { 'local\u0000proj_1': true },
+            } }));
+            assert.equal(window.states.at(-1), '0', 'Solid used Rune projects as a fallback');
+            """,
+        )
+    }
+
+    @Test
+    fun autoAcceptRuneMergesSplitPermissionFields() {
+        runJavaScript(
+            mapOf(
+                "first" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                        "window.states.push(state)",
+                        projectID = "proj_1",
+                        rune = true,
+                    )!!,
+                "second" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                        "window.states.push(state); window.secondReports++",
+                        projectID = "proj_2",
+                        rune = true,
+                    )!!,
+            ),
+            """
+            window.states = [];
+            window.secondReports = 0;
+            const namespacedKey = 'opencode.global.dat:settings.v3';
+            const runeKey = 'opencode.global.dat:rune.settings';
+            localStorage.setItem(runeKey, JSON.stringify({ permissions: {
+              autoApprove: false,
+              projects: { 'local\u0000proj_1': true, 'local\u0000proj_2': true },
+            } }));
+            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: {
+              autoApproveProjects: { 'local\u0000proj_2': false },
+            } }));
+            eval(scripts.first);
+            assert.equal(window.states.at(-1), '1', 'Partial V3 permissions erased Rune projects');
+            eval(scripts.second);
+            assert.equal(window.states.at(-1), '0', 'V3 project override did not win by field');
+            assert.equal(window.secondReports, 1);
+            """,
+        )
+    }
+
+    @Test
+    fun autoAcceptStatePrefersRuneNamespacedSettings() {
+        runJavaScript(
+            mapOf(
+                "state" to
+                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                        "window.states.push(state)",
+                        projectID = "proj_1",
+                        rune = true,
+                    )!!,
+            ),
+            """
+            window.states = [];
+            const bareKey = 'settings.v3';
+            const namespacedKey = 'opencode.global.dat:settings.v3';
+            const runeKey = 'opencode.global.dat:rune.settings';
+            const settings = permissions => JSON.stringify({ general: {}, permissions });
+            localStorage.setItem(bareKey, settings({
+              autoApprove: true, autoApproveProjects: { 'local\u0000proj_1': false },
+            }));
+            const nativeSetItem = Storage.prototype.setItem;
+            const nativeRemoveItem = Storage.prototype.removeItem;
+            eval(scripts.state);
+            assert.equal(window.states.at(-1), '0');
+
+            // First namespaced key creation switches the authoritative generation immediately.
+            localStorage.setItem(namespacedKey, settings({
+              autoApprove: false, autoApproveProjects: { 'local\u0000proj_1': true },
+            }));
+            assert.equal(window.states.at(-1), '1');
+            localStorage.setItem(namespacedKey, settings({ autoApprove: false }));
+            assert.equal(window.states.at(-1), '0');
+
+            // Both generations are observed, but only the authoritative one supplies state.
+            const reports = window.states.length;
+            localStorage.setItem(bareKey, settings({ autoApprove: true }));
+            assert.equal(window.states.at(-1), '0');
+            assert.equal(window.states.length, reports + 1, 'The legacy generation was not observed');
+            nativeRemoveItem.call(localStorage, namespacedKey);
+            window.dispatchEvent(Object.assign(new Event('storage'), { key: namespacedKey }));
+            assert.equal(window.states.at(-1), '1', 'Removal did not fall back to bare settings');
+            nativeSetItem.call(localStorage, bareKey, settings({ autoApprove: false }));
+            window.dispatchEvent(Object.assign(new Event('storage'), { key: bareKey }));
+            assert.equal(window.states.at(-1), '0', 'A bare storage event was not observed');
+            localStorage.removeItem(bareKey);
+            assert.equal(window.states.at(-1), '0');
+
+            localStorage.setItem(bareKey, settings({ autoApprove: false }));
+            localStorage.setItem(namespacedKey, settings({ autoApprove: true }));
+            assert.equal(window.states.at(-1), '1', 'A later first key creation was missed');
+
+            localStorage.clear();
+            localStorage.setItem(runeKey, JSON.stringify({
+              showAgentPicker: true,
+              permissions: { autoApprove: false, projects: { 'local\u0000proj_1': true } },
+            }));
+            window.dispatchEvent(Object.assign(new Event('storage'), { key: runeKey }));
+            assert.equal(window.states.at(-1), '1', 'Pre-split Rune project permissions were ignored');
+            localStorage.setItem(namespacedKey, settings({ autoApprove: false }));
+            assert.equal(window.states.at(-1), '1', 'V3 overrode a pre-split Rune document');
             """,
         )
     }
@@ -268,11 +625,13 @@ class OpenCodeScriptBehaviorTest {
             document.querySelector = selector => selector.includes('canvas[data-rune-canvas]') ? canvas : null;
             document.activeElement = null;
             const namespaced = 'opencode.global.dat:settings.v3';
+            const runeKey = 'opencode.global.dat:rune.settings';
             const settings = value => JSON.stringify({ keybinds: { 'settings.open': value } });
-            const dispatchWith = async (namespacedRaw, bareRaw = null) => {
+            const dispatchWith = async (namespacedRaw, bareRaw = null, runeRaw = null) => {
               localStorage.clear();
               if (namespacedRaw !== null) localStorage.setItem(namespaced, namespacedRaw);
               if (bareRaw !== null) localStorage.setItem('settings.v3', bareRaw);
+              if (runeRaw !== null) localStorage.setItem(runeKey, runeRaw);
               events.length = 0;
               await eval(scripts.dispatch);
               return events.slice();
@@ -315,8 +674,121 @@ class OpenCodeScriptBehaviorTest {
               check(events[0], ',', 'Comma', { ctrlKey: true });
               events = await dispatchWith(null, settings('alt+j'));
               check(events[0], 'j', 'KeyJ', { altKey: true });
+              events = await dispatchWith(null, null, JSON.stringify({
+                showAgentPicker: true, keybinds: { 'settings.open': 'alt+j' },
+              }));
+              check(events[0], 'j', 'KeyJ', { altKey: true }, 'pre-split Rune keybinds');
+              events = await dispatchWith(settings('mod+comma'), null, JSON.stringify({
+                showAgentPicker: true, keybinds: { 'settings.open': 'alt+j' },
+              }));
+              check(events[0], 'j', 'KeyJ', { altKey: true }, 'pre-split Rune beats V3');
+              events = await dispatchWith(settings('mod+comma'), null, JSON.stringify({
+                keybinds: { 'settings.open': 'alt+j' },
+              }));
+              check(events[0], ',', 'Comma', { ctrlKey: true }, 'split V3 keybinds win');
+              events = await dispatchWith(null, settings('alt+k'), JSON.stringify({
+                keybinds: { 'settings.open': 'alt+j' },
+              }));
+              check(events[0], 'k', 'KeyK', { altKey: true }, 'split bare V3 keybinds win');
+              events = await dispatchWith(null, null, JSON.stringify({
+                keybinds: { 'settings.open': 'alt+j' },
+              }));
+              check(events[0], 'j', 'KeyJ', { altKey: true }, 'Rune-only split keybinds');
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """,
+        )
+    }
+
+    @Test
+    fun runePermissionOwnerGuardClearsOnlyChangedOwnersWithoutSolidWrites() {
+        runJavaScript(
+            mapOf(
+                "guard" to
+                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                        backendId = "native:project",
+                        canonicalDirectory = "/work/project",
+                    ),
+                "otherBackend" to
+                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                        backendId = "sbx:project",
+                        canonicalDirectory = "/work/project",
+                    ),
+                "otherDirectory" to
+                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                        backendId = "sbx:project",
+                        canonicalDirectory = "/work/other",
+                    ),
+            ),
+            """
+            const bareKey = 'settings.v3';
+            const namespacedKey = 'opencode.global.dat:settings.v3';
+            const runeKey = 'opencode.global.dat:rune.settings';
+            const ownerKey = 'opencode-intellij-permission-owner';
+            const solidEntries = {
+              'opencode-intellij-project': 'solid marker',
+              'opencode.global.dat:server': 'solid project',
+              'opencode.global.dat:layout.page': 'solid layout',
+              'opencode.window.browser.dat:tabs': 'solid tabs',
+            };
+            for (const [key, value] of Object.entries(solidEntries)) localStorage.setItem(key, value);
+            const settings = (locale, autoApprove) => JSON.stringify({
+              general: { locale }, permissions: { autoApprove },
+            });
+            localStorage.setItem(bareKey, settings('bare', true));
+            localStorage.setItem(runeKey, JSON.stringify({
+              showAgentPicker: true, general: { locale: 'rune' }, permissions: { autoApprove: true },
+            }));
+
+            // A profile without an owner marker is adopted without destroying its choices.
+            eval(scripts.guard);
+            assert.equal(JSON.parse(localStorage.getItem(bareKey)).permissions.autoApprove, true);
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).permissions.autoApprove, true);
+            assert.deepEqual(JSON.parse(localStorage.getItem(ownerKey)), {
+              backend: 'native:project', directory: '/work/project',
+            });
+
+            localStorage.setItem(namespacedKey, settings('namespaced', false));
+            eval(scripts.guard);
+            assert.equal(JSON.parse(localStorage.getItem(bareKey)).permissions.autoApprove, true);
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).permissions.autoApprove, false,
+              'A same-owner retry cleared live permissions');
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).permissions.autoApprove, true,
+              'A same-owner retry cleared legacy Rune permissions');
+
+            eval(scripts.otherBackend);
+            for (const key of [bareKey, namespacedKey, runeKey]) {
+              assert.equal(JSON.parse(localStorage.getItem(key)).permissions, undefined, key);
+            }
+            assert.equal(JSON.parse(localStorage.getItem(bareKey)).general.locale, 'bare');
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).general.locale, 'namespaced');
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).general.locale, 'rune');
+
+            localStorage.setItem(bareKey, settings('bare-again', true));
+            localStorage.setItem(namespacedKey, settings('namespaced-again', true));
+            localStorage.setItem(runeKey, JSON.stringify({
+              showAgentPicker: true, general: { locale: 'rune-again' }, permissions: { autoApprove: true },
+            }));
+            eval(scripts.otherBackend);
+            assert.equal(JSON.parse(localStorage.getItem(bareKey)).permissions.autoApprove, true);
+            assert.equal(JSON.parse(localStorage.getItem(namespacedKey)).permissions.autoApprove, true,
+              'An idempotent retry cleared new same-owner choices');
+            assert.equal(JSON.parse(localStorage.getItem(runeKey)).permissions.autoApprove, true,
+              'An idempotent retry cleared new legacy Rune choices');
+
+            eval(scripts.otherDirectory);
+            for (const key of [bareKey, namespacedKey, runeKey]) {
+              assert.equal(JSON.parse(localStorage.getItem(key)).permissions, undefined, key);
+            }
+            for (const [key, value] of Object.entries(solidEntries)) {
+              assert.equal(localStorage.getItem(key), value, key + ' was modified');
+            }
+            """,
+        )
+        assertNull(
+            OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(null, "/work/project"),
+        )
+        assertNull(
+            OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript("native:project", null),
         )
     }
 
