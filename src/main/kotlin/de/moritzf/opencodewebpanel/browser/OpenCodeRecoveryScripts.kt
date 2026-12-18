@@ -158,6 +158,19 @@ internal object OpenCodeRecoveryScripts {
               const isChunkFailure = (text) =>
                 /failed to fetch dynamically imported module/i.test(text) ||
                 (/failed to fetch|failed to load|instantiate/i.test(text) && isAssetUrl(text));
+              // Rune boot.js catches app.js/chunk-loader.js and Wasm rejections, then writes only
+              // error.message into its plain status div. Keep this adapter separate from the Solid
+              // classifiers above: status messages need boot-asset evidence, except bare fetch/Wasm
+              // errors accepted only while Rune's own boot document is still pending.
+              const isRuneBootAssetUrl = (value) =>
+                /(?:^|[^a-z0-9_.-])(?:app\.js|app_bg\.wasm|boot\.js|chunk-loader\.js)(?=$|[^a-z0-9_.\/-])/i.test(value);
+              const isRuneBootFailure = (text) =>
+                isRuneBootAssetUrl(text) &&
+                /failed to fetch|failed to load|instantiate|error loading|importing a module script failed|build version mismatch|webassembly\.compile/i.test(text);
+              const isPendingRuneBoot = () =>
+                !!document.querySelector('script#page[type="application/json"]') &&
+                !window.__runeWasm &&
+                !document.querySelector('canvas[data-rune-canvas]');
               let observer = null;
               const notify = (message) => {
                 if (notified) return;
@@ -198,6 +211,18 @@ internal object OpenCodeRecoveryScripts {
                 const value = fieldText(el);
                 if (isChunkFailure(value)) notify(value);
               };
+              const runeBootStatusSelector = 'div#status[data-kind="error"]';
+              const scanRuneBootStatus = (el) => {
+                if (notified || !el.isConnected || !el.matches(runeBootStatusSelector) ||
+                    !isPendingRuneBoot()) return;
+                const value = fieldText(el).trim();
+                if (!value) return;
+                // Chromium can reduce fetch(app_bg.wasm) to just "Failed to fetch". The exact
+                // boot document/pending checks above keep that bare form away from app errors.
+                const bareBootFailure = /^(?:typeerror:\s*)?failed to fetch$/i.test(value) ||
+                  /webassembly\.(?:compile|instantiate)(?:streaming)?\s*\(/i.test(value);
+                if (isRuneBootFailure(value) || bareBootFailure) notify(value);
+              };
               const pendingFields = new WeakSet();
               const queueScan = (el) => {
                 if (notified || !el.isConnected || !isReadOnlyField(el) || pendingFields.has(el)) return;
@@ -215,18 +240,27 @@ internal object OpenCodeRecoveryScripts {
                   const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
                   const field = target && target.closest(errorFieldSelector);
                   if (field) queueScan(field);
-                  mutation.addedNodes.forEach(node => visitMatchingElements(node, errorFieldSelector, queueScan));
+                  const bootStatus = target && target.closest(runeBootStatusSelector);
+                  if (bootStatus) scanRuneBootStatus(bootStatus);
+                  mutation.addedNodes.forEach(node => {
+                    visitMatchingElements(node, errorFieldSelector, queueScan);
+                    visitMatchingElements(node, runeBootStatusSelector, scanRuneBootStatus);
+                  });
                 }
               });
               const root = document.documentElement || document;
               observer.observe(root, {
                 childList: true, subtree: true, characterData: true,
-                attributes: true, attributeFilter: ['readonly', 'disabled'],
+                attributes: true, attributeFilter: ['readonly', 'disabled', 'data-kind'],
               });
               document.addEventListener('visibilitychange', () => {
-                if (!document.hidden) visitMatchingElements(document, errorFieldSelector, queueScan);
+                if (!document.hidden) {
+                  visitMatchingElements(document, errorFieldSelector, queueScan);
+                  visitMatchingElements(document, runeBootStatusSelector, scanRuneBootStatus);
+                }
               });
               visitMatchingElements(document, errorFieldSelector, queueScan);
+              visitMatchingElements(document, runeBootStatusSelector, scanRuneBootStatus);
             })();
         """
         return script.trimIndent()

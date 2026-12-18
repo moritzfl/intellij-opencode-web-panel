@@ -7,27 +7,42 @@ import java.awt.datatransfer.Transferable
 internal object OpenCodeClipboardText {
     const val MAX_CHARS = 2_000_000
 
+    sealed interface ReadResult {
+        data class Text(val value: String) : ReadResult
+
+        data object TooLarge : ReadResult
+
+        data object Unavailable : ReadResult
+    }
+
     fun supports(transferable: Transferable): Boolean = flavors(transferable).isNotEmpty()
 
-    fun read(transferable: Transferable): String? {
+    fun read(transferable: Transferable): String? =
+        (readResult(transferable) as? ReadResult.Text)?.value
+
+    fun readResult(transferable: Transferable): ReadResult {
         for (flavor in flavors(transferable)) {
-            val text = runCatching {
+            val result = runCatching {
                 flavor.getReaderForText(transferable).use { reader ->
                     val result = StringBuilder()
                     val chunk = CharArray(8_192)
                     while (true) {
                         val count = reader.read(chunk)
                         if (count < 0) break
-                        if (result.length + count > MAX_CHARS) return null
+                        if (result.length + count > MAX_CHARS) return@use ReadResult.TooLarge
                         result.append(chunk, 0, count)
                     }
-                    result.toString()
+                    ReadResult.Text(result.toString())
                 }
             }
-                .getOrNull()
-            if (!text.isNullOrEmpty()) return text
+                .getOrElse { ReadResult.Unavailable }
+            when (result) {
+                is ReadResult.TooLarge -> return result
+                is ReadResult.Text -> if (result.value.isNotEmpty()) return result
+                else -> {}
+            }
         }
-        return null
+        return ReadResult.Unavailable
     }
 
     private fun flavors(transferable: Transferable): List<DataFlavor> = runCatching {

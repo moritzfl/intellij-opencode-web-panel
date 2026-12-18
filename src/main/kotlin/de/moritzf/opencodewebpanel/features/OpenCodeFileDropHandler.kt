@@ -70,6 +70,19 @@ internal class OpenCodeFileDropHandler(
     internal companion object {
         private const val MAX_DROPPED_FILE_BYTES = 5L * 1024L * 1024L
         private const val MAX_DROPPED_FILES_TOTAL_BYTES = 10L * 1024L * 1024L
+        internal const val MAX_DROPPED_PAYLOADS = 32
+
+        /** Reference, file and image counts after applying one combined payload budget. */
+        internal fun payloadCounts(references: Int, files: Int, images: Int): IntArray {
+            val cappedReferences = references.coerceAtLeast(0).coerceAtMost(MAX_DROPPED_PAYLOADS)
+            val cappedFiles =
+                files.coerceAtLeast(0).coerceAtMost(MAX_DROPPED_PAYLOADS - cappedReferences)
+            val cappedImages =
+                images
+                    .coerceAtLeast(0)
+                    .coerceAtMost(MAX_DROPPED_PAYLOADS - cappedReferences - cappedFiles)
+            return intArrayOf(cappedReferences, cappedFiles, cappedImages)
+        }
 
         // Bound for clipboard images before decoding into an ARGB buffer (4 bytes per pixel):
         // covers even large retina screenshots while keeping the transient buffer ~100 MB.
@@ -404,16 +417,26 @@ internal class OpenCodeFileDropHandler(
                 emptyList()
             }
         // File/image owners advertise incidental text (paths, HTML captions). Read only one
-        // payload.
-        val text =
+        // payload, preserving an oversized result as distinct from an unavailable flavor.
+        val textResult =
             if (files.isEmpty() && pendingImages.isEmpty()) {
-                transferables.firstNotNullOfOrNull { droppedTextPayload(it) }
+                transferables.firstNotNullOfOrNull { droppedTextPayloadResult(it) }
             } else null
+        if (textResult === OpenCodeClipboardText.ReadResult.TooLarge) {
+            showFileDropWarning(
+                listOf(
+                    "The clipboard text exceeds the ${OpenCodeClipboardText.MAX_CHARS} character limit.",
+                ),
+            )
+            return true // Consume the oversized paste; never replay it through native Paste.
+        }
+        val text = (textResult as? OpenCodeClipboardText.ReadResult.Text)?.value
         if (
             files.isEmpty() &&
                 pendingImages.isEmpty() &&
                 text == null &&
-                waylandClipboardReader == null
+                waylandClipboardReader == null &&
+                textResult == null
         )
             return false
         return dispatchDroppedData(files, text, pendingImages, clipboardPaste = true)
@@ -435,6 +458,7 @@ internal class OpenCodeFileDropHandler(
         val projectDirectory = openCodeProjectDirectory()
         val connection = serverManager.getConnection() ?: return false
         val serverUrl = connection.browserUrl
+        val initialPageUrl = browser.cefBrowser.url ?: return false
         val documentRevision = browserDocumentRevision()
         val batchID = "${if (clipboardPaste) "paste" else "drop"}-${nextDropID.incrementAndGet()}"
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
@@ -442,6 +466,7 @@ internal class OpenCodeFileDropHandler(
             val current = serverManager.getConnection()
             current != null &&
                 !isDisposed() &&
+                initialPageUrl == browser.cefBrowser.url &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
                 dispatchContextMatches(
                     initialDocumentRevision = documentRevision,
@@ -470,7 +495,11 @@ internal class OpenCodeFileDropHandler(
             pendingPastes[batchID] = PendingPaste(contextIsCurrent, timeout)
             pasteAlarm.addRequest(timeout, 30_000)
             browser.cefBrowser.executeJavaScript(
-                OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(batchID, enabled = true)!!,
+                OpenCodeBrowserSnippets.buildCaptureClipboardPasteScriptAtPage(
+                    batchID,
+                    enabled = true,
+                    requiredPageUrl = initialPageUrl,
+                )!!,
                 rootUrl,
                 0,
             )
@@ -529,10 +558,31 @@ internal class OpenCodeFileDropHandler(
                 } else {
                     PreparedDroppedImages(emptyList(), emptyList())
                 }
-            val warnings = selection.rejectionMessages + preparedImages.rejectionMessages
+            val counts =
+                payloadCounts(
+                    textDrops.size,
+                    selection.acceptedFiles.size,
+                    preparedImages.payloads.size,
+                )
+            val payloadTextDrops = textDrops.take(counts[0])
+            val payloadFiles = selection.acceptedFiles.take(counts[1])
+            val payloadImages = preparedImages.payloads.take(counts[2])
+            val capWarning =
+                if (
+                    textDrops.size + selection.acceptedFiles.size + preparedImages.payloads.size >
+                        MAX_DROPPED_PAYLOADS
+                ) {
+                    listOf(
+                        "At most $MAX_DROPPED_PAYLOADS files and references can be included at once.",
+                    )
+                } else {
+                    emptyList()
+                }
+            val warnings =
+                selection.rejectionMessages + preparedImages.rejectionMessages + capWarning
             if (warnings.isNotEmpty()) showFileDropWarning(warnings)
             val payloads =
-                selection.acceptedFiles.mapNotNull {
+                payloadFiles.mapNotNull {
                     droppedFilePayload(it).also { payload ->
                         if (payload == null)
                             showFileDropWarning(
@@ -541,26 +591,27 @@ internal class OpenCodeFileDropHandler(
                                 ),
                             )
                     }
-                } + preparedImages.payloads
-            if (!clipboardPaste && textDrops.isEmpty() && payloads.isEmpty()) return@execute
+                } + payloadImages
+            if (!clipboardPaste && payloadTextDrops.isEmpty() && payloads.isEmpty()) return@execute
             ApplicationManager.getApplication().invokeLater {
                 if (clipboardPaste && batchID !in pendingPastes) return@invokeLater
                 if (contextIsCurrent()) {
                     val script =
                         if (clipboardPaste)
-                            OpenCodeBrowserSnippets.buildClipboardPasteScript(
+                            OpenCodeBrowserSnippets.buildClipboardPasteScriptAtPage(
                                 files = payloads,
                                 text = data.text,
-                                fileReferences = textDrops,
+                                fileReferences = payloadTextDrops,
                                 batchId = batchID,
                                 resultCallback = dropResultQuery.inject("batchId + '\\n' + result"),
                                 enabled = true,
                                 nativeFallback = nativeFallback,
+                                requiredPageUrl = initialPageUrl,
                             )
                         else
-                            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+                            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScriptAtPage(
                                 payloads,
-                                textPlain = textDrops,
+                                textPlain = payloadTextDrops,
                                 enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,
                                 batchId = batchID,
                                 resultCallback =
@@ -568,6 +619,7 @@ internal class OpenCodeFileDropHandler(
                                         "batchId + '\\n' + (accepted ? '1' : '0')",
                                     ),
                                 focusPrompt = isFocusInsideBrowser(),
+                                requiredPageUrl = initialPageUrl,
                             )
                     if (script != null) {
                         val dispatch = {
@@ -724,6 +776,13 @@ internal class OpenCodeFileDropHandler(
     private fun droppedTextPayload(transferable: Transferable): String? {
         return OpenCodeClipboardText.read(transferable)
     }
+
+    private fun droppedTextPayloadResult(
+        transferable: Transferable,
+    ): OpenCodeClipboardText.ReadResult? =
+        OpenCodeClipboardText.readResult(transferable).takeUnless {
+            it === OpenCodeClipboardText.ReadResult.Unavailable
+        }
 
     private fun showFileDropWarning(rejectionMessages: List<String>) {
         if (!ApplicationManager.getApplication().isDispatchThread) {

@@ -408,6 +408,7 @@ internal class OpenCodeSystemNotifications(
                     OpenCodeServerProtocol.QUESTION_LIST_PATH,
                     directory,
                     wireProtocol = wireProtocol,
+                    version = connection.version,
                 )
             val permissionValues = (permissions as? OpenCodeProtocolResult.Success)?.value
             val questionValues = (questions as? OpenCodeProtocolResult.Success)?.value

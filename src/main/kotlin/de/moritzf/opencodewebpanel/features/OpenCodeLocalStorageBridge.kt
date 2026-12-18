@@ -15,12 +15,17 @@ internal class OpenCodeLocalStorageBridge(
     private val syncCallback: () -> String?,
 ) {
     fun restore(frameUrl: String?) {
-        val serverUrl = serverManager.getBrowserUrl() ?: return
+        val connection = serverManager.getConnection() ?: return
+        val serverUrl = connection.browserUrl
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return
         val snapshot =
             OpenCodeSettingsState.getInstance().localStorageSnapshot(serverManager.backendId)
         val script =
-            OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(snapshot) ?: return
+            OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                snapshot,
+                rune = OpenCodeServerProtocol.isRuneWebUi(connection.version),
+            ) ?: return
+        if (!connection.sameProcess(serverManager.getConnection())) return
         browser.cefBrowser.executeJavaScript(
             script,
             OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
@@ -29,10 +34,12 @@ internal class OpenCodeLocalStorageBridge(
     }
 
     fun installSync(frameUrl: String?) {
-        val serverUrl = serverManager.getBrowserUrl() ?: return
+        val connection = serverManager.getConnection() ?: return
+        val serverUrl = connection.browserUrl
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return
         val script =
             OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(syncCallback()) ?: return
+        if (!connection.sameProcess(serverManager.getConnection())) return
         browser.cefBrowser.executeJavaScript(
             script,
             OpenCodeServerProtocol.buildServerRootUrl(serverUrl),

@@ -53,6 +53,12 @@ internal object OpenCodeBrowserSnippets {
             sharedProjectRoot,
         )
 
+    fun buildRunePermissionOwnerGuardScript(
+        backendId: String?,
+        canonicalDirectory: String?,
+    ): String? =
+        OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(backendId, canonicalDirectory)
+
     /**
      * User-invoked escape hatch (not an injection feature): wipes the page's localStorage and
      * sessionStorage so a bad persisted value — a corrupt seeded project state or a mirrored
@@ -65,12 +71,26 @@ internal object OpenCodeBrowserSnippets {
     fun buildRestoreOpenCodeLocalStorageScript(snapshot: String?): String? =
         OpenCodeStorageScripts.buildRestoreOpenCodeLocalStorageScript(snapshot)
 
+    fun buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+        snapshot: String?,
+        rune: Boolean,
+    ): String? =
+        OpenCodeStorageScripts.buildRestoreOpenCodeLocalStorageScriptAtFrontend(snapshot, rune)
+
     fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? =
         OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(openStorageCallback)
 
-    /** Reports OpenCode 2's native auto-accept state; see [buildAutoAcceptStateScript]. */
+    /** Reports OpenCode 2's native auto-accept state using the original Solid/V3 reader. */
     fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? =
         OpenCodeStorageScripts.buildAutoAcceptStateScript(stateCallback, projectID)
+
+    /** Reports Auto-Accept using the selected frontend's authoritative settings documents. */
+    fun buildAutoAcceptStateScriptAtFrontend(
+        stateCallback: String?,
+        projectID: String? = null,
+        rune: Boolean = false,
+    ): String? =
+        OpenCodeStorageScripts.buildAutoAcceptStateScriptAtFrontend(stateCallback, projectID, rune)
 
     /** Dispatches a remapped IntelliJ action through OpenCode's current page-local command map. */
     fun buildShortcutDispatchScript(
@@ -261,10 +281,8 @@ internal object OpenCodeBrowserSnippets {
      * same preview — placed above the row when the drawer sits at the viewport bottom. Must be
      * removable by reload (safeguard); the builder returns null when disabled.
      *
-     * The Rune overload instead uses the canvas accessibility mirror. It reads session tabs by
-     * their accessible title, refreshes a bounded session/project index per hover, and shows a
-     * preview only for a globally unique title with a known directory. This avoids stale title
-     * cache entries and wrong-worktree guesses; Rune Home rows are not currently targeted.
+     * Rune 2.6 provides its own session-only preview, so the Rune overload returns null rather than
+     * installing a duplicate card or guessing session identity from a tab title.
      */
     fun buildPathHoverPreviewScript(
         enabled: Boolean,
@@ -276,7 +294,7 @@ internal object OpenCodeBrowserSnippets {
         wireProtocol: OpenCodeWireProtocol,
         rune: Boolean,
     ): String? {
-        if (rune) return if (enabled) OpenCodeRuneOverlays.buildPathHoverPreviewScript() else null
+        if (rune) return null
         return OpenCodePathHoverScripts.buildPathHoverPreviewScript(
             enabled,
             clampTabPreviewDelay = wireProtocol != OpenCodeWireProtocol.V2_CLI,
@@ -338,6 +356,26 @@ internal object OpenCodeBrowserSnippets {
             focusPrompt,
         )
 
+    /** Route-pinned variant used when asynchronous delivery must not follow SPA navigation. */
+    fun buildDispatchDroppedFilesScriptAtPage(
+        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
+        textPlain: List<String> = emptyList(),
+        enabled: Boolean = true,
+        batchId: String? = null,
+        resultCallback: String? = null,
+        focusPrompt: Boolean = false,
+        requiredPageUrl: String,
+    ): String? =
+        OpenCodeClipboardScripts.buildDispatchDroppedFilesScriptAtPage(
+            files,
+            textPlain,
+            enabled,
+            batchId,
+            resultCallback,
+            focusPrompt,
+            requiredPageUrl,
+        )
+
     /**
      * Renderer liveness heartbeat for the JVM-side
      * [de.moritzf.opencodewebpanel.toolWindow.OpenCodeRendererWatchdog]. A dead renderer never
@@ -352,6 +390,17 @@ internal object OpenCodeBrowserSnippets {
     /** Capture the destination before background image/file preparation, without changing focus. */
     fun buildCaptureClipboardPasteScript(batchId: String, enabled: Boolean): String? =
         OpenCodeClipboardScripts.buildCaptureClipboardPasteScript(batchId, enabled)
+
+    fun buildCaptureClipboardPasteScriptAtPage(
+        batchId: String,
+        enabled: Boolean,
+        requiredPageUrl: String,
+    ): String? =
+        OpenCodeClipboardScripts.buildCaptureClipboardPasteScriptAtPage(
+            batchId,
+            enabled,
+            requiredPageUrl,
+        )
 
     /**
      * Deliver one IDE clipboard snapshot to its original focused field. A synthetic paste has no
@@ -376,6 +425,27 @@ internal object OpenCodeBrowserSnippets {
             resultCallback,
             enabled,
             nativeFallback,
+        )
+
+    fun buildClipboardPasteScriptAtPage(
+        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
+        text: String?,
+        fileReferences: List<String>,
+        batchId: String,
+        resultCallback: String?,
+        enabled: Boolean,
+        nativeFallback: Boolean = false,
+        requiredPageUrl: String,
+    ): String? =
+        OpenCodeClipboardScripts.buildClipboardPasteScriptAtPage(
+            files,
+            text,
+            fileReferences,
+            batchId,
+            resultCallback,
+            enabled,
+            nativeFallback,
+            requiredPageUrl,
         )
 
     fun buildFileLinkHandlerScript(

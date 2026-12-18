@@ -175,6 +175,7 @@ internal class OpenCodeAgentStatusTracker(
                         directory,
                         server.wireProtocol,
                         OpenCodeServerBackend.isSharedService(backendId()),
+                        server.version,
                     )
             if (!seedIdentityIsCurrent(epoch, directory, server)) return@executeAsync
             var retry = false
@@ -259,6 +260,7 @@ private fun loadAgentStatusSnapshot(
     directory: String,
     wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
     shared: Boolean,
+    version: String? = null,
 ): OpenCodeAgentStatusSnapshot {
     val permissions =
         OpenCodeServerProtocol.fetchPendingRequestIds(
@@ -275,6 +277,7 @@ private fun loadAgentStatusSnapshot(
             OpenCodeServerProtocol.QUESTION_LIST_PATH,
             directory,
             wireProtocol = wireProtocol,
+            version = version,
         )
     return OpenCodeAgentStatusSnapshot(
         busySessionIds =

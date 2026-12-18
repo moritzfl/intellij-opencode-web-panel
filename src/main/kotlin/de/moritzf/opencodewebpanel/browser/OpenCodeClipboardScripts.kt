@@ -12,6 +12,25 @@ internal object OpenCodeClipboardScripts {
         batchId: String? = null,
         resultCallback: String? = null,
         focusPrompt: Boolean = false,
+    ): String? =
+        buildDispatchDroppedFilesScriptAtPage(
+            files,
+            textPlain,
+            enabled,
+            batchId,
+            resultCallback,
+            focusPrompt,
+            requiredPageUrl = null,
+        )
+
+    fun buildDispatchDroppedFilesScriptAtPage(
+        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
+        textPlain: List<String> = emptyList(),
+        enabled: Boolean = true,
+        batchId: String? = null,
+        resultCallback: String? = null,
+        focusPrompt: Boolean = false,
+        requiredPageUrl: String? = null,
     ): String? {
         val textEntries = textPlain.filter { it.isNotBlank() }
         if (!enabled || (files.isEmpty() && textEntries.isEmpty())) return null
@@ -74,6 +93,12 @@ internal object OpenCodeClipboardScripts {
                     report.trimIndent()
                 }
                 .orEmpty()
+        val routeGuard =
+            requiredPageUrl
+                ?.let {
+                    "if (location.href !== '${escapeJavaScript(it)}') { report(false); return; }"
+                }
+                .orEmpty()
         @Language("JavaScript")
         val script =
             """
@@ -83,6 +108,7 @@ internal object OpenCodeClipboardScripts {
               const report = (accepted) => {
                 $reportResult
               };
+              $routeGuard
               if (typeof DataTransfer !== 'function' || typeof File !== 'function' ||
                   typeof DragEvent !== 'function' || typeof ClipboardEvent !== 'function') {
                 console.warn('OpenCode Web Panel could not dispatch dropped files: browser drag APIs unavailable');
@@ -153,12 +179,24 @@ internal object OpenCodeClipboardScripts {
         return script.trimIndent()
     }
 
-    fun buildCaptureClipboardPasteScript(batchId: String, enabled: Boolean): String? {
+    fun buildCaptureClipboardPasteScript(batchId: String, enabled: Boolean): String? =
+        buildCaptureClipboardPasteScriptAtPage(batchId, enabled, requiredPageUrl = null)
+
+    fun buildCaptureClipboardPasteScriptAtPage(
+        batchId: String,
+        enabled: Boolean,
+        requiredPageUrl: String? = null,
+    ): String? {
         if (!enabled) return null
+        val routeGuard =
+            requiredPageUrl
+                ?.let { "if (location.href !== '${escapeJavaScript(it)}') return;" }
+                .orEmpty()
         @Language("JavaScript")
         val script =
             """
             (() => {
+              $routeGuard
               const id = '${escapeJavaScript(batchId)}';
               const targets = window.__opencodeIntellijPasteTargets ||= new Map();
               targets.set(id, { target: document.activeElement, href: location.href });
@@ -177,6 +215,27 @@ internal object OpenCodeClipboardScripts {
         resultCallback: String?,
         enabled: Boolean,
         nativeFallback: Boolean = false,
+    ): String? =
+        buildClipboardPasteScriptAtPage(
+            files,
+            text,
+            fileReferences,
+            batchId,
+            resultCallback,
+            enabled,
+            nativeFallback,
+            requiredPageUrl = null,
+        )
+
+    fun buildClipboardPasteScriptAtPage(
+        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
+        text: String?,
+        fileReferences: List<String>,
+        batchId: String,
+        resultCallback: String?,
+        enabled: Boolean,
+        nativeFallback: Boolean = false,
+        requiredPageUrl: String? = null,
     ): String? {
         if (!enabled || resultCallback == null) return null
         val entries =
@@ -185,6 +244,12 @@ internal object OpenCodeClipboardScripts {
             }
         val references = fileReferences.joinToString(",") { "'${escapeJavaScript(it)}'" }
         val textLiteral = text?.let { "'${escapeJavaScript(it)}'" } ?: "null"
+        val routeGuard =
+            requiredPageUrl
+                ?.let {
+                    "if (location.href !== '${escapeJavaScript(it)}') { report('stale'); return; }"
+                }
+                .orEmpty()
         @Language("JavaScript")
         val script =
             """
@@ -194,6 +259,7 @@ internal object OpenCodeClipboardScripts {
               const targets = window.__opencodeIntellijPasteTargets;
               const captured = targets?.get(batchId);
               targets?.delete(batchId);
+              $routeGuard
               const target = captured?.target;
               if (!target?.isConnected || captured.href !== location.href || document.activeElement !== target) {
                 report('stale');
@@ -224,6 +290,7 @@ internal object OpenCodeClipboardScripts {
                 return;
               }
               let handled = false;
+              let rejected = false;
               const dropTarget = document.querySelector('canvas[data-rune-canvas]') || target;
               const dropPoint = () => {
                 const composer = document.querySelector('#composer');
@@ -251,11 +318,18 @@ internal object OpenCodeClipboardScripts {
                   const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer });
                   target.dispatchEvent(event);
                   if (event.defaultPrevented) handled = true;
-                  else if (!entries.length && text !== null && document.activeElement === target) {
-                    handled = document.execCommand('insertText', false, text) || handled;
+                  else {
+                    let textAccepted = false;
+                    if (!entries.length && text !== null && document.activeElement === target) {
+                      textAccepted = document.execCommand('insertText', false, text);
+                      handled = textAccepted || handled;
+                    }
+                    // A successful text fallback completes the batch. Otherwise, an earlier
+                    // accepted payload makes this a rejection; with none, native paste is safe.
+                    if (handled && !textAccepted) rejected = true;
                   }
                 }
-                report(handled ? 'accepted' : 'native');
+                report(rejected ? 'rejected' : (handled ? 'accepted' : 'native'));
               } catch (_) {
                 // An exception after dispatch cannot prove that nothing was inserted.
                 report('rejected');

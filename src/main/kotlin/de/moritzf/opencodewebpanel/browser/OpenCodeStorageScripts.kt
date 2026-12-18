@@ -7,17 +7,86 @@ import org.intellij.lang.annotations.Language
 
 internal object OpenCodeStorageScripts {
     @Language("JavaScript")
+    private val SETTINGS_KEYS_JS =
+        """
+        const bareSettingsKey = 'settings.v3';
+        const namespacedSettingsKey = 'opencode.global.dat:settings.v3';
+        const runeSettingsKey = 'opencode.global.dat:rune.settings';
+        // Rune migrates the bare key only while the namespaced key is absent. Once created,
+        // even an empty or malformed namespaced value is authoritative.
+        const authoritativeSettingsKey = () =>
+          window.localStorage.getItem(namespacedSettingsKey) !== null
+            ? namespacedSettingsKey : bareSettingsKey;
+        const isV3SettingsKey = (key) => key === bareSettingsKey || key === namespacedSettingsKey;
+        const isSettingsKey = (key) => isV3SettingsKey(key) || key === runeSettingsKey;
+        const readSettingsJson = (key) => {
+          const raw = window.localStorage.getItem(key);
+          if (raw === null) return undefined;
+          try {
+            const parsed = JSON.parse(raw);
+            return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+          } catch (_) { return null; }
+        };
+        const settingsObject = (value) => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        const readSolidSettings = () => {
+          const value = readSettingsJson(authoritativeSettingsKey());
+          return value === null ? null : settingsObject(value);
+        };
+        const mergeRunePermissions = (rune, v3) => {
+          const left = settingsObject(rune?.permissions);
+          const right = settingsObject(v3?.permissions);
+          if (rune?.permissions == null && v3?.permissions == null) return undefined;
+          const merged = Object.assign({}, left, right);
+          for (const key of ['projects', 'autoApproveProjects']) {
+            if (left[key] != null || right[key] != null) {
+              merged[key] = Object.assign({}, settingsObject(left[key]), settingsObject(right[key]));
+            }
+          }
+          return merged;
+        };
+        const readRuneSettings = () => {
+          const runeValue = readSettingsJson(runeSettingsKey);
+          const rune = settingsObject(runeValue);
+          // A flat pre-split document is complete and wins without consulting V3.
+          if (Object.prototype.hasOwnProperty.call(rune, 'showAgentPicker')) return rune;
+          const v3Value = window.localStorage.getItem(namespacedSettingsKey) === null
+            ? readSettingsJson(bareSettingsKey) : readSettingsJson(namespacedSettingsKey);
+          // Missing keys are different from malformed authoritative data. The latter must not
+          // turn into an empty permission set and flip a live Auto-Accept toggle.
+          if (runeValue === null || v3Value === null) return null;
+          const v3 = settingsObject(v3Value);
+          const merged = Object.assign({}, rune, v3);
+          if (v3.keybinds == null && rune.keybinds != null) merged.keybinds = rune.keybinds;
+          const permissions = mergeRunePermissions(rune, v3);
+          if (permissions !== undefined) merged.permissions = permissions;
+          return merged;
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
     private val PERMISSION_SETTINGS_JS =
         """
-        const settingsKey = window.localStorage.getItem('opencode.global.dat:settings.v3') !== null
-          ? 'opencode.global.dat:settings.v3' : 'settings.v3';
+        $SETTINGS_KEYS_JS
+        const stripPermissions = (parsed) => {
+          if (typeof parsed === 'string') {
+            const inner = JSON.parse(parsed);
+            const stripped = stripPermissions(inner);
+            return stripped === inner ? parsed : JSON.stringify(stripped);
+          }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+              Object.hasOwn(parsed, 'permissions')) {
+            const copy = { ...parsed };
+            delete copy.permissions;
+            return copy;
+          }
+          return parsed;
+        };
         const withoutPermissionSettings = (value) => {
           try {
-            const settings = JSON.parse(value);
-            if (settings && Object.hasOwn(settings, 'permissions')) {
-              delete settings.permissions;
-              return JSON.stringify(settings);
-            }
+            const parsed = JSON.parse(value);
+            const stripped = stripPermissions(parsed);
+            return stripped === parsed ? value : JSON.stringify(stripped);
           } catch (_) {}
           return value;
         };
@@ -30,9 +99,23 @@ internal object OpenCodeStorageScripts {
         $PERSISTED_STORAGE_KEY_FILTER_JS
         $PERMISSION_SETTINGS_JS
         const mirrorValue = (key, value) => rewriteLoopbackServerRefs(
-          key === 'settings.v3' || key === 'opencode.global.dat:settings.v3'
-            ? withoutPermissionSettings(value) : value
+          isSettingsKey(key) ? withoutPermissionSettings(value) : value
         );
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    private val SAME_WORKTREE_JS =
+        """
+        const sameWorktree = (left, right) => {
+          if (typeof left !== 'string' || typeof right !== 'string') return false;
+          const norm = (value) => {
+            let next = value.replace(/\\/g, '/').replace(/\/+$/g, '');
+            if (/^[A-Za-z]:\//.test(next) || next.startsWith('//')) next = next.toLowerCase();
+            return next;
+          };
+          return norm(left) === norm(right);
+        };
         """
             .trimIndent()
 
@@ -91,9 +174,10 @@ internal object OpenCodeStorageScripts {
                 const differentOwner = rawOwner !== null &&
                   (previousOwner?.backend !== '$backend' || !sameWorktree(previousOwner?.directory, directory));
                 if (differentOwner || (previous !== null && !sameWorktree(previous, directory))) {
-                  const current = window.localStorage.getItem(settingsKey);
+                  const currentKey = authoritativeSettingsKey();
+                  const current = window.localStorage.getItem(currentKey);
                   const cleared = withoutPermissionSettings(current);
-                  if (cleared !== current) window.localStorage.setItem(settingsKey, cleared);
+                  if (cleared !== current) window.localStorage.setItem(currentKey, cleared);
                 }
                 if (rawOwner !== owner) window.localStorage.setItem(ownerKey, owner);
                 """
@@ -108,15 +192,7 @@ internal object OpenCodeStorageScripts {
               const directory = '$${directory}';
               const scope = 'local';
               $$originGuard
-              const sameWorktree = (left, right) => {
-                if (typeof left !== 'string' || typeof right !== 'string') return false;
-                const norm = (value) => {
-                  let next = value.replace(/\\/g, '/').replace(/\/+$/g, '');
-                  if (/^[A-Za-z]:\//.test(next) || next.startsWith('//')) next = next.toLowerCase();
-                  return next;
-                };
-                return norm(left) === norm(right);
-              };
+              $$SAME_WORKTREE_JS
               const markerKey = 'opencode-intellij-project';
               try {
                 const previous = window.localStorage.getItem(markerKey);
@@ -180,6 +256,50 @@ internal object OpenCodeStorageScripts {
               }
             })();
         """
+        return script.trimIndent()
+    }
+
+    /**
+     * Isolates native auto-accept choices when a Rune origin changes backend or canonical
+     * directory. Runs at document start and is idempotent for retries. Unlike
+     * [buildOpenProjectScript], this guard never writes Solid project markers, project preferences,
+     * or session tabs.
+     */
+    fun buildRunePermissionOwnerGuardScript(
+        backendId: String?,
+        canonicalDirectory: String?,
+    ): String? {
+        if (backendId.isNullOrBlank() || canonicalDirectory.isNullOrBlank()) return null
+        val backend = escapeJavaScript(backendId)
+        val directory = escapeJavaScript(canonicalDirectory)
+        @Language("JavaScript")
+        val script =
+            """
+            (() => {
+              const directory = '$directory';
+              $SAME_WORKTREE_JS
+              try {
+                $PERMISSION_SETTINGS_JS
+                const ownerKey = 'opencode-intellij-permission-owner';
+                const owner = JSON.stringify({ backend: '$backend', directory });
+                const rawOwner = window.localStorage.getItem(ownerKey);
+                let previousOwner;
+                try { previousOwner = JSON.parse(rawOwner); } catch (_) {}
+                const differentOwner = rawOwner !== null &&
+                  (previousOwner?.backend !== '$backend' || !sameWorktree(previousOwner?.directory, directory));
+                if (differentOwner) {
+                  // All generations are one logical settings profile. Clear every live copy so
+                  // a later migration cannot resurrect the previous owner's permissions.
+                  for (const key of [namespacedSettingsKey, bareSettingsKey, runeSettingsKey]) {
+                    const current = window.localStorage.getItem(key);
+                    const cleared = withoutPermissionSettings(current);
+                    if (cleared !== current) window.localStorage.setItem(key, cleared);
+                  }
+                }
+                if (rawOwner !== owner) window.localStorage.setItem(ownerKey, owner);
+              } catch (_) {}
+            })();
+            """
         return script.trimIndent()
     }
 
@@ -250,9 +370,18 @@ internal object OpenCodeStorageScripts {
      * session's project ID, which is the state shown on Home and on builds before 2.0.28. A
      * conversation's own project override is resolved JVM-side from [projectID] when present.
      */
-    fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? {
+    fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? =
+        buildAutoAcceptStateScriptAtFrontend(stateCallback, projectID, rune = false)
+
+    fun buildAutoAcceptStateScriptAtFrontend(
+        stateCallback: String?,
+        projectID: String? = null,
+        rune: Boolean = false,
+    ): String? {
         if (stateCallback == null) return null
         val project = projectID?.let { "'${escapeJavaScript(it)}'" } ?: "undefined"
+        val reader = if (rune) "readRuneSettings" else "readSolidSettings"
+        val observer = if (rune) "isSettingsKey" else "isV3SettingsKey"
         @Language("JavaScript")
         val script =
             """
@@ -260,16 +389,16 @@ internal object OpenCodeStorageScripts {
               // Each SPA selection gets its own project and JVM revision, even in one document.
               const projectID = $project;
               const scope = 'local';
-              const settingsKey = window.localStorage.getItem('opencode.global.dat:settings.v3') !== null
-                ? 'opencode.global.dat:settings.v3' : 'settings.v3';
+              const runeFrontend = ${rune};
+              $SETTINGS_KEYS_JS
               const read = () => {
                 try {
-                  const raw = window.localStorage.getItem(settingsKey);
-                  const settings = raw ? JSON.parse(raw) : undefined;
+                  const settings = ${reader}();
+                  if (settings === null) return '';
                   const permissions = settings?.permissions;
-                  const enabled = projectID
-                    ? permissions?.autoApproveProjects?.[scope + '\u0000' + projectID] ?? permissions?.autoApprove
-                    : permissions?.autoApprove;
+                  const override = permissions?.autoApproveProjects?.[scope + '\u0000' + projectID] ??
+                    (runeFrontend ? permissions?.projects?.[scope + '\u0000' + projectID] : undefined);
+                  const enabled = projectID ? override ?? permissions?.autoApprove : permissions?.autoApprove;
                   return enabled === true ? '1' : '0';
                 } catch (_) {
                   return '';
@@ -286,14 +415,15 @@ internal object OpenCodeStorageScripts {
               if (installed) return;
               const refresh = () => window.__opencodeIntellijAutoAcceptStateReport();
               window.addEventListener('storage', (event) => {
-                if (event.key === settingsKey || event.key === null) refresh();
+                if (${observer}(event.key) || event.key === null) refresh();
               });
               for (const method of ['setItem', 'removeItem', 'clear']) {
                 const previous = Storage.prototype[method];
                 Storage.prototype[method] = function(key) {
                   const result = previous.apply(this, arguments);
                   try {
-                    if (this === window.localStorage && (method === 'clear' || key === settingsKey)) refresh();
+                    if (this === window.localStorage &&
+                        (method === 'clear' || ${observer}(String(key)))) refresh();
                   } catch (_) {}
                   return result;
                 };
@@ -308,17 +438,79 @@ internal object OpenCodeStorageScripts {
         val script =
             """
             (() => {
+              // Explicit user reset is the one operation allowed to erase saved tip history.
+              window.__opencodeIntellijClearWebState = true;
               try { window.localStorage.clear(); } catch (_) {}
               try { window.sessionStorage.clear(); } catch (_) {}
+              delete window.__opencodeIntellijClearWebState;
             })();
         """
         return script.trimIndent()
     }
 
-    fun buildRestoreOpenCodeLocalStorageScript(snapshot: String?): String? {
+    fun buildRestoreOpenCodeLocalStorageScript(snapshot: String?): String? =
+        buildRestoreOpenCodeLocalStorageScriptAtFrontend(snapshot, rune = false)
+
+    fun buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+        snapshot: String?,
+        rune: Boolean,
+    ): String? {
         val text = snapshot?.trim().orEmpty()
         if (text.isBlank() || text == "{}") return null
         val payload = escapeJavaScript(text)
+        val settingsRestore =
+            if (rune) {
+                """
+                // Pre-split Rune is one complete document. Split Rune and V3 are complementary;
+                // restore each missing document without replacing a live generation.
+                const snapshotString = key => typeof snapshot[key] === 'string' ? snapshot[key] : null;
+                const live = key => window.localStorage.getItem(key) !== null;
+                const v3SnapshotKey = snapshotString(namespacedSettingsKey) !== null
+                  ? namespacedSettingsKey : snapshotString(bareSettingsKey) !== null ? bareSettingsKey : null;
+                const liveV3Key = live(namespacedSettingsKey) ? namespacedSettingsKey
+                  : live(bareSettingsKey) ? bareSettingsKey : null;
+                const runeSnapshot = snapshotString(runeSettingsKey);
+                let runeDocument;
+                let runeMalformed = false;
+                try {
+                  const parsed = runeSnapshot === null ? undefined : JSON.parse(runeSnapshot);
+                  runeDocument = typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+                } catch (_) { runeMalformed = true; }
+                const preSplit = runeDocument && typeof runeDocument === 'object' &&
+                  !Array.isArray(runeDocument) && Object.hasOwn(runeDocument, 'showAgentPicker');
+                const splitRune = runeSnapshot !== null && !runeMalformed && !preSplit;
+                const hasLiveSettings = live(bareSettingsKey) || live(namespacedSettingsKey) || live(runeSettingsKey);
+                if (splitRune) {
+                  // V3 alternatives remain generations: never resurrect the non-authoritative one.
+                  if (v3SnapshotKey !== null && !live(v3SnapshotKey) &&
+                      (liveV3Key === null || liveV3Key === v3SnapshotKey) &&
+                      (!hasLiveSettings || live(runeSettingsKey) || liveV3Key !== null)) {
+                    window.localStorage.setItem(v3SnapshotKey, mirrorValue(v3SnapshotKey, snapshot[v3SnapshotKey]));
+                  }
+                  if (!live(runeSettingsKey)) {
+                    window.localStorage.setItem(runeSettingsKey, mirrorValue(runeSettingsKey, runeSnapshot));
+                  }
+                } else {
+                  let settingsSnapshotKey = v3SnapshotKey;
+                  if (preSplit || !runeMalformed && runeSnapshot !== null && settingsSnapshotKey === null) {
+                    settingsSnapshotKey = runeSettingsKey;
+                  }
+                  if (!hasLiveSettings && settingsSnapshotKey !== null) {
+                    const value = snapshot[settingsSnapshotKey];
+                    window.localStorage.setItem(settingsSnapshotKey, mirrorValue(settingsSnapshotKey, value));
+                  }
+                }
+                """
+            } else {
+                """
+                // Solid reads the bare key directly. Restore each generation independently;
+                // a namespaced value must never suppress a missing bare settings.v3.
+                for (const key of [bareSettingsKey, namespacedSettingsKey]) {
+                  if (typeof snapshot[key] !== 'string' || window.localStorage.getItem(key) !== null) continue;
+                  window.localStorage.setItem(key, mirrorValue(key, snapshot[key]));
+                }
+                """
+            }
         @Language("JavaScript")
         val script =
             """
@@ -328,8 +520,9 @@ internal object OpenCodeStorageScripts {
               try {
                 const snapshot = JSON.parse(raw);
                 if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return;
+                $settingsRestore
                 for (const [key, value] of Object.entries(snapshot)) {
-                  if (!shouldPersistKey(key) || typeof value !== 'string') continue;
+                  if (isSettingsKey(key) || !shouldPersistKey(key) || typeof value !== 'string') continue;
                   if (window.localStorage.getItem(key) === null) {
                     window.localStorage.setItem(key, mirrorValue(key, value));
                   }
@@ -339,8 +532,8 @@ internal object OpenCodeStorageScripts {
                 const existingKeys = [];
                 for (let index = 0; index < window.localStorage.length; index += 1) {
                   const key = window.localStorage.key(index);
-                  // The live settings.v3 can contain server-scoped auto-accept overrides.
-                  if (key !== settingsKey && shouldPersistKey(key)) existingKeys.push(key);
+                  // Live settings in either generation can contain server-scoped auto-accept overrides.
+                  if (!isSettingsKey(key) && shouldPersistKey(key)) existingKeys.push(key);
                 }
                 for (const key of existingKeys) {
                   const current = window.localStorage.getItem(key);
@@ -395,12 +588,36 @@ internal object OpenCodeStorageScripts {
               }
               window.__opencodeIntellijLocalStorageSyncInstalled = true;
               let pending = undefined;
+              let flushing = false;
               const queueSend = () => {
-                if (pending !== undefined) window.clearTimeout(pending);
+                if (pending !== undefined) {
+                  window.clearTimeout(pending);
+                  pending = undefined;
+                }
+                // Rune can persist its write-behind state after our pagehide listener. Once
+                // unloading starts, every wrapped write must reach the JVM before the page dies.
+                if (flushing) {
+                  send();
+                  return;
+                }
                 pending = window.setTimeout(() => {
                   pending = undefined;
                   send();
                 }, 100);
+              };
+              const flush = () => {
+                flushing = true;
+                queueSend();
+              };
+              const resume = () => {
+                // beforeunload may be canceled and pagehide may enter bfCache. If the document
+                // survives, restore normal debouncing instead of sending every later write.
+                flushing = false;
+                if (pending !== undefined) {
+                  window.clearTimeout(pending);
+                  pending = undefined;
+                }
+                queueSend();
               };
               const originalSetItem = Storage.prototype.setItem;
               const originalRemoveItem = Storage.prototype.removeItem;
@@ -432,8 +649,12 @@ internal object OpenCodeStorageScripts {
               document.addEventListener('visibilitychange', () => {
                 if (document.visibilityState === 'hidden') send();
               });
-              window.addEventListener('pagehide', send);
-              window.addEventListener('beforeunload', send);
+              window.addEventListener('pagehide', flush);
+              window.addEventListener('beforeunload', flush);
+              window.addEventListener('pageshow', resume);
+              document.addEventListener('visibilitychange', () => {
+                if (!document.hidden) resume();
+              });
               send();
             })();
         """
