@@ -14,6 +14,7 @@ import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.fileEditor.NavigatableFileEditor
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
@@ -133,23 +134,7 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
 
     fun testF4SelectsTextEditorWhenPreviewWasSelected() {
         val file = externalFile()
-        val provider =
-            object : FileEditorProvider, DumbAware {
-                override fun accept(project: Project, candidate: VirtualFile): Boolean =
-                    candidate == file
-
-                override fun createEditor(project: Project, file: VirtualFile): FileEditor =
-                    PreviewEditor(file)
-
-                override fun getEditorTypeId(): String = "ocwp-test-preview"
-
-                override fun getPolicy(): FileEditorPolicy =
-                    FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
-            }
-        FileEditorProvider.EP_FILE_EDITOR_PROVIDER.point.registerExtension(
-            provider,
-            testRootDisposable,
-        )
+        val provider = registerPreview(file)
         val editorManager = FileEditorManager.getInstance(project)
         editorManager.openFile(file, false)
         // A navigatable preview can consume generic Jump to Source without selecting source text.
@@ -175,6 +160,26 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         }
     }
 
+    fun testUntrackedFallbackSelectsTextEditorWhenPreviewWasSelected() {
+        val file = externalFile()
+        val provider = registerPreview(file)
+        val editorManager = FileEditorManager.getInstance(project)
+        editorManager.openFile(file, false)
+        editorManager.setSelectedEditor(file, provider.editorTypeId)
+        assertTrue(editorManager.getSelectedEditor(file) is PreviewEditor)
+
+        val editor =
+            OpenCodeEditorNavigation.navigateInTextEditor(
+                project,
+                file,
+                OpenFileDescriptor(project, file),
+            )
+
+        assertNotNull(editor)
+        assertTrue(editorManager.getSelectedEditor(file) is TextEditor)
+        assertSame(FileDocumentManager.getInstance().getDocument(file), editor!!.document)
+    }
+
     private fun contents(file: VirtualFile?): List<DocumentContent> {
         val diff =
             OpenCodeSnapshotFileDiff(
@@ -187,6 +192,27 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         return requireNotNull(createOpenCodeDiffRequest(project, diff, file)).contents.map {
             it as DocumentContent
         }
+    }
+
+    private fun registerPreview(file: VirtualFile): FileEditorProvider {
+        val provider =
+            object : FileEditorProvider, DumbAware {
+                override fun accept(project: Project, candidate: VirtualFile): Boolean =
+                    candidate == file
+
+                override fun createEditor(project: Project, file: VirtualFile): FileEditor =
+                    PreviewEditor(file)
+
+                override fun getEditorTypeId(): String = "ocwp-test-preview"
+
+                override fun getPolicy(): FileEditorPolicy =
+                    FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
+            }
+        FileEditorProvider.EP_FILE_EDITOR_PROVIDER.point.registerExtension(
+            provider,
+            testRootDisposable,
+        )
+        return provider
     }
 
     private fun externalFile(): VirtualFile {

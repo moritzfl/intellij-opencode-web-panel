@@ -2,26 +2,73 @@ async (page, { origin, workspace, authorization, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
-    await locator.waitFor({ state: 'visible', timeout: 30000 });
-    // Wait for a stable mirror rectangle instead of guessing a layout delay. The bounded frame
-    // walk also covers a viewport change while the pointer is being positioned.
-    const point = await locator.evaluate(async element => {
-      let previous = element.getBoundingClientRect();
-      for (let attempt = 0; attempt < 20; attempt++) {
-        await new Promise(resolve => requestAnimationFrame(resolve));
-        if (!element.isConnected) throw new Error('Rune hover target detached during layout');
-        const current = element.getBoundingClientRect();
-        if (current.x === previous.x && current.y === previous.y &&
-            current.width === previous.width && current.height === previous.height) {
-          return [current.left + current.width / 2, current.top + current.height / 2];
-        }
-        previous = current;
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await locator.waitFor({ state: 'visible', timeout: 30000 });
+        const point = await locator.evaluate(async element => {
+          let previous = element.getBoundingClientRect();
+          let stableFrames = 0;
+          for (let frame = 0; frame < 20; frame++) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            if (!element.isConnected) throw new Error('Rune hover target detached during layout');
+            const current = element.getBoundingClientRect();
+            if (current.x === previous.x && current.y === previous.y &&
+                current.width === previous.width && current.height === previous.height) {
+              stableFrames++;
+              if (stableFrames >= 2) {
+                return [current.left + current.width / 2, current.top + current.height / 2];
+              }
+            } else {
+              stableFrames = 0;
+            }
+            previous = current;
+          }
+          throw new Error('Rune hover target did not stabilize');
+        });
+        await page.mouse.move(...point);
+        await page.waitForTimeout(50);
+        const current = await locator.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        });
+        if (Math.abs(current[0] - point[0]) <= 1 && Math.abs(current[1] - point[1]) <= 1) return;
+        lastError = new Error(`Rune hover target moved after pointer delivery: ${point} -> ${current}`);
+      } catch (error) {
+        lastError = error;
       }
-      return [previous.left + previous.width / 2, previous.top + previous.height / 2];
-    });
-    await page.mouse.move(...point);
-    await page.waitForTimeout(50);
+    }
+    throw lastError || new Error('Rune hover target did not stabilize');
   };
+  const hoverResponseLabel = async (page, source, label) => {
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await hoverElement(page, source);
+        await label.waitFor({ state: 'attached', timeout: 15000 });
+        if (await label.isVisible()) return;
+        // The label is positioned four pixels right of its Copy response anchor. Its hover
+        // region includes that anchor plus a four-pixel margin, even while the label is hidden.
+        const point = await label.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          return [rect.left - 2, rect.top + rect.height / 2];
+        });
+        await page.mouse.move(...point);
+        await label.waitFor({ state: 'visible', timeout: 3000 });
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('Rune response label did not enter its hover region');
+  };
+  const responseModelRefreshScript = snippets.runeResponseModel.replace(
+    'refresh().catch(() => {});',
+    'refresh().then(() => { window.__contractOverlayRefreshes = ' +
+      '(window.__contractOverlayRefreshes || 0) + 1; }).catch(() => {});',
+  );
+  assert(responseModelRefreshScript !== snippets.runeResponseModel,
+    'Rune response refresh instrumentation did not bind to the production script');
   const appendSyntheticReply = async (page, text, sourceText = 'Plain response.') => {
     await page.evaluate(({ text, sourceText }) => {
       const root = document.querySelector('[data-rune-a11y]');
@@ -218,6 +265,22 @@ async (page, { origin, workspace, authorization, snippets }) => {
       ] },
     });
     assert(secondImported.ok(), `Rune second transcript import failed: ${await secondImported.text()}`);
+    const modelFallbackID = session.id + 'modelfallback' + suffix;
+    const modelFallbackImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+      data: { info: { ...session, id: modelFallbackID, title: 'Rune model fallback' }, messages: [
+        { id: `msg_model_fallback_user_${suffix}`, type: 'user', text: 'Model fallback fixture', time: { created: now } },
+        { id: `msg_model_fallback_tool_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: 'test', id: 'test', variant: 'high' },
+          time: { created: now + 1, completed: now + 2 },
+          content: [tool(`call_model_fallback_${suffix}`, 'edit', 'src/Main.kt', 'edit')] },
+        { id: `msg_model_fallback_reply_${suffix}`, type: 'assistant', agent: 'build',
+          model: { providerID: '', id: '' },
+          time: { created: now + 3, completed: now + 1000 },
+          content: [{ type: 'text', text: 'Model fallback response.' }] },
+        { id: `msg_model_fallback_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 1001 } },
+      ] },
+    });
+    assert(modelFallbackImported.ok(), `Rune model-fallback import failed: ${await modelFallbackImported.text()}`);
     const modifierID = session.id + 'modifier' + suffix;
     const modifierUserID = `msg_modifier_user_${suffix}`;
     const modifierEditID = `call_modifier_edit_${suffix}`;
@@ -720,7 +783,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
     };
     await runScriptedExternalSuite();
     const runExternalGestureSuite = async () => {
-      for (const scenario of ['alt', 'ctrl', 'meta', 'route', 'destination', 'node', 'scheme', 'localized', 'async']) {
+      const scenarios = [
+        'alt', 'ctrl', 'meta', 'route', 'destination', 'node', 'scheme', 'localized',
+        'local-external', 'external-local', 'local-detached', 'external-detached',
+      ];
+      for (const scenario of scenarios) {
         const externalContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
           viewport: { width: 1500, height: 1000 },
@@ -741,9 +808,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
         try {
           await external.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
           await external.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-          const anchor = external.locator(scenario === 'localized'
+          const localStart = ['localized', 'local-external', 'local-detached'].includes(scenario);
+          const anchor = external.locator(localStart
             ? '[data-rune-a11y] a[href="/src/Main.kt"]' : '[data-rune-a11y] a[href="https://example.com"]').first();
           await anchor.waitFor({ timeout: 30000 });
+          await anchor.evaluate(element => { element.id = '__gesture_anchor'; });
           await external.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
           await external.evaluate(snippets.runeFiles);
           await external.evaluate(snippets.runeExternal);
@@ -755,53 +824,81 @@ async (page, { origin, workspace, authorization, snippets }) => {
             const box = await anchor.boundingBox();
             await external.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
             await external.mouse.down();
-            if (scenario === 'async') {
-              await external.evaluate(() => setTimeout(() => window.open('https://example.com/async'), 0));
-              await external.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
-            }
             if (scenario === 'route') {
               await external.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
             }
             if (scenario === 'destination') {
-              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="https://example.com"]')
-                .setAttribute('href', 'https://example.com/changed'));
+              await external.evaluate(() => {
+                window.__deferredOpen = () => window.open('https://example.com/deferred');
+                document.querySelector('#__gesture_anchor').setAttribute('href', 'https://example.com/changed');
+              });
             }
-            if (scenario === 'scheme') {
-              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="https://example.com"]')
+            if (scenario === 'scheme' || scenario === 'external-local') {
+              await external.evaluate(() => document.querySelector('#__gesture_anchor')
                 .setAttribute('href', '/src/Main.kt'));
             }
-            if (scenario === 'localized') {
-              await external.evaluate(() => document.querySelector('[data-rune-a11y] a[href="/src/Main.kt"]')
+            if (scenario === 'localized' || scenario === 'local-external') {
+              await external.evaluate(() => document.querySelector('#__gesture_anchor')
                 .setAttribute('href', 'https://example.com/changed'));
             }
             if (scenario === 'node') {
               await external.evaluate(() => {
-                const old = document.querySelector('[data-rune-a11y] a[href="https://example.com"]');
+                const old = document.querySelector('#__gesture_anchor');
                 const replacement = old.cloneNode(true);
                 replacement.setAttribute('href', 'https://example.com/replaced');
                 old.replaceWith(replacement);
               });
             }
+            if (scenario === 'local-detached' || scenario === 'external-detached') {
+              await external.evaluate(() => document.querySelector('#__gesture_anchor').remove());
+            }
             await external.mouse.up();
           }
-          await external.waitForTimeout(scenario === 'async' ? 500 : 200);
+          await external.waitForTimeout(200);
           const outcome = await external.evaluate(() => ({
-            calls: window.__externalCalls.slice(), native: window.__nativeOpenCalls.slice(),
+            calls: window.__externalCalls.slice(), files: window.__fileCalls.slice(),
+            native: window.__nativeOpenCalls.slice(),
           }));
           const externalPages = pages.filter(url => url.startsWith('https://example.com'));
           if (modifier) {
-            assert(outcome.calls.length === 0,
+            assert(outcome.calls.length === 0 && outcome.files.length === 0,
               `Rune modified external click reached the IDE: ${scenario} ${JSON.stringify({ outcome, externalPages })}`);
           } else {
-            assert(outcome.calls.length === 0 && outcome.native.length === 0 && externalPages.length === 0,
+            assert(outcome.calls.length === 0 && outcome.files.length === 0 &&
+              outcome.native.length === 0 && externalPages.length === 0,
               `Rune rejected external gesture fell through: ${scenario} ${JSON.stringify({ outcome, externalPages })}`);
           }
-          if (scenario === 'async') {
-            await external.evaluate(() => window.open('https://example.com/later', '_blank'));
-            await external.waitForTimeout(50);
-            const later = await external.evaluate(() => window.__externalCalls.slice());
-            assert(later.length === 1 && later[0] === 'https://example.com/later',
-              `Rune external generation did not expire for a later scripted open: ${JSON.stringify(later)}`);
+          if (['destination', 'local-external', 'external-local'].includes(scenario)) {
+            // Dispatch cleanup, not a cooldown, makes the next direct open independent.
+            await external.waitForTimeout(30);
+            if (scenario === 'destination') {
+              await external.evaluate(() => window.open('https://example.com/independent'));
+              await external.waitForFunction(() => window.__externalCalls.length === 1);
+              assert(await external.evaluate(() => window.__externalCalls[0]) === 'https://example.com/independent',
+                'Rune rejected gesture cooled down an independent direct open');
+            }
+            // A new pointer gesture re-baselines the same node's current destination.
+            await external.locator('#__gesture_anchor').click({ force: true });
+            if (scenario === 'external-local') {
+              await external.waitForFunction(() => window.__fileCalls.length === 1);
+              assert(await external.evaluate(() => window.__fileCalls[0].href) === '/src/Main.kt' &&
+                await external.evaluate(() => window.__externalCalls.length) === 0,
+                'Rune independent external-to-local change did not follow the current identity');
+            } else {
+              const expected = scenario === 'destination' ? 2 : 1;
+              await external.waitForFunction(count => window.__externalCalls.length === count, expected);
+              assert(await external.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com/changed',
+                `Rune independent same-node change kept a stale destination: ${scenario}`);
+            }
+            if (scenario === 'destination') {
+              // Explicit contract residual: an untagged callback released after dispatch cleanup is
+              // independent. Rune's own web openExternal path calls window.open synchronously.
+              await external.waitForTimeout(300);
+              await external.evaluate(() => window.__deferredOpen());
+              await external.waitForFunction(() => window.__externalCalls.length === 3);
+              assert(await external.evaluate(() => window.__externalCalls[2]) === 'https://example.com/deferred',
+                'Rune untagged post-dispatch callback did not follow the independent-open contract');
+            }
           }
         } finally {
           await externalContext.close();
@@ -809,6 +906,117 @@ async (page, { origin, workspace, authorization, snippets }) => {
       }
     };
     await runExternalGestureSuite();
+    const runDispatchContractSuite = async () => {
+      const handledNeedle = 'const href = runeAnchorHref(anchor).raw;\n                event.preventDefault();';
+      const handledScript = snippets.runeExternal.replace(handledNeedle,
+        handledNeedle + '\n                window.open(\'https://example.com/handled-duplicate\');');
+      const rejectedNeedle = "runeRecordOutcome(dispatch, current, channel, owned ? 'rejected' : 'neutral');";
+      const rejectedScript = snippets.runeExternal.replace(rejectedNeedle,
+        rejectedNeedle + '\n                if (owned) window.open(\'https://example.com/rejected-duplicate\');');
+      assert(handledScript !== snippets.runeExternal && rejectedScript !== snippets.runeExternal,
+        'Rune dispatch-attempt instrumentation did not bind to the production script');
+      for (const scenario of ['plain-to-alt', 'alt-to-plain', 'neutral', 'handled-duplicate', 'rejected-duplicate']) {
+        const context = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        await context.addInitScript(() => {
+          window.__nativeOpenCalls = [];
+          window.open = (...args) => {
+            window.__nativeOpenCalls.push(args);
+            return 'native';
+          };
+        });
+        const dispatchPage = await context.newPage();
+        try {
+          await dispatchPage.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+          await dispatchPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          const anchor = dispatchPage.locator('[data-rune-a11y] a[href="https://example.com"]').first();
+          await anchor.waitFor({ timeout: 30000 });
+          await dispatchPage.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
+          await dispatchPage.evaluate(snippets.runeFiles);
+          await dispatchPage.evaluate(scenario === 'handled-duplicate' ? handledScript :
+            scenario === 'rejected-duplicate' ? rejectedScript : snippets.runeExternal);
+          await dispatchPage.evaluate(() => {
+            const pluginOpen = window.open;
+            window.__openAttempts = [];
+            window.open = (...args) => {
+              window.__openAttempts.push(args);
+              return pluginOpen.apply(window, args);
+            };
+          });
+          if (scenario === 'neutral') {
+            await dispatchPage.evaluate(() => {
+              const button = document.createElement('button');
+              button.textContent = 'Neutral dispatch fixture';
+              button.style.cssText = 'position:fixed;left:1200px;top:900px;width:180px;height:30px;';
+              button.addEventListener('click', () => window.open('https://example.com/neutral'));
+              document.body.appendChild(button);
+              const rect = button.getBoundingClientRect();
+              button.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, detail: 1, button: 0,
+                clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+              }));
+            });
+          } else {
+            await dispatchPage.evaluate(scenario => {
+              const canvas = document.querySelector('canvas[data-rune-canvas]');
+              const anchor = document.querySelector('[data-rune-a11y] a[href="https://example.com"]');
+              const rect = anchor.getBoundingClientRect();
+              const x = rect.left + rect.width / 2;
+              const y = rect.top + rect.height / 2;
+              canvas.addEventListener('click', () => window.open('https://example.com/bubble'));
+              const downModified = scenario === 'alt-to-plain';
+              const clickModified = scenario === 'plain-to-alt';
+              canvas.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, cancelable: true, composed: true, pointerId: 77, pointerType: 'mouse',
+                isPrimary: true, button: 0, buttons: 1, clientX: x, clientY: y,
+                altKey: downModified, ctrlKey: false, metaKey: false,
+              }));
+              if (scenario === 'rejected-duplicate') {
+                history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother');
+              }
+              canvas.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 1, button: 0, buttons: 0,
+                clientX: x, clientY: y, altKey: clickModified, ctrlKey: false, metaKey: false,
+              }));
+            }, scenario);
+          }
+          await dispatchPage.waitForTimeout(50);
+          const outcome = await dispatchPage.evaluate(() => ({
+            attempts: window.__openAttempts.map(args => args[0]),
+            calls: window.__externalCalls.slice(), files: window.__fileCalls.map(call => call.href),
+            native: window.__nativeOpenCalls.map(args => args[0]),
+          }));
+          if (scenario === 'plain-to-alt') {
+            assert(outcome.calls.length === 0 && outcome.files.length === 0 &&
+              outcome.native.includes('https://example.com/bubble') &&
+              outcome.attempts.includes('https://example.com/bubble'),
+              `Rune plain-to-Alt click did not preserve bubble-time native behavior: ${JSON.stringify(outcome)}`);
+          } else if (scenario === 'alt-to-plain') {
+            assert(outcome.calls.length === 1 && outcome.calls[0] === 'https://example.com' &&
+              outcome.files.length === 0 && !outcome.native.includes('https://example.com/bubble'),
+              `Rune Alt-to-plain click did not use click-time ownership: ${JSON.stringify(outcome)}`);
+          } else if (scenario === 'neutral') {
+            assert(outcome.calls.length === 1 && outcome.calls[0] === 'https://example.com/neutral' &&
+              outcome.files.length === 0 && outcome.native.length === 0,
+              `Rune neutral dispatch blocked an independent open: ${JSON.stringify(outcome)}`);
+          } else if (scenario === 'handled-duplicate') {
+            assert(outcome.calls.length === 1 && outcome.calls[0] === 'https://example.com' &&
+              outcome.files.length === 0 && outcome.native.length === 0 &&
+              outcome.attempts.includes('https://example.com/handled-duplicate'),
+              `Rune handled dispatch allowed a duplicate open: ${JSON.stringify(outcome)}`);
+          } else {
+            assert(outcome.calls.length === 0 && outcome.files.length === 0 && outcome.native.length === 0 &&
+              outcome.attempts.includes('https://example.com/rejected-duplicate'),
+              `Rune rejected dispatch allowed a duplicate open: ${JSON.stringify(outcome)}`);
+          }
+        } finally {
+          await context.close();
+        }
+      }
+    };
+    await runDispatchContractSuite();
     const runKeyboardLinkSuite = async () => {
       for (const target of [
         { description: 'src/Main.kt', file: 'src/Main.kt' },
@@ -869,6 +1077,28 @@ async (page, { origin, workspace, authorization, snippets }) => {
           } else {
             assert(calls.files.length === 1 && calls.files[0].href === target.file && calls.external.length === 0,
               `Rune file keyboard link was wrong for ${target.description}: ${JSON.stringify(calls)}`);
+          }
+          if (target.external) {
+            // Let Enter/keyup finish, then change the same real node without another Tab cycle.
+            await keyboard.waitForTimeout(30);
+            const changed = await keyboard.evaluate(() => {
+              const canvas = document.querySelector('canvas[data-rune-canvas]');
+              const id = canvas?.getAttribute('aria-activedescendant') || '';
+              const proxy = id ? document.getElementById(id) : null;
+              const description = proxy?.getAttribute('aria-description') || '';
+              const anchor = [...document.querySelectorAll('[data-rune-a11y] a[href]')].find(candidate =>
+                candidate.getAttribute('aria-description') === description &&
+                candidate.getAttribute('href') === 'https://example.com');
+              if (!anchor) return false;
+              anchor.setAttribute('href', 'https://example.com/after-enter');
+              return true;
+            });
+            assert(changed, 'Rune keyboard re-baseline fixture lost its focused anchor');
+            await keyboard.keyboard.press('Enter');
+            await keyboard.waitForFunction(() => window.__externalCalls.length === 2, null, { timeout: 5000 });
+            assert(await keyboard.evaluate(() => window.__externalCalls[1]) === 'https://example.com/after-enter' &&
+              await keyboard.evaluate(() => window.__fileCalls.length) === 0,
+              'Rune independent Enter kept the previous keyboard generation destination');
           }
         } finally {
           await keyboardContext.close();
@@ -939,14 +1169,22 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await runKeyboardMirrorSuite();
     const runKeyboardEdgeSuite = async () => {
       const cases = [
-        ['duplicate-destinations', []],
-        ['same-destination', ['https://example.com']],
-        ['detached-mutation', []],
-        ['detached-unchanged', ['https://example.com']],
-        ['node-replacement', []],
-        ['node-same', ['https://example.com']],
+        { scenario: 'duplicate-destinations', external: [], files: [] },
+        { scenario: 'same-destination', external: ['https://example.com'], files: [] },
+        { scenario: 'detached-mutation', external: [], files: [] },
+        { scenario: 'detached-unchanged', external: ['https://example.com'], files: [] },
+        { scenario: 'node-replacement', external: [], files: [] },
+        { scenario: 'node-same', external: ['https://example.com'], files: [] },
+        { scenario: 'neutral-to-file', external: [], files: [] },
+        { scenario: 'fresh-after-keyup', external: ['https://example.com', 'https://example.com/after-enter'], files: [] },
+        { scenario: 'fresh-zero-initial', external: ['https://example.com/b'], files: [] },
+        { scenario: 'pointer-to-enter', external: ['https://example.com/b', 'https://example.com/b'], files: [] },
+        { scenario: 'stale-proxy-direct', external: ['https://example.com/b'], files: [] },
+        { scenario: 'stale-proxy-local', external: [], files: ['/src/Main.kt'] },
+        { scenario: 'native-resulting-external', external: [], files: [], bubble: 1 },
+        { scenario: 'native-resulting-local', external: [], files: [], bubble: 1 },
       ];
-      for (const [scenario, expected] of cases) {
+      for (const { scenario, external: expected, files: expectedFiles, bubble = 0 } of cases) {
         const edgeContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
           viewport: { width: 1500, height: 1000 },
@@ -972,6 +1210,14 @@ async (page, { origin, workspace, authorization, snippets }) => {
           await edge.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
           await edge.evaluate(snippets.runeFiles);
           await edge.evaluate(snippets.runeExternal);
+          await edge.evaluate(() => {
+            const pluginOpen = window.open;
+            window.__openAttempts = [];
+            window.open = (...args) => {
+              window.__openAttempts.push(args);
+              return pluginOpen.apply(window, args);
+            };
+          });
           await edge.evaluate(scenario => {
             for (const id of ['__edge_a', '__edge_b', '__edge_proxy']) document.getElementById(id)?.remove();
             const root = document.querySelector('[data-rune-a11y]');
@@ -986,12 +1232,16 @@ async (page, { origin, workspace, authorization, snippets }) => {
               root.appendChild(anchor);
               return anchor;
             };
-            const first = makeAnchor('__edge_a', 800,
-              scenario === 'duplicate-destinations' ? 'https://example.com/a' : 'https://example.com');
-            const second = scenario === 'duplicate-destinations' || scenario === 'same-destination'
-              ? makeAnchor('__edge_b', 850,
-                scenario === 'duplicate-destinations' ? 'https://example.com/b' : 'https://example.com')
-              : null;
+            const firstHref = scenario === 'duplicate-destinations' ? 'https://example.com/a' :
+              scenario === 'neutral-to-file' ? '/settings' :
+              scenario === 'native-resulting-local' ? '/src/Main.kt' : 'https://example.com';
+            const first = makeAnchor('__edge_a', 800, firstHref);
+            const withSecond = ['duplicate-destinations', 'same-destination',
+              'stale-proxy-direct', 'stale-proxy-local'].includes(scenario);
+            const secondHref = scenario === 'stale-proxy-local' ? '/src/Main.kt' :
+              scenario === 'duplicate-destinations' || scenario === 'stale-proxy-direct'
+                ? 'https://example.com/b' : 'https://example.com';
+            const second = withSecond ? makeAnchor('__edge_b', 850, secondHref) : null;
             const rect = first.getBoundingClientRect();
             const proxy = document.createElement('div');
             proxy.id = '__edge_proxy';
@@ -1033,18 +1283,92 @@ async (page, { origin, workspace, authorization, snippets }) => {
             const canvas = document.querySelector('canvas[data-rune-canvas]');
             canvas.setAttribute('aria-activedescendant', '__edge_proxy');
             canvas.focus();
+            document.addEventListener('click', () => window.open('https://example.com/bubble'));
+            if (scenario === 'fresh-zero-initial') {
+              fixture.first.setAttribute('href', 'https://example.com/b');
+              canvas.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+                clientX: 0, clientY: 0,
+              }));
+              return;
+            }
+            if (scenario === 'pointer-to-enter') {
+              fixture.first.setAttribute('href', 'https://example.com/b');
+              const rect = fixture.first.getBoundingClientRect();
+              const x = rect.left + rect.width / 2;
+              const y = rect.top + rect.height / 2;
+              canvas.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, cancelable: true, composed: true, pointerId: 88, pointerType: 'mouse',
+                isPrimary: true, button: 0, buttons: 1, clientX: x, clientY: y,
+              }));
+              canvas.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 1, button: 0,
+                clientX: x, clientY: y,
+              }));
+              canvas.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'Enter', bubbles: true, cancelable: true, composed: true,
+              }));
+              canvas.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+                clientX: 0, clientY: 0,
+              }));
+              canvas.dispatchEvent(new KeyboardEvent('keyup', {
+                key: 'Enter', bubbles: true, cancelable: true, composed: true,
+              }));
+              return;
+            }
+            const direct = scenario === 'stale-proxy-direct' || scenario === 'stale-proxy-local';
+            if (direct) {
+              const rect = fixture.second.getBoundingClientRect();
+              fixture.second.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+                clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+              }));
+              return;
+            }
+            const modified = scenario === 'native-resulting-external' || scenario === 'native-resulting-local';
             canvas.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Enter', bubbles: true, cancelable: true, composed: true, altKey: modified,
+            }));
+            if (scenario === 'neutral-to-file') fixture.first.setAttribute('href', '/src/Main.kt');
+            if (scenario !== 'fresh-after-keyup') {
+              canvas.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+                clientX: 0, clientY: 0,
+              }));
+            }
+            canvas.dispatchEvent(new KeyboardEvent('keyup', {
               key: 'Enter', bubbles: true, cancelable: true, composed: true,
             }));
           }, scenario);
+          if (scenario === 'fresh-after-keyup') {
+            await edge.waitForTimeout(30);
+            await edge.evaluate(() => {
+              const fixture = window.__edgeFixture;
+              fixture.first.setAttribute('href', 'https://example.com/after-enter');
+              const rect = fixture.first.getBoundingClientRect();
+              fixture.first.dispatchEvent(new MouseEvent('click', {
+                bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+                clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+              }));
+            });
+          }
           await edge.waitForTimeout(100);
           const outcome = await edge.evaluate(() => ({
-            calls: window.__externalCalls.slice(), native: window.__nativeOpenCalls.slice(),
+            calls: window.__externalCalls.slice(), files: window.__fileCalls.map(call => call.href),
+            attempts: window.__openAttempts.map(args => args[0]),
+            native: window.__nativeOpenCalls.map(args => args[0]),
           }));
           const externalPages = pages.filter(url => url.startsWith('https://example.com'));
+          const bubbleAttempts = outcome.attempts.filter(url => url === 'https://example.com/bubble').length;
+          const bubbleNative = outcome.native.filter(url => url === 'https://example.com/bubble').length;
           assert(JSON.stringify(outcome.calls) === JSON.stringify(expected) &&
-            outcome.native.length === 0 && externalPages.length === 0,
-            `Rune keyboard edge ${scenario} was wrong: ${JSON.stringify({ outcome, externalPages, expected })}`);
+            JSON.stringify(outcome.files) === JSON.stringify(expectedFiles) &&
+            bubbleAttempts === bubble && bubbleNative === bubble && outcome.native.length === bubble &&
+            externalPages.length === 0,
+            `Rune keyboard edge ${scenario} was wrong: ${JSON.stringify({
+              outcome, externalPages, expected, expectedFiles, bubble, bubbleAttempts, bubbleNative,
+            })}`);
         } finally {
           await edgeContext.close();
         }
@@ -1584,10 +1908,13 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(await early.locator('[data-opencode-intellij-path-preview]').count() === 0,
       'Rune received a duplicate plugin path-preview card');
     await early.setViewportSize({ width: 650, height: 900 });
-    await hoverElement(early, early.getByText('Plain response.', { exact: true }).first());
-    const earlyLabel = early.locator('[data-opencode-intellij-response-model]');
-    await earlyLabel.waitFor({ timeout: 15000 });
-    assert(await earlyLabel.count() === 1, 'Rune early response overlay duplicated or missed its label');
+    const earlyLabels = early.locator('[data-opencode-intellij-response-model]');
+    await hoverResponseLabel(
+      early,
+      early.getByText('Plain response.', { exact: true }).first(),
+      earlyLabels.first(),
+    );
+    assert(await earlyLabels.count() === 1, 'Rune early response overlay duplicated or missed its label');
     await earlyContext.close();
     step = 'duplicate-response';
     const duplicateContext = await page.context().browser().newContext({
@@ -1598,22 +1925,41 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await duplicate.goto(`${origin}/?session=${encodeURIComponent(duplicateID)}&directory=${encodeURIComponent(workspace)}`);
     await duplicate.getByText('Plain response.', { exact: true }).first().waitFor({ timeout: 30000 });
     await duplicate.evaluate(() => {
+      window.__contractOverlayRefreshes = 0;
       const nativeFetch = window.fetch;
-      window.__contractFetch = { pending: 0, successfulMessages: 0 };
+      window.__contractFetch = {
+        pending: 0, info: 0, model: 0, locale: 0, successfulMessages: 0,
+      };
       window.fetch = (...args) => {
         const url = String(args[0]?.url || args[0]);
         const message = url.includes('/message');
-        window.__contractFetch.pending++;
+        const model = url.includes('/api/model');
+        const locale = url.includes('i18n/');
+        const info = !message && !model && !locale && url.includes('/api/session/');
+        const tracked = message || model || locale || info;
+        if (tracked) window.__contractFetch.pending++;
         return nativeFetch.apply(window, args).then(response => {
+          if (info) window.__contractFetch.info++;
+          if (model) window.__contractFetch.model++;
+          if (locale) window.__contractFetch.locale++;
           if (message && response.ok) window.__contractFetch.successfulMessages++;
           return response;
-        }).finally(() => { window.__contractFetch.pending--; });
+        }).finally(() => { if (tracked) window.__contractFetch.pending--; });
       };
     });
-    await duplicate.evaluate(snippets.runeResponseModel);
+    await duplicate.evaluate(responseModelRefreshScript);
     await hoverElement(duplicate, duplicate.getByText('Plain response.', { exact: true }).first());
-    await duplicate.waitForFunction(() => window.__contractFetch.successfulMessages > 0 &&
-      window.__contractFetch.pending === 0, null, { timeout: 15000 });
+    await duplicate.waitForFunction(() => window.__contractOverlayRefreshes > 0 &&
+      window.__contractFetch.successfulMessages > 0 && window.__contractFetch.info > 0 &&
+      window.__contractFetch.model > 0 && window.__contractFetch.locale > 0 &&
+      window.__contractFetch.pending === 0, null, { timeout: 15000 })
+      .catch(async error => {
+        throw new Error('Rune duplicate-response refresh did not settle: ' + JSON.stringify({
+          refreshes: await duplicate.evaluate(() => window.__contractOverlayRefreshes),
+          fetch: await duplicate.evaluate(() => window.__contractFetch),
+          labels: await duplicate.locator('[data-opencode-intellij-response-model]').count(),
+        }), { cause: error });
+      });
     await duplicate.evaluate(() => new Promise(resolve =>
       requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert(await duplicate.locator('[data-opencode-intellij-response-model]').count() === 0,
@@ -1918,6 +2264,28 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await response.waitForFunction(() => document.querySelectorAll('[data-opencode-intellij-response-model]').length === 0,
       null, { timeout: 5000 });
     await responseContext.close();
+    step = 'response-model-fallback';
+    const modelFallbackContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 650, height: 900 },
+    });
+    const modelFallback = await modelFallbackContext.newPage();
+    await modelFallback.goto(`${origin}/?session=${encodeURIComponent(modelFallbackID)}&directory=${encodeURIComponent(workspace)}`);
+    await modelFallback.getByText('Model fallback response.', { exact: true }).first().waitFor({ timeout: 30000 });
+    await modelFallback.evaluate(snippets.runeResponseModel);
+    const fallbackLabel = modelFallback.locator(
+      `[data-opencode-intellij-response-model="msg_model_fallback_reply_${suffix}"]`,
+    );
+    await hoverResponseLabel(
+      modelFallback,
+      modelFallback.getByText('Model fallback response.', { exact: true }).first(),
+      fallbackLabel,
+    );
+    const fallbackText = await fallbackLabel.textContent();
+    assert(fallbackText.includes('1s') && !fallbackText.includes('test (unavailable)') &&
+      !fallbackText.includes('High'),
+      `Rune response borrowed an earlier step's model: ${fallbackText}`);
+    await modelFallbackContext.close();
     step = 'review';
     const reviewContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
