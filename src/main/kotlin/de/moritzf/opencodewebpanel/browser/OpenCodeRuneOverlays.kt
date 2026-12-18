@@ -18,289 +18,485 @@ internal object OpenCodeRuneOverlays {
                 const root = document.querySelector('[data-rune-a11y]');
                 if (!root) return false;
                 window.__opencodeIntellijRuneResponseModelInstalled = true;
-              const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
-              const narrow = () => window.matchMedia('(max-width: 767px)').matches;
-              const sessionID = () => {
-                const query = new URLSearchParams(location.search).get('session') || '';
-                if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
-                const scroller = document.querySelector('section[id^="scroll-ses_"]');
-                return scroller ? scroller.id.slice('scroll-'.length) : '';
-              };
-              const labels = new Map();
-              let generation = 0;
-              let refreshQueued = false;
-              let dataPromise;
-              let dataSession = '';
-              let dataDirty = false;
-              let dataLoadedAt = 0;
-              let dataLoading = false;
-              let retryTimer = 0;
-              let retryAttempts = 0;
-              const capitalize = (value) => value ? value[0].toUpperCase() + value.slice(1) : '';
-              const load = async (session) => {
-                if (!session) return { messages: [], names: new Map() };
-                let directory = '';
-                const infoResponse = await fetch('/api/session/' + encodeURIComponent(session), {
+                const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+                const narrow = () => window.matchMedia('(max-width: 767px)').matches;
+                const sessionID = () => {
+                  const query = new URLSearchParams(location.search).get('session') || '';
+                  if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
+                  const scroller = document.querySelector('section[id^="scroll-ses_"]');
+                  return scroller ? scroller.id.slice('scroll-'.length) : '';
+                };
+                const labels = new Map();
+                let generation = 0;
+                let refreshQueued = false;
+                let positionQueued = false;
+                let dataPromise;
+                let dataSession = '';
+                let dataDirty = false;
+                let dataLoadedAt = 0;
+                let dataLoading = false;
+                let retryTimer = 0;
+                let retryAttempts = 0;
+                let pointer = { x: -1, y: -1 };
+                let localePromise;
+                const localeID = window.opencodeInitialLocale?.[0] || document.documentElement.lang || 'en';
+                const capitalize = (value) => value ? value[0].toUpperCase() + value.slice(1) : '';
+                const locale = () => localePromise ||= fetch('i18n/' + encodeURIComponent(localeID) + '.json', {
                   headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
-                });
-                if (infoResponse.ok) {
-                  const infoJson = await infoResponse.json();
-                  const info = infoJson.data || infoJson;
-                  directory = info.location?.directory || info.directory || '';
-                }
-                const messages = [];
-                let cursor = '';
-                for (let page = 0; page < 4; page++) {
-                  const params = new URLSearchParams({ limit: '50' });
-                  if (directory) params.set('location[directory]', directory);
-                  if (cursor) params.set('cursor', cursor);
-                  const response = await fetch('/api/session/' + encodeURIComponent(session) + '/message?' + params, {
+                }).then(response => response.ok ? response.json() : {}).catch(() => ({}));
+                const format = (template, values) => String(template).replace(
+                  /\{\{(count|minutes|seconds|value|model)\}\}/g,
+                  (match, key) => values[key] ?? match,
+                );
+                const number = (value, fraction = false) => {
+                  try {
+                    return new Intl.NumberFormat(localeID, fraction
+                      ? { minimumFractionDigits: 1, maximumFractionDigits: 1 }
+                      : undefined).format(value);
+                  } catch (_) {
+                    return String(value);
+                  }
+                };
+                const load = async (session) => {
+                  if (!session) return { messages: [], names: new Map(), catalogLoaded: false, locale: {} };
+                  let directory = '';
+                  const infoResponse = await fetch('/api/session/' + encodeURIComponent(session), {
                     headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
                   });
-                  if (!response.ok) throw new Error('message request failed: ' + response.status);
-                  const json = await response.json();
-                  const entries = json.data || json;
-                  if (!Array.isArray(entries)) throw new Error('invalid message response');
-                  messages.push(...entries);
-                  cursor = json.cursor?.next || '';
-                  if (!cursor) break;
-                }
-                const names = new Map();
-                try {
-                  const modelParams = new URLSearchParams();
-                  if (directory) modelParams.set('location[directory]', directory);
-                  const modelQuery = modelParams.toString();
-                  const response = await fetch('/api/model' + (modelQuery ? '?' + modelQuery : ''), {
-                    headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
-                  });
-                  if (response.ok) {
+                  if (infoResponse.ok) {
+                    const infoJson = await infoResponse.json();
+                    const info = infoJson.data || infoJson;
+                    directory = info.location?.directory || info.directory || '';
+                  }
+                  const messages = [];
+                  let cursor = '';
+                  for (let page = 0; page < 4; page++) {
+                    const params = new URLSearchParams({ limit: '50' });
+                    if (directory) params.set('location[directory]', directory);
+                    if (cursor) params.set('cursor', cursor);
+                    const response = await fetch('/api/session/' + encodeURIComponent(session) + '/message?' + params, {
+                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                    });
+                    if (!response.ok) throw new Error('message request failed: ' + response.status);
                     const json = await response.json();
-                    for (const model of json.data || json || []) {
-                      if (model && typeof model.id === 'string' && typeof model.providerID === 'string' &&
-                          typeof model.name === 'string' && model.name && model.status !== 'deprecated') {
-                        names.set(model.providerID + '/' + model.id, model.name);
+                    const entries = json.data || json;
+                    if (!Array.isArray(entries)) throw new Error('invalid message response');
+                    messages.push(...entries);
+                    if (entries.length < 50) {
+                      cursor = '';
+                      break;
+                    }
+                    cursor = json.cursor?.next || '';
+                    if (!cursor) break;
+                  }
+                  const names = new Map();
+                  let catalogLoaded = false;
+                  try {
+                    const modelParams = new URLSearchParams();
+                    if (directory) modelParams.set('location[directory]', directory);
+                    const modelQuery = modelParams.toString();
+                    const response = await fetch('/api/model' + (modelQuery ? '?' + modelQuery : ''), {
+                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                    });
+                    if (response.ok) {
+                      catalogLoaded = true;
+                      const json = await response.json();
+                      for (const model of json.data || json || []) {
+                        const id = model?.id || model?.modelID;
+                        if (model && typeof id === 'string' && typeof model.providerID === 'string' &&
+                            typeof model.name === 'string' && model.name && model.status !== 'deprecated') {
+                          names.set(model.providerID + '/' + id, model.name);
+                        }
                       }
                     }
+                  } catch (_) {}
+                  return { messages, names, catalogLoaded, locale: await locale() };
+                };
+                const displayModel = (id) => {
+                  if (!id) return 'Default model';
+                  const parts = id.split('-').filter(Boolean);
+                  const out = [];
+                  for (let index = 0; index < parts.length; index++) {
+                    const part = parts[index];
+                    if (/^\d+$/.test(part)) {
+                      let value = part;
+                      while (index + 1 < parts.length && /^\d+$/.test(parts[index + 1]) && parts[index + 1].length <= 2) {
+                        value += '.' + parts[++index];
+                      }
+                      out.push(value);
+                    } else if (part.toLowerCase() === 'gpt') {
+                      out.push('GPT');
+                    } else {
+                      out.push(capitalize(part));
+                    }
                   }
-                } catch (_) {}
-                return { messages, names };
-              };
-              const modelLabel = (message, names) => {
-                const model = message.model || {};
-                const id = typeof model.id === 'string' ? model.id : '';
-                if (!id) return '';
-                const name = names.get((model.providerID || '') + '/' + id) || id;
-                return model.variant && model.variant !== 'default'
-                  ? name + ' (' + capitalize(model.variant) + ')' : name;
-              };
-              const candidateFor = (text, index) => {
-                const candidates = index.get(text) || [];
-                // Ancestors repeat their descendant's text. Only a single leaf-most match is
-                // safe: duplicate responses must not receive an arbitrary model label.
-                const leaves = candidates.filter(element =>
-                  !candidates.some(other => other !== element && element.contains(other)));
-                return leaves.length === 1 ? leaves[0] : null;
-              };
-              const nativeModelNear = (candidate, label, id, dom) => {
-                const rect = candidate.getBoundingClientRect();
-                return dom.some(entry => {
-                  const other = entry.rect;
-                  if (other.top < rect.bottom - 4 || other.top > rect.bottom + 40) return false;
-                  return entry.text.includes(id) || (label && entry.text.includes(label));
-                });
-              };
-              const position = (entry) => {
-                if (!entry.candidate.isConnected) {
-                  entry.element.remove();
-                  labels.delete(entry.key);
-                  return;
-                }
-                const rect = entry.candidate.getBoundingClientRect();
-                entry.element.style.left = Math.max(0, rect.left) + 'px';
-                entry.element.style.top = (rect.bottom + 2) + 'px';
-                entry.element.style.maxWidth = Math.max(0, rect.width) + 'px';
-              };
-              const clearLabels = () => {
-                for (const entry of labels.values()) entry.element.remove();
-                labels.clear();
-              };
-              const cancelRetry = () => {
-                if (retryTimer) clearTimeout(retryTimer);
-                retryTimer = 0;
-              };
-              const scheduleRetry = (delay) => {
-                if (retryTimer) return;
-                retryTimer = setTimeout(() => {
-                  retryTimer = 0;
-                  queue();
-                }, Math.max(0, delay));
-              };
-              const positionLabels = () => {
-                if (!narrow()) {
-                  clearLabels();
-                  return;
-                }
-                for (const entry of [...labels.values()]) position(entry);
-              };
-              let positionQueued = false;
-              const queuePosition = () => {
-                if (positionQueued) return;
-                positionQueued = true;
-                requestAnimationFrame(() => {
-                  positionQueued = false;
-                  positionLabels();
-                });
-              };
-              let wasNarrow = narrow();
-              const queueResize = () => {
-                const current = narrow();
-                if (current === wasNarrow) {
-                  queuePosition();
-                  return;
-                }
-                wasNarrow = current;
-                queue();
-              };
-              const refresh = async () => {
-                const current = ++generation;
-                const session = sessionID();
-                if (session !== dataSession) {
-                  dataSession = session;
-                  dataPromise = undefined;
-                  dataDirty = false;
-                  dataLoadedAt = 0;
-                  dataLoading = false;
-                  retryAttempts = 0;
-                  cancelRetry();
-                  clearLabels();
-                }
-                if (!narrow() || !session) {
-                  clearLabels();
-                  return;
-                }
-                if (dataDirty && dataPromise && !dataLoading && Date.now() - dataLoadedAt >= 500) {
-                  dataPromise = undefined;
-                }
-                let pending = dataPromise;
-                if (!pending) {
-                  dataDirty = false;
-                  cancelRetry();
-                  // Completion belongs to the load, not to a caller that may since have become
-                  // stale. This keeps the next trailing refresh 500ms behind the actual read.
-                  pending = load(session).then(result => {
-                    if (dataPromise === pending && dataSession === session) {
-                      dataLoadedAt = Date.now();
-                      dataLoading = false;
+                  return out.length ? out.join(' ') : 'Default model';
+                };
+                const modelName = (message, names, catalogLoaded, strings) => {
+                  const model = message.model || {};
+                  const id = typeof model.id === 'string' ? model.id : '';
+                  if (!id) return '';
+                  const key = (model.providerID || '') + '/' + id;
+                  if (names.has(key)) return names.get(key);
+                  if (catalogLoaded) {
+                    return format(strings['dialog.model.unavailable'] || '{{model}} (unavailable)', { model: id });
+                  }
+                  return displayModel(id);
+                };
+                const variantName = (message) => {
+                  const variant = message.model?.variant;
+                  return typeof variant === 'string' && variant && variant !== 'default' ? capitalize(variant) : '';
+                };
+                const isAssistant = (message) => message?.type === 'assistant';
+                const partsOf = (message) => message?.content || message?.parts || [];
+                const isText = (part) => part?.type === 'text' && typeof part.text === 'string' && clean(part.text);
+                const isBoundary = (message) => message?.type === 'user' || message?.type === 'note';
+                const isIdle = (message) => message?.type === 'idle';
+                const isInput = (message) => isBoundary(message) || ['restart', 'finished', 'job'].includes(message?.type);
+                const turns = (messages) => {
+                  const result = [];
+                  let turn = [];
+                  for (const message of messages) {
+                    if (isBoundary(message) && turn.length) {
+                      result.push(turn);
+                      turn = [];
                     }
-                    return result;
-                  }, () => {
-                    if (dataPromise === pending && dataSession === session) {
-                      dataLoadedAt = Date.now();
-                      dataLoading = false;
+                    turn.push(message);
+                  }
+                  if (turn.length) result.push(turn);
+                  return result;
+                };
+                const durationFor = (turn, strings) => {
+                  const prompt = turn.find(isBoundary);
+                  const firstStep = turn.find(message => isAssistant(message) && message.time?.created > 0);
+                  const done = [...turn].reverse().find(message => isAssistant(message) && message.time?.completed != null);
+                  const completed = done?.time?.completed;
+                  const started = prompt?.time?.created ?? firstStep?.time?.created;
+                  if (completed == null || started == null) return '';
+                  const total = Math.max(0, Math.round((completed - started) / 1000));
+                  const values = {
+                    count: number(total),
+                    minutes: number(Math.floor(total / 60)),
+                    seconds: number(total % 60),
+                  };
+                  const template = total < 60
+                    ? strings['ui.message.duration.seconds'] || '{{count}}s'
+                    : strings['ui.message.duration.minutesSeconds'] || '{{minutes}}m {{seconds}}s';
+                  return format(template, values);
+                };
+                const tokensPerSecond = (messages, turn, strings) => {
+                  const last = [...turn].reverse().find(isAssistant);
+                  if (!last) return '';
+                  const end = messages.indexOf(last) + 1;
+                  const legacy = !messages.some(isIdle);
+                  let start = 0;
+                  let found = -1;
+                  let finished = false;
+                  for (let index = end - 1; index >= 0; index--) {
+                    const message = messages[index];
+                    if (isIdle(message)) {
+                      start = found >= 0 ? found : index;
+                      finished = true;
+                      break;
                     }
-                    return { messages: [], names: new Map() };
+                    if (!isInput(message)) continue;
+                    if (legacy) {
+                      start = index;
+                      finished = true;
+                      break;
+                    }
+                    found = index;
+                  }
+                  if (!finished && found >= 0) start = found;
+                  let output = 0;
+                  let total = 0;
+                  for (const message of messages.slice(start, end)) {
+                    if (!isAssistant(message)) continue;
+                    const streamed = message.time?.streamed;
+                    if (typeof streamed !== 'number') return '';
+                    const usage = message.tokens || {};
+                    const tokens = Number(usage.output || 0) + Number(usage.reasoning || 0);
+                    const request = Math.max(0, streamed - Number(message.time?.created || 0));
+                    const first = message.time?.firstToken;
+                    const decode = typeof first === 'number' ? Math.max(0, streamed - first) : null;
+                    const reasoning = Number(usage.reasoning || 0);
+                    const visible = partsOf(message).filter(part => part?.type === 'reasoning' && typeof part.text === 'string')
+                      .reduce((length, part) => length + part.text.length, 0);
+                    const hidden = reasoning > 0 && visible < reasoning;
+                    total += decode !== null && tokens <= decode / 1000 * 3000 && !hidden ? decode : request;
+                    output += tokens;
+                  }
+                  if (output <= 0 || total <= 0) return '';
+                  return format(strings['ui.message.tokensPerSecond'] || '{{value}} tok/s', {
+                    value: number(output / (total / 1000), true),
                   });
-                  dataPromise = pending;
-                  dataLoading = true;
-                }
-                const { messages, names } = await pending;
-                if (current !== generation || session !== sessionID() || !narrow()) return;
-                if (!messages.length) {
-                  // The accessibility root can appear before the session's first REST read.
-                  // Retry briefly instead of caching that transient empty result forever.
-                  if (dataPromise === pending) dataPromise = undefined;
-                  if (retryAttempts < 20) {
-                    retryAttempts++;
-                    scheduleRetry(250);
+                };
+                const candidateFor = (text, index) => {
+                  const candidates = index.get(text) || [];
+                  const leaves = candidates.filter(element =>
+                    !candidates.some(other => other !== element && element.contains(other)));
+                  return leaves.length === 1 ? leaves[0] : null;
+                };
+                const copyAnchor = (candidate, dom) => {
+                  const rect = candidate.getBoundingClientRect();
+                  return dom.filter(entry => {
+                    const element = entry.element;
+                    const other = entry.rect;
+                    return element.tagName === 'BUTTON' && !element.hasAttribute('aria-expanded') &&
+                      !element.hasAttribute('aria-haspopup') && other.width >= 12 && other.width <= 32 &&
+                      Math.abs(other.width - other.height) <= 2 && other.top >= rect.bottom - 4 &&
+                      other.top <= rect.bottom + 80 && other.left >= rect.left - 8 && other.left <= rect.right + 8;
+                  }).sort((left, right) => left.rect.top - right.rect.top || left.rect.left - right.rect.left)[0]?.element || null;
+                };
+                const clearLabels = () => {
+                  for (const entry of labels.values()) entry.element.remove();
+                  labels.clear();
+                };
+                const position = (entry) => {
+                  if (!entry.candidate.isConnected || !entry.anchor.isConnected) {
+                    entry.element.remove();
+                    labels.delete(entry.key);
+                    return;
                   }
-                  clearLabels();
-                  return;
-                }
-                if (dataDirty) {
-                  // One trailing refresh, measured from the load's actual completion. Further
-                  // mutations coalesce into that timer instead of causing back-to-back reads.
-                  scheduleRetry(500 - (Date.now() - dataLoadedAt));
-                }
-                retryAttempts = 0;
-                const seen = new Set();
-                const textCounts = new Map();
-                for (const message of messages) {
-                  if (message?.type !== 'assistant' || !message.time || message.time.completed == null) continue;
-                  for (const part of message.content || message.parts || []) {
-                    if (part?.type !== 'text' || typeof part.text !== 'string') continue;
-                    const text = clean(part.text);
-                    if (text) textCounts.set(text, (textCounts.get(text) || 0) + 1);
+                  const rect = entry.anchor.getBoundingClientRect();
+                  entry.element.style.left = (rect.right + 4) + 'px';
+                  entry.element.style.top = (rect.top + (rect.height - 20) / 2) + 'px';
+                  entry.element.style.display = entry.hovered && narrow() ? 'flex' : 'none';
+                };
+                const updateHover = () => {
+                  for (const entry of [...labels.values()]) {
+                    if (!entry.candidate.isConnected || !entry.anchor.isConnected) {
+                      entry.hovered = false;
+                      position(entry);
+                      continue;
+                    }
+                    const text = entry.candidate.getBoundingClientRect();
+                    const copy = entry.anchor.getBoundingClientRect();
+                    const left = Math.min(text.left, copy.left) - 4;
+                    const right = Math.max(text.right, copy.right) + 4;
+                    const top = Math.min(text.top, copy.top) - 4;
+                    const bottom = Math.max(text.bottom, copy.bottom) + 4;
+                    entry.hovered = pointer.x >= left && pointer.x <= right &&
+                      pointer.y >= top && pointer.y <= bottom;
+                    position(entry);
                   }
-                }
-                const dom = [...root.querySelectorAll('*')].map(element => ({
-                  element, text: clean(element.textContent), rect: element.getBoundingClientRect(),
-                }));
-                const candidateIndex = new Map();
-                for (const entry of dom) {
-                  if (!/^(?:P|DIV|SPAN)$/.test(entry.element.tagName) ||
-                      entry.rect.width <= 0 || entry.rect.height <= 0 || !entry.text) continue;
-                  const candidates = candidateIndex.get(entry.text) || [];
-                  candidates.push(entry.element);
-                  candidateIndex.set(entry.text, candidates);
-                }
-                for (const message of [...messages].reverse()) {
-                  if (message?.type !== 'assistant' || !message.time || message.time.completed == null) continue;
-                  const model = modelLabel(message, names);
-                  const id = message.model?.id || '';
-                  if (!model || !id) continue;
-                  const agent = capitalize(typeof message.agent === 'string' ? message.agent : '');
-                  const label = [agent, model].filter(Boolean).join(' · ');
-                  for (const [index, part] of (message.content || message.parts || []).entries()) {
-                    if (part?.type !== 'text' || typeof part.text !== 'string') continue;
-                    const text = clean(part.text);
-                    if (!text || textCounts.get(text) !== 1) continue;
-                    const key = message.id + ':' + index;
+                };
+                const positionLabels = () => {
+                  if (!narrow()) {
+                    clearLabels();
+                    return;
+                  }
+                  updateHover();
+                };
+                const queuePosition = () => {
+                  if (positionQueued) return;
+                  positionQueued = true;
+                  requestAnimationFrame(() => {
+                    positionQueued = false;
+                    positionLabels();
+                  });
+                };
+                let wasNarrow = narrow();
+                const queueResize = () => {
+                  const current = narrow();
+                  if (current === wasNarrow) {
+                    queuePosition();
+                    return;
+                  }
+                  wasNarrow = current;
+                  queue();
+                };
+                const cancelRetry = () => {
+                  if (retryTimer) clearTimeout(retryTimer);
+                  retryTimer = 0;
+                };
+                const scheduleRetry = (delay) => {
+                  if (retryTimer) return;
+                  retryTimer = setTimeout(() => {
+                    retryTimer = 0;
+                    queue();
+                  }, Math.max(0, delay));
+                };
+                const renderItems = (entry, items) => {
+                  const signature = items.map(item => (item.variant ? 'v' : 'i') + item.text).join('|');
+                  if (entry.signature === signature) return;
+                  entry.signature = signature;
+                  entry.element.replaceChildren();
+                  items.forEach((item, index) => {
+                    if (index > 0 && !item.variant) {
+                      const separator = document.createElement('span');
+                      separator.textContent = '·';
+                      entry.element.appendChild(separator);
+                    }
+                    const span = document.createElement('span');
+                    span.textContent = item.text;
+                    entry.element.appendChild(span);
+                  });
+                };
+                const refresh = async () => {
+                  const current = ++generation;
+                  const session = sessionID();
+                  if (session !== dataSession) {
+                    dataSession = session;
+                    dataPromise = undefined;
+                    dataDirty = false;
+                    dataLoadedAt = 0;
+                    dataLoading = false;
+                    retryAttempts = 0;
+                    cancelRetry();
+                    clearLabels();
+                  }
+                  if (!narrow() || !session) {
+                    clearLabels();
+                    return;
+                  }
+                  if (dataDirty && dataPromise && !dataLoading && Date.now() - dataLoadedAt >= 500) {
+                    dataPromise = undefined;
+                  }
+                  let pending = dataPromise;
+                  if (!pending) {
+                    dataDirty = false;
+                    cancelRetry();
+                    pending = load(session).then(result => {
+                      if (dataPromise === pending && dataSession === session) {
+                        dataLoadedAt = Date.now();
+                        dataLoading = false;
+                      }
+                      return result;
+                    }, () => {
+                      if (dataPromise === pending && dataSession === session) {
+                        dataLoadedAt = Date.now();
+                        dataLoading = false;
+                      }
+                      return { messages: [], names: new Map(), catalogLoaded: false, locale: {} };
+                    });
+                    dataPromise = pending;
+                    dataLoading = true;
+                  }
+                  const { messages, names, catalogLoaded, locale: strings } = await pending;
+                  if (current !== generation || session !== sessionID() || !narrow()) return;
+                  if (!messages.length) {
+                    if (dataPromise === pending) dataPromise = undefined;
+                    if (retryAttempts < 20) {
+                      retryAttempts++;
+                      scheduleRetry(250);
+                    }
+                    clearLabels();
+                    return;
+                  }
+                  if (dataDirty) scheduleRetry(500 - (Date.now() - dataLoadedAt));
+                  retryAttempts = 0;
+                  const seen = new Set();
+                  const chronological = [...messages].reverse();
+                  const dom = [...root.querySelectorAll('*')].map(element => ({
+                    element, text: clean(element.textContent), rect: element.getBoundingClientRect(),
+                  }));
+                  const candidateIndex = new Map();
+                  for (const entry of dom) {
+                    if (!/^(?:P|DIV|SPAN)$/.test(entry.element.tagName) ||
+                        entry.rect.width <= 0 || entry.rect.height <= 0 || !entry.text) continue;
+                    const candidates = candidateIndex.get(entry.text) || [];
+                    candidates.push(entry.element);
+                    candidateIndex.set(entry.text, candidates);
+                  }
+                  for (const turn of turns(chronological)) {
+                    const reply = [...turn].reverse().find(message =>
+                      isAssistant(message) && message.time?.completed != null && partsOf(message).some(isText));
+                    if (!reply) continue;
+                    const parts = partsOf(reply);
+                    let partIndex = -1;
+                    for (let index = parts.length - 1; index >= 0; index--) {
+                      if (isText(parts[index])) {
+                        partIndex = index;
+                        break;
+                      }
+                    }
+                    if (partIndex < 0) continue;
+                    const text = clean(parts[partIndex].text);
                     const candidate = candidateFor(text, candidateIndex);
-                    if (!candidate || nativeModelNear(candidate, model, id, dom)) continue;
+                    if (!candidate) continue;
+                    const anchor = copyAnchor(candidate, dom);
+                    if (!anchor) continue;
+                    const replyIndex = turn.indexOf(reply);
+                    const modelReply = [...turn.slice(0, replyIndex + 1)].reverse().find(message =>
+                      isAssistant(message) && message.model && (message.model.id || message.model.providerID)) || reply;
+                    const items = [];
+                    const model = modelName(modelReply, names, catalogLoaded, strings);
+                    if (model) items.push({ text: model, variant: false });
+                    const variant = variantName(modelReply);
+                    if (variant) items.push({ text: variant, variant: true });
+                    const duration = durationFor(turn, strings);
+                    if (duration) items.push({ text: duration, variant: false });
+                    const tps = tokensPerSecond(chronological, turn, strings);
+                    if (tps) items.push({ text: tps, variant: false });
+                    if (!items.length) continue;
+                    const key = reply.id + ':' + partIndex;
                     seen.add(key);
                     let entry = labels.get(key);
                     if (!entry) {
                       const element = document.createElement('div');
-                      element.setAttribute('data-opencode-intellij-response-model', message.id);
-                      element.textContent = label;
-                      element.style.cssText = 'position:fixed;z-index:2147483000;pointer-events:none;' +
-                        'font:12px/16px sans-serif;color:#888;background:Canvas;padding:1px 4px;' +
-                        'border-radius:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+                      element.setAttribute('data-opencode-intellij-response-model', reply.id);
+                      element.style.cssText = 'position:fixed;z-index:2147483000;pointer-events:none;display:none;' +
+                        'align-items:center;gap:4px;height:20px;font:440 12px/18px var(--rune-sans,sans-serif);' +
+                        'letter-spacing:.05px;color:color-mix(in srgb,CanvasText 55%,transparent);' +
+                        'background:Canvas;white-space:nowrap;';
                       document.body.appendChild(element);
-                      entry = { key, candidate, element };
+                      entry = { key, candidate, anchor, element, signature: '', hovered: false };
                       labels.set(key, entry);
                     }
                     entry.candidate = candidate;
+                    entry.anchor = anchor;
+                    renderItems(entry, items);
                     position(entry);
                   }
-                }
-                for (const [key, entry] of labels) {
-                  if (!seen.has(key)) {
-                    entry.element.remove();
-                    labels.delete(key);
+                  for (const [key, entry] of labels) {
+                    if (!seen.has(key)) {
+                      entry.element.remove();
+                      labels.delete(key);
+                    }
                   }
-                }
-              };
-              const queue = () => {
-                const sessionChanged = sessionID() !== dataSession;
-                dataDirty = true;
-                if (retryTimer && !sessionChanged) {
+                  updateHover();
+                };
+                const queue = () => {
+                  const sessionChanged = sessionID() !== dataSession;
+                  dataDirty = true;
+                  if (retryTimer && !sessionChanged) {
+                    queuePosition();
+                    return;
+                  }
+                  if (refreshQueued) return;
+                  refreshQueued = true;
+                  requestAnimationFrame(() => {
+                    refreshQueued = false;
+                    refresh().catch(() => {});
+                  });
+                };
+                const pointerMove = (event) => {
+                  pointer = { x: event.clientX, y: event.clientY };
                   queuePosition();
-                  return;
-                }
-                if (refreshQueued) return;
-                refreshQueued = true;
-                requestAnimationFrame(() => {
-                  refreshQueued = false;
-                  refresh().catch(() => {});
+                };
+                document.addEventListener('pointermove', pointerMove, true);
+                document.addEventListener('pointerdown', pointerMove, true);
+                document.addEventListener('pointerleave', () => {
+                  pointer = { x: -1, y: -1 };
+                  queuePosition();
+                }, true);
+                window.addEventListener('blur', () => {
+                  pointer = { x: -1, y: -1 };
+                  queuePosition();
                 });
-              };
-              new MutationObserver(queue).observe(root, { childList: true, subtree: true, characterData: true });
-              window.addEventListener('resize', queueResize);
-              window.addEventListener('popstate', queue);
-              window.addEventListener('hashchange', queue);
-              document.addEventListener('scroll', queuePosition, true);
-              queue();
+                document.addEventListener('visibilitychange', () => {
+                  if (document.hidden) {
+                    pointer = { x: -1, y: -1 };
+                    queuePosition();
+                  }
+                });
+                new MutationObserver(queue).observe(root, { childList: true, subtree: true, characterData: true });
+                window.addEventListener('resize', queueResize);
+                window.addEventListener('popstate', queue);
+                window.addEventListener('hashchange', queue);
+                document.addEventListener('scroll', queuePosition, true);
+                queue();
                 return true;
               };
               if (!install()) {
