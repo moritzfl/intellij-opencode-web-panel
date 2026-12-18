@@ -260,7 +260,9 @@ internal class OpenCodeIdeNavigation(
     ) {
         if (project.isDisposed || disposed()) return
         try {
-            OpenFileDescriptor(project, virtualFile, line ?: -1, column ?: -1).navigate(true)
+            val descriptor = OpenFileDescriptor(project, virtualFile, line ?: -1, column ?: -1)
+            OpenCodeEditorNavigation.navigateInTextEditor(project, virtualFile, descriptor)
+                ?: return
             selectLineRange(virtualFile, line, endLine)
         } catch (e: ProcessCanceledException) {
             throw e

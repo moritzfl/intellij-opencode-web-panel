@@ -85,7 +85,11 @@ internal class OpenCodeDiffNavigation(
                 when {
                     requests.isNotEmpty() -> showDiffRequests(requests)
                     untrackedFile != null ->
-                        OpenFileDescriptor(project, untrackedFile).navigate(true)
+                        OpenCodeEditorNavigation.navigateInTextEditor(
+                            project,
+                            untrackedFile,
+                            OpenFileDescriptor(project, untrackedFile),
+                        )
                     else -> notifyNoDiff()
                 }
             }
