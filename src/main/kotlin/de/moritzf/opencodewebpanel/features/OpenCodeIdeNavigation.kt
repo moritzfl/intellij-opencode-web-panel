@@ -22,6 +22,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerRuntimeLabel
@@ -45,7 +46,10 @@ internal class OpenCodeIdeNavigation(
         val payload = OpenCodeServerProtocol.parseOpenFileLinkPayload(href)
         val targetHref = payload?.href ?: href
         val partID = payload?.partID
-        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(browser.cefBrowser.url)
+        val pageUrl = browser.cefBrowser.url
+        val connection = serverManager.getConnection()
+        val directory = serverDirectory()?.takeIf { it.isNotBlank() }
+        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(pageUrl)
         val projectBasePath = projectDirectory()
         val baseCandidates =
             listOfNotNull(
@@ -74,7 +78,7 @@ internal class OpenCodeIdeNavigation(
                     guestToHostPrefixes = guestToHostPrefixes(),
                     home = pathHome(),
                 )
-            if (requestGeneration != fileLinkRequestGeneration.get()) return@executeOnPooledThread
+            if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@executeOnPooledThread
             val virtualFile = target?.let {
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it.path)
             }
@@ -86,19 +90,21 @@ internal class OpenCodeIdeNavigation(
             }
             val hintedLine = target.line
             ApplicationManager.getApplication().invokeLater {
-                if (requestGeneration != fileLinkRequestGeneration.get()) return@invokeLater
+                if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
                 navigateToEditor(virtualFile, hintedLine, target.column, target.endLine)
             }
             if (hintedLine != null || partID.isNullOrBlank()) return@executeOnPooledThread
             val line =
-                runCatching { firstChangeLineFromPart(partID, targetHref) }
+                runCatching {
+                    firstChangeLineFromPart(partID, targetHref, pageUrl, connection, directory)
+                }
                     .onFailure { error ->
                         if (error is ProcessCanceledException) throw error
                         thisLogger().debug("Could not resolve a diff line for part $partID", error)
                     }
                     .getOrNull() ?: return@executeOnPooledThread
             ApplicationManager.getApplication().invokeLater {
-                if (requestGeneration != fileLinkRequestGeneration.get()) return@invokeLater
+                if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
                 navigateToEditor(virtualFile, line, target.column, target.endLine)
             }
         }
@@ -113,7 +119,8 @@ internal class OpenCodeIdeNavigation(
     fun openCodeReferenceInIde(ref: String?) {
         val text = ref?.trim()?.ifBlank { null } ?: return
         val parsed = OpenCodeServerProtocol.parseCodeReference(text) ?: return
-        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(browser.cefBrowser.url)
+        val pageUrl = browser.cefBrowser.url
+        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(pageUrl)
         val projectBasePath = projectDirectory()
         val bases = listOfNotNull(routeBasePath, projectBasePath, project.basePath).distinct()
         val requestGeneration = codeReferenceRequestGeneration.incrementAndGet()
@@ -131,6 +138,7 @@ internal class OpenCodeIdeNavigation(
             if (directVirtualFile != null) {
                 val line = parsed.line ?: memberLine(directVirtualFile, parsed.memberName)
                 ApplicationManager.getApplication().invokeLater {
+                    if (!navigationRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
                     navigateToEditor(directVirtualFile, line, parsed.column, parsed.endLine)
                 }
                 return@executeOnPooledThread
@@ -154,7 +162,9 @@ internal class OpenCodeIdeNavigation(
                         }
                         return@finishOnUiThread
                     }
-                    navigateToEditor(target.first, target.second, parsed.column, parsed.endLine)
+                    if (navigationRequestIsCurrent(requestGeneration, pageUrl)) {
+                        navigateToEditor(target.first, target.second, parsed.column, parsed.endLine)
+                    }
                 }
                 .expireWith(project)
                 .inSmartMode(project)
@@ -193,12 +203,29 @@ internal class OpenCodeIdeNavigation(
         }
     }
 
-    private fun firstChangeLineFromPart(partID: String?, fileHint: String?): Int? {
+    private fun navigationRequestIsCurrent(generation: Long, pageUrl: String?): Boolean =
+        !project.isDisposed &&
+            !disposed() &&
+            generation == codeReferenceRequestGeneration.get() &&
+            pageUrl == browser.cefBrowser.url
+
+    private fun fileLinkRequestIsCurrent(generation: Long, pageUrl: String?): Boolean =
+        !project.isDisposed &&
+            !disposed() &&
+            generation == fileLinkRequestGeneration.get() &&
+            pageUrl == browser.cefBrowser.url
+
+    private fun firstChangeLineFromPart(
+        partID: String?,
+        fileHint: String?,
+        pageUrl: String?,
+        connection: OpenCodeServerConnection?,
+        directory: String?,
+    ): Int? {
         if (partID.isNullOrBlank()) return null
-        val connection = serverManager.getConnection() ?: return null
-        val sessionID =
-            OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ?: return null
-        val directory = serverDirectory()?.takeIf { it.isNotBlank() } ?: return null
+        val connection = connection ?: return null
+        val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) ?: return null
+        val directory = directory ?: return null
         val partIDs = OpenCodeDiffNavigation.partIds(partID)
         if (partIDs.isEmpty()) return null
         val result =
@@ -210,7 +237,13 @@ internal class OpenCodeIdeNavigation(
                 partIDs,
                 wireProtocol = connection.wireProtocol,
             )
-        if (!connection.sameProcess(serverManager.getConnection())) return null
+        if (
+            !connection.sameProcess(serverManager.getConnection()) ||
+                pageUrl != browser.cefBrowser.url ||
+                disposed()
+        ) {
+            return null
+        }
         val changes = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
         val diffs =
             if (partIDs.size == 1)
@@ -225,7 +258,7 @@ internal class OpenCodeIdeNavigation(
         column: Int?,
         endLine: Int? = null,
     ) {
-        if (project.isDisposed) return
+        if (project.isDisposed || disposed()) return
         try {
             OpenFileDescriptor(project, virtualFile, line ?: -1, column ?: -1).navigate(true)
             selectLineRange(virtualFile, line, endLine)

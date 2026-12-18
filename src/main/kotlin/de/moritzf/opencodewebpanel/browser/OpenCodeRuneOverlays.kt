@@ -39,9 +39,26 @@ internal object OpenCodeRuneOverlays {
                 let retryAttempts = 0;
                 let pointer = { x: -1, y: -1 };
                 let localePromise;
-                const localeID = window.opencodeInitialLocale?.[0] || document.documentElement.lang || 'en';
+                const localeID = document.documentElement.lang || navigator.language || 'en';
+                const pageMetadata = (() => {
+                  try { return JSON.parse(document.querySelector('#page')?.textContent || '{}'); } catch (_) { return {}; }
+                })();
+                const catalogID = (() => {
+                  const initial = window.opencodeInitialLocale?.[0];
+                  if (initial) return initial;
+                  const tags = Array.isArray(pageMetadata.locales) ? pageMetadata.locales : [];
+                  const wanted = String(localeID).toLowerCase();
+                  const exact = tags.find(([, tag]) => String(tag).toLowerCase() === wanted);
+                  if (exact) return exact[0];
+                  if (wanted.startsWith('zh')) return /hant|-tw|-hk|-mo/.test(wanted) ? 'zht' : 'zh';
+                  const base = wanted.split('-')[0];
+                  const match = tags.find(([id, tag]) =>
+                    String(id).toLowerCase() === base || String(tag).toLowerCase() === base);
+                  const aliases = { pt: 'br', nb: 'no', nn: 'no' };
+                  return match?.[0] || aliases[base] || base;
+                })();
                 const capitalize = (value) => value ? value[0].toUpperCase() + value.slice(1) : '';
-                const locale = () => localePromise ||= fetch('i18n/' + encodeURIComponent(localeID) + '.json', {
+                const locale = () => localePromise ||= fetch('i18n/' + encodeURIComponent(catalogID) + '.json', {
                   headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
                 }).then(response => response.ok ? response.json() : {}).catch(() => ({}));
                 const format = (template, values) => String(template).replace(
@@ -150,9 +167,33 @@ internal object OpenCodeRuneOverlays {
                 const isAssistant = (message) => message?.type === 'assistant';
                 const partsOf = (message) => message?.content || message?.parts || [];
                 const isText = (part) => part?.type === 'text' && typeof part.text === 'string' && clean(part.text);
-                const isBoundary = (message) => message?.type === 'user' || message?.type === 'note';
+                const isNoteBoundary = (message) => message?.type === 'note' || message?.type === 'shell';
+                const isSyntheticInput = (message) => {
+                  if (message?.type !== 'synthetic' || !message.metadata || typeof message.metadata !== 'object') return false;
+                  const kind = message.metadata.kind ?? message.metadata.type;
+                  return ['restart', 'finished', 'job'].includes(kind);
+                };
+                // Synthetic system rows and shell/note rows delimit visible turns. Only actual
+                // prompt-like inputs start duration/TPS measurements.
+                const isBoundary = (message) => message?.type === 'user' || isNoteBoundary(message) || message?.type === 'synthetic';
+                const isInput = (message) => message?.type === 'user' || isSyntheticInput(message);
                 const isIdle = (message) => message?.type === 'idle';
-                const isInput = (message) => isBoundary(message) || ['restart', 'finished', 'job'].includes(message?.type);
+                const measurementStart = (messages, end, legacy) => {
+                  let input = -1;
+                  for (let index = end - 1; index >= 0; index--) {
+                    const message = messages[index];
+                    // A synthetic input is a hard turn boundary, not another prompt to overwrite
+                    // with an older user message while scanning backward.
+                    if (isSyntheticInput(message)) return index;
+                    if (isInput(message)) {
+                      if (legacy) return index;
+                      input = index;
+                      continue;
+                    }
+                    if (isIdle(message) || isBoundary(message)) return input >= 0 ? input : index;
+                  }
+                  return input;
+                };
                 const turns = (messages) => {
                   const result = [];
                   let turn = [];
@@ -166,14 +207,25 @@ internal object OpenCodeRuneOverlays {
                   if (turn.length) result.push(turn);
                   return result;
                 };
-                const durationFor = (turn, strings) => {
-                  const prompt = turn.find(isBoundary);
-                  const firstStep = turn.find(message => isAssistant(message) && message.time?.created > 0);
-                  const done = [...turn].reverse().find(message => isAssistant(message) && message.time?.completed != null);
-                  const completed = done?.time?.completed;
-                  const started = prompt?.time?.created ?? firstStep?.time?.created;
-                  if (completed == null || started == null) return '';
-                  const total = Math.max(0, Math.round((completed - started) / 1000));
+                const replyDetails = (turn) => {
+                  const reply = [...turn].reverse().find(message =>
+                    isAssistant(message) && message.time?.completed != null && partsOf(message).some(isText));
+                  if (!reply) return null;
+                  const parts = partsOf(reply);
+                  let partIndex = -1;
+                  for (let index = parts.length - 1; index >= 0; index--) {
+                    if (isText(parts[index])) { partIndex = index; break; }
+                  }
+                  return partIndex < 0 ? null : { reply, partIndex, text: clean(parts[partIndex].text) };
+                };
+                const durationFor = (messages, reply, strings) => {
+                  const end = messages.indexOf(reply) + 1;
+                  if (end <= 0 || reply.time?.completed == null) return '';
+                  const start = measurementStart(messages, end, !messages.some(isIdle));
+                  const input = start >= 0 && isInput(messages[start]) ? messages[start] : null;
+                  const started = input?.time?.created ?? reply.time?.created;
+                  if (started == null) return '';
+                  const total = Math.max(0, Math.round((reply.time.completed - started) / 1000));
                   const values = {
                     count: number(total),
                     minutes: number(Math.floor(total / 60)),
@@ -184,34 +236,15 @@ internal object OpenCodeRuneOverlays {
                     : strings['ui.message.duration.minutesSeconds'] || '{{minutes}}m {{seconds}}s';
                   return format(template, values);
                 };
-                const tokensPerSecond = (messages, turn, strings) => {
-                  const last = [...turn].reverse().find(isAssistant);
-                  if (!last) return '';
-                  const end = messages.indexOf(last) + 1;
-                  const legacy = !messages.some(isIdle);
-                  let start = 0;
-                  let found = -1;
-                  let finished = false;
-                  for (let index = end - 1; index >= 0; index--) {
-                    const message = messages[index];
-                    if (isIdle(message)) {
-                      start = found >= 0 ? found : index;
-                      finished = true;
-                      break;
-                    }
-                    if (!isInput(message)) continue;
-                    if (legacy) {
-                      start = index;
-                      finished = true;
-                      break;
-                    }
-                    found = index;
-                  }
-                  if (!finished && found >= 0) start = found;
+                const tokensPerSecond = (messages, reply, strings) => {
+                  const end = messages.indexOf(reply) + 1;
+                  if (end <= 0) return '';
+                  const start = measurementStart(messages, end, !messages.some(isIdle));
+                  const steps = messages.slice(start + 1, end).filter(isAssistant);
+                  if (!steps.length) return '';
                   let output = 0;
                   let total = 0;
-                  for (const message of messages.slice(start, end)) {
-                    if (!isAssistant(message)) continue;
+                  for (const message of steps) {
                     const streamed = message.time?.streamed;
                     if (typeof streamed !== 'number') return '';
                     const usage = message.tokens || {};
@@ -220,9 +253,10 @@ internal object OpenCodeRuneOverlays {
                     const first = message.time?.firstToken;
                     const decode = typeof first === 'number' ? Math.max(0, streamed - first) : null;
                     const reasoning = Number(usage.reasoning || 0);
-                    const visible = partsOf(message).filter(part => part?.type === 'reasoning' && typeof part.text === 'string')
-                      .reduce((length, part) => length + part.text.length, 0);
-                    const hidden = reasoning > 0 && visible < reasoning;
+                    const hidden = reasoning > 0 && message.content !== undefined &&
+                      (message.content || []).reduce((length, part) => length +
+                        (part?.type === 'reasoning' ? (part.text?.length ?? 0) : 0), 0) < reasoning;
+                    // Match Rune's native request/decode split and hidden-reasoning guard.
                     total += decode !== null && tokens <= decode / 1000 * 3000 && !hidden ? decode : request;
                     output += tokens;
                   }
@@ -399,24 +433,26 @@ internal object OpenCodeRuneOverlays {
                     candidates.push(entry.element);
                     candidateIndex.set(entry.text, candidates);
                   }
-                  for (const turn of turns(chronological)) {
-                    const reply = [...turn].reverse().find(message =>
-                      isAssistant(message) && message.time?.completed != null && partsOf(message).some(isText));
-                    if (!reply) continue;
-                    const parts = partsOf(reply);
-                    let partIndex = -1;
-                    for (let index = parts.length - 1; index >= 0; index--) {
-                      if (isText(parts[index])) {
-                        partIndex = index;
-                        break;
-                      }
-                    }
-                    if (partIndex < 0) continue;
-                    const text = clean(parts[partIndex].text);
+                  const orderedTurns = turns(chronological);
+                  const apiTextCounts = new Map();
+                  for (const turn of orderedTurns) {
+                    const details = replyDetails(turn);
+                    if (details) apiTextCounts.set(details.text, (apiTextCounts.get(details.text) || 0) + 1);
+                  }
+                  const claimedCandidates = new Set();
+                  const claimedAnchors = new Set();
+                  // Newest turns claim a visible row first; older virtualized duplicates cannot
+                  // reuse its candidate or Copy response anchor with different metadata.
+                  for (const turn of [...orderedTurns].reverse()) {
+                    const details = replyDetails(turn);
+                    if (!details || apiTextCounts.get(details.text) !== 1) continue;
+                    const { reply, partIndex, text } = details;
                     const candidate = candidateFor(text, candidateIndex);
-                    if (!candidate) continue;
+                    if (!candidate || claimedCandidates.has(candidate)) continue;
                     const anchor = copyAnchor(candidate, dom);
-                    if (!anchor) continue;
+                    if (!anchor || claimedAnchors.has(anchor)) continue;
+                    claimedCandidates.add(candidate);
+                    claimedAnchors.add(anchor);
                     const replyIndex = turn.indexOf(reply);
                     const modelReply = [...turn.slice(0, replyIndex + 1)].reverse().find(message =>
                       isAssistant(message) && message.model && (message.model.id || message.model.providerID)) || reply;
@@ -425,9 +461,9 @@ internal object OpenCodeRuneOverlays {
                     if (model) items.push({ text: model, variant: false });
                     const variant = variantName(modelReply);
                     if (variant) items.push({ text: variant, variant: true });
-                    const duration = durationFor(turn, strings);
+                    const duration = durationFor(chronological, reply, strings);
                     if (duration) items.push({ text: duration, variant: false });
-                    const tps = tokensPerSecond(chronological, turn, strings);
+                    const tps = tokensPerSecond(chronological, reply, strings);
                     if (tps) items.push({ text: tps, variant: false });
                     if (!items.length) continue;
                     const key = reply.id + ':' + partIndex;

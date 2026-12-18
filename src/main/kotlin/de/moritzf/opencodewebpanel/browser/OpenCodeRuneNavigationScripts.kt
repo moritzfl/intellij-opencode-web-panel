@@ -22,9 +22,47 @@ internal object OpenCodeRuneNavigationScripts {
                 const scroller = document.querySelector('section[id^="scroll-ses_"]');
                 return scroller ? scroller.id.slice('scroll-'.length) : '';
               };
-              const contains = (rect, event) => rect.width > 0 && rect.height > 0 &&
+              const pointInRect = (rect, event) => rect.width > 0 && rect.height > 0 &&
                 event.clientX >= rect.left && event.clientX <= rect.right &&
                 event.clientY >= rect.top && event.clientY <= rect.bottom;
+              const targetElement = (target) => {
+                const node = target?.startContainer || target;
+                return node?.nodeType === 1 ? node : node?.parentElement || null;
+              };
+              const styleOf = (element) => {
+                try { return window.getComputedStyle(element); } catch (_) { return null; }
+              };
+              const visibleRects = (target) => {
+                const element = targetElement(target);
+                if (!element) return [];
+                const style = styleOf(element);
+                if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return [];
+                let rects;
+                try {
+                  rects = target.getClientRects ? Array.from(target.getClientRects()) :
+                    (target.getBoundingClientRect ? [target.getBoundingClientRect()] : []);
+                } catch (_) { return []; }
+                const clips = [];
+                for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+                  const parentStyle = styleOf(ancestor);
+                  if (parentStyle?.display === 'none') return [];
+                  if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
+                    [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
+                  if (ancestor.getBoundingClientRect) clips.push(ancestor.getBoundingClientRect());
+                }
+                return rects.map(rect => clips.reduce((current, clip) => ({
+                  left: Math.max(current.left, clip.left), top: Math.max(current.top, clip.top),
+                  right: Math.min(current.right, clip.right), bottom: Math.min(current.bottom, clip.bottom),
+                  width: Math.min(current.right, clip.right) - Math.max(current.left, clip.left),
+                  height: Math.min(current.bottom, clip.bottom) - Math.max(current.top, clip.top),
+                }), rect)).filter(rect => rect.width > 0 && rect.height > 0);
+              };
+              const contains = (target, event) => {
+                if (target?.nodeType === 1 || target?.startContainer) {
+                  return visibleRects(target).some(rect => pointInRect(rect, event));
+                }
+                return pointInRect(target, event);
+              };
               const rows = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-expanded]'));
               const actions = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-haspopup="menu"]'));
               const centerY = (rect) => rect.top + rect.height / 2;
@@ -43,54 +81,85 @@ internal object OpenCodeRuneNavigationScripts {
               };
               const isSummary = (button) => {
                 if (pathFor(button)) return false;
-                // Collapsed file groups end in one or more file names. The verb before them is
-                // deliberately irrelevant and may be localized.
-                return /\.[A-Za-z0-9]{1,8}(?:\s*,\s*[^,]*\.[A-Za-z0-9]{1,8})*$/.test(clean(button.textContent));
+                // Group triggers are direct disclosures in the session's scroll content. Restricting
+                // the fallback to that structure keeps toolbar and composer disclosures out even
+                // when their labels contain numbers.
+                const inTurn = button.closest('section[id^="scroll-ses_"]') !== null &&
+                  button.parentElement?.hasAttribute('data-rune-scroll-content') === true;
+                if (!inTurn) return false;
+                const label = clean(button.textContent);
+                // Up to two edited files are named. Counted labels have no locale-independent
+                // ownership marker in Rune's mirror; never guess that “Turn 2” or “2 errors” is
+                // a file group. A future explicit aria-controls relationship can opt in safely.
+                const namedFiles = /\.[A-Za-z0-9]{1,8}(?:\s*,\s*[^,]*\.[A-Za-z0-9]{1,8})*$/.test(label);
+                if (namedFiles) return true;
+                const controlled = button.getAttribute('aria-controls');
+                const owner = controlled ? document.getElementById(controlled) : null;
+                return !!owner && [...owner.querySelectorAll('button[aria-expanded]')].some(pathFor);
               };
               const treePath = (items, index) => {
                 const parts = [];
-                for (let i = 0; i <= index; i++) {
-                  const itemLevel = Number(items[i].getAttribute('aria-level') || 1);
-                  parts[itemLevel - 1] = clean(items[i].textContent);
-                  parts.length = itemLevel;
+                let needed = Number(items[index]?.getAttribute('aria-level') || 1);
+                let cursor = index;
+                while (needed >= 1) {
+                  let found = -1;
+                  for (let i = cursor; i >= 0; i--) {
+                    if (Number(items[i].getAttribute('aria-level') || 1) === needed) {
+                      found = i;
+                      break;
+                    }
+                  }
+                  // Virtualization can mount a leaf without its ancestors. Never reconstruct a
+                  // path from whichever rows happen to be visible.
+                  if (found < 0) return '';
+                  const item = items[found];
+                  const position = Number(item.getAttribute('aria-posinset') || 0);
+                  const size = Number(item.getAttribute('aria-setsize') || 0);
+                  if (position < 1 || (size > 0 && position > size)) return '';
+                  parts[needed - 1] = clean(item.textContent);
+                  cursor = found - 1;
+                  needed--;
                 }
                 return parts.filter(Boolean).join('/');
+              };
+              const completeTree = (items) => {
+                if (!items.length) return false;
+                // Rune's tree positions are flattened row indexes, not per-level sibling indexes.
+                const size = Number(items[0].getAttribute('aria-setsize') || 0);
+                return size > 0 && items.length === size && items.every((item, index) =>
+                  Number(item.getAttribute('aria-posinset') || 0) === index + 1 &&
+                  Number(item.getAttribute('aria-setsize') || 0) === size &&
+                  !!treePath(items, index));
               };
               const selectedTreePath = () => {
                 const tree = document.querySelector('#review-tree-rows');
                 if (!tree) return '';
                 const items = [...tree.querySelectorAll('button[role="treeitem"]')];
                 const selected = items.findIndex(item => item.getAttribute('aria-selected') === 'true');
-                if (selected >= 0) return treePath(items, selected);
-                const files = items.map((item, index) => ({ item, index })).filter(({ item }) =>
-                  Number(item.getAttribute('aria-level') || 1) > 1 || !item.hasAttribute('aria-expanded'));
+                if (selected >= 0) {
+                  // Directories own expansion, including dotted and nested directories.
+                  return items[selected].hasAttribute('aria-expanded') ? '' : treePath(items, selected);
+                }
+                if (!completeTree(items)) return '';
+                const files = items.map((item, index) => ({ item, index }))
+                  .filter(({ item }) => !item.hasAttribute('aria-expanded'));
                 return files.length === 1 ? treePath(items, files[0].index) : '';
               };
               const reviewHeaderPath = (pane) => {
-                const structural = selectedTreePath();
-                if (structural) return structural;
-                const heading = clean(pane?.querySelector('h2')?.textContent);
-                // Only one comma gives an unambiguous one-stat split. Multiple comma/numeric
-                // segments can be filename text or stats; without a structural row, do not guess.
-                const firstComma = heading.indexOf(',');
-                if (firstComma > 0 && heading.indexOf(',', firstComma + 1) < 0 &&
-                    /^\s*\d+(?:\s|$)/.test(heading.slice(firstComma + 1))) {
-                  return clean(heading.slice(0, firstComma));
-                }
-                return '';
+                // A heading mixes filenames and localized stats. Only a structural selected row
+                // is authoritative; if the tree is absent or incomplete, fail closed.
+                return document.querySelector('#review-tree-rows') ? selectedTreePath() : '';
               };
               const reviewHit = (event) => {
                 const session = sessionFromLocation();
                 const tree = document.querySelector('#review-tree-rows');
                 if (tree) {
                   const items = [...tree.querySelectorAll('button[role="treeitem"]')];
-                  const index = items.findIndex(item => contains(item.getBoundingClientRect(), event));
+                  const index = items.findIndex(item => contains(item, event));
                   if (index >= 0) {
                     const target = items[index];
-                    const level = Number(target.getAttribute('aria-level') || 1);
-                    const name = clean(target.textContent);
-                    // Directory rows expand the tree; only file rows are diff targets.
-                    if (level > 1 || /\.[A-Za-z0-9]{1,8}$/.test(name)) {
+                    // Both files and directories have levels; only directories have expanded.
+                    if (!target.hasAttribute('aria-expanded')) {
                       const path = treePath(items, index);
                       if (path) return { kind: 'review', path, mode: reviewMode(session) };
                     }
@@ -98,9 +167,56 @@ internal object OpenCodeRuneNavigationScripts {
                 }
                 const pane = document.querySelector('section[aria-label="Review"]');
                 const headerButton = pane?.querySelector('button[aria-expanded]');
-                if (pane && headerButton && contains(headerButton.getBoundingClientRect(), event)) {
+                if (pane && headerButton && contains(headerButton, event)) {
                   const path = reviewHeaderPath(pane);
                   if (path) return { kind: 'review', path, mode: reviewMode(session) };
+                }
+                return null;
+              };
+              const summaryOwners = new WeakMap();
+              const summaryIdentity = (button) => {
+                const cached = summaryOwners.get(button);
+                if (cached) return cached;
+                const summaries = rows().filter(isSummary);
+                const identity = {
+                  label: clean(button.textContent),
+                  index: summaries.indexOf(button),
+                  count: summaries.length,
+                };
+                if (isSummary(button)) summaryOwners.set(button, identity);
+                return identity;
+              };
+              const rememberSummaryOwners = () => {
+                for (const button of rows()) {
+                  if (isSummary(button)) summaryIdentity(button);
+                }
+              };
+              const ownedGroupIdentity = (button, all, index) => {
+                if (!button.closest('section[id^="scroll-ses_"]') ||
+                    button.parentElement?.hasAttribute('data-rune-scroll-content') !== true ||
+                    pathFor(button)) {
+                  return null;
+                }
+                const paths = [];
+                for (let cursor = index + 1; cursor < all.length; cursor++) {
+                  const path = pathFor(all[cursor]);
+                  if (!path) break;
+                  paths.push(path);
+                }
+                // Counted text is not ownership evidence. The following structural file rows are.
+                // Repeated counted groups remain fail-closed because they have no safe row index.
+                return paths.length ? {
+                  label: clean(button.textContent), paths, index: -1, count: 0,
+                } : null;
+              };
+              const ownerForRow = (button) => {
+                const all = rows();
+                for (let index = all.indexOf(button) - 1; index >= 0; index--) {
+                  const cached = summaryOwners.get(all[index]);
+                  if (cached) return cached;
+                  if (isSummary(all[index])) return summaryIdentity(all[index]);
+                  if (pathFor(all[index])) continue;
+                  return ownedGroupIdentity(all[index], all, index);
                 }
                 return null;
               };
@@ -108,10 +224,10 @@ internal object OpenCodeRuneNavigationScripts {
                 const review = reviewHit(event);
                 if (review) return review;
                 for (const button of rows()) {
-                  if (!contains(button.getBoundingClientRect(), event)) continue;
+                  if (!contains(button, event)) continue;
                   const path = pathFor(button);
-                  if (path) return { kind: 'file', path };
-                  if (isSummary(button)) return { kind: 'summary' };
+                  if (path) return { kind: 'file', path, owner: ownerForRow(button) };
+                  if (isSummary(button)) return { kind: 'summary', owner: summaryIdentity(button) };
                 }
                 return null;
               };
@@ -148,11 +264,17 @@ internal object OpenCodeRuneNavigationScripts {
                     cursor = json.cursor?.next || '';
                     if (!cursor) break;
                   }
-                  return messages;
+                  return { messages, directory };
                 })();
                 messageCache.set(session, pending);
                 if (messageCache.size > 4) messageCache.delete(messageCache.keys().next().value);
-                pending.catch(() => messageCache.delete(session));
+                // Cache only in-flight work. Fulfilled message lists can gain new tool calls
+                // between two clicks and must never become a stale permanent snapshot.
+                pending.then(() => {
+                  if (messageCache.get(session) === pending) messageCache.delete(session);
+                }, () => {
+                  if (messageCache.get(session) === pending) messageCache.delete(session);
+                });
                 return pending;
               };
               const normalize = (value) => clean(value).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
@@ -161,54 +283,126 @@ internal object OpenCodeRuneNavigationScripts {
                 const b = normalize(second);
                 return !!a && !!b && (a === b || a.endsWith('/' + b) || b.endsWith('/' + a));
               };
-              const partPaths = (part) => {
+              const partPathGroups = (part) => {
                 const state = part.state || {};
                 const metadata = state.metadata || {};
                 const input = state.input || {};
-                const paths = [input.path, input.filePath, metadata.filepath, metadata.filediff?.file];
+                const present = value => typeof value === 'string' && clean(value);
+                const groups = [[input.path, input.filePath, metadata.filepath, metadata.filediff?.file]
+                  .filter(present)];
                 for (const file of metadata.files || []) {
-                  paths.push(file.file, file.relativePath, file.filePath);
+                  groups.push([file.file, file.relativePath, file.filePath].filter(present));
                 }
-                return paths.filter(path => typeof path === 'string' && clean(path));
+                return groups.filter(group => group.length);
+              };
+              const partPaths = (part) => partPathGroups(part).flat();
+              const changePart = (part) => {
+                if (part?.type !== 'tool') return false;
+                const name = clean(part.name).toLowerCase().replace(/[-_]/g, '');
+                const metadata = part.state?.metadata || {};
+                return ['edit', 'write', 'patch', 'applypatch', 'multiedit'].includes(name) ||
+                  !!metadata.filediff || (Array.isArray(metadata.files) && metadata.files.length > 0);
               };
               const matchRank = (paths, target) => {
                 if (paths.some(path => normalize(path) === normalize(target))) return 2;
                 return paths.some(path => samePath(path, target)) ? 1 : 0;
               };
-              const userAfter = (messages, index) => {
-                for (let i = index + 1; i < messages.length; i++) {
-                  if (messages[i]?.type === 'user' && messages[i].id) return messages[i].id;
-                }
-                return messages.find(message => message?.type === 'user' && message.id)?.id || '';
+              const pathSpecificity = (value) => {
+                const raw = clean(value).replace(/\\/g, '/');
+                return (/^(?:[A-Za-z]:\/|\/)/.test(raw) ? 1000 : 0) +
+                  normalize(value).split('/').filter(Boolean).length;
               };
-              const resolveFile = async (session, path) => {
-                const messages = await messagesFor(session);
-                let bestRank = 0;
-                let bestPath = '';
-                let best = null;
-                let ambiguous = false;
-                messages.forEach((message, messageIndex) => {
+              const canonicalPath = (directory, value) => {
+                const raw = clean(value).replace(/\\/g, '/');
+                if (!raw) return '';
+                const base = clean(directory).replace(/\\/g, '/').replace(/\/+$/, '');
+                const combined = /^(?:[A-Za-z]:\/|\/)/.test(raw) ? raw : base ? base + '/' + raw : raw;
+                const drive = /^[A-Za-z]:\//.test(combined);
+                const prefix = combined.startsWith('//') ? '//' : combined.startsWith('/') ? '/' :
+                  drive ? combined.slice(0, 3).toLowerCase() : '';
+                const rest = prefix ? combined.slice(prefix.length) : combined;
+                const parts = [];
+                for (const part of rest.split('/')) {
+                  if (!part || part === '.') continue;
+                  if (part === '..') {
+                    if (parts.length && parts[parts.length - 1] !== '..') parts.pop();
+                    else if (!prefix) parts.push(part);
+                    continue;
+                  }
+                  parts.push(part);
+                }
+                return prefix + parts.join('/');
+              };
+              const turnsFor = (messages) => {
+                const turns = [];
+                let current = null;
+                for (const message of [...messages].reverse()) {
+                  if (message?.type === 'user' && message.id) {
+                    current = { userID: message.id, messages: [], paths: [] };
+                    turns.push(current);
+                  }
+                  if (!current) continue;
+                  current.messages.push(message);
+                  for (const part of message.content || message.parts || []) {
+                    if (changePart(part)) current.paths.push(...partPaths(part));
+                  }
+                }
+                return turns;
+              };
+              const fileSet = (paths) => new Set(paths.map(path => normalize(path).split('/').pop()).filter(Boolean));
+              const labelFileSet = (label) => new Set(clean(label).match(/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}/g) || []);
+              const sameFileSet = (left, right) => left.size === right.size && [...left].every(value => right.has(value));
+              const ownerTurn = (owner, turns) => {
+                if (!owner?.label) return null;
+                const expected = owner.paths?.length ? fileSet(owner.paths) : labelFileSet(owner.label);
+                if (!expected.size) return null;
+                const candidates = turns.filter(turn => sameFileSet(fileSet(turn.paths), expected));
+                if (candidates.length === 1) return candidates[0];
+                // Repeated file sets are safe only when every turn and every summary is visible
+                // in the same chronological order. Virtualization makes ownership unknown.
+                if (owner.index >= 0 && owner.count === turns.length && candidates.length === turns.length) {
+                  return turns[owner.index] || null;
+                }
+                return null;
+              };
+              const resolveFile = async (session, path, owner) => {
+                const { messages, directory } = await messagesFor(session);
+                const turns = turnsFor(messages);
+                const owned = ownerTurn(owner, turns);
+                if (!owned) return null;
+                const candidates = [];
+                for (const message of [...owned.messages].reverse()) {
                   for (const part of [...(message.content || message.parts || [])].reverse()) {
-                    if (part?.type !== 'tool' || !part.id) continue;
-                    const paths = partPaths(part);
-                    const rank = matchRank(paths, path);
-                    if (!rank) continue;
-                    const matched = paths.find(candidate =>
-                      rank === 2 ? normalize(candidate) === normalize(path) : samePath(candidate, path));
-                    if (rank > bestRank) {
-                      bestRank = rank;
-                      bestPath = matched;
-                      best = { part, messageIndex };
-                      ambiguous = false;
-                    } else if (rank === bestRank && !samePath(matched, bestPath)) {
-                      ambiguous = true;
+                    if (!changePart(part) || !part.id) continue;
+                    for (const paths of partPathGroups(part)) {
+                      const rank = matchRank(paths, path);
+                      if (!rank) continue;
+                      const matching = paths.filter(candidate => rank === 2
+                        ? normalize(candidate) === normalize(path) : samePath(candidate, path));
+                      const matched = [...matching].sort((left, right) =>
+                        pathSpecificity(right) - pathSpecificity(left))[0];
+                      const resolved = canonicalPath(directory, matched);
+                      if (resolved) candidates.push({ part, rank, resolved });
                     }
                   }
-                });
-                const messageID = best ? userAfter(messages, best.messageIndex) : userAfter(messages, -1);
-                // Newest-first REST order means the first best match is Rune's last chronological
-                // call for a repeated path. Ambiguous suffixes fall back to the turn snapshot.
-                return { messageID, partID: best && !ambiguous ? best.part.id : '' };
+                }
+                const groups = new Map();
+                for (const candidate of candidates) {
+                  const group = groups.get(candidate.resolved) || [];
+                  group.push(candidate);
+                  groups.set(candidate.resolved, group);
+                }
+                let bestRank = 0;
+                for (const group of groups.values()) {
+                  for (const candidate of group) bestRank = Math.max(bestRank, candidate.rank);
+                }
+                const best = [...groups.values()].filter(group =>
+                  group.some(candidate => candidate.rank === bestRank));
+                const ambiguous = best.length > 1;
+                // Each group is newest-first. Recency wins inside one resolved file even when an
+                // older alias had a better spelling rank; distinct equal-best files stay ambiguous.
+                const selected = ambiguous ? null : best[0]?.[0];
+                return { messageID: owned.userID, partID: selected ? selected.part.id : '' };
               };
               const install = () => {
                 if (window.__opencodeIntellijRuneDiffNavInstalled) return true;
@@ -218,12 +412,18 @@ internal object OpenCodeRuneNavigationScripts {
                 window.__opencodeIntellijRuneDiffNavInstalled = true;
                 let activation = 0;
                 let scopeAnchor = null;
+                let scopeRoute = location.href;
+                const resetScopeRoute = () => {
+                  if (scopeRoute === location.href) return;
+                  scopeRoute = location.href;
+                  scopeAnchor = null;
+                };
                 const scopeButtonAt = (event) => {
                   const panel = document.querySelector('#side-panel');
                   if (!panel) return null;
                   const panelRect = panel.getBoundingClientRect();
                   return [...panel.querySelectorAll('button')].find(button => {
-                    if (!contains(button.getBoundingClientRect(), event) || button.hasAttribute('aria-expanded')) {
+                    if (!contains(button, event) || button.hasAttribute('aria-expanded')) {
                       return false;
                     }
                     const rect = button.getBoundingClientRect();
@@ -238,19 +438,95 @@ internal object OpenCodeRuneNavigationScripts {
                   if (count === 3) return ['working', 'branch', 'turn'][index] || '';
                   return '';
                 };
-                window.addEventListener('keydown', (event) => {
-                  if (event.key === 'Escape') scopeAnchor = null;
-                }, true);
-                window.addEventListener('pointerdown', (event) => {
-                  const scopeItems = [...document.querySelectorAll('#popup-menu [role="menuitem"]')];
-                  const scopeIndex = scopeItems.findIndex(item => contains(item.getBoundingClientRect(), event));
-                  const mode = scopeMode(scopeItems.length, scopeIndex);
-                  if (scopeIndex >= 0 && scopeAnchor && mode) {
-                    reviewModes.set(sessionFromLocation(), mode);
+                const scopeMenu = () => document.querySelector('#popup-menu[role="menu"]');
+                const scopeItems = (menu) => [...(menu?.querySelectorAll('[role="menuitem"]') || [])];
+                const menuBelongsToScope = (menu, anchor) => {
+                  if (!menu || !anchor?.button?.isConnected) return false;
+                  const button = anchor.button.getBoundingClientRect();
+                  const popup = menu.getBoundingClientRect();
+                  // Rune anchors this menu directly below its trigger. This relation, rather
+                  // than a translated label or item count alone, rejects unrelated popups.
+                  return Math.abs(popup.left - button.left) <= 6 &&
+                    popup.top >= button.bottom - 2 && popup.top - button.bottom <= 16;
+                };
+                const selectScope = (item, menu) => {
+                  if (!scopeAnchor || !menuBelongsToScope(menu, scopeAnchor)) return false;
+                  const items = scopeItems(menu);
+                  const mode = scopeMode(items.length, items.indexOf(item));
+                  if (!mode) return false;
+                  reviewModes.set(scopeAnchor.session, mode);
+                  scopeAnchor = null;
+                  return true;
+                };
+                const focusedElement = (event) => {
+                  const active = document.activeElement;
+                  const id = active?.getAttribute?.('aria-activedescendant') ||
+                    event.target?.getAttribute?.('aria-activedescendant');
+                  return id ? document.getElementById(id) :
+                    (event.target?.nodeType === 1 ? event.target : null);
+                };
+                const sameGeometry = (first, second) => {
+                  if (!first || !second) return false;
+                  const a = first.getBoundingClientRect();
+                  const b = second.getBoundingClientRect();
+                  return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+                    Math.abs(a.left - b.left) <= 2 && Math.abs(a.top - b.top) <= 2 &&
+                    Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
+                };
+                const focusedScopeButton = (event) => {
+                  const focused = focusedElement(event);
+                  const panel = document.querySelector('#side-panel');
+                  if (!focused || !panel) return null;
+                  const panelRect = panel.getBoundingClientRect();
+                  return [...panel.querySelectorAll('button')].find(button => {
+                    const rect = button.getBoundingClientRect();
+                    return !button.hasAttribute('aria-expanded') && sameGeometry(button, focused) &&
+                      rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
+                  }) || null;
+                };
+                const focusedScopeItem = (event) => {
+                  const focused = focusedElement(event);
+                  const menu = scopeMenu();
+                  return scopeItems(menu).find(item => sameGeometry(item, focused)) || null;
+                };
+                const noteScopeKeyboard = (event) => {
+                  resetScopeRoute();
+                  rememberSummaryOwners();
+                  if (event.key === 'Escape') {
                     scopeAnchor = null;
                     return;
                   }
-                  scopeAnchor = scopeButtonAt(event);
+                  if (event.defaultPrevented || (event.key !== 'Enter' && event.key !== ' ')) return;
+                  const item = focusedScopeItem(event);
+                  if (item) {
+                    selectScope(item, scopeMenu());
+                    return;
+                  }
+                  const button = focusedScopeButton(event);
+                  if (button) scopeAnchor = { button, session: sessionFromLocation() };
+                };
+                window.addEventListener('keydown', noteScopeKeyboard, true);
+                window.addEventListener('click', (event) => {
+                  rememberSummaryOwners();
+                  if (event.detail !== 0) return;
+                  resetScopeRoute();
+                  const item = focusedScopeItem(event);
+                  if (item) {
+                    selectScope(item, scopeMenu());
+                    return;
+                  }
+                  const button = focusedScopeButton(event) || scopeButtonAt(event);
+                  if (button) scopeAnchor = { button, session: sessionFromLocation() };
+                }, true);
+                window.addEventListener('pointerdown', (event) => {
+                  resetScopeRoute();
+                  rememberSummaryOwners();
+                  const menu = scopeMenu();
+                  const items = scopeItems(menu);
+                  const scopeIndex = items.findIndex(item => contains(item, event));
+                  if (scopeIndex >= 0 && selectScope(items[scopeIndex], menu)) return;
+                  const button = scopeButtonAt(event);
+                  scopeAnchor = button ? { button, session: sessionFromLocation() } : null;
                   if (scopeAnchor) return;
                   if (event.defaultPrevented || !isDiffGesture(event)) return;
                   const hit = hitTest(event);
@@ -274,9 +550,10 @@ internal object OpenCodeRuneNavigationScripts {
                   if (hit.kind === 'review') {
                     if (hit.mode === 'turn') {
                       if (!session) return;
-                      messagesFor(session).then(messages => {
-                        finish(userAfter(messages, -1), hit.path, '', 'rune-review', '');
-                      }).catch(() => finish('', hit.path, '', 'rune-review', ''));
+                      messagesFor(session).then(({ messages }) => {
+                        const latest = turnsFor(messages).at(-1);
+                        if (latest) finish(latest.userID, hit.path, '', 'rune-review', '');
+                      }).catch(() => {});
                     } else {
                       finish('', hit.path, '', 'rune-review', hit.mode);
                     }
@@ -284,13 +561,14 @@ internal object OpenCodeRuneNavigationScripts {
                   }
                   if (!session) return;
                   if (hit.kind === 'summary') {
-                    messagesFor(session).then(messages => {
-                      finish(userAfter(messages, -1), '', '', 'rune-summary');
-                    }).catch(() => finish('', '', '', 'rune-summary'));
+                    messagesFor(session).then(({ messages }) => {
+                      const owned = ownerTurn(hit.owner, turnsFor(messages));
+                      if (owned) finish(owned.userID, '', '', 'rune-summary');
+                    }).catch(() => {});
                   } else {
-                    resolveFile(session, hit.path).then(target => {
-                      finish(target.messageID, hit.path, target.partID, 'rune');
-                    }).catch(() => finish('', hit.path, '', 'rune'));
+                    resolveFile(session, hit.path, hit.owner).then(target => {
+                      if (target) finish(target.messageID, hit.path, target.partID, 'rune');
+                    }).catch(() => {});
                   }
                 }, true);
                 return true;

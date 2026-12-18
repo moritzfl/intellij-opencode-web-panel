@@ -405,6 +405,24 @@ internal object OpenCodeAppearanceScripts {
                     },
                   });
                 }
+                const nativeGetItem = Object.getOwnPropertyDescriptor(prototype, 'getItem').value;
+                const nativeSetItem = Object.getOwnPropertyDescriptor(prototype, 'setItem').value;
+                const clearDescriptor = Object.getOwnPropertyDescriptor(prototype, 'clear');
+                if (!clearDescriptor || !clearDescriptor.configurable || typeof clearDescriptor.value !== 'function') return;
+                const previousClear = clearDescriptor.value;
+                descriptors.clear = Object.assign({}, clearDescriptor, {
+                  value: function() {
+                    if (this !== storage || window.__opencodeIntellijClearWebState === true) {
+                      return previousClear.apply(this, arguments);
+                    }
+                    // clear() has no key argument. Preserve the real queue across it instead of
+                    // letting a settings reset erase history the safeguard promised to leave alone.
+                    const saved = nativeGetItem.call(this, key);
+                    const result = previousClear.apply(this, arguments);
+                    if (saved !== null) nativeSetItem.call(this, key, saved);
+                    return result;
+                  },
+                });
                 // Block write-back of the synthetic view too. Reloading with the safeguard off
                 // restores the original methods and the untouched saved history.
                 Object.defineProperties(prototype, descriptors);

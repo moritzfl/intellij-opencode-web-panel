@@ -37,9 +37,7 @@ internal object OpenCodeNavigationScripts {
             }
         val guard =
             requiredPageUrl
-                ?.let {
-                    "if (location.href !== '${escapeJavaScript(it)}' || !document.querySelector('[data-component=\"composer-editor\"]')) return;"
-                }
+                ?.let { "if (location.href !== '${escapeJavaScript(it)}') return;" }
                 .orEmpty()
         @Language("JavaScript")
         val script =
