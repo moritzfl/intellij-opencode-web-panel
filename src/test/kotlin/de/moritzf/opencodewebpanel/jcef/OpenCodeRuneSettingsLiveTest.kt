@@ -1,7 +1,12 @@
 package de.moritzf.opencodewebpanel.jcef
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.intellij.diff.contents.DocumentContent
+import com.intellij.diff.editor.ChainDiffVirtualFile
+import com.intellij.diff.editor.DiffEditorViewerFileEditor
+import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
@@ -12,9 +17,28 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.ComponentManagerEx
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.fileEditor.FileEditor
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorPolicy
+import com.intellij.openapi.fileEditor.FileEditorProvider
+import com.intellij.openapi.fileEditor.FileEditorState
+import com.intellij.openapi.fileEditor.NavigatableFileEditor
+import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.fileEditor.impl.FileEditorManagerImpl
+import com.intellij.openapi.progress.EmptyProgressIndicator
+import com.intellij.openapi.project.DumbAware
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.UserDataHolderBase
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.impl.IdeGlassPaneImpl
+import com.intellij.platform.util.coroutines.childScope
+import com.intellij.pom.Navigatable
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
@@ -32,11 +56,13 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsActio
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
+import java.beans.PropertyChangeListener
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
+import javax.swing.JPanel
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -59,7 +85,7 @@ class OpenCodeRuneSettingsLiveTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
-    fun settingsAndAutoAcceptStayBlockedUntilASuccessfulReload() {
+    fun settingsAutoAcceptAndClickNavigationWorkEndToEnd() {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
@@ -122,14 +148,39 @@ class OpenCodeRuneSettingsLiveTest {
         val backend = registry.backendFor(project)
         val controller = OpenCodePanelController.getInstance(project)
         var frame: JFrame? = null
+        var editorFrame: JFrame? = null
+        var editors: FileEditorManagerImpl? = null
         try {
             app.invokeAndWait {
+                // DiffManager hosts editor tabs in the real FileEditorManager. The application
+                // rule's default manager has no editor component for this standalone project.
+                val editorManager =
+                    FileEditorManagerImpl(
+                        project,
+                        (project as ComponentManagerEx)
+                            .getCoroutineScope()
+                            .childScope("Rune Settings"),
+                    )
+                editors = editorManager
+                project.replaceService(
+                    FileEditorManager::class.java,
+                    editorManager,
+                    disposable.disposable,
+                )
                 controller.ensurePanel()
                 frame =
                     JFrame("Rune Settings live").apply {
                         glassPane = IdeGlassPaneImpl(rootPane)
                         setSize(1000, 750)
                         add(controller.toolWindowComponent)
+                        isVisible = true
+                    }
+                editorFrame =
+                    JFrame("Rune Settings editors").apply {
+                        glassPane = IdeGlassPaneImpl(rootPane)
+                        setSize(1000, 750)
+                        setLocation(1010, 0)
+                        add(editorManager.component)
                         isVisible = true
                     }
             }
@@ -193,10 +244,176 @@ class OpenCodeRuneSettingsLiveTest {
                 )
             val sessionID = session.get("id").asString
             val projectID = session.get("projectID").asString
+            val diffSessionID = sessionID + "diff"
+            val importedAt = System.currentTimeMillis()
+            fun timestamp(created: Long, completed: Long? = null) =
+                JsonObject().apply {
+                    addProperty("created", created)
+                    if (completed != null) addProperty("completed", completed)
+                }
+            Files.createDirectories(workspace.resolve("src"))
+            Files.writeString(workspace.resolve("src/Main.kt"), "new\n")
+            val patch = "--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-old\n+new\n"
+            post(
+                "/api/experimental/session/import",
+                JsonObject()
+                    .apply {
+                        add(
+                            "info",
+                            session.deepCopy().apply { addProperty("id", diffSessionID) },
+                        )
+                        add(
+                            "messages",
+                            JsonArray().apply {
+                                add(
+                                    JsonObject().apply {
+                                        addProperty("id", "msg_live_user")
+                                        addProperty("type", "user")
+                                        addProperty("text", "Edit Main.kt")
+                                        add("time", timestamp(importedAt))
+                                    },
+                                )
+                                add(
+                                    JsonObject().apply {
+                                        addProperty("id", "msg_live_assistant")
+                                        addProperty("type", "assistant")
+                                        addProperty("agent", "build")
+                                        add(
+                                            "model",
+                                            JsonObject().apply {
+                                                addProperty("providerID", "test")
+                                                addProperty("id", "test")
+                                            },
+                                        )
+                                        addProperty("finish", "stop")
+                                        add(
+                                            "snapshot",
+                                            JsonObject().apply {
+                                                add(
+                                                    "files",
+                                                    JsonArray().apply { add("src/Main.kt") },
+                                                )
+                                            },
+                                        )
+                                        add("time", timestamp(importedAt + 1, importedAt + 2))
+                                        add(
+                                            "content",
+                                            JsonArray().apply {
+                                                add(
+                                                    JsonObject().apply {
+                                                        addProperty("type", "tool")
+                                                        addProperty("id", "call_live_edit")
+                                                        addProperty("name", "edit")
+                                                        add(
+                                                            "time",
+                                                            timestamp(
+                                                                importedAt + 1,
+                                                                importedAt + 2,
+                                                            ),
+                                                        )
+                                                        add(
+                                                            "state",
+                                                            JsonObject().apply {
+                                                                addProperty("status", "completed")
+                                                                add(
+                                                                    "input",
+                                                                    JsonObject().apply {
+                                                                        addProperty(
+                                                                            "path",
+                                                                            "src/Main.kt",
+                                                                        )
+                                                                    },
+                                                                )
+                                                                add(
+                                                                    "content",
+                                                                    JsonArray().apply {
+                                                                        add(
+                                                                            JsonObject().apply {
+                                                                                addProperty(
+                                                                                    "type",
+                                                                                    "text",
+                                                                                )
+                                                                                addProperty(
+                                                                                    "text",
+                                                                                    "Updated.",
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    },
+                                                                )
+                                                                add(
+                                                                    "metadata",
+                                                                    JsonObject().apply {
+                                                                        add(
+                                                                            "files",
+                                                                            JsonArray().apply {
+                                                                                add(
+                                                                                    JsonObject()
+                                                                                        .apply {
+                                                                                            addProperty(
+                                                                                                "file",
+                                                                                                "src/Main.kt",
+                                                                                            )
+                                                                                            addProperty(
+                                                                                                "relativePath",
+                                                                                                "src/Main.kt",
+                                                                                            )
+                                                                                            addProperty(
+                                                                                                "additions",
+                                                                                                1,
+                                                                                            )
+                                                                                            addProperty(
+                                                                                                "deletions",
+                                                                                                1,
+                                                                                            )
+                                                                                            addProperty(
+                                                                                                "status",
+                                                                                                "modified",
+                                                                                            )
+                                                                                            addProperty(
+                                                                                                "patch",
+                                                                                                patch,
+                                                                                            )
+                                                                                        },
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                                add(
+                                                    JsonObject().apply {
+                                                        addProperty("type", "text")
+                                                        addProperty(
+                                                            "text",
+                                                            "Live diff response. [Main.kt](src/Main.kt)",
+                                                        )
+                                                    },
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
+                                add(
+                                    JsonObject().apply {
+                                        addProperty("id", "msg_live_idle")
+                                        addProperty("type", "idle")
+                                        addProperty("outcome", "succeeded")
+                                        add("time", timestamp(importedAt + 3))
+                                    },
+                                )
+                            },
+                        )
+                    }
+                    .toString(),
+            )
             val sessionUrl =
                 OpenCodeServerProtocol.buildServerSessionUrl(
                     connection.browserUrl,
-                    sessionID,
+                    diffSessionID,
                     connection.version,
                     workspace.toString(),
                 )
@@ -374,12 +591,206 @@ class OpenCodeRuneSettingsLiveTest {
                 evaluate("JSON.stringify(window.__keyEvents[window.__keyEvents.length - 1])")
             assertTrue("Remap did not produce alt+j: $lastKey", lastKey.contains("\"altKey\":true"))
             assertTrue("Remap produced the wrong key: $lastKey", lastKey.contains("\"key\":\"j\""))
+
+            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            OpenCodeJcefTestHelper.awaitCondition("live Markdown file link") {
+                evaluate(
+                    "!!document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
+                ) == "true"
+            }
+            fun clickElement(expression: String, modifiers: Int): Boolean {
+                repeat(3) {
+                    try {
+                        val rectJson =
+                            evaluate(
+                                "JSON.stringify((() => { const element = $expression; " +
+                                    "if (!element) return null; const rect = element.getBoundingClientRect(); " +
+                                    "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })())",
+                            )
+                        check(rectJson != "null") { "Missing click target: $expression" }
+                        val point = JsonParser.parseString(rectJson).asJsonObject
+                        fun dispatch(type: String) {
+                            val input =
+                                JsonObject().apply {
+                                    addProperty("type", type)
+                                    addProperty("x", point.get("x").asDouble)
+                                    addProperty("y", point.get("y").asDouble)
+                                    addProperty("button", "left")
+                                    addProperty("buttons", if (type == "mousePressed") 1 else 0)
+                                    addProperty("pointerType", "mouse")
+                                    addProperty("clickCount", 1)
+                                    addProperty("modifiers", modifiers)
+                                }
+                            devTools
+                                .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
+                                .get(5, TimeUnit.SECONDS)
+                        }
+                        dispatch("mousePressed")
+                        dispatch("mouseReleased")
+                        return true
+                    } catch (_: IllegalStateException) {
+                        Thread.sleep(50)
+                    }
+                }
+                return false
+            }
+
+            val mainFile =
+                checkNotNull(
+                    LocalFileSystem.getInstance()
+                        .refreshAndFindFileByNioFile(workspace.resolve("src/Main.kt")),
+                )
+            val previewProvider =
+                object : FileEditorProvider, DumbAware {
+                    override fun accept(project: Project, candidate: VirtualFile): Boolean =
+                        candidate == mainFile
+
+                    override fun createEditor(project: Project, file: VirtualFile): FileEditor =
+                        PreviewEditor(file)
+
+                    override fun getEditorTypeId(): String = "ocwp-test-preview"
+
+                    override fun getPolicy(): FileEditorPolicy =
+                        FileEditorPolicy.PLACE_BEFORE_DEFAULT_EDITOR
+                }
+            app.invokeAndWait {
+                FileEditorProvider.EP_FILE_EDITOR_PROVIDER.point.registerExtension(
+                    previewProvider,
+                    disposable.disposable,
+                )
+            }
+            fun selectPreview(file: VirtualFile) {
+                app.invokeAndWait {
+                    val manager = FileEditorManager.getInstance(project)
+                    manager.openFile(file, true)
+                    manager.setSelectedEditor(file, previewProvider.editorTypeId)
+                    assertTrue(manager.getSelectedEditor(file) is PreviewEditor)
+                }
+            }
+            selectPreview(mainFile)
+
+            check(
+                clickElement(
+                    "document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
+                    0,
+                ),
+            ) {
+                "Markdown file link disappeared before it could be clicked"
+            }
+            lateinit var sourceEditor: Editor
+            OpenCodeJcefTestHelper.awaitCondition("source text editor", 20) {
+                val editor =
+                    (FileEditorManager.getInstance(project).getSelectedEditor(mainFile)
+                            as? TextEditor)
+                        ?.editor
+                if (editor != null) {
+                    sourceEditor = editor
+                    true
+                } else {
+                    false
+                }
+            }
+            assertEquals("new\n", sourceEditor.document.text)
+
+            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            val summaryRow =
+                "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
+                    "button.hasAttribute('aria-expanded') && button.textContent !== 'src/Main.kt' && " +
+                    "button.textContent.endsWith('Main.kt') && " +
+                    "button.getAttribute('aria-expanded') !== 'true')"
+            val fileRow =
+                "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
+                    "button.textContent === 'src/Main.kt' && " +
+                    "button.getAttribute('aria-expanded') !== 'true')"
+            OpenCodeJcefTestHelper.awaitCondition("live edit summary") {
+                evaluate("!!($summaryRow)") == "true"
+            }
+            var rowReady = false
+            repeat(4) {
+                if (rowReady) return@repeat
+                if (!clickElement(summaryRow, 0)) return@repeat
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (System.nanoTime() < deadline && !rowReady) {
+                    rowReady = evaluate("!!($fileRow)") == "true"
+                    if (!rowReady) Thread.sleep(50)
+                }
+            }
+            check(rowReady) {
+                "Edit file row did not appear; buttons=" +
+                    evaluate(
+                        "JSON.stringify([...document.querySelectorAll('[data-rune-a11y] button')].map(button => " +
+                            "({ text: button.textContent, expanded: button.getAttribute('aria-expanded') })))",
+                    )
+            }
+            check(clickElement(fileRow, 1)) { "Edit file row disappeared before Alt+click" }
+            lateinit var diffFile: ChainDiffVirtualFile
+            lateinit var diffEditor: DiffEditorViewerFileEditor
+            OpenCodeJcefTestHelper.awaitCondition("native diff editor", 20) {
+                val manager = FileEditorManager.getInstance(project)
+                val file = manager.openFiles.filterIsInstance<ChainDiffVirtualFile>().firstOrNull()
+                val editor =
+                    manager.selectedEditors
+                        .filterIsInstance<DiffEditorViewerFileEditor>()
+                        .firstOrNull { it.file == file }
+                if (file != null && editor != null) {
+                    diffFile = file
+                    diffEditor = editor
+                    true
+                } else {
+                    false
+                }
+            }
+            assertEquals("true", evaluate("($fileRow)?.getAttribute('aria-expanded') !== 'true'"))
+            assertTrue(diffEditor.isValid)
+
+            val request =
+                diffFile.chain.requests.single().process(diffFile, EmptyProgressIndicator())
+                    as SimpleDiffRequest
+            assertTrue(
+                "Wrong diff title: ${request.title}",
+                request.title.orEmpty().contains("Main.kt"),
+            )
+            val requestTexts = request.contents.map { (it as DocumentContent).document.text }
+            assertEquals(listOf("old", "new"), requestTexts)
+            val texts = diffEditor.embeddedEditors.map { it.document.text }
+            assertEquals(listOf("old", "new"), texts)
         } finally {
             app.invokeAndWait {
                 frame?.dispose()
+                editorFrame?.dispose()
+                editors?.let(Disposer::dispose)
                 projects.forceCloseProject(project)
             }
         }
+    }
+
+    private class PreviewEditor(private val source: VirtualFile) :
+        UserDataHolderBase(), NavigatableFileEditor {
+        private val panel = JPanel()
+
+        override fun getComponent() = panel
+
+        override fun getPreferredFocusedComponent() = panel
+
+        override fun getName(): String = "Preview"
+
+        override fun getFile(): VirtualFile = source
+
+        override fun canNavigateTo(navigatable: Navigatable): Boolean = true
+
+        override fun navigateTo(navigatable: Navigatable) = Unit
+
+        override fun setState(state: FileEditorState) = Unit
+
+        override fun isModified(): Boolean = false
+
+        override fun isValid(): Boolean = source.isValid
+
+        override fun addPropertyChangeListener(listener: PropertyChangeListener) = Unit
+
+        override fun removePropertyChangeListener(listener: PropertyChangeListener) = Unit
+
+        override fun dispose() = Unit
     }
 
     private fun isolatedLauncher(cli: String, root: Path): Path {
