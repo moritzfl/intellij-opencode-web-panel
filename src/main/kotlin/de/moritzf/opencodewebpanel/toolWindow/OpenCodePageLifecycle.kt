@@ -29,6 +29,8 @@ internal class OpenCodePageLifecycle(
     private var startedAtMillis = 0L
     private var watchdogGeneration = 0L
     private var pendingLoadGeneration = 0L
+
+    /** Originating callback generation; advanced by every full document start and reset. */
     @Volatile
     var documentRevision = 0L
         private set
@@ -79,7 +81,11 @@ internal class OpenCodePageLifecycle(
         targetUrl = null
     }
 
+    @Synchronized
     fun reset() {
+        // Queued CEF completions must not acknowledge a document from before Stop/Reset.
+        documentRevision++
+        browserRevision++
         invalidatePendingLoad()
         dismissOpening()
         gaveUp = false

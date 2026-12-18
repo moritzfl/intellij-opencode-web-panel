@@ -18,6 +18,8 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.net.URI
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import javax.swing.JComponent
 import org.cef.browser.CefFrame
 
@@ -235,6 +237,8 @@ internal class OpenCodeBrowserShortcutHandler(
      * share it, so both always show the same enabled state.
      */
     private val toggleAutoAccept: () -> Unit,
+    private val settingsBarrier: () -> Boolean = { false },
+    private val runeFrontend: () -> Boolean? = { null },
 ) {
     fun install() {
         // JBCefBrowser already installs these native edit actions on macOS. Mirror that support on
@@ -297,7 +301,13 @@ internal class OpenCodeBrowserShortcutHandler(
             command.intellijActionID,
             object : DumbAwareAction() {
                 override fun actionPerformed(e: AnActionEvent) {
-                    dispatch(browser, serverManager, command)
+                    dispatch(
+                        browser,
+                        serverManager,
+                        command,
+                        settingsBarrier = settingsBarrier,
+                        runeFrontend = runeFrontend,
+                    )
                 }
 
                 override fun update(e: AnActionEvent) {
@@ -310,6 +320,9 @@ internal class OpenCodeBrowserShortcutHandler(
                                 browser.cefBrowser.url,
                                 connection.wireProtocol,
                                 connection.version,
+                                settingsBarrier() || isRuneSettingsRoute(browser.cefBrowser.url),
+                                runeFrontend(),
+                                isRuneSettingsRoute(browser.cefBrowser.url),
                             )
                 }
 
@@ -336,16 +349,23 @@ internal class OpenCodeBrowserShortcutHandler(
     }
 
     internal companion object {
+        /** Resolve frontend identity without turning an unknown version into Solid. */
+        fun resolveRuneFrontend(version: String?, explicit: Boolean? = null): Boolean? =
+            explicit ?: if (version == null) null else OpenCodeServerProtocol.isRuneWebUi(version)
+
         /** True if a command was sent to JCEF. OpenCode decides whether to handle it. */
         fun dispatch(
             browser: JBCefBrowser,
             serverManager: OpenCodeServerBackend,
             command: OpenCodeBrowserCommand,
             verifiedSession: OpenCodeAutoAcceptSession? = null,
+            settingsBarrier: () -> Boolean = { false },
+            runeFrontend: () -> Boolean? = { null },
         ): Boolean {
             val connection = serverManager.getConnection() ?: return false
             val serverUrl = connection.browserUrl
             val pageUrl = browser.cefBrowser.url
+            val frontend = resolveRuneFrontend(connection.version, runeFrontend()) ?: return false
             if (
                 !isCommandAvailable(
                     command,
@@ -353,17 +373,29 @@ internal class OpenCodeBrowserShortcutHandler(
                     pageUrl,
                     connection.wireProtocol,
                     connection.version,
+                    settingsBarrier() || isRuneSettingsRoute(pageUrl),
+                    frontend,
+                    isRuneSettingsRoute(pageUrl),
                 )
             )
                 return false
-            // A delayed JCEF script must not turn a project toggle into a global toggle
-            // after navigation to a draft or Home.
-            val scoped =
-                command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT && !serverManager.ownsProcess
-            if (scoped && verifiedSession?.matchesSharedProject(connection, pageUrl) != true)
+            if (
+                command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT &&
+                    !isAutoAcceptDispatchAllowed(
+                        connection,
+                        pageUrl,
+                        serverManager.ownsProcess,
+                        verifiedSession,
+                        frontend,
+                    )
+            ) {
                 return false
+            }
+            // A delayed JCEF script must not act on a different route. Auto-Accept is pinned on
+            // every backend; all other scoped commands are pinned by their command scope.
+            val pinPageUrl = dispatchRequiredPageUrl(command, pageUrl)
             val script =
-                if (OpenCodeServerProtocol.isRuneWebUi(connection.version)) {
+                if (frontend) {
                     val bindings =
                         command.newLayoutBindings.map { binding ->
                             val commandID =
@@ -373,7 +405,7 @@ internal class OpenCodeBrowserShortcutHandler(
                         }
                     OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
                         bindings,
-                        requiredPageUrl = if (scoped) pageUrl else null,
+                        requiredPageUrl = pinPageUrl,
                     )
                 } else {
                     val keybinds =
@@ -385,7 +417,7 @@ internal class OpenCodeBrowserShortcutHandler(
                     OpenCodeBrowserSnippets.buildShortcutDispatchScript(
                         keybinds.newLayout,
                         keybinds.classic,
-                        requiredPageUrl = if (scoped) pageUrl else null,
+                        requiredPageUrl = pinPageUrl,
                     ) ?: return false
                 }
             browser.cefBrowser.executeJavaScript(
@@ -395,6 +427,36 @@ internal class OpenCodeBrowserShortcutHandler(
             )
             return true
         }
+
+        /** Auto-Accept route authorization, kept separate from the asynchronous URL guard. */
+        fun isAutoAcceptDispatchAllowed(
+            connection: OpenCodeServerConnection,
+            pageUrl: String?,
+            ownsProcess: Boolean,
+            verifiedSession: OpenCodeAutoAcceptSession?,
+            runeFrontend: Boolean? = null,
+        ): Boolean {
+            val rune = resolveRuneFrontend(connection.version, runeFrontend) ?: return false
+            // Shared Service always requires the verified project session, on both frontends.
+            if (!ownsProcess) {
+                return verifiedSession?.matchesSharedProject(connection, pageUrl) == true
+            }
+            // Owned Solid keeps its existing session semantics; only its URL guard is new.
+            if (!rune) return true
+            return if (OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) != null) {
+                verifiedSession?.isCurrent(connection, pageUrl) == true
+            } else {
+                // With no session, only an intentional global toggle may proceed. A stale or
+                // unrelated verified session must not turn a Home/draft toggle into a project one.
+                verifiedSession == null
+            }
+        }
+
+        /** Every delayed command stays on the route where the user invoked it. */
+        fun dispatchRequiredPageUrl(
+            command: OpenCodeBrowserCommand,
+            pageUrl: String?,
+        ): String? = pageUrl
 
         fun resolveOpenCodeKeybinds(
             command: OpenCodeBrowserCommand,
@@ -453,34 +515,48 @@ internal class OpenCodeBrowserShortcutHandler(
             pageUrl: String?,
             wireProtocol: OpenCodeWireProtocol,
             version: String?,
+            settingsBarrier: Boolean = false,
+            runeFrontend: Boolean? = null,
+            settingsRoute: Boolean = false,
         ): Boolean {
+            val rune = resolveRuneFrontend(version, runeFrontend)
+            // Unknown identity fails closed for Settings. Dispatch also rejects it before choosing
+            // a script; this route-only helper retains its legacy Solid availability fallback.
+            if ((settingsRoute || settingsBarrier) && rune != false) return false
             if (command.classicBindings.isEmpty() && wireProtocol != OpenCodeWireProtocol.V2_CLI)
                 return false
             if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
             // Rune's home.toggle opens session search, not the Home route handled by this action.
+            if (rune == true && command == OpenCodeBrowserCommand.TOGGLE_HOME) return false
+            // Review is a panel command on Solid, but Rune only exposes it for a real session.
             if (
-                OpenCodeServerProtocol.isRuneWebUi(version) &&
-                    command == OpenCodeBrowserCommand.TOGGLE_HOME
+                command.scope == OpenCodeCommandScope.PANEL &&
+                    (rune != true || command != OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL)
             )
-                return false
-            if (command.scope == OpenCodeCommandScope.PANEL) return true
-            val path = runCatching { URI(pageUrl.orEmpty()).path }.getOrNull() ?: return false
+                return true
+            val uri = runCatching { URI(pageUrl.orEmpty()) }.getOrNull() ?: return false
+            val path = uri.path.orEmpty()
             val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl)
-            if (OpenCodeServerProtocol.isRuneWebUi(version)) {
+            if (rune == true) {
                 // Rune's MCP dialog resolves Session, Draft, and Home directories natively.
                 if (command == OpenCodeBrowserCommand.CHOOSE_MCP) return true
+                val query = parseRuneQuery(uri) ?: return false
+                // Settings keeps the underlying session in the query string. These commands must
+                // not operate on that hidden session while the Settings surface is open.
+                if (
+                    command == OpenCodeBrowserCommand.OPEN_FILE ||
+                        command == OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL
+                ) {
+                    return sessionID != null && !query.settingsOpen
+                }
                 return when (command.scope) {
                     OpenCodeCommandScope.PANEL -> true
                     OpenCodeCommandScope.COMPOSER ->
-                        sessionID != null ||
-                            path == "/new-session" ||
-                            pageUrl?.contains("directory=") == true
+                        sessionID != null || path == "/new-session" || query.hasDirectory
                     OpenCodeCommandScope.SESSION -> sessionID != null
+                    // A directory selects a workspace/composer; it is not evidence of a draft.
                     OpenCodeCommandScope.DRAFT ->
-                        sessionID == null &&
-                            (path == "/new-session" ||
-                                pageUrl?.contains("directory=") == true ||
-                                pageUrl?.contains("draftId=") == true)
+                        sessionID == null && (path == "/new-session" || query.hasDraftID)
                 }
             }
             return when (command.scope) {
@@ -490,6 +566,58 @@ internal class OpenCodeBrowserShortcutHandler(
                 OpenCodeCommandScope.SESSION -> sessionID != null
                 OpenCodeCommandScope.DRAFT -> path == "/new-session"
             }
+        }
+
+        fun isRuneSettingsRoute(url: String?): Boolean {
+            val uri = runCatching { URI(url.orEmpty()) }.getOrNull() ?: return false
+            return parseRuneQuery(uri)?.settingsOpen == true
+        }
+
+        private data class RuneQuery(
+            val hasDirectory: Boolean,
+            val hasDraftID: Boolean,
+            val settingsOpen: Boolean,
+        )
+
+        /**
+         * Parses Rune's query route by decoded, exact key names; substrings are not route evidence.
+         */
+        private fun parseRuneQuery(uri: URI): RuneQuery? {
+            val parameters =
+                runCatching {
+                    uri.rawQuery
+                        .orEmpty()
+                        .split('&')
+                        .filter { it.isNotEmpty() }
+                        .map { parameter ->
+                            val name =
+                                URLDecoder.decode(
+                                    parameter.substringBefore('='),
+                                    StandardCharsets.UTF_8,
+                                )
+                            val value =
+                                URLDecoder.decode(
+                                    parameter.substringAfter('=', ""),
+                                    StandardCharsets.UTF_8,
+                                )
+                            name to value
+                        }
+                }
+                    .getOrNull() ?: return null
+            return RuneQuery(
+                hasDirectory =
+                    parameters.any { (name, value) -> name == "directory" && value.isNotBlank() },
+                hasDraftID =
+                    parameters.any { (name, value) ->
+                        (name == "draft_id" || name == "draftId") && value.isNotBlank()
+                    },
+                settingsOpen =
+                    parameters.any { (name, value) ->
+                        name == "settings" &&
+                            value != "0" &&
+                            !value.equals("false", ignoreCase = true)
+                    },
+            )
         }
     }
 }

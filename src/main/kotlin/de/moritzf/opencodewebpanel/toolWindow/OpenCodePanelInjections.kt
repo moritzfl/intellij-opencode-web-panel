@@ -31,6 +31,7 @@ internal class OpenCodePanelInjections(
     class InjectedFeature(
         val enabledInSettings: () -> Boolean,
         val buildScript: () -> String?,
+        val frontendSupported: () -> Boolean = { true },
         /** Extra cleanup before the page reload that removes a disabled feature. */
         val onDisable: () -> Unit = {},
     ) {
@@ -48,6 +49,7 @@ internal class OpenCodePanelInjections(
     class EarlyInjectedFeature(
         val enabledInSettings: () -> Boolean = { true },
         val buildScript: (serverUrl: String) -> String?,
+        val frontendSupported: () -> Boolean = { true },
     ) {
         var scheduled = false
     }
@@ -60,9 +62,15 @@ internal class OpenCodePanelInjections(
         )
 
     fun buildOpenProjectSeed(serverUrl: String): String? {
-        if (!isSolidWebUi()) return null
         val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
         val connection = serverManager.getConnection()?.takeIf { it.browserUrl == serverUrl }
+        if (!isSolidWebUi()) {
+            if (connection?.wireProtocol != OpenCodeWireProtocol.V2_CLI) return null
+            return OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
+                serverManager.backendId,
+                directory,
+            )
+        }
         val usesProjectIds =
             connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
                 OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
@@ -91,6 +99,7 @@ internal class OpenCodePanelInjections(
                     wireProtocol = serverManager.getWireProtocol(),
                 )
             },
+            frontendSupported = { isSolidWebUi() },
         )
     val hideWebsiteButtonFeature =
         EarlyInjectedFeature(
@@ -98,6 +107,7 @@ internal class OpenCodePanelInjections(
                 OpenCodeSettingsState.getInstance().hideWebsiteButton && isSolidWebUi()
             },
             buildScript = { OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = true) },
+            frontendSupported = { isSolidWebUi() },
         )
     val hidePromotionalTipsFeature =
         EarlyInjectedFeature(
@@ -119,6 +129,9 @@ internal class OpenCodePanelInjections(
                     rune = !isSolidWebUi(),
                 )
             },
+            // Rune 2.6 provides its own session-only 750ms preview. A second plugin card
+            // duplicates it and title-only hit testing can misattribute Settings/Review tabs.
+            frontendSupported = { isSolidWebUi() },
         )
     val responseModelLabelFeature =
         EarlyInjectedFeature(
@@ -132,6 +145,7 @@ internal class OpenCodePanelInjections(
                     rune = !isSolidWebUi(),
                 )
             },
+            frontendSupported = { serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI },
         )
     val eventStreamWatchdogFeature =
         EarlyInjectedFeature(
@@ -145,6 +159,7 @@ internal class OpenCodePanelInjections(
                     wireProtocol = serverManager.getWireProtocol(),
                 )
             },
+            frontendSupported = { serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI },
         )
     val chunkLoadRecoveryFeature =
         EarlyInjectedFeature(
@@ -234,6 +249,7 @@ internal class OpenCodePanelInjections(
             buildScript = {
                 OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(enabled = true)
             },
+            frontendSupported = { isSolidWebUi() },
         )
     val cursorMirrorFeature =
         InjectedFeature(
@@ -260,6 +276,7 @@ internal class OpenCodePanelInjections(
                         query(OpenCodeUiSetting.RENDERER_WATCHDOG).inject("visibility"),
                 )
             },
+            frontendSupported = { query(OpenCodeUiSetting.RENDERER_WATCHDOG).isAvailable },
         )
     val injectedFeatures =
         listOf(
@@ -282,7 +299,7 @@ internal class OpenCodePanelInjections(
      */
     fun injectEarlyFeature(feature: EarlyInjectedFeature) {
         if (feature.scheduled) return
-        if (!feature.enabledInSettings()) return
+        if (!feature.frontendSupported() || !feature.enabledInSettings()) return
         val serverUrl = serverManager.getBrowserUrl() ?: return
         val script = feature.buildScript(serverUrl) ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
@@ -290,7 +307,11 @@ internal class OpenCodePanelInjections(
         browser.cefBrowser.executeJavaScript(script, rootUrl, 0)
         scriptScheduler.scheduleAction(
             early = true,
-            shouldRun = { feature.enabledInSettings() && isBrowserOnOpenCodeServerPage(serverUrl) },
+            shouldRun = {
+                feature.frontendSupported() &&
+                    feature.enabledInSettings() &&
+                    isBrowserOnOpenCodeServerPage(serverUrl)
+            },
         ) {
             feature.buildScript(serverUrl)?.let {
                 browser.cefBrowser.executeJavaScript(it, rootUrl, 0)
@@ -301,7 +322,7 @@ internal class OpenCodePanelInjections(
     /** Schedules [feature]'s script for retried injection into the current page load. */
     fun scheduleFeatureScript(feature: InjectedFeature) {
         if (feature.scheduled) return
-        if (!feature.enabledInSettings()) return
+        if (!feature.frontendSupported() || !feature.enabledInSettings()) return
 
         val serverUrl = serverManager.getBrowserUrl() ?: return
         val script = feature.buildScript() ?: return
@@ -313,7 +334,9 @@ internal class OpenCodePanelInjections(
         // load cannot slip through, then retain retries for SPA/browser timing resilience.
         browser.cefBrowser.executeJavaScript(script, rootUrl, 0)
         scriptScheduler.schedule(script, rootUrl) {
-            feature.enabledInSettings() && isBrowserOnOpenCodeServerPage(serverUrl)
+            feature.frontendSupported() &&
+                feature.enabledInSettings() &&
+                isBrowserOnOpenCodeServerPage(serverUrl)
         }
     }
 
@@ -331,6 +354,8 @@ internal class OpenCodePanelInjections(
                 onOpenCodePage = isBrowserOnOpenCodeServerPage(serverUrl),
                 script =
                     if (enabled && feature.enabledInSettings()) feature.buildScript() else null,
+                frontendSupported = feature.frontendSupported(),
+                wasInjected = feature.scheduled,
             )
         if (decision.clearScheduled) feature.scheduled = false
         when (decision.action) {
@@ -353,7 +378,7 @@ internal class OpenCodePanelInjections(
 
     fun documentStartScript(serverUrl: String): String = buildString {
         earlyInjectedFeatures.forEach { feature ->
-            if (feature.enabledInSettings()) {
+            if (feature.frontendSupported() && feature.enabledInSettings()) {
                 feature
                     .buildScript(serverUrl)
                     ?.takeIf { it.isNotBlank() }
