@@ -26,18 +26,24 @@ Manual main-branch run [50457139275](https://github.com/moritzfl/intellij-openco
 
 `.github/workflows/windows-click.yml` remains **manual-only and main-branch**, with exactly those two click test classes and no scheduled run, browser gate, DOM/wire gate, or full JVM suite. Main-only dispatch lets `setup-gradle` seed and reuse the main cache. The fixtures use Windows `.cmd` launchers with an environment whitelist, isolated credential paths, CRLF batch files, and a UTF-8 code-page prolog. The earlier run `50456383462` failed before test execution because `GITHUB_ENV` does not apply to the current step; commit `415791b` moved the CLI path into the test process environment and is the successful run above.
 
-## Live empty-diff fallback — blocked by current server behavior
+## Live empty-diff fallback — proven with a compatibility proxy
 
-CLI 2.0.18, 2.5.1, and 2.6.1 were exercised with an ordinary untracked file. Each returned an added-file patch from `/api/vcs/diff?mode=working`, so the empty-diff workspace-file fallback was not reached. A nested Git repository was also checked, but Rune Review did not expand it to a file row.
+CLI 2.0.18, 2.5.1, and 2.6.1 synthesize added-file patches for ordinary untracked files, so an unmodified server did not naturally exercise the empty-diff branch. `OpenCodeSolidNavigationLiveTest.untrackedReviewAndEmptyFallbackOpenNativeEditorsEndToEnd` uses a real CLI 2.5.1 server and one full JCEF panel on that server's unchanged origin. After proving the real added-file diff, a test-only forward proxy is installed through a target-scoped Java `ProxySelector`: Chromium continues directly against the real origin, while the plugin's JVM `HttpURLConnection` receives `{"data":[]}` for the working diff. No backend endpoint reflection or second page navigation is involved.
 
-Consequently, current evidence for that fallback is limited to its predicate, the shared text-editor helper, and call-site inspection. It is **not** live end-to-end proof. A live fallback scenario requires a compatible server that actually returns an empty diff for the clicked file; no such response was produced by the tested servers. This limitation must not be described as a passing live fallback test.
+After a plain click selects the already rendered `ZEmpty.kt` Review row, a real Alt-click on its preview header opens the correct workspace file as the selected native `TextEditor`, replacing the deliberately selected preview provider, with exact document text `fallback\n`. The test asserts that the browser URL is unchanged and counts only successfully written JVM empty responses. Three consecutive forced executions of the final scenario passed; the latest recorded `jvmEmptyResponses=2` and exact `fallback\n`. This is live JVM-compatibility-proxy evidence, not a claim that the tested unmodified servers naturally return an empty diff.
 
-## Deferred `window.open` ownership — explicit boundary
+## Deferred `window.open` ownership — accepted boundary
 
 Link ownership is dispatch-scoped and survives bubble listeners and the default action. Cleanup uses a generation-checked task, not a time-based cooldown or a globally blocked rejected generation.
 
-After cleanup there is no dispatch owner. An untagged deferred callback is therefore indistinguishable from an independent direct `window.open` call and follows the independent scripted-open policy (external HTTP(S) opens go to the IDE). Strict suppression of arbitrary untagged deferred opens is **not implemented or claimed**. Providing it requires explicit async generation context through Rune's scheduling/open-request chain. Global timer/Promise monkeypatching was rejected because it would alter unrelated page behavior and still would not cover every async chain.
+The focused real-page suite `scripts/rune-open-contract.js` passes against CLI 2.6.1. Its pointerup-after-cleanup scenario produced one owned external call and one explicitly independent call, with no native duplicate. Its microtask scenario attempted `https://example.com/microtask` but blocked that open while delivering the owned link once, again with no native duplicate. Run only these new scenarios with:
+
+```sh
+OPENCODE_RUNE_OPEN_CONTRACT=1 node scripts/check-browser-contract.mjs /path/to/opencode
+```
+
+The normal Rune browser gate also runs this suite. After cleanup there is no dispatch owner. An arbitrary untagged deferred callback is therefore indistinguishable from an independent direct `window.open` call and follows the independent scripted-open policy (external HTTP(S) opens go to the IDE). Strict suppression of arbitrary untagged deferred opens is **not implemented or claimed**. Rune 2.6.1 source inspection shows that its action/open-request queue carries no plugin generation and its web `window.open` sink is synchronous within DOM/immediate-frame delivery. Explicit ownership for a genuinely later untagged callback requires a coordinated Rune change through its action queue, `open_url`, and web bridge. Global timer/Promise monkeypatching was rejected because it would alter unrelated page behavior and still would not cover every async chain.
 
 ## Accepted scope
 
-Sign-off covers the proven macOS and native Windows JCEF click navigation, browser/JVM gates, and the real provider model/variant turn above. A live empty-diff fallback response and suppression of arbitrary untagged deferred opens remain open items rather than claimed successes.
+Sign-off covers the proven macOS and native Windows JCEF click navigation, browser/JVM gates, the real provider model/variant turn, and the live compatibility-proxy empty-diff fallback above. On 2026-12-19 the user explicitly accepted the remaining arbitrary-untagged-deferred-open boundary: such opens follow the independent scripted-open policy, and no strict generation suppression or upstream Rune change is claimed.
