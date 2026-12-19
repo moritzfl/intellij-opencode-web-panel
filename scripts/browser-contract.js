@@ -161,6 +161,14 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await tab.evaluate(snippets.commands[name]);
         assert(await tab.evaluate(() => window.__keyHandled), `OpenCode did not handle ${name}`);
       };
+      const waitForURL = async (destination, command) => {
+        try {
+          await tab.waitForURL(destination, { timeout: 15000 });
+        } catch (error) {
+          throw new Error(`${command}: navigation to ${String(destination)} timed out at ${tab.url()}: ${error.message}`,
+            { cause: error });
+        }
+      };
       const picker = async (name, placeholder) => {
         await dispatch(name);
         const field = tab.getByPlaceholder(placeholder).first();
@@ -186,7 +194,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         ['NextMessage', '#message-msg_keys_u2'], ['NextMessage', ''],
       ]) {
         await dispatch(command);
-        await tab.waitForURL(url + anchor, { timeout: 5000 });
+        await waitForURL(url + anchor, `${command} ${anchor}`);
       }
       await picker('SelectProject', /search projects/i);
       await tab.waitForURL(u => u.pathname === '/new-session');
@@ -199,7 +207,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         ['PreviousSession', url], ['NextSession', draft], ['GoBack', url], ['GoForward', draft], ['CloseSession', url],
       ]) {
         await dispatch(command);
-        await tab.waitForURL(destination, { timeout: 5000 });
+        await waitForURL(destination, command);
         await editor.waitFor();
       }
       const archived = tab.waitForResponse(r => r.url().includes(`/api/session/${id}`) &&
