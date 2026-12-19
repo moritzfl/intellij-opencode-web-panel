@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.features
 
 import com.intellij.ide.BrowserUtil
+import com.intellij.ide.projectView.ProjectView
+import com.intellij.ide.projectView.impl.ProjectViewImpl
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
@@ -11,8 +13,11 @@ import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.ActionCallback
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.wm.ToolWindowId
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.jcef.JBCefBrowser
@@ -46,6 +51,7 @@ internal class OpenCodeIdeNavigation(
         val payload = OpenCodeServerProtocol.parseOpenFileLinkPayload(href)
         val targetHref = payload?.href ?: href
         val partID = payload?.partID
+        val directoryLink = targetHref?.endsWith('/') == true
         val pageUrl = browser.cefBrowser.url
         val connection = serverManager.getConnection()
         val directory = serverDirectory()?.takeIf { it.isNotBlank() }
@@ -77,14 +83,23 @@ internal class OpenCodeIdeNavigation(
                     baseCandidates,
                     guestToHostPrefixes = guestToHostPrefixes(),
                     home = pathHome(),
+                    guessIncomplete = !directoryLink,
+                    allowDirectory = directoryLink,
                 )
             if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@executeOnPooledThread
             val virtualFile = target?.let {
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it.path)
             }
-            if (target == null || virtualFile == null) {
+            if (target == null || virtualFile == null || directoryLink != virtualFile.isDirectory) {
                 if (requestGeneration == fileLinkRequestGeneration.get()) {
                     recordMiss?.invoke()
+                }
+                return@executeOnPooledThread
+            }
+            if (directoryLink) {
+                ApplicationManager.getApplication().invokeLater {
+                    if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
+                    revealDirectory(virtualFile)
                 }
                 return@executeOnPooledThread
             }
@@ -252,6 +267,11 @@ internal class OpenCodeIdeNavigation(
         return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }
     }
 
+    private fun revealDirectory(directory: VirtualFile) {
+        if (project.isDisposed || disposed() || !directory.isValid || !directory.isDirectory) return
+        revealDirectoryInProjectView(project, directory, disposed)
+    }
+
     private fun navigateToEditor(
         virtualFile: VirtualFile,
         line: Int?,
@@ -373,4 +393,41 @@ internal class OpenCodeIdeNavigation(
             root,
         )
     }
+}
+
+internal fun revealDirectoryInProjectView(
+    project: Project,
+    directory: VirtualFile,
+    disposed: () -> Boolean = { false },
+): ActionCallback {
+    val result = ActionCallback()
+    val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(ToolWindowId.PROJECT_VIEW)
+    if (toolWindow == null) {
+        if (project.isDisposed || disposed()) {
+            result.setDone()
+        } else {
+            ProjectView.getInstance(project).refresh()
+            ProjectView.getInstance(project)
+                .selectCB(null, directory, true)
+                .notifyWhenDone(result)
+                .notifyWhenRejected(result)
+        }
+        return result
+    }
+    // Project View panes are lazy. Activating first creates the pane; selecting before this
+    // callback would silently do nothing on an IDE where Project View has never been opened.
+    toolWindow.activate {
+        if (project.isDisposed || disposed()) {
+            result.setDone()
+            return@activate
+        }
+        val projectView = ProjectView.getInstance(project)
+        if (projectView is ProjectViewImpl) projectView.setupImpl(toolWindow)
+        projectView.refresh()
+        projectView
+            .selectCB(null, directory, true)
+            .notifyWhenDone(result)
+            .notifyWhenRejected(result)
+    }
+    return result
 }

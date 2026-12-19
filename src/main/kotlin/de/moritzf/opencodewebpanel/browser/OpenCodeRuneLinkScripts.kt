@@ -58,9 +58,33 @@ internal object OpenCodeRuneLinkScripts {
         };
         const runePointInTarget = (target, event) =>
           runeVisibleRects(target).some(rect => runePointInRect(rect, event));
-        const runeAnchorAt = (event) => Array.from(document.querySelectorAll('[data-rune-a11y] a[href]'))
-          .find(anchor => runePointInTarget(anchor, event)) || null;
+        const runeFileTreeRow = (target) => {
+          const element = target?.nodeType === 1 ? target : target?.parentElement;
+          return element?.closest?.('#files-tree-rows button[role="treeitem"]') || null;
+        };
+        const runeFileTreePath = (target) => {
+          const row = runeFileTreeRow(target);
+          const match = /(?:^|\/)(?:#!)?ft:(.+)$/.exec(row?._a11yPath || '');
+          if (!match) return '';
+          try {
+            return cleanRuneText(decodeURIComponent(match[1]));
+          } catch (_) {
+            return '';
+          }
+        };
+        const runeFileTreeRowAt = (event) => {
+          const direct = runeFileTreeRow(event.target);
+          if (direct) return direct;
+          const matches = Array.from(document.querySelectorAll('#files-tree-rows button[role="treeitem"]'))
+            .filter(row => runePointInTarget(row, event));
+          return matches.length === 1 ? matches[0] : null;
+        };
+        const runeAnchorAt = (event) => runeFileTreeRowAt(event) ||
+          Array.from(document.querySelectorAll('[data-rune-a11y] a[href]'))
+            .find(anchor => runePointInTarget(anchor, event)) || null;
         const runeClosestAnchor = (target) => {
+          const treeRow = runeFileTreeRow(target);
+          if (treeRow) return treeRow;
           const element = target?.nodeType === 1 ? target : target?.parentElement;
           const anchor = element?.closest?.('a[href]');
           return anchor && anchor.closest('[data-rune-a11y]') ? anchor : null;
@@ -79,6 +103,10 @@ internal object OpenCodeRuneLinkScripts {
             .find(control => runePointInTarget(control, event)) || null;
         };
         const runeAnchorHref = (anchor) => {
+          const treePath = runeFileTreePath(anchor);
+          if (treePath) {
+            return { href: treePath, described: treePath, external: false, raw: treePath, opaque: false };
+          }
           const href = cleanRuneText(anchor.getAttribute('href'));
           const described = cleanRuneText(anchor.getAttribute('aria-description'));
           // Rune uses href="#" for both normalized Markdown links and opaque action IDs. Real
@@ -95,6 +123,10 @@ internal object OpenCodeRuneLinkScripts {
           return { href, described, external, raw, opaque };
         };
         const runeLocalHref = (anchor) => {
+          const treeRow = runeFileTreeRow(anchor);
+          // File-browser rows are positive file provenance, including extensionless files.
+          // Directories keep their native expansion and use the separate reveal callback.
+          if (treeRow) return treeRow.hasAttribute('aria-expanded') ? '' : runeFileTreePath(treeRow);
           const value = runeAnchorHref(anchor);
           const raw = value.raw.trim();
           if (value.external || !raw || raw === '#') return '';
@@ -126,6 +158,10 @@ internal object OpenCodeRuneLinkScripts {
           (event.type === 'click' || event.isPrimary !== false) &&
           (typeof event.button !== 'number' || event.button === 0);
         const runeModifiedEvent = (event) => event.altKey || event.ctrlKey || event.metaKey;
+        // Modified Markdown links stay native for diff navigation. File-browser rows instead
+        // use the modifier to request IDE navigation; plain rows keep Rune's native behavior.
+        const runeNativeModifiedEvent = (event, anchor) =>
+          runeModifiedEvent(event) && !runeFileTreeRow(anchor);
         const runeRectOf = (value) => value?.getBoundingClientRect ? value.getBoundingClientRect() : value;
         const runeSameGeometry = (first, second) => {
           const a = runeRectOf(first);
@@ -381,9 +417,9 @@ internal object OpenCodeRuneLinkScripts {
                 state.keyboardReady = false;
               }
               dispatch = runeDispatchFor(state, event, gesture);
-              const targetOwned = gesture.anchor ? ownsTarget(gesture.anchor) : false;
+              const targetOwned = gesture.anchor ? ownsTarget(gesture.anchor, event) : false;
               gesture.owners[channel] = targetOwned;
-              const modified = runeModifiedEvent(event);
+              const modified = runeNativeModifiedEvent(event, gesture.anchor);
               runeRecordOutcome(dispatch, gesture, channel,
                 !targetOwned ? 'neutral' : modified ? 'native' : 'pending');
               if (targetOwned && !modified) {
@@ -475,9 +511,9 @@ internal object OpenCodeRuneLinkScripts {
               }
               const anchor = current.kind === 'pointer' ? runeAnchorAt(event) :
                 runeClickAnchor(event, keyboardClick);
-              const targetOwned = current.unresolved || (anchor ? ownsTarget(anchor) : false);
+              const targetOwned = current.unresolved || (anchor ? ownsTarget(anchor, event) : false);
               const downOwned = current.owners[channel] === true;
-              const modified = runeModifiedEvent(event);
+              const modified = runeNativeModifiedEvent(event, anchor);
               const reject = () => {
                 const owned = downOwned || targetOwned || current.unresolved;
                 runeRecordOutcome(dispatch, current, channel, owned ? 'rejected' : 'neutral');
@@ -524,7 +560,7 @@ internal object OpenCodeRuneLinkScripts {
               }
               dispatch = runeDispatchFor(state, event, current);
               const targetOwned = current.unresolved ||
-                (current.anchor ? ownsTarget(current.anchor) : false);
+                (current.anchor ? ownsTarget(current.anchor, event) : false);
               current.owners[channel] = targetOwned;
               if (current.unresolved) {
                 runeRecordOutcome(dispatch, current, channel, 'rejected');
@@ -532,7 +568,7 @@ internal object OpenCodeRuneLinkScripts {
                 event.stopImmediatePropagation();
                 return;
               }
-              if (runeModifiedEvent(event)) {
+              if (runeNativeModifiedEvent(event, current.anchor)) {
                 runeRecordOutcome(dispatch, current, channel, targetOwned ? 'native' : 'neutral');
                 return;
               }
@@ -570,14 +606,8 @@ internal object OpenCodeRuneLinkScripts {
             $$"""
             (() => {
               $$KIT
-              installRuneActivation('file', (anchor, event) => {
-                if (!anchor || event.altKey || event.ctrlKey || event.metaKey) return;
-                const rawHref = runeLocalHref(anchor);
-                if (!rawHref) return;
-                event.preventDefault();
-                event.stopImmediatePropagation();
+              const openRuneFile = (rawHref, partID = '') => {
                 const directory = new URLSearchParams(location.search).get('directory') || '';
-                const partID = '';
                 try {
                   $${openFileCallback};
                 } catch (error) {
@@ -585,7 +615,34 @@ internal object OpenCodeRuneLinkScripts {
                     window.console.warn('Failed to forward Rune file link to IntelliJ', error);
                   }
                 }
-              }, (anchor) => !!runeLocalHref(anchor));
+              };
+              installRuneActivation('file', (anchor, event) => {
+                if (!anchor || runeNativeModifiedEvent(event, anchor)) return;
+                const rawHref = runeLocalHref(anchor);
+                if (!rawHref) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                openRuneFile(rawHref);
+              }, (anchor, event) => {
+                if (!runeLocalHref(anchor)) return false;
+                return !runeFileTreeRow(anchor) || runeModifiedEvent(event);
+              });
+              installRuneWhenReady('file-tree-directory', () => {
+                const state = runeActivationState();
+                window.addEventListener('pointerup', (event) => {
+                  if (!runePrimaryEvent(event) || !runeModifiedEvent(event)) return;
+                  const row = runeFileTreeRowAt(event);
+                  if (!row?.hasAttribute('aria-expanded')) return;
+                  const path = runeFileTreePath(row);
+                  const gesture = state.gesture;
+                  if (!path || gesture?.kind !== 'pointer' || gesture.anchor !== row ||
+                      gesture.cancelled || gesture.moved || gesture.route !== location.href ||
+                      (gesture.pointerId != null && event.pointerId != null &&
+                        gesture.pointerId !== event.pointerId)) return;
+                  // Reveal in Project View without cancelling Rune's own directory expansion.
+                  openRuneFile(path + '/');
+                }, true);
+              });
             })();
             """
                 .trimIndent()

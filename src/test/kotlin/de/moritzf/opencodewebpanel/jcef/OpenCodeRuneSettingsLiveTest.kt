@@ -113,6 +113,9 @@ class OpenCodeRuneSettingsLiveTest {
             "-qm",
             "Fixture",
         )
+        Files.writeString(workspace.resolve("notes.md"), "note\n")
+        Files.createDirectories(workspace.resolve("toolkit"))
+        Files.writeString(workspace.resolve("toolkit/toolkit.sh"), "#!/bin/sh\n")
 
         val app = ApplicationManager.getApplication()
         app.replaceService(
@@ -635,6 +638,80 @@ class OpenCodeRuneSettingsLiveTest {
                     }
                 }
                 return false
+            }
+
+            fun fileRow(text: String) =
+                "[...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
+                    ".find(row => row.textContent === '$text')"
+
+            dispatch(OpenCodeBrowserCommand.OPEN_FILE)
+            OpenCodeJcefTestHelper.awaitCondition("Rune file switcher") {
+                evaluate(
+                    "!![...document.querySelectorAll('[data-rune-a11y] button')].find(" +
+                        "button => button._a11yPath?.endsWith('/switcher-input'))",
+                ) == "true"
+            }
+            devTools
+                .executeDevToolsMethod("Input.insertText", """{"text":"open file"}""")
+                .get(5, TimeUnit.SECONDS)
+            val browseOption =
+                "[...document.querySelectorAll('[data-rune-a11y] button')].find(" +
+                    "button => button._a11yPath?.endsWith('/sw-command:file.browse'))"
+            OpenCodeJcefTestHelper.awaitCondition("Rune file browser command") {
+                evaluate("!!($browseOption)") == "true"
+            }
+            check(clickElement(browseOption, 0)) { "Rune file browser command disappeared" }
+            val notesRow = fileRow("notes.md")
+            val toolkitRow = fileRow("toolkit")
+            OpenCodeJcefTestHelper.awaitCondition("Rune file browser rows") {
+                evaluate("!!($notesRow) && !!($toolkitRow)") == "true"
+            }
+            Thread.sleep(500)
+
+            check(clickElement(notesRow, 1)) { "Rune notes row disappeared before Alt+click" }
+            val notesFile =
+                checkNotNull(
+                    LocalFileSystem.getInstance()
+                        .refreshAndFindFileByNioFile(workspace.resolve("notes.md")),
+                )
+            lateinit var notesEditor: Editor
+            OpenCodeJcefTestHelper.awaitCondition("Rune file row opens the IDE editor", 20) {
+                val editor =
+                    (FileEditorManager.getInstance(project).getSelectedEditor(notesFile)
+                            as? TextEditor)
+                        ?.editor
+                if (editor?.document?.text == "note\n") {
+                    notesEditor = editor
+                    true
+                } else {
+                    false
+                }
+            }
+            assertEquals("note\n", notesEditor.document.text)
+
+            fun panelState() =
+                evaluate(
+                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
+                        "rows: [...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
+                        ".map(row => ({text: row.textContent, expanded: row.getAttribute('aria-expanded'), " +
+                        "path: row._a11yPath}))})",
+                )
+
+            OpenCodeJcefTestHelper.awaitCondition("Rune toolkit row ready") {
+                evaluate("!!($toolkitRow)") == "true"
+            }
+            val toolkitClicked = clickElement(toolkitRow, 1)
+            check(toolkitClicked) {
+                "Rune toolkit row disappeared before Alt+click; ${panelState()}"
+            }
+            OpenCodeJcefTestHelper.awaitCondition("Rune directory expansion") {
+                evaluate("($toolkitRow)?.getAttribute('aria-expanded')") == "true"
+            }
+            // This standalone project has no Project View tool window. Directory selection is
+            // covered by OpenCodeIdeNavigationTest with a real Project View.
+            app.invokeAndWait {
+                frame?.toFront()
+                browser.component.requestFocusInWindow()
             }
 
             val mainFile =

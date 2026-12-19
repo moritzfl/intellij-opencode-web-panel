@@ -1,4 +1,4 @@
-async (page, { origin, workspace, authorization, snippets }) => {
+async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
@@ -3073,6 +3073,135 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 8000 })
       .catch(() => { throw new Error('Rune Auto-Accept did not toggle off'); });
     await auto.close();
+    step = 'file-browser';
+    const fileContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 1500, height: 1000 },
+    });
+    const files = await fileContext.newPage();
+    let fileAction = 'setup';
+    let fileSequence = 0;
+    try {
+      assert(fileWorkspace, 'Rune file-browser workspace was not provisioned');
+      const created = await fileContext.request.post(`${origin}/api/session`, {
+        data: { title: 'Rune file browser', location: { directory: fileWorkspace } },
+      });
+      assert(created.ok(), `Rune file-browser session creation failed: ${created.status()}`);
+      const fileSession = (await created.json()).data;
+      await files.goto(`${origin}/?session=${encodeURIComponent(fileSession.id)}&directory=${encodeURIComponent(fileWorkspace)}`);
+      await files.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      await files.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+      await files.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+      await files.evaluate(snippets.runeFiles);
+      await files.evaluate(snippets.runeDiffs);
+      const primaryModifier = await files.evaluate(() =>
+        /Mac|iPhone|iPod|iPad/.test(navigator.platform) ? 'Meta' : 'Control');
+      const row = text => {
+        const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return files.locator('#files-tree-rows button[role="treeitem"]')
+          .filter({ hasText: new RegExp(`^${escaped}$`) }).first();
+      };
+      const clickPath = async (suffix, modifiers = []) => {
+        const handle = await files.evaluateHandle(path =>
+          [...document.querySelectorAll('[data-rune-a11y] button')]
+            .find(element => element._a11yPath?.endsWith(path)) || null, suffix);
+        const element = handle.asElement();
+        if (!element) {
+          await handle.dispose();
+          throw new Error(`Rune structural control was missing: ${suffix}`);
+        }
+        await element.click({ modifiers, force: true });
+        await handle.dispose();
+        await files.waitForTimeout(120);
+      };
+      const clickRow = async (text, modifiers = []) => {
+        fileAction = `#${++fileSequence} click ${text} ${modifiers.join('+')}`;
+        const target = row(text);
+        assert(await target.count() === 1, `Rune file row was missing or ambiguous: ${text}`);
+        await target.click({ modifiers, force: true });
+        await files.waitForTimeout(120);
+      };
+      const assertCalls = async expected => {
+        fileAction = `calls ${expected.join(',')}`;
+        const calls = await files.evaluate(() => window.__fileCalls.map(call => ({
+          href: call.href, directory: call.directory, partID: call.partID,
+        })));
+        assert(JSON.stringify(calls.map(call => call.href)) === JSON.stringify(expected) &&
+          calls.every(call => call.directory === fileWorkspace && call.partID === '') &&
+          await files.evaluate(() => window.__diffCalls.length) === 0,
+        `Rune file-browser callbacks were wrong: ${JSON.stringify({ calls, expected })}`);
+      };
+      const assertExpanded = async (text, expected) => {
+        fileAction = `expanded ${text} ${expected}`;
+        await files.waitForFunction(({ text, expected }) => {
+          const row = [...document.querySelectorAll('#files-tree-rows button[role="treeitem"]')]
+            .find(element => element.textContent === text);
+          return row?.getAttribute('aria-expanded') === String(expected);
+        }, { text, expected }, { timeout: 5000 });
+      };
+
+      fileAction = 'open browser';
+      await files.evaluate(snippets.runeCommands.OpenFile);
+      if (!(await files.locator('#files-tree-rows').count())) {
+        await files.keyboard.type('open file');
+        await files.waitForFunction(() =>
+          [...document.querySelectorAll('[data-rune-a11y] button')]
+            .some(element => element._a11yPath?.endsWith('/sw-command:file.browse')),
+        null, { timeout: 5000 });
+        await clickPath('/sw-command:file.browse');
+      }
+      fileAction = 'initial rows';
+      await row('notes.md').waitFor({ timeout: 15000 });
+      await row('toolkit').waitFor({ timeout: 15000 });
+      await files.waitForTimeout(500);
+
+      await clickRow('toolkit');
+      await assertExpanded('toolkit', true);
+      await assertCalls([]);
+      await row('toolkit.sh').waitFor({ timeout: 5000 });
+      await clickRow('toolkit.sh', ['Alt']);
+      await files.waitForFunction(() => window.__fileCalls.length === 1, null, { timeout: 5000 });
+      await assertCalls(['toolkit/toolkit.sh']);
+      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
+        .filter({ hasText: /^toolkit.sh$/ }).count() === 0,
+      'Modified nested Rune file row also opened a native file tab');
+
+      await clickRow('toolkit', ['Alt']);
+      await files.waitForFunction(() => window.__fileCalls.length === 2, null, { timeout: 5000 });
+      await assertExpanded('toolkit', false);
+      await assertCalls(['toolkit/toolkit.sh', 'toolkit/']);
+      await clickRow('toolkit');
+      await assertExpanded('toolkit', true);
+      await assertCalls(['toolkit/toolkit.sh', 'toolkit/']);
+
+      await clickRow('notes.md', ['Alt']);
+      await files.waitForFunction(() => window.__fileCalls.length === 3, null, { timeout: 5000 });
+      await clickRow('notes.md', [primaryModifier]);
+      await files.waitForFunction(() => window.__fileCalls.length === 4, null, { timeout: 5000 });
+      await assertCalls(['toolkit/toolkit.sh', 'toolkit/', 'notes.md', 'notes.md']);
+      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
+        .filter({ hasText: /^notes.md$/ }).count() === 0,
+      'Modified Rune file row also opened a native file tab');
+
+      await clickRow('notes.md');
+      await files.waitForFunction(() =>
+        [...document.querySelectorAll('[data-rune-a11y] button[role="tab"]')]
+          .some(element => element.textContent === 'notes.md'),
+      null, { timeout: 5000 });
+      await assertCalls(['toolkit/toolkit.sh', 'toolkit/', 'notes.md', 'notes.md']);
+      console.log('PASS Rune file-browser modified navigation and native plain behavior');
+    } catch (error) {
+      const diagnostic = await files.evaluate(() => ({
+        calls: window.__fileCalls,
+        text: document.body.innerText.slice(-1500),
+        rows: [...document.querySelectorAll('#files-tree-rows button[role="treeitem"]')].map(element => ({
+          text: element.textContent, expanded: element.getAttribute('aria-expanded'),
+        })),
+      }));
+      throw new Error(`${fileAction}: ${error.message}; ${JSON.stringify(diagnostic)}`);
+    } finally {
+      await fileContext.close();
+    }
     assert(errors.length === 0, `Rune page errors: ${errors.join('; ')}`);
     console.log('PASS Rune routes, diffs, links, input, commands, keybinds, and Auto-Accept');
   } catch (error) {

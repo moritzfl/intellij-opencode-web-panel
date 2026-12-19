@@ -381,6 +381,7 @@ internal object OpenCodeServerProtocol {
         home: String? = null,
         guessIncomplete: Boolean = true,
         environment: Map<String, String> = System.getenv(),
+        allowDirectory: Boolean = false,
     ): FileLinkTarget? {
         if (href.isNullOrBlank()) return null
         val cleanedHref =
@@ -390,7 +391,11 @@ internal object OpenCodeServerProtocol {
         // Check the route exclusion on the cleaned spelling too: a decorated SPA route must not
         // slip past it and get preventDefault-ed as a file.
         if (isOpenCodeSessionRouteHref(href) || isOpenCodeSessionRouteHref(cleanedHref)) return null
-        if (isUnixRootRelativeHref(cleanedHref) && !lastPathSegmentLooksLikeFile(cleanedHref))
+        if (
+            !allowDirectory &&
+                isUnixRootRelativeHref(cleanedHref) &&
+                !lastPathSegmentLooksLikeFile(cleanedHref)
+        )
             return null
         val parsed = parseFileLink(cleanedHref, environment) ?: return null
         val aliased =
@@ -402,8 +407,11 @@ internal object OpenCodeServerProtocol {
                 .distinct()
         if (bases.isEmpty()) return null
         val hit =
-            candidateFileLinkPaths(aliased, bases).firstOrNull { Files.isRegularFile(it.second) }
-                ?: (if (guessIncomplete) bestGuessFileLinkPath(aliased, bases, caseSensitive)
+            candidateFileLinkPaths(aliased, bases).firstOrNull {
+                Files.isRegularFile(it.second) || (allowDirectory && Files.isDirectory(it.second))
+            }
+                ?: (if (guessIncomplete && !allowDirectory)
+                    bestGuessFileLinkPath(aliased, bases, caseSensitive)
                 else null)
                 ?: return null
         val (spelling, path) = hit

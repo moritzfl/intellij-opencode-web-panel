@@ -202,6 +202,19 @@ try {
     if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
     process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   }
+  let fileWorkspace = '';
+  if (rune && !liveModel && !openContractOnly) {
+    fileWorkspace = path.join(root, 'file-workspace');
+    await mkdir(path.join(fileWorkspace, 'toolkit/nested'), { recursive: true });
+    await writeFile(path.join(fileWorkspace, 'README.md'), '# File browser\n');
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: fileWorkspace });
+    await run('git', ['add', 'README.md'], { cwd: fileWorkspace });
+    await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid',
+      'commit', '-qm', 'Fixture'], { cwd: fileWorkspace });
+    await writeFile(path.join(fileWorkspace, 'notes.md'), '# Untracked note\n');
+    await writeFile(path.join(fileWorkspace, 'toolkit/toolkit.sh'), '#!/bin/sh\n');
+    await writeFile(path.join(fileWorkspace, 'toolkit/nested/spec.yaml'), 'kind: mixin\n');
+  }
   const scenario = await readFile(path.join(repo, openContractOnly
     ? 'scripts/rune-open-contract.js'
     : liveModel ? 'scripts/rune-live-model-contract.js'
@@ -213,7 +226,7 @@ try {
   const serverKey = Buffer.from(origin).toString('base64url');
   const runOpen = openScenario ? `await (${openScenario})(page, args);` : '';
   const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
-  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${runOpen} return ${returnResult}; }`;
+  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${runOpen} return ${returnResult}; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh

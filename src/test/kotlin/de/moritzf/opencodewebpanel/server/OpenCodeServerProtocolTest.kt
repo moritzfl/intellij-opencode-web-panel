@@ -1345,6 +1345,57 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun resolveFileLinkAllowsDirectoriesOnlyWhenExplicitlyRequested() {
+        val base = tempDir("opencode-directory-link")
+        val directory = Files.createDirectory(base.resolve("toolkit"))
+        val file = Files.writeString(base.resolve("notes.md"), "note")
+
+        assertNull(
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                "toolkit/",
+                listOf(base.toString()),
+            ),
+        )
+        assertEquals(
+            directory.normalize(),
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    "toolkit/",
+                    listOf(base.toString()),
+                    guessIncomplete = false,
+                    allowDirectory = true,
+                )
+                ?.path,
+        )
+        assertEquals(
+            directory.normalize(),
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    "/toolkit/",
+                    listOf(base.toString()),
+                    guessIncomplete = false,
+                    allowDirectory = true,
+                )
+                ?.path,
+        )
+        assertEquals(
+            file.normalize(),
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    "notes.md",
+                    listOf(base.toString()),
+                    guessIncomplete = false,
+                    allowDirectory = true,
+                )
+                ?.path,
+        )
+        assertNull(
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                "missing/",
+                listOf(base.toString()),
+                allowDirectory = true,
+            ),
+        )
+    }
+
+    @Test
     fun resolveFileLinkGuessUsesCaseInsensitiveFilesystemSemanticsWhenRequested() {
         val base = tempDir("opencode-case-guess")
         Files.createDirectories(base.resolve("nested/src"))
