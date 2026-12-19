@@ -57,6 +57,8 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsActio
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
+import java.awt.Desktop
+import java.awt.KeyboardFocusManager
 import java.beans.PropertyChangeListener
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -65,6 +67,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -118,7 +121,6 @@ class OpenCodeRuneSettingsLiveTest {
         Files.writeString(workspace.resolve("toolkit/toolkit.sh"), "#!/bin/sh\n")
         val specialName = if (SystemInfo.isWindows) "100% #.md" else "100% #?:.md"
         Files.writeString(workspace.resolve(specialName), "literal\n")
-        Files.writeString(workspace.resolve("release.md"), "release\n")
         Files.writeString(workspace.resolve("motion.md"), "motion\n")
 
         val app = ApplicationManager.getApplication()
@@ -426,7 +428,34 @@ class OpenCodeRuneSettingsLiveTest {
                     connection.version,
                     workspace.toString(),
                 )
-            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            fun loadSessionUrl() {
+                val loaded = CountDownLatch(1)
+                val loadHandler =
+                    object : CefLoadHandlerAdapter() {
+                        override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
+                            if (frame?.isMain != true || status != 200) return
+                            // Query order can change during navigation. Compare the normalized
+                            // session/directory route, never raw URL strings or the old document.
+                            if (
+                                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                                    connection.browserUrl,
+                                    frame.url,
+                                    sessionUrl,
+                                )
+                            ) {
+                                loaded.countDown()
+                            }
+                        }
+                    }
+                browser.jbCefClient.addLoadHandler(loadHandler, browser.cefBrowser)
+                try {
+                    app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+                    OpenCodeJcefTestHelper.await(loaded, "Rune session main-frame load")
+                } finally {
+                    browser.jbCefClient.removeLoadHandler(loadHandler, browser.cefBrowser)
+                }
+            }
+            loadSessionUrl()
             fun displayedSessionID(): Any? {
                 val displayed = field("displayedSession") ?: return null
                 return displayed.javaClass.getMethod("getDisplayedSessionID").invoke(displayed)
@@ -534,10 +563,10 @@ class OpenCodeRuneSettingsLiveTest {
             assertEquals("false", permissionValue())
             assertFalse("Auto-Accept preview escaped Settings", checked())
 
-            val devTools =
+            fun devTools() =
                 checkNotNull(browser.cefBrowser.devToolsClient) { "Rune DevTools is unavailable" }
             for (type in listOf("keyDown", "keyUp")) {
-                devTools
+                devTools()
                     .executeDevToolsMethod(
                         "Input.dispatchKeyEvent",
                         """{"type":"$type","key":"Escape","code":"Escape","windowsVirtualKeyCode":27,"nativeVirtualKeyCode":53}""",
@@ -601,7 +630,7 @@ class OpenCodeRuneSettingsLiveTest {
             assertTrue("Remap did not produce alt+j: $lastKey", lastKey.contains("\"altKey\":true"))
             assertTrue("Remap produced the wrong key: $lastKey", lastKey.contains("\"key\":\"j\""))
 
-            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            loadSessionUrl()
             OpenCodeJcefTestHelper.awaitCondition("live Markdown file link") {
                 evaluate(
                     "!!document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
@@ -615,6 +644,23 @@ class OpenCodeRuneSettingsLiveTest {
             ): Boolean {
                 repeat(3) {
                     try {
+                        app.invokeAndWait {
+                            if (SystemInfo.isMac && Desktop.isDesktopSupported()) {
+                                Desktop.getDesktop().requestForeground(false)
+                            }
+                            frame?.toFront()
+                        }
+                        OpenCodeJcefTestHelper.awaitCondition("Rune browser window active", 5) {
+                            frame?.isActive == true
+                        }
+                        app.invokeAndWait { browser.component.requestFocus() }
+                        OpenCodeJcefTestHelper.awaitCondition("Rune browser component focused", 5) {
+                            val owner =
+                                KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                            owner != null &&
+                                (owner == browser.component ||
+                                    SwingUtilities.isDescendingFrom(owner, browser.component))
+                        }
                         val rectJson =
                             evaluate(
                                 "JSON.stringify((() => { const element = $expression; " +
@@ -645,7 +691,7 @@ class OpenCodeRuneSettingsLiveTest {
                                         else modifiers,
                                     )
                                 }
-                            devTools
+                            devTools()
                                 .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
                                 .get(5, TimeUnit.SECONDS)
                         }
@@ -679,7 +725,7 @@ class OpenCodeRuneSettingsLiveTest {
                         "button => button._a11yPath?.endsWith('/switcher-input'))",
                 ) == "true"
             }
-            devTools
+            devTools()
                 .executeDevToolsMethod("Input.insertText", """{"text":"open file"}""")
                 .get(5, TimeUnit.SECONDS)
             val browseOption =
@@ -696,7 +742,7 @@ class OpenCodeRuneSettingsLiveTest {
             }
             Thread.sleep(500)
 
-            check(clickElement(notesRow, 1)) { "Rune notes row disappeared before Alt+click" }
+            check(clickElement(notesRow, 0)) { "Rune notes row disappeared before plain click" }
             val notesFile =
                 checkNotNull(
                     LocalFileSystem.getInstance()
@@ -721,7 +767,7 @@ class OpenCodeRuneSettingsLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("Rune special-character row ready") {
                 evaluate("!!($specialRow)") == "true"
             }
-            check(clickElement(specialRow, 1)) { "Rune special-character row disappeared" }
+            check(clickElement(specialRow, 0)) { "Rune special-character row disappeared" }
             val specialFile =
                 checkNotNull(
                     LocalFileSystem.getInstance()
@@ -773,16 +819,20 @@ class OpenCodeRuneSettingsLiveTest {
                 )
             }
 
-            val releaseRow = fileRow("release.md")
+            fun assertNativeTab(name: String) {
+                OpenCodeJcefTestHelper.awaitCondition("Rune $name native tab", 20) {
+                    evaluate(
+                        "[...document.querySelectorAll('[data-rune-a11y] button[role=\"tab\"]')]" +
+                            ".some(element => element.textContent === '$name')",
+                    ) == "true"
+                }
+            }
+
             val motionRow = fileRow("motion.md")
-            OpenCodeJcefTestHelper.awaitCondition("Rune reliability rows ready") {
-                evaluate("!!($releaseRow) && !!($motionRow)") == "true"
+            OpenCodeJcefTestHelper.awaitCondition("Rune pointer-motion row ready") {
+                evaluate("!!($motionRow)") == "true"
             }
-            check(clickElement(releaseRow, 1, releaseModifiers = 0)) {
-                "Rune modifier-release row disappeared"
-            }
-            assertOpensInIde("release.md", "release\n")
-            check(clickElement(motionRow, 1, moveAway = true)) {
+            check(clickElement(motionRow, 0, moveAway = true)) {
                 "Rune pointer-motion row disappeared"
             }
             assertOpensInIde("motion.md", "motion\n")
@@ -798,11 +848,17 @@ class OpenCodeRuneSettingsLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("Rune toolkit row ready") {
                 evaluate("!!($toolkitRow)") == "true"
             }
-            val toolkitClicked = clickElement(toolkitRow, 1)
-            check(toolkitClicked) {
-                "Rune toolkit row disappeared before Alt+click; ${panelState()}"
+            check(clickElement(toolkitRow, 0)) {
+                "Rune toolkit row disappeared before plain click; ${panelState()}"
             }
-            OpenCodeJcefTestHelper.awaitCondition("Rune directory expansion") {
+            assertTrue(
+                "Plain directory click expanded the native tree",
+                evaluate("($toolkitRow)?.getAttribute('aria-expanded')") != "true",
+            )
+            check(clickElement(toolkitRow, 1)) {
+                "Rune toolkit row disappeared before modified click; ${panelState()}"
+            }
+            OpenCodeJcefTestHelper.awaitCondition("Rune modified directory expansion") {
                 evaluate("($toolkitRow)?.getAttribute('aria-expanded')") == "true"
             }
             // This standalone project has no Project View tool window. Directory selection is
@@ -869,7 +925,18 @@ class OpenCodeRuneSettingsLiveTest {
             }
             assertEquals("new\n", sourceEditor.document.text)
 
-            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            check(
+                clickElement(
+                    "document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
+                    1,
+                    releaseModifiers = 0,
+                ),
+            ) {
+                "Rune modified Markdown link disappeared before early modifier release"
+            }
+            assertNativeTab("Main.kt")
+
+            loadSessionUrl()
             val summaryRow =
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
                     "button.hasAttribute('aria-expanded') && button.textContent !== 'src/Main.kt' && " +
@@ -885,7 +952,7 @@ class OpenCodeRuneSettingsLiveTest {
             var rowReady = false
             repeat(4) {
                 if (rowReady) return@repeat
-                if (!clickElement(summaryRow, 0)) return@repeat
+                if (!clickElement(summaryRow, 1)) return@repeat
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
                 while (System.nanoTime() < deadline && !rowReady) {
                     rowReady = evaluate("!!($fileRow)") == "true"
@@ -899,7 +966,7 @@ class OpenCodeRuneSettingsLiveTest {
                             "({ text: button.textContent, expanded: button.getAttribute('aria-expanded') })))",
                     )
             }
-            check(clickElement(fileRow, 1)) { "Edit file row disappeared before Alt+click" }
+            check(clickElement(fileRow, 0)) { "Edit file row disappeared before plain click" }
             lateinit var diffFile: ChainDiffVirtualFile
             lateinit var diffEditor: DiffEditorViewerFileEditor
             OpenCodeJcefTestHelper.awaitCondition("native diff editor", 20) {
