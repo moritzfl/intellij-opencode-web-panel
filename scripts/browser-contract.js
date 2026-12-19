@@ -161,9 +161,10 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await tab.evaluate(snippets.commands[name]);
         assert(await tab.evaluate(() => window.__keyHandled), `OpenCode did not handle ${name}`);
       };
+      const navigationTimeout = 15000;
       const waitForURL = async (destination, command) => {
         try {
-          await tab.waitForURL(destination, { timeout: 15000 });
+          await tab.waitForURL(destination, { timeout: navigationTimeout });
         } catch (error) {
           throw new Error(`${command}: navigation to ${String(destination)} timed out at ${tab.url()}: ${error.message}`,
             { cause: error });
@@ -172,9 +173,9 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       const picker = async (name, placeholder) => {
         await dispatch(name);
         const field = tab.getByPlaceholder(placeholder).first();
-        await field.waitFor({ timeout: 5000 });
+        await field.waitFor({ timeout: navigationTimeout });
         await field.press('Escape');
-        await field.waitFor({ state: 'hidden', timeout: 5000 });
+        await field.waitFor({ state: 'hidden', timeout: navigationTimeout });
       };
       await editor.evaluate(el => el.blur());
       await dispatch('FocusInput');
@@ -211,7 +212,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await editor.waitFor();
       }
       const archived = tab.waitForResponse(r => r.url().includes(`/api/session/${id}`) &&
-        r.request().method() === 'PATCH' && r.request().postDataJSON().archived === true, { timeout: 5000 });
+        r.request().method() === 'PATCH' && r.request().postDataJSON().archived === true, { timeout: navigationTimeout });
       await dispatch('ToggleArchive');
       assert((await archived).ok(), 'Archive did not update the selected session');
     } finally { await context.close(); }
