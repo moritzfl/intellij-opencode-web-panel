@@ -245,13 +245,15 @@ internal object OpenCodeRuneLinkScripts {
             event.target?.getAttribute?.('aria-activedescendant');
           return id ? document.getElementById(id) : null;
         };
+        const runeLinkProxy = (proxy) =>
+          !!proxy && (proxy.tagName === 'A' || proxy.getAttribute?.('role') === 'link');
         const runeFocusedAnchor = (event) => {
           const target = runeClosestAnchor(event.target);
           const active = runeClosestAnchor(document.activeElement);
           if (active) return !target || target === active ? active : null;
           const activeElement = document.activeElement;
           const proxy = runeFocusedProxy(event);
-          if (proxy) {
+          if (proxy && runeLinkProxy(proxy)) {
             const current = runeFocusCandidates(
               [...document.querySelectorAll('[data-rune-a11y] a[href]')]
                 .map(anchor => runeRememberAnchor(runeAnchorCandidate(anchor))), proxy);
@@ -424,7 +426,7 @@ internal object OpenCodeRuneLinkScripts {
                 const proxy = keyboardClick ? runeFocusedProxy(event) : null;
                 const anchor = runeClickAnchor(event, keyboardClick);
                 current = runeNewGesture(state, event, keyboardClick ? 'keyboard' : 'pointer', anchor, true);
-                current.unresolved = keyboardClick && !!proxy && !anchor;
+                current.unresolved = keyboardClick && runeLinkProxy(proxy) && !anchor;
               }
               dispatch = runeDispatchFor(state, event, current);
               if (!dispatch.clickRole) {
@@ -441,19 +443,15 @@ internal object OpenCodeRuneLinkScripts {
                 // consume that click; native keydowns keep native behavior without a second IDE open.
                 const outcome = runeGestureOutcome(current);
                 const anchor = runeClickAnchor(event, true);
-                const targetOwned = anchor ? ownsTarget(anchor) : false;
-                const currentTargetOwned = current.anchor ? ownsTarget(current.anchor) : false;
                 const valid = anchor === current.anchor && current.route === location.href && anchor &&
                   runeSameAnchorIdentity(current.identity, runeAnchorCandidate(anchor));
                 for (const [owner, value] of Object.entries(current.outcomes)) {
                   runeRecordOutcome(dispatch, current, owner, value);
                 }
                 if (!valid) {
-                  // Zero-coordinate proxy fallback can fail after a mutation. Missing hit or
-                  // original identity is unresolved/owned, never proof of a neutral native click.
-                  const resolutionFailed = !anchor || !current.anchor;
-                  const owned = resolutionFailed || current.unresolved || targetOwned ||
-                    currentTargetOwned || Object.values(current.owners).some(Boolean);
+                  // Only the original keydown can own its resulting click. A mutated target or a
+                  // failed hit-test must not turn a neutral Enter into a plugin-owned gesture.
+                  const owned = outcome === 'block';
                   if (owned) {
                     for (const owner of Object.keys(current.owners)) {
                       if (current.owners[owner]) runeRecordOutcome(dispatch, current, owner, 'rejected');
@@ -462,7 +460,8 @@ internal object OpenCodeRuneLinkScripts {
                     event.preventDefault();
                     event.stopImmediatePropagation();
                   } else {
-                    runeRecordOutcome(dispatch, current, channel, 'neutral');
+                    runeRecordOutcome(dispatch, current, channel,
+                      outcome === 'native' ? 'native' : 'neutral');
                   }
                   return;
                 }
@@ -516,9 +515,10 @@ internal object OpenCodeRuneLinkScripts {
                 runePrepareIndependentKeyboard(state);
                 const proxy = runeFocusedProxy(event);
                 const anchor = runeFocusedAnchor(event);
-                if (!anchor && !proxy) return;
+                // Remember neutral Enter as well. Its resulting click must not be reclassified as
+                // a fresh owned gesture after the mirror or destination changes.
                 current = runeNewGesture(state, event, 'keyboard', anchor, false);
-                current.unresolved = !anchor && !!proxy;
+                current.unresolved = !anchor && runeLinkProxy(proxy);
               }
               dispatch = runeDispatchFor(state, event, current);
               const targetOwned = current.unresolved ||
@@ -789,7 +789,10 @@ internal object OpenCodeRuneLinkScripts {
                     if ((destination.protocol === 'http:' || destination.protocol === 'https:') &&
                         destination.origin !== location.origin) {
                       const mode = state.dispatch?.mode || 'neutral';
-                      if (mode === 'native') {
+                      // A resulting keyboard click is the native default action, not an
+                      // independent scripted open. Only an originally blocked keydown owns it.
+                      if (mode === 'native' ||
+                          (state.dispatch?.clickRole === 'resulting' && mode !== 'block')) {
                         return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
                       }
                       if (mode === 'block') return null;

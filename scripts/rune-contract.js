@@ -1387,7 +1387,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
         { scenario: 'detached-unchanged', external: ['https://example.com'], files: [] },
         { scenario: 'node-replacement', external: [], files: [] },
         { scenario: 'node-same', external: ['https://example.com'], files: [] },
-        { scenario: 'neutral-to-file', external: [], files: [] },
+        { scenario: 'neutral-to-file', external: [], files: [], bubble: 1, nativeKey: true },
+        { scenario: 'non-link-proxy', external: [], files: [], bubble: 1, nativeKey: true },
+        { scenario: 'cancelled-pointer-enter', external: [], files: [], bubble: 1, nativeKey: true },
         { scenario: 'fresh-after-keyup', external: ['https://example.com', 'https://example.com/after-enter'], files: [] },
         { scenario: 'fresh-zero-initial', external: ['https://example.com/b'], files: [] },
         { scenario: 'pointer-to-enter', external: ['https://example.com/b', 'https://example.com/b'], files: [] },
@@ -1396,7 +1398,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
         { scenario: 'native-resulting-external', external: [], files: [], bubble: 1 },
         { scenario: 'native-resulting-local', external: [], files: [], bubble: 1 },
       ];
-      for (const { scenario, external: expected, files: expectedFiles, bubble = 0 } of cases) {
+      for (const { scenario, external: expected, files: expectedFiles, bubble = 0, nativeKey = false } of cases) {
         const edgeContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
           viewport: { width: 1500, height: 1000 },
@@ -1457,10 +1459,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
             const rect = first.getBoundingClientRect();
             const proxy = document.createElement('div');
             proxy.id = '__edge_proxy';
-            proxy.setAttribute('role', 'link');
-            proxy.setAttribute('aria-label',
+            const nonLink = scenario === 'non-link-proxy';
+            proxy.setAttribute('role', nonLink ? 'combobox' : 'link');
+            proxy.setAttribute('aria-label', nonLink ? 'Prompt' :
               scenario === 'duplicate-destinations' || scenario === 'same-destination' ? 'translated' : 'shared');
-            proxy.setAttribute('aria-description', 'shared');
+            proxy.setAttribute('aria-description', nonLink ? 'prompt' : 'shared');
             proxy.style.cssText = `position:absolute;left:${rect.left}px;top:${rect.top}px;` +
               `width:${rect.width}px;height:${rect.height}px;pointer-events:none;color:transparent;`;
             document.body.appendChild(proxy);
@@ -1495,6 +1498,27 @@ async (page, { origin, workspace, authorization, snippets }) => {
             const canvas = document.querySelector('canvas[data-rune-canvas]');
             canvas.setAttribute('aria-activedescendant', '__edge_proxy');
             canvas.focus();
+            if (scenario === 'cancelled-pointer-enter') {
+              const rect = fixture.first.getBoundingClientRect();
+              const x = rect.left + rect.width / 2;
+              const y = rect.top + rect.height / 2;
+              canvas.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, cancelable: true, composed: true, pointerId: 89, pointerType: 'mouse',
+                isPrimary: true, button: 0, buttons: 1, clientX: x, clientY: y,
+              }));
+              canvas.dispatchEvent(new PointerEvent('pointercancel', {
+                bubbles: true, cancelable: true, composed: true, pointerId: 89, pointerType: 'mouse',
+                isPrimary: true, button: 0, buttons: 0, clientX: x, clientY: y,
+              }));
+              // Enter now has no link proxy or anchor. The cancelled pointer must not own it.
+              canvas.removeAttribute('aria-activedescendant');
+              fixture.proxy.remove();
+              canvas.focus();
+            }
+            window.__edgeKeyEvents = [];
+            document.addEventListener('keydown', event => window.__edgeKeyEvents.push({
+              key: event.key, prevented: event.defaultPrevented,
+            }), false);
             document.addEventListener('click', () => window.open('https://example.com/bubble'));
             if (scenario === 'fresh-zero-initial') {
               fixture.first.setAttribute('href', 'https://example.com/b');
@@ -1570,6 +1594,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
             calls: window.__externalCalls.slice(), files: window.__fileCalls.map(call => call.href),
             attempts: window.__openAttempts.map(args => args[0]),
             native: window.__nativeOpenCalls.map(args => args[0]),
+            keys: window.__edgeKeyEvents.slice(),
           }));
           const externalPages = pages.filter(url => url.startsWith('https://example.com'));
           const bubbleAttempts = outcome.attempts.filter(url => url === 'https://example.com/bubble').length;
@@ -1577,9 +1602,10 @@ async (page, { origin, workspace, authorization, snippets }) => {
           assert(JSON.stringify(outcome.calls) === JSON.stringify(expected) &&
             JSON.stringify(outcome.files) === JSON.stringify(expectedFiles) &&
             bubbleAttempts === bubble && bubbleNative === bubble && outcome.native.length === bubble &&
-            externalPages.length === 0,
+            externalPages.length === 0 &&
+            (!nativeKey || outcome.keys.some(event => event.key === 'Enter')),
             `Rune keyboard edge ${scenario} was wrong: ${JSON.stringify({
-              outcome, externalPages, expected, expectedFiles, bubble, bubbleAttempts, bubbleNative,
+              outcome, externalPages, expected, expectedFiles, bubble, bubbleAttempts, bubbleNative, nativeKey,
             })}`);
         } finally {
           await edgeContext.close();
@@ -1587,6 +1613,76 @@ async (page, { origin, workspace, authorization, snippets }) => {
       }
     };
     await runKeyboardEdgeSuite();
+    const runComposerKeyboardSuite = async () => {
+      const run = async inject => {
+        const composerContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        const promptRequests = [];
+        try {
+          const created = await composerContext.request.post(`${origin}/api/session`, {
+            data: { title: 'Rune keyboard contract', location: { directory: workspace } },
+          });
+          assert(created.ok(), `Rune keyboard session creation failed: ${created.status()}`);
+          const sessionID = (await created.json()).data.id;
+          const composer = await composerContext.newPage();
+          composer.on('request', request => {
+            if (/\/api\/session\/[^/]+\/prompt/.test(request.url())) promptRequests.push(request.url());
+          });
+          await composer.route(/\/api\/session\/[^/]+\/prompt(?:_async)?(?:\?|$)/, route => route.fulfill({
+            status: 200, contentType: 'application/json', body: '{}',
+          }));
+          await composer.goto(`${origin}/?session=${encodeURIComponent(sessionID)}&directory=${encodeURIComponent(workspace)}`);
+          await composer.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          const field = composer.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first();
+          await field.waitFor({ timeout: 15000 });
+          await composer.evaluate(() => {
+            window.__composerKeyLog = [];
+            const record = phase => event => window.__composerKeyLog.push({
+              phase, key: event.key, shift: event.shiftKey, prevented: event.defaultPrevented,
+            });
+            window.__composerRecord = record;
+            window.addEventListener('keydown', record('window-pre'), true);
+            document.addEventListener('keydown', record('document'), false);
+          });
+          if (inject) {
+            await composer.evaluate(snippets.runeFiles);
+            await composer.evaluate(snippets.runeExternal);
+          }
+          await composer.evaluate(() =>
+            window.addEventListener('keydown', window.__composerRecord('window-post'), true));
+          await field.focus();
+          await composer.keyboard.type('abc');
+          const typed = await field.inputValue();
+          const beforeShift = promptRequests.length;
+          await composer.keyboard.press('Shift+Enter');
+          await composer.waitForTimeout(80);
+          const shifted = await field.inputValue();
+          const shiftRequests = promptRequests.length - beforeShift;
+          const beforeEnter = promptRequests.length;
+          await composer.keyboard.press('Enter');
+          await composer.waitForTimeout(120);
+          const enterRequests = promptRequests.length - beforeEnter;
+          await composer.keyboard.press('Escape');
+          await composer.waitForTimeout(80);
+          return {
+            typed, shifted, shiftRequests, enterRequests,
+            keys: await composer.evaluate(() => window.__composerKeyLog.slice()),
+          };
+        } finally {
+          await composerContext.close();
+        }
+      };
+      const baseline = await run(false);
+      const injected = await run(true);
+      assert(injected.typed === baseline.typed && injected.typed.includes('abc') &&
+        injected.shifted === baseline.shifted && injected.shiftRequests === baseline.shiftRequests &&
+        injected.enterRequests === baseline.enterRequests &&
+        JSON.stringify(injected.keys) === JSON.stringify(baseline.keys),
+        `Rune composer keyboard behavior changed with injections: ${JSON.stringify({ baseline, injected })}`);
+    };
+    await runComposerKeyboardSuite();
     step = 'links';
     await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
     await rune.evaluate(snippets.runeFiles);
