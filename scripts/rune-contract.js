@@ -587,6 +587,73 @@ async (page, { origin, workspace, authorization, snippets }) => {
       `Rune canonical aliases did not preserve the newest equivalent call: ${JSON.stringify(turnCall)}`);
     await turnContext.close();
     step = 'modifiers';
+    const reviewTreeVisible = page => page.evaluate(() => {
+      const tree = document.querySelector('#review-tree-rows');
+      if (!tree) return false;
+      const rect = tree.getBoundingClientRect();
+      const style = getComputedStyle(tree);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility === 'visible';
+    });
+    const openReviewPanel = async page => {
+      try {
+        await page.evaluate(snippets.runeCommands.ToggleReviewPanel);
+        await page.waitForFunction(() => {
+          const tree = document.querySelector('#review-tree-rows');
+          if (tree) {
+            const rect = tree.getBoundingClientRect();
+            const style = getComputedStyle(tree);
+            if (rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility === 'visible') {
+              return true;
+            }
+          }
+          return [...document.querySelectorAll('[data-rune-a11y] button')].some(button =>
+            button._a11yPath?.endsWith('/side-tab-review-changes') === true ||
+            button._a11yPath?.endsWith('/side-launch-review-open') === true);
+        }, null, { timeout: 15000 });
+        if (!await reviewTreeVisible(page)) {
+          const tab = await page.evaluateHandle(() => {
+            const buttons = [...document.querySelectorAll('[data-rune-a11y] button')];
+            return buttons.find(button => button._a11yPath?.endsWith('/side-tab-review-changes') === true) ||
+              buttons.find(button => button._a11yPath?.endsWith('/side-launch-review-open') === true) || null;
+          });
+          const element = tab.asElement();
+          if (!element) await tab.dispose();
+          assert(element, 'Rune Review tab or launcher did not appear');
+          await tab.evaluate(element => element.click());
+          await tab.dispose();
+        }
+        await page.locator('#review-tree-rows').waitFor({ timeout: 15000 });
+      } catch (error) {
+        const diagnostic = await page.evaluate(() => ({
+          url: location.href,
+          text: document.body.innerText.slice(-3000),
+          panel: !!document.querySelector('#side-panel'),
+          tree: !!document.querySelector('#review-tree-rows'),
+          buttons: [...document.querySelectorAll('[data-rune-a11y] button')].map(button => ({
+            text: button.textContent,
+            path: button._a11yPath || '',
+            expanded: button.getAttribute('aria-expanded'),
+            rect: button.getBoundingClientRect().toJSON(),
+          })),
+        }));
+        throw new Error(`Rune Review panel did not open: ${error.message}; ${JSON.stringify(diagnostic)}`,
+          { cause: error });
+      }
+    };
+    const reviewScopeButton = page => page.evaluateHandle(() => {
+      const panel = document.querySelector('#side-panel');
+      if (!panel) return null;
+      const buttons = [...panel.querySelectorAll('button')];
+      const identified = buttons.find(button =>
+        /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || ''));
+      if (identified) return identified;
+      const panelRect = panel.getBoundingClientRect();
+      return buttons.find(button => {
+        if (button.hasAttribute('aria-expanded')) return false;
+        const rect = button.getBoundingClientRect();
+        return rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
+      }) || null;
+    });
     const runModifierSuite = async (platform, primaryModifier, rejectedModifier) => {
       const modifierContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -660,12 +727,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
             assert(result.expanded === 'false', `${platform} ${modifier} toggled ${target.path}`);
           }
         }
-        await modifierPage.evaluate(snippets.runeCommands.ToggleReviewPanel);
-        await modifierPage.waitForTimeout(500);
-        if (!await modifierPage.locator('#review-tree-rows').count()) {
-          const launcher = modifierPage.getByRole('button', { name: 'Review', exact: true }).first();
-          if (await launcher.count()) await launcher.evaluate(element => element.click());
-        }
+        await openReviewPanel(modifierPage);
         const reviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
           .filter({ hasText: 'README.md' }).first();
         await reviewRow.waitFor({ timeout: 15000 });
@@ -2560,7 +2622,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await modelFallbackContext.close();
     step = 'review';
     const reviewContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'de-DE', serviceWorkers: 'block',
     });
     const review = await reviewContext.newPage();
     await review.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -2568,12 +2630,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await review.evaluate(() => { window.__diffCalls = []; });
     await review.evaluate(snippets.runeDiffs);
     await review.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
-    await review.evaluate(snippets.runeCommands.ToggleReviewPanel);
-    await review.waitForTimeout(500);
-    if (!await review.locator('#review-tree-rows').count()) {
-      const reviewLauncher = review.getByRole('button', { name: 'Review', exact: true }).first();
-      if (await reviewLauncher.count()) await reviewLauncher.evaluate(element => element.click());
-    }
+    await openReviewPanel(review);
     const reviewRow = review.locator('#review-tree-rows button[role="treeitem"]').filter({ hasText: 'README.md' }).first();
     await reviewRow.waitFor({ timeout: 15000 });
     await reviewRow.click({ modifiers: ['Alt'], force: true });
@@ -2581,7 +2638,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review tree target mismatch: ${JSON.stringify(call)}`);
-    const reviewHeader = review.locator('section[aria-label="Review"] button[aria-expanded]').first();
+    const reviewHeader = review.locator('#side-panel button[aria-expanded]').first();
     const clickReviewHeader = async label => {
       try {
         await reviewHeader.click({ modifiers: ['Alt'], force: true });
@@ -2594,12 +2651,35 @@ async (page, { origin, workspace, authorization, snippets }) => {
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review header target mismatch: ${JSON.stringify(call)}`);
-    const scopeButton = review.getByRole('button', { name: 'Change review scope' }).first();
+    const scopeButton = await reviewScopeButton(review);
+    assert(scopeButton.asElement(), 'Rune Review scope button was not found structurally');
     const scopeItems = review.locator('#popup-menu [role="menuitem"]');
+    const waitForScopeMenu = async index => {
+      try {
+        await scopeItems.nth(index).waitFor({ timeout: 5000 });
+      } catch (error) {
+        const button = await scopeButton.evaluate(element => ({
+          path: element._a11yPath || '', text: element.textContent,
+          html: element.outerHTML.slice(0, 1200),
+        }));
+        const diagnostic = await review.evaluate(() => ({
+          text: document.body.innerText.slice(-3000),
+          menus: [...document.querySelectorAll('#popup-menu, [role="menu"]')].map(menu => ({
+            id: menu.id, html: menu.outerHTML.slice(0, 2500),
+          })),
+          buttons: [...document.querySelectorAll('#side-panel button')].map(button => ({
+            text: button.textContent, path: button._a11yPath || '',
+            rect: button.getBoundingClientRect().toJSON(),
+          })),
+        }));
+        throw new Error(`Rune Review scope menu item ${index} was not visible: ${error.message}; ` +
+          JSON.stringify({ button, diagnostic }), { cause: error });
+      }
+    };
     const chooseScope = async index => {
       await scopeButton.click({ force: true });
       const item = scopeItems.nth(index);
-      await item.waitFor({ timeout: 5000 });
+      await waitForScopeMenu(index);
       const point = await item.evaluate(element => {
         const rect = element.getBoundingClientRect();
         return [rect.left + rect.width / 2, rect.top + rect.height / 2];
@@ -2608,7 +2688,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       await review.waitForTimeout(300);
     };
     await scopeButton.click({ force: true });
-    await scopeItems.first().waitFor({ timeout: 5000 });
+    await waitForScopeMenu(0);
     const scopeCount = await scopeItems.count();
     assert(scopeCount === 2 || scopeCount === 3,
       `Rune Review exposed an unknown scope menu shape: ${scopeCount}`);
@@ -2625,7 +2705,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await chooseScope(scopeCount - 1);
     await review.waitForTimeout(500);
     const nativeLastTurnHeader = await review.evaluate(() => {
-      const pane = document.querySelector('section[aria-label="Review"]');
+      const pane = document.querySelector('#side-panel');
       const button = pane?.querySelector('button[aria-expanded]');
       const heading = pane?.querySelector('h2');
       const rect = button?.getBoundingClientRect();
@@ -2636,10 +2716,10 @@ async (page, { origin, workspace, authorization, snippets }) => {
       await review.evaluate(({ headingText, structuralPath }) => {
         window.__syntheticReviewNodes?.forEach(node => node.remove());
         window.__syntheticReviewNodes = [];
-        let pane = document.querySelector('section[aria-label="Review"]');
+        let pane = document.querySelector('#side-panel');
         if (!pane) {
           pane = document.createElement('section');
-          pane.setAttribute('aria-label', 'Review');
+          pane.id = 'side-panel';
           (document.querySelector('[data-rune-a11y]') || document.body).appendChild(pane);
         }
         if (structuralPath) {
@@ -2776,13 +2856,13 @@ async (page, { origin, workspace, authorization, snippets }) => {
       assert(calls.length === 1 && calls[0].filePath === 'folder.kt/Makefile',
         `Extensionless file lost its structural path: ${JSON.stringify(calls)}`);
       await geometry.evaluate(() => {
-        let pane = document.querySelector('section[aria-label="Review"]');
+        let pane = document.querySelector('#side-panel');
         if (!pane) {
           pane = document.createElement('section');
-          pane.setAttribute('aria-label', 'Review');
+          pane.id = 'side-panel';
           (document.querySelector('[data-rune-a11y]') || document.body).appendChild(pane);
         }
-        pane.id = '__contract_review_pane';
+        pane.setAttribute('data-contract-review-pane', '');
         let button = pane.querySelector('button[aria-expanded]');
         if (!button) {
           button = document.createElement('button');
