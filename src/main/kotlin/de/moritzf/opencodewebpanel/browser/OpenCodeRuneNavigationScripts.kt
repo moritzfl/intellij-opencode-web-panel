@@ -11,9 +11,11 @@ internal object OpenCodeRuneNavigationScripts {
             (() => {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
-              const platform = (navigator.userAgentData?.platform || navigator.platform || '').trim();
-              const isMac = /^(?:mac|iphone|ipad|ipod|ios)/i.test(platform);
-              const isDiffGesture = (event) => event.altKey || (isMac ? event.metaKey : event.ctrlKey);
+              const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
+              // Plain primary clicks own IDE diffs. Alt/Ctrl/Cmd stays with OpenCode.
+              const isDiffGesture = (event) => !hasNativeModifier(event) &&
+                (event.type === 'click' || event.isPrimary !== false) &&
+                (typeof event.button !== 'number' || event.button === 0);
               const reviewModes = new Map();
               const reviewMode = (session) => reviewModes.get(session) || 'working';
               const sessionFromLocation = () => {
@@ -45,7 +47,8 @@ internal object OpenCodeRuneNavigationScripts {
                 const clips = [];
                 for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
                   const parentStyle = styleOf(ancestor);
-                  if (parentStyle?.display === 'none') return [];
+                  if (parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
+                      parentStyle?.visibility === 'collapse') return [];
                   if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
                     [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
                   if (ancestor.getBoundingClientRect) clips.push(ancestor.getBoundingClientRect());
@@ -163,7 +166,7 @@ internal object OpenCodeRuneNavigationScripts {
                     // Both files and directories have levels; only directories have expanded.
                     if (!target.hasAttribute('aria-expanded')) {
                       const path = treePath(items, index);
-                      if (path) return { kind: 'review', path, mode: reviewMode(session) };
+                      if (path) return { kind: 'review', path, mode: reviewMode(session), node: target };
                     }
                   }
                 }
@@ -171,7 +174,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const headerButton = pane?.querySelector('button[aria-expanded]');
                 if (pane && headerButton && contains(headerButton, event)) {
                   const path = reviewHeaderPath(pane);
-                  if (path) return { kind: 'review', path, mode: reviewMode(session) };
+                  if (path) return { kind: 'review', path, mode: reviewMode(session), node: headerButton };
                 }
                 return null;
               };
@@ -218,14 +221,140 @@ internal object OpenCodeRuneNavigationScripts {
                 }
                 return null;
               };
+              const unambiguousDiffHit = (hit, event) => {
+                const node = hit?.node;
+                if (!node) return hit;
+                // Rune activates native controls on pointerdown. If another visible mirror button
+                // shares this point, the diff target is ambiguous: leave the complete gesture to
+                // OpenCode instead of stealing a switcher, menu, or neighboring action.
+                const conflict = [...document.querySelectorAll('[data-rune-a11y] button')].some(button =>
+                  button !== node && !node.contains(button) && !button.contains(node) &&
+                  contains(button, event));
+                return conflict ? null : hit;
+              };
               const hitTest = (event) => {
                 const review = reviewHit(event);
-                if (review) return review;
+                if (review) return unambiguousDiffHit(review, event);
                 for (const button of rows()) {
                   if (!contains(button, event)) continue;
                   const path = pathFor(button);
-                  if (path) return { kind: 'file', path, owner: ownerForRow(button) };
-                  if (isSummary(button)) return { kind: 'summary', owner: summaryIdentity(button) };
+                  if (path) {
+                    return unambiguousDiffHit(
+                      { kind: 'file', path, owner: ownerForRow(button), node: button }, event,
+                    );
+                  }
+                  if (isSummary(button)) {
+                    return unambiguousDiffHit(
+                      { kind: 'summary', owner: summaryIdentity(button), node: button }, event,
+                    );
+                  }
+                }
+                return null;
+              };
+              const keyboardButtons = () => [...new Set([
+                ...rows(),
+                ...document.querySelectorAll('#review-tree-rows button[role="treeitem"], #side-panel button[aria-expanded]'),
+              ])];
+              const keyboardButtonFor = (candidate) => {
+                const direct = candidate.matches?.('button[aria-expanded], button[role="treeitem"]')
+                  ? candidate : candidate.closest?.('button[aria-expanded], button[role="treeitem"]');
+                if (direct) return direct;
+                const proxyRect = candidate.getBoundingClientRect?.();
+                if (!proxyRect || proxyRect.width <= 0 || proxyRect.height <= 0) return null;
+                const name = clean(candidate.getAttribute('aria-label') || candidate.textContent);
+                const description = clean(candidate.getAttribute('aria-description'));
+                let matches = keyboardButtons().filter(button => {
+                  if (!button.isConnected || visibleRects(button).length === 0) return false;
+                  const buttonName = clean(button.getAttribute('aria-label') || button.textContent);
+                  const buttonDescription = clean(button.getAttribute('aria-description'));
+                  const path = pathFor(button);
+                  if (description && description !== buttonDescription && description !== buttonName &&
+                      description !== path) return false;
+                  return !name || name === buttonName || name === path || path.endsWith('/' + name);
+                });
+                const point = {
+                  clientX: proxyRect.left + proxyRect.width / 2,
+                  clientY: proxyRect.top + proxyRect.height / 2,
+                };
+                const geometric = matches.filter(button => contains(button, point));
+                if (geometric.length > 0) matches = geometric;
+                return matches.length === 1 ? matches[0] : null;
+              };
+              const runeDiffFocusState = window.__opencodeIntellijRuneFocusState ||= {
+                proxy: null, route: '', installed: false, observer: null,
+              };
+              const rememberRuneDiffFocusProxy = () => {
+                const active = document.activeElement;
+                const id = active?.getAttribute?.('aria-activedescendant') || '';
+                if (!id) return;
+                const proxy = document.getElementById(id);
+                if (proxy) {
+                  runeDiffFocusState.proxy = proxy;
+                  runeDiffFocusState.route = location.href;
+                }
+              };
+              if (!runeDiffFocusState.installed) {
+                runeDiffFocusState.installed = true;
+                window.addEventListener('focusin', rememberRuneDiffFocusProxy, true);
+                window.addEventListener('keydown', rememberRuneDiffFocusProxy, true);
+                runeDiffFocusState.observer = new MutationObserver((mutations) => {
+                  rememberRuneDiffFocusProxy();
+                  const active = document.activeElement;
+                  if (active?.getAttribute?.('aria-activedescendant')) return;
+                  // Rune can clear the attribute before Enter. Recover the previous value only
+                  // from mutations of the currently focused element, never from another control.
+                  for (const mutation of mutations) {
+                    if (mutation.target !== active) continue;
+                    const proxy = document.getElementById(mutation.oldValue || '');
+                    if (proxy?.isConnected) {
+                      runeDiffFocusState.proxy = proxy;
+                      runeDiffFocusState.route = location.href;
+                    }
+                  }
+                });
+                runeDiffFocusState.observer.observe(document.documentElement || document, {
+                  subtree: true, attributes: true, attributeOldValue: true,
+                  attributeFilter: ['aria-activedescendant'],
+                });
+              }
+              const runeDiffFocusedProxy = (event) => {
+                const active = document.activeElement;
+                const id = active?.getAttribute?.('aria-activedescendant') ||
+                  event.target?.getAttribute?.('aria-activedescendant') || '';
+                if (id) {
+                  const proxy = document.getElementById(id);
+                  if (proxy) {
+                    runeDiffFocusState.proxy = proxy;
+                    runeDiffFocusState.route = location.href;
+                  }
+                  return proxy;
+                }
+                const canvas = document.querySelector('canvas[data-rune-canvas]');
+                const focusOwned = active === canvas || event.target === canvas ||
+                  active?.hasAttribute?.('aria-activedescendant') ||
+                  event.target?.hasAttribute?.('aria-activedescendant');
+                return focusOwned && runeDiffFocusState.route === location.href &&
+                  runeDiffFocusState.proxy?.isConnected ? runeDiffFocusState.proxy : null;
+              };
+              const keyboardDiffHit = (event) => {
+                const direct = targetElement(event.target);
+                const active = targetElement(document.activeElement);
+                const canvas = document.querySelector('canvas[data-rune-canvas]');
+                const proxy = runeDiffFocusedProxy(event);
+                for (const candidate of [direct, active, proxy]) {
+                  // Canvas and its active element locate the proxy; they are not destination evidence.
+                  if (!candidate || (candidate === canvas && candidate !== proxy)) continue;
+                  const button = keyboardButtonFor(candidate);
+                  if (!button?.isConnected ||
+                      button.closest('#files-tree-rows, a[href], code, input, textarea, select')) continue;
+                  const rect = button.getBoundingClientRect();
+                  if (rect.width <= 0 || rect.height <= 0) continue;
+                  const hit = hitTest({
+                    clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+                  });
+                  // The structural hit test must resolve the same real node and owner, never a
+                  // neighboring row or a destination guessed from proxy text.
+                  if (hit?.node === button) return hit;
                 }
                 return null;
               };
@@ -524,24 +653,33 @@ internal object OpenCodeRuneNavigationScripts {
                   const button = focusedScopeButton(event) || scopeButtonAt(event);
                   if (button) scopeAnchor = { button, session: sessionFromLocation() };
                 }, true);
-                window.addEventListener('pointerdown', (event) => {
-                  resetScopeRoute();
-                  rememberSummaryOwners();
-                  const menu = scopeMenu();
-                  const items = scopeItems(menu);
-                  const scopeIndex = items.findIndex(item => contains(item, event));
-                  if (scopeIndex >= 0 && selectScope(items[scopeIndex], menu)) return;
-                  const button = scopeButtonAt(event);
-                  scopeAnchor = button ? { button, session: sessionFromLocation() } : null;
-                  if (scopeAnchor) return;
-                  if (event.defaultPrevented || !isDiffGesture(event)) return;
-                  const hit = hitTest(event);
-                  if (!hit) return;
-                  event.preventDefault();
-                  event.stopImmediatePropagation();
-                  const current = ++activation;
+                let pendingDiff = null;
+                let pendingKeyboardDiff = null;
+                let heldEnterDiff = null;
+                const sameDiffHit = (first, second) => !!first && !!second &&
+                  first.kind === second.kind && first.path === second.path &&
+                  first.mode === second.mode && first.node === second.node &&
+                  JSON.stringify(first.owner || null) === JSON.stringify(second.owner || null);
+                const pendingMatches = (event) => {
+                  if (!pendingDiff) return false;
+                  const samePointer = pendingDiff.pointerId == null || event.pointerId == null ||
+                    pendingDiff.pointerId === event.pointerId;
+                  if (pendingDiff.route === location.href && samePointer) return true;
+                  // A route or pointer change abandons the old gesture instead of allowing a
+                  // later click to resurrect its destination.
+                  pendingDiff = null;
+                  activation++;
+                  return false;
+                };
+                const latchPendingModifier = (event) => {
+                  if (!pendingMatches(event)) return false;
+                  pendingDiff.modified = pendingDiff.modified || hasNativeModifier(event) ||
+                    (event.type !== 'click' && event.isPrimary === false) ||
+                    (event.type !== 'pointermove' && typeof event.button === 'number' && event.button !== 0);
+                  return pendingDiff.modified;
+                };
+                const deliverDiff = (hit, current, route) => {
                   const session = sessionFromLocation();
-                  const route = location.href;
                   const finish = (messageID, filePath, partID, frontend, mode = '') => {
                     if (current !== activation || route !== location.href) return;
                     const vcsMode = mode;
@@ -576,6 +714,177 @@ internal object OpenCodeRuneNavigationScripts {
                       if (target) finish(target.messageID, hit.path, target.partID, 'rune');
                     }).catch(() => {});
                   }
+                };
+                window.addEventListener('pointerdown', (event) => {
+                  // Every new pointer intent invalidates older async diff resolution, including
+                  // native modified clicks and scope controls that return below.
+                  const current = ++activation;
+                  pendingDiff = null;
+                  pendingKeyboardDiff = null;
+                  heldEnterDiff = null;
+                  resetScopeRoute();
+                  rememberSummaryOwners();
+                  const menu = scopeMenu();
+                  const items = scopeItems(menu);
+                  const scopeIndex = items.findIndex(item => contains(item, event));
+                  if (scopeIndex >= 0 && selectScope(items[scopeIndex], menu)) return;
+                  const button = scopeButtonAt(event);
+                  scopeAnchor = button ? { button, session: sessionFromLocation() } : null;
+                  if (scopeAnchor) return;
+                  if (event.defaultPrevented || !isDiffGesture(event)) return;
+                  const hit = hitTest(event);
+                  if (!hit) return;
+                  // Claim the native pointer sequence, but do not emit IDE delivery until click.
+                  pendingDiff = { id: current, pointerId: event.pointerId, route: location.href,
+                    hit, modified: false };
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                }, true);
+                window.addEventListener('pointermove', (event) => { latchPendingModifier(event); }, true);
+                window.addEventListener('pointerup', (event) => {
+                  if (!pendingMatches(event) || latchPendingModifier(event)) return;
+                  // Rune can toggle a disclosure on pointerup. Suppress only a still-plain owned
+                  // gesture; a modified transition returns to native behavior without IDE delivery.
+                  event.stopImmediatePropagation();
+                }, true);
+                window.addEventListener('pointercancel', (event) => {
+                  if (!pendingMatches(event)) return;
+                  pendingDiff = null;
+                  pendingKeyboardDiff = null;
+                  heldEnterDiff = null;
+                  activation++;
+                }, true);
+                // Blur does not bubble: without capture this is window blur, not a Rune mirror
+                // or disclosure losing focus during an otherwise valid pointer sequence.
+                window.addEventListener('blur', () => {
+                  pendingDiff = null;
+                  pendingKeyboardDiff = null;
+                  heldEnterDiff = null;
+                  activation++;
+                });
+                window.addEventListener('keydown', (event) => {
+                  if (event.key === 'Tab') {
+                    pendingDiff = null;
+                    pendingKeyboardDiff = null;
+                    heldEnterDiff = null;
+                    activation++;
+                    return;
+                  }
+                  if (event.key !== 'Enter') return;
+                  if (event.repeat && heldEnterDiff) {
+                    if (hasNativeModifier(event) && !heldEnterDiff.modified) {
+                      // A modified repeat invalidates the older plain resolution and keeps the
+                      // rest of this held gesture native, even if the modifier is released early.
+                      heldEnterDiff.modified = true;
+                      pendingKeyboardDiff = null;
+                      activation++;
+                    }
+                    if (!heldEnterDiff.modified) {
+                      event.preventDefault();
+                      event.stopImmediatePropagation();
+                    }
+                    return;
+                  }
+                  const current = ++activation;
+                  pendingDiff = null;
+                  pendingKeyboardDiff = null;
+                  heldEnterDiff = null;
+                  if (event.defaultPrevented || hasNativeModifier(event) || event.isPrimary === false ||
+                      (typeof event.button === 'number' && event.button !== 0)) return;
+                  const hit = keyboardDiffHit(event);
+                  if (!hit) return;
+                  // Claim Enter without delivering until keyup settles the modifier state. A modified
+                  // repeat cancels this pending hit instead of producing IDE and native duplicates.
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                  heldEnterDiff = { current, route: location.href, hit, modified: false };
+                  pendingKeyboardDiff = { current, route: location.href };
+                }, true);
+                window.addEventListener('keyup', (event) => {
+                  if (event.key !== 'Enter') return;
+                  const held = heldEnterDiff;
+                  if (held && hasNativeModifier(event)) {
+                    held.modified = true;
+                    pendingKeyboardDiff = null;
+                    activation++;
+                  }
+                  heldEnterDiff = null;
+                  if (pendingKeyboardDiff) {
+                    const pending = pendingKeyboardDiff;
+                    // Keep immediate duplicate-click protection, but do not let an unclicked
+                    // gesture suppress a later independent activation.
+                    setTimeout(() => {
+                      if (pendingKeyboardDiff === pending) pendingKeyboardDiff = null;
+                    }, 0);
+                  }
+                  if (held && !held.modified) {
+                    deliverDiff(held.hit, held.current, held.route);
+                  }
+                }, true);
+                window.addEventListener('click', (event) => {
+                  if (event.detail === 0 && event.pointerId == null && heldEnterDiff) {
+                    if (hasNativeModifier(event) ||
+                        (typeof event.button === 'number' && event.button !== 0)) {
+                      heldEnterDiff.modified = true;
+                      pendingKeyboardDiff = null;
+                      activation++;
+                    }
+                    if (heldEnterDiff.modified) return;
+                  }
+                  if (event.detail !== 0 || event.pointerId != null) {
+                    pendingKeyboardDiff = null;
+                    heldEnterDiff = null;
+                  }
+                  // Detail-zero activation is delivered only from a fresh structural keyboard hit.
+                  // A matching pointer's latched modifier still wins; cancellation does not block
+                  // an independent unmodified keyboard gesture.
+                  if (event.detail === 0 && event.pointerId == null) {
+                    if (pendingKeyboardDiff) {
+                      const pending = pendingKeyboardDiff;
+                      if (hasNativeModifier(event) ||
+                          (typeof event.button === 'number' && event.button !== 0)) {
+                        const owned = pending.current === activation && pending.route === location.href;
+                        pendingKeyboardDiff = null;
+                        if (owned) activation++;
+                        return;
+                      }
+                      if (heldEnterDiff && !heldEnterDiff.modified) {
+                        // The gesture is still unsettled: suppress this native click but retain the
+                        // pending hit for keyup instead of delivering early or losing it.
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                        return;
+                      }
+                      pendingKeyboardDiff = null;
+                      if (pending.current === activation && pending.route === location.href) {
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                      }
+                      return;
+                    }
+                    const modified = pendingDiff && pendingMatches(event)
+                      ? latchPendingModifier(event) : false;
+                    pendingDiff = null;
+                    const current = ++activation;
+                    if (event.defaultPrevented || modified || hasNativeModifier(event) ||
+                        (typeof event.button === 'number' && event.button !== 0)) return;
+                    const hit = keyboardDiffHit(event);
+                    if (!hit) return;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    deliverDiff(hit, current, location.href);
+                    return;
+                  }
+                  if (!pendingMatches(event)) return;
+                  const pending = pendingDiff;
+                  const modified = latchPendingModifier(event);
+                  const hit = hitTest(event);
+                  const valid = !modified && sameDiffHit(pending.hit, hit);
+                  pendingDiff = null;
+                  if (modified) return;
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                  if (valid) deliverDiff(pending.hit, pending.id, pending.route);
                 }, true);
                 return true;
               };
