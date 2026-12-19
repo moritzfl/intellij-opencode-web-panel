@@ -271,16 +271,33 @@ internal object OpenCodeRuneOverlays {
                     !candidates.some(other => other !== element && element.contains(other)));
                   return leaves.length === 1 ? leaves[0] : null;
                 };
+                const copyVisible = (element) => {
+                  for (let current = element; current; current = current.parentElement) {
+                    if (current.inert || current.getAttribute('aria-hidden') === 'true' ||
+                        current.getAttribute('aria-disabled') === 'true') return false;
+                    const style = window.getComputedStyle(current);
+                    if (style.display === 'none' || style.visibility === 'hidden' ||
+                        style.visibility === 'collapse' || style.opacity === '0') return false;
+                  }
+                  return true;
+                };
                 const copyAnchor = (candidate, dom) => {
                   const rect = candidate.getBoundingClientRect();
-                  return dom.filter(entry => {
+                  const candidates = dom.filter(entry => {
                     const element = entry.element;
+                    if (!copyVisible(element)) return false;
                     const other = entry.rect;
                     return element.tagName === 'BUTTON' && !element.hasAttribute('aria-expanded') &&
                       !element.hasAttribute('aria-haspopup') && other.width >= 12 && other.width <= 32 &&
                       Math.abs(other.width - other.height) <= 2 && other.top >= rect.bottom - 4 &&
                       other.top <= rect.bottom + 80 && other.left >= rect.left - 8 && other.left <= rect.right + 8;
-                  }).sort((left, right) => left.rect.top - right.rect.top || left.rect.left - right.rect.left)[0]?.element || null;
+                  });
+                  const identified = candidates.filter(entry =>
+                    entry.element._a11yPath?.endsWith('/actions/copy') === true);
+                  if (identified.length === 1) return identified[0].element;
+                  if (identified.length > 1) return null;
+                  return candidates.length === 1 && !candidates[0].element._a11yPath ?
+                    candidates[0].element : null;
                 };
                 const clearLabels = () => {
                   for (const entry of labels.values()) entry.element.remove();

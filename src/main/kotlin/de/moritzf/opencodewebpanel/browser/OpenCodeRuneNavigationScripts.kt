@@ -80,12 +80,14 @@ internal object OpenCodeRuneNavigationScripts {
                 return owner ? path : '';
               };
               const inTurn = (button) => button.closest('section[id^="scroll-ses_"]') !== null &&
-                button.closest('[data-rune-scroll-content]') !== null;
+                (button.parentElement?.hasAttribute('data-rune-scroll-content') === true ||
+                  (button.parentElement?.id === 'timeline' &&
+                    button.parentElement?.getAttribute('role') === 'document'));
               const isSummary = (button) => {
                 if (pathFor(button)) return false;
-                // Group triggers stay inside the session's scroll content, including wrapped
-                // timeline mirrors. Toolbar and composer disclosures remain excluded even when
-                // their labels contain numbers.
+                // Group triggers must be direct disclosures in the original scroll content or the
+                // newer timeline document. Nested tool wrappers, toolbar and composer disclosures
+                // remain excluded even when their labels contain numbers.
                 if (!inTurn(button)) return false;
                 const label = clean(button.textContent);
                 // Up to two edited files are named. Counted labels have no locale-independent

@@ -215,11 +215,24 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("canvas[data-rune-canvas]"))
         assertTrue(script.contains("[data-rune-a11y]"))
         assertTrue(script.contains("rune-summary"))
-        assertTrue(script.contains("button.closest('[data-rune-scroll-content]')"))
-        assertFalse(
+        assertTrue(
             script.contains("button.parentElement?.hasAttribute('data-rune-scroll-content')"),
         )
+        assertTrue(script.contains("button.parentElement?.id === 'timeline'"))
+        assertFalse(script.contains("button.closest('[data-rune-scroll-content]')"))
         assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
+    }
+
+    @Test
+    fun runeResponseOverlayUsesVisibleStructuralCopyAnchors() {
+        val script =
+            OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true, rune = true)!!
+
+        assertTrue(script.contains("_a11yPath?.endsWith('/actions/copy')"))
+        assertTrue(script.contains("current.inert"))
+        assertTrue(script.contains("current = current.parentElement"))
+        assertTrue(script.contains("style.visibility === 'hidden'"))
+        assertTrue(script.contains("candidates.length === 1"))
     }
 
     @Test
