@@ -23,6 +23,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
@@ -47,6 +48,7 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.beans.PropertyChangeListener
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
@@ -427,6 +429,58 @@ class OpenCodeSolidNavigationLiveTest {
         val state = Files.createDirectories(root.resolve("state"))
         Files.createDirectories(config.resolve("opencode"))
         Files.writeString(config.resolve("opencode/opencode.json"), "{}")
+        if (SystemInfo.isWindows) {
+            val appData = Files.createDirectories(root.resolve("appdata"))
+            val localAppData = Files.createDirectories(root.resolve("local-appdata"))
+            val cloudSdk = Files.createDirectories(root.resolve("gcloud"))
+            val aws = Files.createDirectories(root.resolve("aws"))
+            val azure = Files.createDirectories(root.resolve("azure"))
+            val docker = Files.createDirectories(root.resolve("docker"))
+            val temp = Files.createDirectories(root.resolve("temp"))
+            fun envValue(value: Any) = value.toString().replace("%", "%%").replace("\"", "\"\"")
+            fun command(value: Any) = "\"" + envValue(value) + "\""
+            val wrapper = root.resolve("run-opencode.cmd")
+            Files.writeString(
+                wrapper,
+                """
+                @echo off
+                chcp 65001 >nul
+                setlocal
+                for /f "delims==" %%A in ('set') do echo %%A | findstr /i /x /c:"PATH" /c:"PATHEXT" /c:"ComSpec" /c:"SystemRoot" /c:"SystemDrive" /c:"windir" /c:"OS" /c:"PROCESSOR_ARCHITECTURE" /c:"PROCESSOR_IDENTIFIER" /c:"PROCESSOR_LEVEL" /c:"PROCESSOR_REVISION" /c:"NUMBER_OF_PROCESSORS" /c:"HOMEDRIVE" /c:"HOMEPATH" /c:"PROGRAMDATA" /c:"ALLUSERSPROFILE" /c:"PUBLIC" /c:"PROGRAMFILES" /c:"PROGRAMFILES(X86)" /c:"COMMONPROGRAMFILES" /c:"COMMONPROGRAMFILES(X86)" /c:"OPENCODE_SERVER_PASSWORD" /c:"OPENCODE_PASSWORD" >nul || set "%%A="
+                set "HOME=${envValue(home)}"
+                set "USERPROFILE=${envValue(home)}"
+                set "APPDATA=${envValue(appData)}"
+                set "LOCALAPPDATA=${envValue(localAppData)}"
+                set "TEMP=${envValue(temp)}"
+                set "TMP=${envValue(temp)}"
+                set "CLOUDSDK_CONFIG=${envValue(cloudSdk)}"
+                set "GOOGLE_APPLICATION_CREDENTIALS=${envValue(cloudSdk.resolve("application_default_credentials.json"))}"
+                set "AWS_CONFIG_FILE=${envValue(aws.resolve("config"))}"
+                set "AWS_SHARED_CREDENTIALS_FILE=${envValue(aws.resolve("credentials"))}"
+                set "AZURE_CONFIG_DIR=${envValue(azure)}"
+                set "DOCKER_CONFIG=${envValue(docker)}"
+                set "GIT_CONFIG_GLOBAL=${envValue(root.resolve("gitconfig"))}"
+                set "GIT_CONFIG_NOSYSTEM=1"
+                set "NPM_CONFIG_USERCONFIG=${envValue(root.resolve("npmrc"))}"
+                set "KUBECONFIG=${envValue(root.resolve("kubeconfig"))}"
+                set "OPENCODE_TEST_HOME=${envValue(home)}"
+                set "XDG_CONFIG_HOME=${envValue(config)}"
+                set "XDG_DATA_HOME=${envValue(data)}"
+                set "XDG_CACHE_HOME=${envValue(cache)}"
+                set "XDG_STATE_HOME=${envValue(state)}"
+                set "OPENCODE_SERVER_PASSWORD=%OPENCODE_SERVER_PASSWORD%"
+                set "OPENCODE_PASSWORD=%OPENCODE_PASSWORD%"
+                set "OPENCODE_DISABLE_PROJECT_CONFIG=1"
+                set "OPENCODE_DISABLE_MODELS_FETCH=1"
+                set "OPENCODE_DISABLE_AUTOUPDATE=1"
+                ${command(cli)} %*
+                exit /b %ERRORLEVEL%
+                """
+                    .trimIndent() + "\r\n",
+                StandardCharsets.UTF_8,
+            )
+            return wrapper
+        }
         fun quote(value: Any) = "'" + value.toString().replace("'", "'\\''") + "'"
         val wrapper = root.resolve("run-opencode")
         Files.writeString(

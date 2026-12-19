@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Provider-free, isolated real-server browser regression gate. Requires Node and playwright-cli.
+// Provider-free by default, isolated real-server browser regression gate. Requires Node and playwright-cli.
 // Usage: node scripts/check-browser-contract.mjs [/path/to/opencode]
+// Opt-in real provider turn: OPENCODE_RUNE_LIVE_MODEL=provider/model#variant (Rune 2.6+).
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
@@ -14,9 +15,13 @@ import { promisify } from 'node:util';
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cli = process.argv[2] || 'opencode';
 const executable = /[/\\]/.test(cli) ? path.resolve(cli) : cli;
+const liveModel = process.env.OPENCODE_RUNE_LIVE_MODEL?.trim() || '';
+const evidenceDir = process.env.OPENCODE_LIVE_EVIDENCE_DIR?.trim() || '';
+if (liveModel && !liveModel.includes('#')) throw new Error('Live model lane requires provider/model#variant');
 const base = path.join(tmpdir(), 'opencode');
 await mkdir(base, { recursive: true });
 const root = await realpath(await mkdtemp(path.join(base, 'browser-contract-')));
+if (evidenceDir) await mkdir(path.resolve(evidenceDir), { recursive: true });
 const workspace = path.join(root, 'workspace');
 const password = 'contract-test-only';
 const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
@@ -26,7 +31,7 @@ let browserOpened = false;
 let stallProxy;
 const execFileAsync = promisify(execFile);
 const browser = args => execFileAsync('playwright-cli', ['--session=' + session, ...args], {
-  cwd: root, timeout: 180_000, maxBuffer: 2 * 1024 * 1024,
+  cwd: root, timeout: liveModel ? 360_000 : 180_000, maxBuffer: 2 * 1024 * 1024,
 });
 
 async function stallingProxy(origin) {
@@ -86,7 +91,11 @@ async function startServer(origin) {
       PATH: process.env.PATH, HOME: path.join(root, 'home'), OPENCODE_TEST_HOME: path.join(root, 'home'),
       XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'),
       XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
-      OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+      ...(liveModel ? {} : { OPENCODE_DISABLE_MODELS_FETCH: '1' }),
+      ...(liveModel.startsWith('mistral/') && process.env.MISTRAL_API_KEY
+        ? { MISTRAL_API_KEY: process.env.MISTRAL_API_KEY }
+        : {}),
       OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
     },
   });
@@ -120,7 +129,9 @@ try {
   for (const dir of ['workspace/src', 'workspace/nested', 'home', 'config/opencode', 'data', 'cache', 'state']) {
     await mkdir(path.join(root, dir), { recursive: true });
   }
-  await writeFile(path.join(root, 'config/opencode/opencode.json'), '{}');
+  await writeFile(path.join(root, 'config/opencode/opencode.json'), liveModel
+    ? JSON.stringify({ model: liveModel, enabled_providers: [liveModel.split('/')[0]], update: 'disable' })
+    : '{}');
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nOriginal.\n');
   await writeFile(path.join(workspace, 'src/Main.kt'), 'fun main() = Unit\n');
   await run('git', ['init', '-q', '-b', 'main'], { cwd: workspace });
@@ -170,12 +181,17 @@ try {
   if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
   const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
-  if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
-  process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
-  const scenario = await readFile(path.join(repo, rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
+  if (liveModel && !rune) throw new Error('Live model lane requires Rune 2.6+');
+  if (!liveModel) {
+    if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
+    process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
+  }
+  const scenario = await readFile(path.join(repo, liveModel
+    ? 'scripts/rune-live-model-contract.js'
+    : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const code = `async (page) => { await (${scenario})(page, ${JSON.stringify({ origin, serverKey, workspace, authorization, snippets, stallOrigin })}); return 'OCWP_BROWSER_CONTRACT_OK'; }`;
+  const code = `async (page) => { const result = await (${scenario})(page, ${JSON.stringify({ origin, serverKey, workspace, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}); return ${liveModel ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'"}; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
@@ -187,7 +203,8 @@ try {
   const { stdout: output } = await browser(['--raw', 'run-code', '--filename', filename]);
   // The CLI can return exit 0 for a failed browser command. Only a completed scenario emits this.
   if (!output.includes('OCWP_BROWSER_CONTRACT_OK')) throw new Error(output || 'Browser scenario did not complete');
-  console.log('OK: real-page navigation and browser behavior contracts');
+  if (liveModel) process.stdout.write(output);
+  else console.log('OK: real-page navigation and browser behavior contracts');
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

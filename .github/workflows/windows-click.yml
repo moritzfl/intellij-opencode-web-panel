@@ -1,0 +1,83 @@
+name: Windows click navigation
+
+# Manual dispatch on main only; setup-gradle may seed and reuse the main-branch cache.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-click-navigation
+  cancel-in-progress: false
+
+jobs:
+  click-navigation:
+    name: Native source and diff clicks (2 tests)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: 21
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-home-cache-excludes: caches/*/transforms
+      - name: Install the two pinned CLIs
+        shell: pwsh
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/solid" '@opencode/cli@2.5.1'
+          npm install --prefix "$env:RUNNER_TEMP/rune" '@opencode/cli@2.6.1'
+          & "$env:RUNNER_TEMP/solid/node_modules/@opencode/cli/bin/opencode.exe" --version
+          & "$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe" --version
+      - name: Solid source and Review diff clicks
+        shell: pwsh
+        run: |
+          "OPENCODE_JCEF_EXECUTABLE=$env:RUNNER_TEMP/solid/node_modules/@opencode/cli/bin/opencode.exe" >> $env:GITHUB_ENV
+          ./gradlew.bat test -Pjcef --tests '*OpenCodeSolidNavigationLiveTest'
+      - name: Reject skipped or failed Solid click test
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const name = 'OpenCodeSolidNavigationLiveTest';
+          const xml = readFileSync(`build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.${name}.xml`, 'utf8');
+          const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
+          for (const [key, expected] of Object.entries({ tests: 1, skipped: 0, failures: 0, errors: 0 })) {
+            const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
+            if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
+          }
+          JS
+      - name: Rune source and tool diff clicks
+        shell: pwsh
+        run: |
+          "OPENCODE_JCEF_EXECUTABLE=$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe" >> $env:GITHUB_ENV
+          ./gradlew.bat test -Pjcef --tests '*OpenCodeRuneSettingsLiveTest'
+      - name: Reject skipped or failed Rune click test
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          const name = 'OpenCodeRuneSettingsLiveTest';
+          const xml = readFileSync(`build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.${name}.xml`, 'utf8');
+          const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
+          for (const [key, expected] of Object.entries({ tests: 1, skipped: 0, failures: 0, errors: 0 })) {
+            const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
+            if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
+          }
+          JS
+      - name: Upload click diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-click-navigation
+          path: |
+            build/reports/tests/test
+            build/test-results/test
+            .intellijPlatform/sandbox/**/log*/**
+          include-hidden-files: true
