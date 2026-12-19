@@ -47,3 +47,19 @@ The normal Rune browser gate also runs this suite. After cleanup there is no dis
 ## Accepted scope
 
 Sign-off covers the proven macOS and native Windows JCEF click navigation, browser/JVM gates, the real provider model/variant turn, and the live compatibility-proxy empty-diff fallback above. On 2026-12-19 the user explicitly accepted the remaining arbitrary-untagged-deferred-open boundary: such opens follow the independent scripted-open policy, and no strict generation suppression or upstream Rune change is claimed.
+
+## Condensed compatibility history
+
+The former root-agent diary is retained here only as release-relevant evidence, not as a list of current requirements. The gate scripts, CI workflows, and production parsers are authoritative for current marker/operation inventories.
+
+| Date | Recorded evidence |
+|---|---|
+| 2026-12-19 | Full JVM `check`; Rune 2.6.4 and 2.6.1 wire plus real-canvas gates; Solid 2.5.1 compatibility fixes and loaded-renderer waits. |
+| 2026-12-18 | Full JVM `check --no-build-cache`; Rune 2.6.1, Solid 2.5.1, and OpenCode 1.19.6 DOM/wire/browser gates, including grouped navigation, settings, clipboard, locale, and response-label coverage. |
+| 2026-12-17 | Solid 2.5.1 grouped edit/write/patch and TurnDiff gate; Rune 2.6.1 query, Review, link, shortcut, settings, clipboard, recovery, and response-overlay gate. |
+| 2026-11-17 | OpenCode 1.19.6 DOM/wire/browser gate; Desktop 2.3.0 detector and promotional-tip validation. |
+| 2026-11-13 | CLI 2.3.0 DOM/wire/browser gate and Docker kit baseline. |
+| 2026-10-31 | CLI 2.2.5 DOM/wire/browser gate, response-model metadata spans, side-pane Review, and virtualized Files-tree limitations. |
+| 2026-10-19 | OpenCode 1.19.3 and CLI 2.0.32 DOM/wire/browser gates plus six installed-IDEA JCEF tests. |
+
+Older marker counts, repeated compatibility runs, and intermediate development states were intentionally omitted from the root guide. They do not establish current behavior; rerun the appropriate gate after relevant changes.
