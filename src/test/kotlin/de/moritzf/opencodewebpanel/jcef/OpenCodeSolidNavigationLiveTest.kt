@@ -510,7 +510,7 @@ class OpenCodeSolidNavigationLiveTest {
                     )
                 throw AssertionError("Solid Review header missing: $state", error)
             }
-            clickElement(header, 1)
+            clickElement(header, 0)
 
             lateinit var diffFile: ChainDiffVirtualFile
             lateinit var diffEditor: DiffEditorViewerFileEditor
@@ -592,7 +592,7 @@ class OpenCodeSolidNavigationLiveTest {
                             "true"
                     }
                     val responsesBeforeClick = proxy.jvmEmptyResponses.get()
-                    clickElement(header, 1)
+                    clickElement(header, 0)
                     lateinit var fallbackEditor: Editor
                     OpenCodeJcefTestHelper.awaitCondition("empty-diff fallback text editor", 20) {
                         var match: Editor? = null
