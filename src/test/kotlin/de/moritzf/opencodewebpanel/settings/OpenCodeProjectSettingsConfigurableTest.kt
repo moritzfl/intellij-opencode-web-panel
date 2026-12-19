@@ -3,8 +3,11 @@ package de.moritzf.opencodewebpanel.settings
 import com.intellij.mock.MockProject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.fileChooser.FileChooserFactory
+import com.intellij.openapi.fileChooser.PathChooserDialog
+import com.intellij.openapi.fileChooser.impl.FileChooserFactoryImpl
 import com.intellij.openapi.options.ConfigurationException
-import com.intellij.openapi.ui.TextBrowseFolderListener
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
@@ -27,6 +30,8 @@ import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.SharedOpenCodeServerManager
+import java.awt.Component
+import java.awt.event.ActionEvent
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.AbstractButton
@@ -496,7 +501,6 @@ class OpenCodeProjectSettingsConfigurableTest {
                     .getDeclaredField("myBrowseButton")
                     .apply { isAccessible = true }
                     .get(directoryField) as AbstractButton
-            val chooser = myBrowseButton.actionListeners.single { it is TextBrowseFolderListener }
             assertEquals(
                 "Opening the dialog must not change the mode",
                 1,
@@ -504,10 +508,38 @@ class OpenCodeProjectSettingsConfigurableTest {
             )
             val selectedDir = temp.newFolder("other-project").toPath().toRealPath()
             val selected = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(selectedDir)!!
-            chooser.javaClass
-                .getDeclaredMethod("onFileChosen", VirtualFile::class.java)
-                .apply { isAccessible = true }
-                .invoke(chooser, selected)
+            var selection: VirtualFile? = null
+            var initialFile: VirtualFile? = null
+            val chooserFactory =
+                object : FileChooserFactoryImpl() {
+                    override fun createPathChooser(
+                        descriptor: FileChooserDescriptor,
+                        project: Project?,
+                        parent: Component?,
+                    ): PathChooserDialog = PathChooserDialog { initial, callback ->
+                        initialFile = initial
+                        selection?.let { callback.consume(listOf(it)) }
+                    }
+                }
+            ApplicationManager.getApplication()
+                .replaceService(
+                    FileChooserFactory::class.java,
+                    chooserFactory,
+                    disposable.disposable,
+                )
+            val chooser = myBrowseButton.actionListeners.single()
+            val originalText = directoryField.text
+            chooser.actionPerformed(
+                ActionEvent(myBrowseButton, ActionEvent.ACTION_PERFORMED, "browse"),
+            )
+            assertTrue("cancelling must leave Auto selected", autoRadio.isSelected)
+            assertEquals(originalText, directoryField.text)
+            directoryField.text = temp.root.toPath().toRealPath().toString()
+            selection = selected
+            chooser.actionPerformed(
+                ActionEvent(myBrowseButton, ActionEvent.ACTION_PERFORMED, "browse"),
+            )
+            assertEquals(temp.root.toPath().toRealPath().toString(), initialFile?.path)
             assertTrue("picking a folder must select the custom radio", customRadio.isSelected)
             assertEquals(selectedDir, Path.of(directoryField.text))
             // Mode toggles must never disable the browse affordance; only the text field follows
