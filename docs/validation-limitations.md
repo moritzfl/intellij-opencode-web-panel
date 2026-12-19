@@ -20,9 +20,11 @@ OPENCODE_RUNE_LIVE_MODEL='opencode/deepseek-v4.1-flash-free#high' \
 
 `OPENCODE_RUNE_LIVE_MODEL` is specific to this lane; it does not change the `OPENCODE_NAVIGATION_LIVE_MODEL` opt-in used by the navigation smoke test. Set `OPENCODE_LIVE_EVIDENCE_DIR` to an output directory to preserve the wide and narrow screenshots. When it is unset, the lane captures no image files. Later validation attempts received `provider.free-limit` (HTTP 429); no limit bypass was attempted. The successful turn and label evidence above was captured before that response, so a post-limit live rerun is not claimed.
 
-## Native Windows JCEF — not run
+## Native Windows JCEF — proven on manual CI
 
-The available host is Darwin/arm64 and has no local Windows host or VM tooling. Native Windows source/diff click behavior remains unverified. `.github/workflows/windows-click.yml` defines a **manual-only, main-branch** job with exactly two click test classes and no scheduled run, browser gate, DOM/wire gate, or full JVM suite. Main-only dispatch lets `setup-gradle` seed and reuse the main cache; feature-branch dispatch is not configured. The fixtures also have Windows `.cmd` launchers with an environment whitelist, isolated credential paths, and a UTF-8 code-page prolog. The job has not run. Pushing `main` and manually dispatching it were authorized on 2026-12-19; execution is pending.
+Manual main-branch run [50457139275](https://github.com/moritzfl/intellij-opencode-web-panel/actions/runs/50457139275), at commit `415791b`, completed with `conclusion: success` on 2026-12-19. `OpenCodeSolidNavigationLiveTest` and `OpenCodeRuneSettingsLiveTest` each ran one test. The separate per-frontend XML validators required `tests=1`, `skipped=0`, `failures=0`, and `errors=0`; both passed before the run completed. The job log contains zero `FAILED` markers and three `BUILD SUCCESSFUL` lines (Solid, Rune, and cleanup).
+
+`.github/workflows/windows-click.yml` remains **manual-only and main-branch**, with exactly those two click test classes and no scheduled run, browser gate, DOM/wire gate, or full JVM suite. Main-only dispatch lets `setup-gradle` seed and reuse the main cache. The fixtures use Windows `.cmd` launchers with an environment whitelist, isolated credential paths, CRLF batch files, and a UTF-8 code-page prolog. The earlier run `50456383462` failed before test execution because `GITHUB_ENV` does not apply to the current step; commit `415791b` moved the CLI path into the test process environment and is the successful run above.
 
 ## Live empty-diff fallback — blocked by current server behavior
 
@@ -38,4 +40,4 @@ After cleanup there is no dispatch owner. An untagged deferred callback is there
 
 ## Accepted scope
 
-Sign-off is limited to the proven macOS JCEF/browser/JVM behavior and the real provider model/variant turn above. Native Windows validation, a live empty-diff fallback response, and suppression of arbitrary untagged deferred opens remain open items rather than claimed successes.
+Sign-off covers the proven macOS and native Windows JCEF click navigation, browser/JVM gates, and the real provider model/variant turn above. A live empty-diff fallback response and suppression of arbitrary untagged deferred opens remain open items rather than claimed successes.
