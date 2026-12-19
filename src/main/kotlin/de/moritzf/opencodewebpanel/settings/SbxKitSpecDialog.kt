@@ -96,7 +96,7 @@ internal class SbxKitSpecDialog(
     private val shownPath: String,
     /** Offered as Restore Template for the kit the plugin writes itself. */
     private val template: String? = null,
-    private val adding: Boolean = false,
+    adding: Boolean = false,
 ) : DialogWrapper(parent, true) {
     private val create = adding && template != null && Files.notExists(specFile)
     private val editor =

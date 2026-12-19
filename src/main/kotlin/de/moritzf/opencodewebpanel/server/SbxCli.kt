@@ -939,9 +939,6 @@ internal object SbxCli {
     fun parseExtraMountRows(text: String?): List<Pair<String, String>> =
         SbxSettingsValues.parseExtraMountRows(text)
 
-    fun serializeExtraMountRows(rows: List<Pair<String, String>>): String =
-        SbxSettingsValues.serializeExtraMountRows(rows)
-
     fun isAbsolutePosixPath(path: String): Boolean {
         return path.startsWith("/") && '\u0000' !in path && '\n' !in path && '\r' !in path
     }

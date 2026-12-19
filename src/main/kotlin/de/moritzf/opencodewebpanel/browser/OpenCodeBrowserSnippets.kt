@@ -7,10 +7,6 @@ internal object OpenCodeBrowserSnippets {
 
     const val EVENT_STREAM_STALL_TIMEOUT_MILLIS =
         OpenCodeBrowserScriptSupport.EVENT_STREAM_STALL_TIMEOUT_MILLIS
-    const val RENDERER_HEARTBEAT_INTERVAL_MILLIS =
-        OpenCodeBrowserScriptSupport.RENDERER_HEARTBEAT_INTERVAL_MILLIS
-    const val OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS =
-        OpenCodeBrowserScriptSupport.OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS
     const val PATH_HOVER_PREVIEW_DELAY_MILLIS =
         OpenCodeBrowserScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
     const val MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS =

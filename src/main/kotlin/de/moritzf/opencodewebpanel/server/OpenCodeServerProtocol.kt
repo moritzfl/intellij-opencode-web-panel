@@ -35,13 +35,8 @@ internal object OpenCodeServerProtocol {
     const val STATUS_PATH = OpenCodeApiContract.STATUS_PATH
     /** CLI 2.0.8+ renamed [STATUS_PATH] to this. Same `{version,pid,urls}` identity JSON. */
     const val INFO_PATH = OpenCodeApiContract.INFO_PATH
-    const val GLOBAL_EVENT_PATH = OpenCodeApiContract.GLOBAL_EVENT_PATH
-    const val CLI_EVENT_PATH = OpenCodeApiContract.CLI_EVENT_PATH
 
     fun eventPath(protocol: OpenCodeWireProtocol): String? = OpenCodeApiContract.eventPath(protocol)
-
-    fun usesCliHttpApi(protocol: OpenCodeWireProtocol): Boolean =
-        OpenCodeApiContract.usesCliHttpApi(protocol)
 
     const val DISPOSE_PATH = OpenCodeApiContract.DISPOSE_PATH
     const val BASIC_AUTH_USERNAME = "opencode"
@@ -54,9 +49,6 @@ internal object OpenCodeServerProtocol {
     const val OPEN_CODE_COLOR_SCHEME_STORAGE_KEY = "opencode-color-scheme"
     const val NOTIFICATION_GROUP_ID = "OpenCode Web Panel"
     const val RECENT_SESSION_WINDOW_MILLIS = OpenCodeSessionApi.RECENT_SESSION_WINDOW_MILLIS
-    /** Cap REST response bodies so a large diff/list cannot exhaust heap. */
-    const val MAX_HTTP_RESPONSE_CHARS = OpenCodeHttpTransport.MAX_HTTP_RESPONSE_CHARS
-
     private val minimumSupportedOpenCodeVersion =
         requireNotNull(SemVer.parseFromText(MINIMUM_SUPPORTED_OPENCODE_VERSION))
     private val runeWebUiVersion = requireNotNull(SemVer.parseFromText("2.6.0"))
@@ -860,10 +852,6 @@ internal object OpenCodeServerProtocol {
             ::isSameFilesystemPath,
         )
 
-    fun isMessageId(value: String): Boolean = OpenCodeApiContract.isMessageId(value)
-
-    fun isPartId(value: String): Boolean = OpenCodeApiContract.isPartId(value)
-
     fun isPermissionId(value: String): Boolean = OpenCodeApiContract.isPermissionId(value)
 
     private fun looksLikeAbsoluteFilesystemPath(value: String): Boolean {
@@ -1229,11 +1217,6 @@ internal object OpenCodeServerProtocol {
             """(?:[:#]L?(\d+)(?::(\d+))?(?:[-\u2013\u2014]L?(\d+))?|\(L?(\d+)(?:\s*,\s*L?(\d+))?\))$""",
             RegexOption.IGNORE_CASE,
         )
-
-    internal fun splitPathAndLocation(text: String): Triple<String, Int?, Int?> {
-        val location = splitPathAndLocationWithRange(text)
-        return Triple(location.path, location.line, location.column)
-    }
 
     /** A trailing `path:line[-end]` locator. Start [line] and [endLine] are 0-based. */
     internal data class PathLocation(
@@ -2261,7 +2244,6 @@ internal object OpenCodeServerProtocol {
 
     const val PERMISSION_LIST_PATH = OpenCodeApiContract.PERMISSION_LIST_PATH
     const val QUESTION_LIST_PATH = OpenCodeApiContract.QUESTION_LIST_PATH
-    const val CLI_PERMISSION_LIST_PATH = OpenCodeApiContract.CLI_PERMISSION_LIST_PATH
     const val CLI_FORM_LIST_PATH = OpenCodeApiContract.CLI_FORM_LIST_PATH
     const val CLI_FORM_REQUEST_LIST_PATH = OpenCodeApiContract.CLI_FORM_REQUEST_LIST_PATH
 

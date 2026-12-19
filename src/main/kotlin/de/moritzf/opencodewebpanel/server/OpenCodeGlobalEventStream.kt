@@ -35,8 +35,6 @@ internal class OpenCodeGlobalEventStream(
     private val resolveLocation: ((String, JsonObject) -> String?)? = null,
 ) {
     companion object {
-        const val EVENT_PATH = OpenCodeServerProtocol.GLOBAL_EVENT_PATH
-        const val CLI_EVENT_PATH = OpenCodeServerProtocol.CLI_EVENT_PATH
         private const val RECONNECT_DELAY_MILLIS = 2_000L
         private const val CONNECT_TIMEOUT_MILLIS = 5_000
         // 1.18 server.heartbeat every 10s; CLI 2.x `: heartbeat` ~15s. Three missed beats
