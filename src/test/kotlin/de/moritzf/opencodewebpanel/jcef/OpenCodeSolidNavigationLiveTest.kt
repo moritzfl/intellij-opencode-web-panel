@@ -10,12 +10,14 @@ import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.ComponentManagerEx
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.fileEditor.NavigatableFileEditor
+import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.impl.FileEditorManagerImpl
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.DumbAware
@@ -34,6 +36,8 @@ import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.jcef.JBCefBrowser
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
@@ -48,10 +52,19 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.beans.PropertyChangeListener
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JFrame
 import javax.swing.JPanel
 import org.junit.Assert.assertEquals
@@ -62,7 +75,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/** Real Solid Review gesture covering added-file diffs and native editor presentation. */
+/**
+ * Real Solid Review gestures covering added-file diffs, empty-diff fallback, and native editors.
+ */
 class OpenCodeSolidNavigationLiveTest {
     companion object {
         @ClassRule @JvmField val application = ApplicationRule()
@@ -72,7 +87,7 @@ class OpenCodeSolidNavigationLiveTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
-    fun untrackedReviewOpensNativeDiffEndToEnd() {
+    fun untrackedReviewAndEmptyFallbackOpenNativeEditorsEndToEnd() {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
@@ -103,6 +118,7 @@ class OpenCodeSolidNavigationLiveTest {
         )
         Files.createDirectories(workspace.resolve("src"))
         Files.writeString(workspace.resolve("src/Untracked.kt"), "new\n")
+        Files.writeString(workspace.resolve("src/ZEmpty.kt"), "fallback\n")
 
         val app = ApplicationManager.getApplication()
         app.replaceService(
@@ -192,6 +208,20 @@ class OpenCodeSolidNavigationLiveTest {
                     .apply { isAccessible = true }
                     .get(panel) as JBCefBrowser
             fun evaluate(script: String) = OpenCodeJcefTestHelper.evaluateString(browser, script)
+            fun browserDiffDebug(): String {
+                evaluate(
+                    "(() => { const urls = performance.getEntriesByType('resource').map(entry => entry.name)" +
+                        ".filter(name => name.includes('/api/vcs/diff')); window.__diffDebug = 'pending'; " +
+                        "Promise.all(urls.map(url => fetch(url).then(async response => url + ' STATUS ' + " +
+                        "response.status + ' ' + await response.text()))).then(results => { " +
+                        "window.__diffDebug = results.join('\\n---\\n'); }).catch(error => { " +
+                        "window.__diffDebug = String(error); }); return 'started'; })()",
+                )
+                OpenCodeJcefTestHelper.awaitCondition("browser diff debug", 20) {
+                    evaluate("window.__diffDebug") != "pending"
+                }
+                return evaluate("window.__diffDebug")
+            }
 
             OpenCodeJcefTestHelper.awaitCondition("initial Solid Home") {
                 evaluate(
@@ -248,9 +278,18 @@ class OpenCodeSolidNavigationLiveTest {
                 "Unexpected working-diff failure: $working",
                 working is OpenCodeProtocolResult.Success,
             )
-            val added = (working as OpenCodeProtocolResult.Success).value.single()
+            val addedFiles = (working as OpenCodeProtocolResult.Success).value
+            val added = addedFiles.single { it.file == "src/Untracked.kt" }
             assertEquals("src/Untracked.kt", added.file)
             assertTrue("Missing added-file patch: $added", added.patch.orEmpty().contains("+new"))
+            val fallback =
+                checkNotNull(addedFiles.singleOrNull { it.file == "src/ZEmpty.kt" }) {
+                    "Missing fallback file before proxying: $addedFiles"
+                }
+            assertTrue(
+                "Missing fallback-file patch before proxying: $fallback",
+                fallback.patch.orEmpty().contains("+fallback"),
+            )
 
             val untrackedFile =
                 checkNotNull(
@@ -260,7 +299,7 @@ class OpenCodeSolidNavigationLiveTest {
             val previewProvider =
                 object : FileEditorProvider, DumbAware {
                     override fun accept(project: Project, candidate: VirtualFile): Boolean =
-                        candidate == untrackedFile
+                        candidate == untrackedFile || candidate.name == "ZEmpty.kt"
 
                     override fun createEditor(project: Project, file: VirtualFile): FileEditor =
                         PreviewEditor(file)
@@ -283,14 +322,21 @@ class OpenCodeSolidNavigationLiveTest {
 
             val devTools = checkNotNull(browser.cefBrowser.devToolsClient)
             fun clickElement(expression: String, modifiers: Int) {
-                val rectJson =
-                    evaluate(
-                        "JSON.stringify((() => { const element = $expression; " +
-                            "if (!element) return null; const rect = element.getBoundingClientRect(); " +
-                            "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })())",
-                    )
-                check(rectJson != "null") { "Missing click target: $expression" }
-                val point = JsonParser.parseString(rectJson).asJsonObject
+                var previousRect: String? = null
+                var stableRect: String? = null
+                OpenCodeJcefTestHelper.awaitCondition("Stable click target: $expression", 20) {
+                    val current =
+                        evaluate(
+                            "JSON.stringify((() => { const element = $expression; " +
+                                "if (!element) return null; const rect = element.getBoundingClientRect(); " +
+                                "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })())",
+                        )
+                    val stable = current != "null" && current == previousRect
+                    previousRect = current
+                    stableRect = current
+                    stable
+                }
+                val point = JsonParser.parseString(checkNotNull(stableRect)).asJsonObject
                 for (type in listOf("mousePressed", "mouseReleased")) {
                     val input =
                         JsonObject().apply {
@@ -309,34 +355,144 @@ class OpenCodeSolidNavigationLiveTest {
                 }
             }
 
+            fun visibleElement(selector: String) =
+                "(() => [...document.querySelectorAll('$selector')].find(element => { " +
+                    "const rect = element.getBoundingClientRect(); const style = getComputedStyle(element); " +
+                    "return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && " +
+                    "rect.top < innerHeight && rect.left < innerWidth && style.display !== 'none' && " +
+                    "style.visibility === 'visible' && style.opacity !== '0'; }) || null)()"
             val reviewToggle = "document.querySelector('[data-slot=\"session-review-toggle\"]')"
-            if (evaluate("!!($reviewToggle)") == "true") {
-                clickElement(reviewToggle, 0)
-            } else {
-                app.invokeAndWait {
-                    panel.dispatchOpenCodeCommand(OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL)
+            val reviewSidebar = visibleElement("[data-slot=\"session-review-v2-sidebar\"]")
+            val reviewMode =
+                "(() => { const sidebar = $reviewSidebar; " +
+                    "return sidebar?.querySelector('[data-component=\"select-v2\"]') || null; })()"
+            val reviewAction =
+                visibleElement(
+                    "[role=\"tabpanel\"] button:has(use[href=\"#opencode-v2-icon-review\"])",
+                )
+            fun elementVisible(expression: String) =
+                evaluate(
+                    "(() => { const element = $expression; if (!element) return false; " +
+                        "const rect = element.getBoundingClientRect(); const style = getComputedStyle(element); " +
+                        "return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && " +
+                        "rect.top < innerHeight && rect.left < innerWidth && style.display !== 'none' && " +
+                        "style.visibility === 'visible' && style.opacity !== '0'; })()",
+                ) == "true"
+            fun reviewSidebarVisible() = elementVisible(reviewSidebar)
+            fun reviewChangesReady() = elementVisible(reviewSidebar) && elementVisible(reviewMode)
+            fun reviewActionReady() = elementVisible(reviewAction)
+            fun ensureReviewSidebar() {
+                if (reviewChangesReady()) return
+                if (!reviewSidebarVisible()) {
+                    if (evaluate("!!($reviewToggle)") == "true") {
+                        clickElement(reviewToggle, 0)
+                    } else {
+                        app.invokeAndWait {
+                            panel.dispatchOpenCodeCommand(
+                                OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL,
+                            )
+                        }
+                    }
+                } else if (reviewActionReady()) {
+                    // A different side-pane tab is visible. Switch tabs; never toggle the pane
+                    // shut.
+                    clickElement(reviewAction, 0)
+                }
+                OpenCodeJcefTestHelper.awaitCondition("Solid Review sidebar or action", 20) {
+                    reviewChangesReady() || reviewActionReady()
+                }
+                if (!reviewChangesReady()) clickElement(reviewAction, 0)
+                try {
+                    OpenCodeJcefTestHelper.awaitCondition("Solid Review changes", 20) {
+                        reviewChangesReady()
+                    }
+                } catch (error: Throwable) {
+                    val state =
+                        evaluate(
+                            "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
+                                "sidebar: !!($reviewSidebar), mode: !!($reviewMode), " +
+                                "toggle: !!($reviewToggle), " +
+                                "action: (() => { const element = $reviewAction; if (!element) return null; " +
+                                "const rect = element.getBoundingClientRect(); return { width: rect.width, " +
+                                "height: rect.height, html: element.outerHTML.slice(0, 800) }; })()})",
+                        )
+                    throw AssertionError("Solid Review changes missing: $state", error)
                 }
             }
-            Thread.sleep(500)
-            if (
-                evaluate("!!document.querySelector('[data-slot=\"session-review-v2-sidebar\"]')") !=
-                    "true"
-            ) {
-                val reviewAction =
-                    "document.querySelector('[role=\"tabpanel\"] button:has(" +
-                        "use[href=\"#opencode-v2-icon-review\"])')"
-                if (evaluate("!!($reviewAction)") == "true") clickElement(reviewAction, 0)
+            fun reviewModeIsGit() =
+                evaluate(
+                    "!($reviewMode)?.getAttribute('data-key') || " +
+                        "($reviewMode)?.getAttribute('data-key') === 'git'",
+                ) == "true"
+            fun ensureWorkingReviewMode() {
+                if (reviewModeIsGit()) return
+                clickElement(reviewMode, 0)
+                val gitOption =
+                    "document.querySelector('[data-slot=\"select-v2-listbox\"] [data-key=\"git\"]')"
+                OpenCodeJcefTestHelper.awaitCondition("Solid Git review mode option", 20) {
+                    evaluate("!!($gitOption)") == "true"
+                }
+                clickElement(gitOption, 0)
+                OpenCodeJcefTestHelper.awaitCondition("Solid Git review mode", 20) {
+                    reviewModeIsGit()
+                }
             }
+            ensureReviewSidebar()
+            ensureWorkingReviewMode()
             fun pierreText(text: String) =
                 "(() => { const root = document.querySelector('file-tree-container')?.shadowRoot; " +
-                    "if (!root) return null; return [...root.querySelectorAll('*')].find(element => " +
+                    "if (!root) return null; return root.querySelector(" +
+                    "'button[role=\"treeitem\"][aria-label=\"$text\"]') || " +
+                    "[...root.querySelectorAll('*')].find(element => " +
                     "element.children.length === 0 && element.textContent === '$text') || null; })()"
-            val sourceDirectory = pierreText("src")
-            if (evaluate("!!($sourceDirectory)") == "true") clickElement(sourceDirectory, 0)
-            val untrackedRow = pierreText("Untracked.kt")
-            OpenCodeJcefTestHelper.awaitCondition("untracked Pierre file row", 20) {
-                evaluate("!!($untrackedRow)") == "true"
+            fun refreshPierreViewport() {
+                evaluate(
+                    "(() => { const scroller = document.querySelector('file-tree-container')?.shadowRoot?." +
+                        "querySelector('[data-file-tree-virtualized-scroll]'); if (!scroller) return 'missing'; " +
+                        "const top = scroller.scrollTop; scroller.scrollTop = top + 1; " +
+                        "scroller.dispatchEvent(new Event('scroll', { bubbles: true })); " +
+                        "scroller.scrollTop = top; scroller.dispatchEvent(new Event('scroll', { bubbles: true })); " +
+                        "return 'ok'; })()",
+                )
             }
+            fun awaitPierreText(text: String): String {
+                val expression = pierreText(text)
+                try {
+                    OpenCodeJcefTestHelper.awaitCondition("Pierre row $text", 20) {
+                        refreshPierreViewport()
+                        evaluate("!!($expression)") == "true"
+                    }
+                } catch (error: Throwable) {
+                    val diagnostic =
+                        evaluate(
+                            "JSON.stringify({body: document.body.innerText.slice(-1500), " +
+                                "mode: $reviewMode?.outerHTML?.slice(0, 1500), " +
+                                "diffUrls: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => name.includes('/api/vcs/diff')), " +
+                                "rows: Array.from(document.querySelector('file-tree-container')?.shadowRoot?.querySelectorAll(" +
+                                "'button[role=\"treeitem\"]') || []).map(element => ({ label: element.getAttribute('aria-label'), " +
+                                "path: element.getAttribute('data-item-path'), expanded: element.getAttribute('aria-expanded') }))})",
+                        )
+                    val browserDiff = browserDiffDebug()
+                    throw AssertionError(
+                        "Pierre row not found: $text; $diagnostic; browserDiff=$browserDiff",
+                        error,
+                    )
+                }
+                return expression
+            }
+            fun expandPierreDirectory(name: String) {
+                val expression = awaitPierreText(name)
+                if (evaluate("($expression)?.getAttribute('aria-expanded')") != "true") {
+                    evaluate("(() => { $expression?.click(); return 'ok'; })()")
+                    refreshPierreViewport()
+                }
+                OpenCodeJcefTestHelper.awaitCondition("Pierre directory $name expanded", 20) {
+                    val current = pierreText(name)
+                    evaluate("($current)?.getAttribute('aria-expanded')") == "true"
+                }
+            }
+            expandPierreDirectory("src")
+            val untrackedRow = awaitPierreText("Untracked.kt")
             clickElement(untrackedRow, 0)
 
             val header = "document.querySelector('[data-slot=\"session-review-v2-file-name\"]')"
@@ -382,6 +538,98 @@ class OpenCodeSolidNavigationLiveTest {
                 request.contents.map { (it as DocumentContent).document.text },
             )
             assertEquals(listOf("", "new"), diffEditor.embeddedEditors.map { it.document.text })
+
+            EmptyDiffProxy(connection.url).use { proxy ->
+                val previousProxy = proxy.installProxySelector()
+                try {
+                    val emptyFile =
+                        checkNotNull(
+                            LocalFileSystem.getInstance()
+                                .refreshAndFindFileByNioFile(workspace.resolve("src/ZEmpty.kt")),
+                        )
+                    val emptyResult =
+                        OpenCodeServerProtocol.fetchVcsDiffResult(
+                            connection.url,
+                            auth,
+                            workspace.toString(),
+                            "working",
+                            wireProtocol = connection.wireProtocol,
+                        )
+                    assertTrue(
+                        "Unexpected proxied diff failure: $emptyResult",
+                        emptyResult is OpenCodeProtocolResult.Success,
+                    )
+                    assertTrue(
+                        "Proxy did not return an empty diff: $emptyResult",
+                        (emptyResult as OpenCodeProtocolResult.Success).value.isEmpty(),
+                    )
+                    app.invokeAndWait {
+                        val manager = FileEditorManager.getInstance(project)
+                        manager.openFile(emptyFile, true)
+                        manager.setSelectedEditor(emptyFile, previewProvider.editorTypeId)
+                        assertTrue(manager.getSelectedEditor(emptyFile) is PreviewEditor)
+                    }
+                    ensureReviewSidebar()
+                    ensureWorkingReviewMode()
+                    expandPierreDirectory("src")
+                    val emptyRow =
+                        try {
+                            awaitPierreText("ZEmpty.kt")
+                        } catch (error: Throwable) {
+                            val state =
+                                evaluate(
+                                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-3000), " +
+                                        "tree: document.querySelector('file-tree-container')?.shadowRoot?.innerHTML?.slice(0, 5000)})",
+                                )
+                            throw AssertionError(
+                                "Empty-diff row missing; jvmEmptyResponses=${proxy.jvmEmptyResponses.get()}; $state",
+                                error,
+                            )
+                        }
+                    clickElement(emptyRow, 0)
+                    OpenCodeJcefTestHelper.awaitCondition("empty-diff Solid preview header", 20) {
+                        evaluate("!!($header) && $header.textContent.includes('ZEmpty.kt')") ==
+                            "true"
+                    }
+                    val responsesBeforeClick = proxy.jvmEmptyResponses.get()
+                    clickElement(header, 1)
+                    lateinit var fallbackEditor: Editor
+                    OpenCodeJcefTestHelper.awaitCondition("empty-diff fallback text editor", 20) {
+                        var match: Editor? = null
+                        app.invokeAndWait {
+                            val editor =
+                                (FileEditorManager.getInstance(project).getSelectedEditor(emptyFile)
+                                        as? TextEditor)
+                                    ?.editor
+                            if (editor?.document?.text == "fallback\n") match = editor
+                        }
+                        val editor = match
+                        if (editor != null) {
+                            fallbackEditor = editor
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    var fallbackText = ""
+                    app.invokeAndWait {
+                        fallbackText = fallbackEditor.document.text
+                        assertEquals("fallback\n", fallbackText)
+                    }
+                    assertTrue(
+                        "Plugin JVM did not get the empty diff response",
+                        proxy.jvmEmptyResponses.get() > responsesBeforeClick,
+                    )
+                    assertEquals(sessionUrl, browser.cefBrowser.url)
+                    println(
+                        "EMPTY_DIFF_PROOF jvmEmptyResponses=${proxy.jvmEmptyResponses.get()} " +
+                            "editor=${fallbackText.replace("\n", "\\n")} " +
+                            "origin=${browser.cefBrowser.url}",
+                    )
+                } finally {
+                    ProxySelector.setDefault(previousProxy)
+                }
+            }
         } finally {
             app.invokeAndWait {
                 frame?.dispose()
@@ -389,6 +637,142 @@ class OpenCodeSolidNavigationLiveTest {
                 editors?.let(Disposer::dispose)
                 projects.forceCloseProject(project)
             }
+        }
+    }
+
+    /**
+     * JVM-only forward proxy: the real browser origin stays unchanged; working diffs return empty.
+     */
+    private class EmptyDiffProxy(targetUrl: String) : AutoCloseable {
+        private val target = URI(targetUrl)
+        private val executor = Executors.newCachedThreadPool()
+        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val jvmEmptyResponses = AtomicInteger()
+
+        init {
+            server.executor = executor
+            server.createContext("/", ::handle)
+            server.start()
+        }
+
+        fun installProxySelector(): ProxySelector {
+            val previous = ProxySelector.getDefault()
+            val proxyAddress = InetSocketAddress("127.0.0.1", server.address.port)
+            fun matches(uri: URI?) =
+                uri != null &&
+                    uri.scheme == "http" &&
+                    uri.host == target.host &&
+                    uri.port == target.port
+            ProxySelector.setDefault(
+                object : ProxySelector() {
+                    override fun select(uri: URI): List<Proxy> =
+                        if (matches(uri)) {
+                            listOf(Proxy(Proxy.Type.HTTP, proxyAddress))
+                        } else {
+                            previous?.select(uri) ?: listOf(Proxy.NO_PROXY)
+                        }
+
+                    override fun connectFailed(
+                        uri: URI?,
+                        address: SocketAddress?,
+                        failure: IOException?,
+                    ) {
+                        if (!matches(uri)) previous?.connectFailed(uri, address, failure)
+                    }
+                },
+            )
+            return previous
+        }
+
+        private fun handle(exchange: HttpExchange) {
+            val workingDiff =
+                exchange.requestURI.path == "/api/vcs/diff" &&
+                    exchange.requestURI.rawQuery?.split('&')?.contains("mode=working") == true
+            if (workingDiff) {
+                val body = "{\"data\":[]}".toByteArray()
+                exchange.responseHeaders.set("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { output ->
+                    output.write(body)
+                    output.flush()
+                }
+                jvmEmptyResponses.incrementAndGet()
+                exchange.close()
+                return
+            }
+            proxy(exchange)
+        }
+
+        private fun proxy(exchange: HttpExchange) {
+            var connection: HttpURLConnection? = null
+            try {
+                val upstream =
+                    if (exchange.requestURI.isAbsolute) {
+                        exchange.requestURI
+                    } else {
+                        URI(target.toString() + exchange.requestURI.toString())
+                    }
+                check(upstream.host == target.host && upstream.port == target.port)
+                connection = upstream.toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                connection.requestMethod = exchange.requestMethod
+                connection.connectTimeout = 5_000
+                connection.readTimeout =
+                    if (exchange.requestURI.path.endsWith("/event")) 0 else 30_000
+                exchange.requestHeaders.forEach { (name, values) ->
+                    if (name.lowercase() !in REQUEST_HEADERS_TO_STRIP) {
+                        values.forEach { connection.addRequestProperty(name, it) }
+                    }
+                }
+                if (exchange.requestMethod != "GET" && exchange.requestMethod != "HEAD") {
+                    val body = exchange.requestBody.readBytes()
+                    connection.doOutput = true
+                    connection.setFixedLengthStreamingMode(body.size)
+                    connection.outputStream.use { it.write(body) }
+                }
+                val status = connection.responseCode
+                connection.headerFields.forEach { (name, values) ->
+                    if (name != null && name.lowercase() !in RESPONSE_HEADERS_TO_STRIP) {
+                        exchange.responseHeaders[name] = values
+                    }
+                }
+                if (status == 204 || status == 304 || exchange.requestMethod == "HEAD") {
+                    exchange.sendResponseHeaders(status, -1)
+                } else {
+                    exchange.sendResponseHeaders(status, 0)
+                    val stream =
+                        if (status >= 400) connection.errorStream else connection.inputStream
+                    if (stream != null) {
+                        stream.use { input ->
+                            exchange.responseBody.use { output ->
+                                val buffer = ByteArray(8192)
+                                while (true) {
+                                    val read = input.read(buffer)
+                                    if (read < 0) break
+                                    output.write(buffer, 0, read)
+                                    output.flush()
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Closing the exchange also terminates an SSE reader when its client disconnects.
+            } finally {
+                exchange.close()
+                connection?.disconnect()
+            }
+        }
+
+        override fun close() {
+            server.stop(0)
+            executor.shutdownNow()
+        }
+
+        private companion object {
+            val REQUEST_HEADERS_TO_STRIP =
+                setOf("host", "connection", "content-length", "transfer-encoding", "expect")
+            val RESPONSE_HEADERS_TO_STRIP =
+                setOf("connection", "content-length", "transfer-encoding", "keep-alive", "upgrade")
         }
     }
 
