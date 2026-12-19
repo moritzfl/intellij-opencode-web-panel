@@ -10,10 +10,12 @@ import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
+import com.intellij.util.LineSeparator
 import com.intellij.util.diff.Diff
 import com.intellij.util.diff.FilesTooBigForDiffException
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
+import java.nio.charset.Charset
 
 internal fun createOpenCodeDiffRequest(
     project: Project,
@@ -48,10 +50,18 @@ internal fun createOpenCodeDiffRequest(
 /** Keeps snapshot text while making Jump to Source select the workspace's text editor. */
 private class OpenCodeDiffContent(
     private val project: Project,
-    content: DocumentContent,
+    private val content: DocumentContent,
     private val file: VirtualFile,
 ) : DocumentContent by content {
     private fun canNavigate(): Boolean = !project.isDisposed && file.isValid && !file.isDirectory
+
+    override fun getHighlightFile(): VirtualFile? = content.highlightFile
+
+    override fun getLineSeparator(): LineSeparator? = content.lineSeparator
+
+    override fun getCharset(): Charset? = content.charset
+
+    override fun hasBom(): Boolean? = content.hasBom()
 
     override fun getNavigatable(): Navigatable? = getNavigatable(LineCol(0))
 

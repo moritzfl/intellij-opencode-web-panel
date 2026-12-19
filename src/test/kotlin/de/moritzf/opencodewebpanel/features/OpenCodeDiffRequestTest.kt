@@ -93,6 +93,17 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         }
     }
 
+    fun testJavaDefaultMetadataIsDelegated() {
+        val file = externalFile()
+        val expected = DiffContentFactory.getInstance().create(project, "source line 89\n", file)
+        for (content in contents(file)) {
+            assertSame(file, content.highlightFile)
+            assertEquals(expected.lineSeparator, content.lineSeparator)
+            assertEquals(expected.charset, content.charset)
+            assertEquals(expected.hasBom(), content.hasBom())
+        }
+    }
+
     fun testDefaultNavigationUsesFirstPreviewLineNotCharacterOffset() {
         val file = externalFile()
         for (content in contents(file)) {

@@ -33,10 +33,6 @@ object OpenCodeUnifiedDiff {
         )
 
     /**
-     * Splits [patch] into the reconstructed before/after hunk text. Returns null when the patch has
-     * no textual hunks to show (empty, header-only, or binary).
-     */
-    /**
      * 0-based line in the *after* file of the first addition or deletion. Context lines at the
      * start of a hunk are skipped.
      */
@@ -61,6 +57,10 @@ object OpenCodeUnifiedDiff {
         return newLine?.minus(1)?.coerceAtLeast(0)
     }
 
+    /**
+     * Splits [patch] into the reconstructed before/after hunk text. Returns null when the patch has
+     * no textual hunks to show (empty, header-only, or binary).
+     */
     fun sides(patch: String?): Sides? {
         if (patch.isNullOrEmpty()) return null
         val before = StringBuilder()
