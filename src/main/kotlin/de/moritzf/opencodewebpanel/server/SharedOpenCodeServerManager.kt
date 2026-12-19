@@ -349,12 +349,6 @@ class SharedOpenCodeServerManager(
         }
     }
 
-    private data class ServerProbeTarget(
-        val url: String,
-        val password: String,
-        val generation: Long,
-    )
-
     /** Installs a hand-assembled server state so tests can exercise [stopServer]. */
     @TestOnly
     fun installTestServerState(
