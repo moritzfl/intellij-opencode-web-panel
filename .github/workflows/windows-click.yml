@@ -38,7 +38,7 @@ jobs:
       - name: Solid source and Review diff clicks
         shell: pwsh
         run: |
-          "OPENCODE_JCEF_EXECUTABLE=$env:RUNNER_TEMP/solid/node_modules/@opencode/cli/bin/opencode.exe" >> $env:GITHUB_ENV
+          $env:OPENCODE_JCEF_EXECUTABLE = "$env:RUNNER_TEMP/solid/node_modules/@opencode/cli/bin/opencode.exe"
           ./gradlew.bat test -Pjcef --tests '*OpenCodeSolidNavigationLiveTest'
       - name: Reject skipped or failed Solid click test
         shell: bash
@@ -56,7 +56,7 @@ jobs:
       - name: Rune source and tool diff clicks
         shell: pwsh
         run: |
-          "OPENCODE_JCEF_EXECUTABLE=$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe" >> $env:GITHUB_ENV
+          $env:OPENCODE_JCEF_EXECUTABLE = "$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe"
           ./gradlew.bat test -Pjcef --tests '*OpenCodeRuneSettingsLiveTest'
       - name: Reject skipped or failed Rune click test
         shell: bash
