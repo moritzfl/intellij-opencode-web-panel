@@ -1387,9 +1387,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
         { scenario: 'detached-unchanged', external: ['https://example.com'], files: [] },
         { scenario: 'node-replacement', external: [], files: [] },
         { scenario: 'node-same', external: ['https://example.com'], files: [] },
-        { scenario: 'neutral-to-file', external: [], files: [], bubble: 1, nativeKey: true },
-        { scenario: 'non-link-proxy', external: [], files: [], bubble: 1, nativeKey: true },
-        { scenario: 'cancelled-pointer-enter', external: [], files: [], bubble: 1, nativeKey: true },
+        { scenario: 'neutral-to-file', external: ['https://example.com/bubble', 'https://example.com/microtask'], files: [], bubble: 1, callbackBubble: true, nativeKey: true },
+        { scenario: 'non-link-proxy', external: ['https://example.com/bubble'], files: [], bubble: 1, callbackBubble: true, nativeKey: true },
+        { scenario: 'cancelled-pointer-enter', external: ['https://example.com/bubble'], files: [], bubble: 1, callbackBubble: true, nativeKey: true },
         { scenario: 'fresh-after-keyup', external: ['https://example.com', 'https://example.com/after-enter'], files: [] },
         { scenario: 'fresh-zero-initial', external: ['https://example.com/b'], files: [] },
         { scenario: 'pointer-to-enter', external: ['https://example.com/b', 'https://example.com/b'], files: [] },
@@ -1397,8 +1397,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
         { scenario: 'stale-proxy-local', external: [], files: ['/src/Main.kt'] },
         { scenario: 'native-resulting-external', external: [], files: [], bubble: 1 },
         { scenario: 'native-resulting-local', external: [], files: [], bubble: 1 },
+        { scenario: 'native-resulting-mutation', external: [], files: [], nativeKey: true },
       ];
-      for (const { scenario, external: expected, files: expectedFiles, bubble = 0, nativeKey = false } of cases) {
+      for (const { scenario, external: expected, files: expectedFiles, bubble = 0, callbackBubble = false, nativeKey = false } of cases) {
         const edgeContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
           viewport: { width: 1500, height: 1000 },
@@ -1562,11 +1563,15 @@ async (page, { origin, workspace, authorization, snippets }) => {
               }));
               return;
             }
-            const modified = scenario === 'native-resulting-external' || scenario === 'native-resulting-local';
+            const modified = ['native-resulting-external', 'native-resulting-local',
+              'native-resulting-mutation'].includes(scenario);
             canvas.dispatchEvent(new KeyboardEvent('keydown', {
               key: 'Enter', bubbles: true, cancelable: true, composed: true, altKey: modified,
             }));
             if (scenario === 'neutral-to-file') fixture.first.setAttribute('href', '/src/Main.kt');
+            if (scenario === 'native-resulting-mutation') {
+              fixture.first.setAttribute('href', 'https://example.com/changed');
+            }
             if (scenario !== 'fresh-after-keyup') {
               canvas.dispatchEvent(new MouseEvent('click', {
                 bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
@@ -1576,6 +1581,10 @@ async (page, { origin, workspace, authorization, snippets }) => {
             canvas.dispatchEvent(new KeyboardEvent('keyup', {
               key: 'Enter', bubbles: true, cancelable: true, composed: true,
             }));
+            if (scenario === 'neutral-to-file') {
+              // Independent work still uses the callback path during a neutral dispatch.
+              queueMicrotask(() => window.open('https://example.com/microtask'));
+            }
           }, scenario);
           if (scenario === 'fresh-after-keyup') {
             await edge.waitForTimeout(30);
@@ -1599,13 +1608,17 @@ async (page, { origin, workspace, authorization, snippets }) => {
           const externalPages = pages.filter(url => url.startsWith('https://example.com'));
           const bubbleAttempts = outcome.attempts.filter(url => url === 'https://example.com/bubble').length;
           const bubbleNative = outcome.native.filter(url => url === 'https://example.com/bubble').length;
+          const bubbleCallbacks = outcome.calls.filter(url => url === 'https://example.com/bubble').length;
+          const expectedNativeBubble = callbackBubble ? 0 : bubble;
           assert(JSON.stringify(outcome.calls) === JSON.stringify(expected) &&
             JSON.stringify(outcome.files) === JSON.stringify(expectedFiles) &&
-            bubbleAttempts === bubble && bubbleNative === bubble && outcome.native.length === bubble &&
-            externalPages.length === 0 &&
+            bubbleAttempts === bubble && bubbleNative === expectedNativeBubble &&
+            bubbleCallbacks === (callbackBubble ? bubble : 0) &&
+            outcome.native.length === expectedNativeBubble && externalPages.length === 0 &&
             (!nativeKey || outcome.keys.some(event => event.key === 'Enter')),
             `Rune keyboard edge ${scenario} was wrong: ${JSON.stringify({
-              outcome, externalPages, expected, expectedFiles, bubble, bubbleAttempts, bubbleNative, nativeKey,
+              outcome, externalPages, expected, expectedFiles, bubble, callbackBubble, bubbleAttempts,
+              bubbleNative, bubbleCallbacks, expectedNativeBubble, nativeKey,
             })}`);
         } finally {
           await edgeContext.close();

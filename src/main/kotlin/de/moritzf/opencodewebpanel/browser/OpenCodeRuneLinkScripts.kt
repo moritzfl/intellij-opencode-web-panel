@@ -451,7 +451,9 @@ internal object OpenCodeRuneLinkScripts {
                 if (!valid) {
                   // Only the original keydown can own its resulting click. A mutated target or a
                   // failed hit-test must not turn a neutral Enter into a plugin-owned gesture.
-                  const owned = outcome === 'block';
+                  // Originally owned native gestures still reject stale destinations.
+                  const originallyOwned = Object.values(current.owners).some(Boolean);
+                  const owned = outcome === 'block' || originallyOwned;
                   if (owned) {
                     for (const owner of Object.keys(current.owners)) {
                       if (current.owners[owner]) runeRecordOutcome(dispatch, current, owner, 'rejected');
@@ -789,10 +791,7 @@ internal object OpenCodeRuneLinkScripts {
                     if ((destination.protocol === 'http:' || destination.protocol === 'https:') &&
                         destination.origin !== location.origin) {
                       const mode = state.dispatch?.mode || 'neutral';
-                      // A resulting keyboard click is the native default action, not an
-                      // independent scripted open. Only an originally blocked keydown owns it.
-                      if (mode === 'native' ||
-                          (state.dispatch?.clickRole === 'resulting' && mode !== 'block')) {
+                      if (mode === 'native') {
                         return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
                       }
                       if (mode === 'block') return null;
