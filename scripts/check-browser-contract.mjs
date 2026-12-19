@@ -74,13 +74,25 @@ async function stallingProxy(origin) {
 async function run(command, args, options = {}) {
   // Keep draining serve's log pipes while gates fetch assets. spawnSync blocks this event loop
   // and can deadlock a verbose server once its stdout/stderr pipe fills.
-  try {
-    const { stdout } = await execFileAsync(command, args, {
-      cwd: repo, encoding: 'utf8', timeout: 180_000, maxBuffer: 8 * 1024 * 1024, ...options,
-    });
-    return stdout;
-  } catch (error) {
-    throw new Error(`${command} ${args.join(' ')} failed: ${error.code ?? error.message}\n${error.stdout ?? ''}\n${error.stderr ?? ''}`);
+  const maxAttempts = command === './gradlew' ? 4 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { stdout } = await execFileAsync(command, args, {
+        cwd: repo, encoding: 'utf8', timeout: 180_000, maxBuffer: 8 * 1024 * 1024, ...options,
+      });
+      return stdout;
+    } catch (error) {
+      const details = `${error.message}\n${error.stdout ?? ''}\n${error.stderr ?? ''}`;
+      const transient = command === './gradlew' &&
+        /(?:Received status code 429|Could not download|Could not GET|Could not resolve all files)/i.test(details);
+      if (!transient || attempt === maxAttempts) {
+        throw new Error(`${command} ${args.join(' ')} failed: ${error.code ?? error.message}\n${error.stdout ?? ''}\n${error.stderr ?? ''}`);
+      }
+      const waitSeconds = attempt * 10;
+      console.error(`${command} ${args.join(' ')}: transient dependency resolution failure ` +
+        `(attempt ${attempt}/${maxAttempts}); retrying in ${waitSeconds}s`);
+      await delay(waitSeconds * 1000);
+    }
   }
 }
 
