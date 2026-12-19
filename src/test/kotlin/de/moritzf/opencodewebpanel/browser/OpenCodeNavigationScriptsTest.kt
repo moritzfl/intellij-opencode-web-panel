@@ -215,6 +215,10 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("canvas[data-rune-canvas]"))
         assertTrue(script.contains("[data-rune-a11y]"))
         assertTrue(script.contains("rune-summary"))
+        assertTrue(script.contains("button.closest('[data-rune-scroll-content]')"))
+        assertFalse(
+            script.contains("button.parentElement?.hasAttribute('data-rune-scroll-content')"),
+        )
         assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
     }
 

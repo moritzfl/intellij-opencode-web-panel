@@ -79,14 +79,14 @@ internal object OpenCodeRuneNavigationScripts {
                 });
                 return owner ? path : '';
               };
+              const inTurn = (button) => button.closest('section[id^="scroll-ses_"]') !== null &&
+                button.closest('[data-rune-scroll-content]') !== null;
               const isSummary = (button) => {
                 if (pathFor(button)) return false;
-                // Group triggers are direct disclosures in the session's scroll content. Restricting
-                // the fallback to that structure keeps toolbar and composer disclosures out even
-                // when their labels contain numbers.
-                const inTurn = button.closest('section[id^="scroll-ses_"]') !== null &&
-                  button.parentElement?.hasAttribute('data-rune-scroll-content') === true;
-                if (!inTurn) return false;
+                // Group triggers stay inside the session's scroll content, including wrapped
+                // timeline mirrors. Toolbar and composer disclosures remain excluded even when
+                // their labels contain numbers.
+                if (!inTurn(button)) return false;
                 const label = clean(button.textContent);
                 // Up to two edited files are named. Counted labels have no locale-independent
                 // ownership marker in Rune's mirror; never guess that “Turn 2” or “2 errors” is
@@ -192,11 +192,7 @@ internal object OpenCodeRuneNavigationScripts {
                 }
               };
               const ownedGroupIdentity = (button, all, index) => {
-                if (!button.closest('section[id^="scroll-ses_"]') ||
-                    button.parentElement?.hasAttribute('data-rune-scroll-content') !== true ||
-                    pathFor(button)) {
-                  return null;
-                }
+                if (!inTurn(button) || pathFor(button)) return null;
                 const paths = [];
                 for (let cursor = index + 1; cursor < all.length; cursor++) {
                   const path = pathFor(all[cursor]);
