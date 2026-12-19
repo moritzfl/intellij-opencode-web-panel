@@ -413,31 +413,35 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         throw new Error(`${label}: ${error.message}; ${JSON.stringify(diagnostic)}`, { cause: error });
       }
     };
-    await summary.click({ modifiers: ['Alt'], force: true });
+    await summary.click({ force: true });
     await waitDiffCalls(1, 'initial summary');
     let call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === '' && call?.partID === '' &&
       call?.frontend === 'rune-summary', `Rune summary target mismatch: ${JSON.stringify(call)}`);
-    assert(await summary.getAttribute('aria-expanded') === 'false', 'Alt+Click toggled the Rune summary');
-    await summary.click({ force: true });
+    assert(await summary.getAttribute('aria-expanded') === 'false', 'Plain IDE click toggled the Rune summary');
+    await summary.click({ modifiers: ['Alt'], force: true });
+    assert(await rune.evaluate(() => window.__diffCalls.length) === 1,
+      'Modified native summary expansion opened an IDE diff');
     const main = rune.getByRole('button', { name: 'src/Main.kt', exact: true }).first();
     const readme = rune.getByRole('button', { name: 'README.md', exact: true }).first();
     await main.waitFor();
-    await main.click({ modifiers: ['Alt'], force: true });
+    await main.click({ force: true });
     await waitDiffCalls(2, 'main file row');
     call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === patchID &&
       call?.frontend === 'rune', `Rune repeated-edit target mismatch: ${JSON.stringify(call)}`);
-    assert(await main.getAttribute('aria-expanded') === 'false', 'Alt+Click toggled the Rune file row');
-    await readme.click({ modifiers: ['Alt'], force: true });
+    assert(await main.getAttribute('aria-expanded') === 'false', 'Plain IDE click toggled the Rune file row');
+    await readme.click({ force: true });
     await waitDiffCalls(3, 'README file row');
     call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === 'README.md' && call?.partID === writeID &&
       call?.frontend === 'rune', `Rune write target mismatch: ${JSON.stringify(call)}`);
-    await main.click({ force: true });
+    await main.click({ modifiers: ['Alt'], force: true });
     await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
       .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
       null, { timeout: 5000 });
+    assert(await rune.evaluate(() => window.__diffCalls.length) === 3,
+      'Modified native file-row expansion opened an IDE diff');
     step = 'read-disclosure';
     const readContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -544,12 +548,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         throw new Error(`${label}: ${error.message}; ${JSON.stringify(diagnostic)}`);
       }
     };
-    await firstSummary.click({ modifiers: ['Alt'], force: true });
+    await firstSummary.click({ force: true });
     await waitTurnCalls(1, 'first summary');
     let turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.frontend === 'rune-summary',
       `Rune older summary resolved to the newest turn: ${JSON.stringify(turnCall)}`);
-    await secondSummary.click({ modifiers: ['Alt'], force: true });
+    await secondSummary.click({ force: true });
     await waitTurnCalls(2, 'second summary');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_b_${suffix}`,
@@ -558,7 +562,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const firstTurnRow = turnPage.locator('[data-rune-a11y] button[aria-expanded]:visible')
       .filter({ hasText: 'src/Main.kt' }).first();
     await firstTurnRow.waitFor({ timeout: 10000 });
-    await firstTurnRow.click({ modifiers: ['Alt'], force: true });
+    await firstTurnRow.click({ force: true });
     await waitTurnCalls(3, 'first-turn file row');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.partID === turnEditA,
@@ -578,9 +582,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, top: rect.top };
     });
     assert(aliasedRowBox, 'Rune second-turn alias row was not found below its summary');
-    await turnPage.keyboard.down('Alt');
     await turnPage.mouse.click(aliasedRowBox.x, aliasedRowBox.y);
-    await turnPage.keyboard.up('Alt');
     await waitTurnCalls(4, 'aliased file row');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_b_${suffix}` && turnCall?.partID === turnEditNew,
@@ -718,29 +720,348 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         ]) {
           const row = modifierPage.getByRole('button', { name: target.path, exact: true }).first();
           await row.waitFor({ timeout: 10000 });
-          for (const modifier of ['Alt', primaryModifier]) {
-            const result = await clickAndRead(row, [modifier]);
-            assert(result.calls.length === result.before + 1 && result.call?.messageID === modifierUserID &&
-              result.call?.filePath === target.path && result.call?.partID === target.partID &&
-              result.call?.frontend === 'rune',
-              `${platform} ${modifier} ${target.path} payload mismatch: ${JSON.stringify(result)}`);
-            assert(result.expanded === 'false', `${platform} ${modifier} toggled ${target.path}`);
+          const plain = await clickAndRead(row, []);
+          assert(plain.calls.length === plain.before + 1 && plain.call?.messageID === modifierUserID &&
+            plain.call?.filePath === target.path && plain.call?.partID === target.partID &&
+            plain.call?.frontend === 'rune',
+            `${platform} plain ${target.path} payload mismatch: ${JSON.stringify(plain)}`);
+          assert(plain.expanded === 'false', `${platform} plain IDE click toggled ${target.path}`);
+          for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
+            const native = await clickAndRead(row, [modifier], 0);
+            assert(native.calls.length === native.before,
+              `${platform} ${modifier} ${target.path} opened an IDE diff instead of native behavior`);
+            await modifierPage.keyboard.press('Escape');
           }
         }
         await openReviewPanel(modifierPage);
         const reviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
           .filter({ hasText: 'README.md' }).first();
         await reviewRow.waitFor({ timeout: 15000 });
-        for (const modifier of ['Alt', primaryModifier]) {
-          const result = await clickAndRead(reviewRow, [modifier]);
-          assert(result.calls.length === result.before + 1 && result.call?.filePath === 'README.md' &&
-            result.call?.partID === '' && result.call?.vcsMode === 'working' &&
-            result.call?.frontend === 'rune-review',
-            `${platform} ${modifier} Review payload mismatch: ${JSON.stringify(result)}`);
+        const plainReview = await clickAndRead(reviewRow, []);
+        assert(plainReview.calls.length === plainReview.before + 1 &&
+          plainReview.call?.filePath === 'README.md' && plainReview.call?.partID === '' &&
+          plainReview.call?.vcsMode === 'working' && plainReview.call?.frontend === 'rune-review',
+          `${platform} plain Review payload mismatch: ${JSON.stringify(plainReview)}`);
+        for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
+          const nativeReview = await clickAndRead(reviewRow, [modifier], 0);
+          assert(nativeReview.calls.length === nativeReview.before,
+            `${platform} ${modifier} unexpectedly opened a Review diff`);
+          await modifierPage.keyboard.press('Escape');
         }
-        const rejectedReview = await clickAndRead(reviewRow, [rejectedModifier], 0);
-        assert(rejectedReview.calls.length === rejectedReview.before,
-          `${platform} ${rejectedModifier} unexpectedly opened a Review diff`);
+
+        const assertNativeDiffTransition = async (locator, downModifier, upModifier) => {
+          const before = await modifierPage.evaluate(() => window.__diffCalls.length);
+          const box = await locator.boundingBox();
+          assert(box, `${platform} Rune diff-transition target has no geometry`);
+          await modifierPage.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          if (downModifier) await modifierPage.keyboard.down(downModifier);
+          await modifierPage.mouse.down();
+          if (downModifier !== upModifier) {
+            if (downModifier) await modifierPage.keyboard.up(downModifier);
+            if (upModifier) await modifierPage.keyboard.down(upModifier);
+          }
+          await modifierPage.mouse.up();
+          if (upModifier) await modifierPage.keyboard.up(upModifier);
+          await modifierPage.waitForTimeout(400);
+          assert(await modifierPage.evaluate(() => window.__diffCalls.length) === before,
+            `${platform} Rune diff transition ${downModifier || 'plain'}->${upModifier || 'plain'} opened an IDE diff`);
+          await modifierPage.keyboard.press('Escape');
+        };
+        await assertNativeDiffTransition(
+          modifierPage.getByRole('button', { name: 'src/Edit.kt', exact: true }).first(), null, 'Alt');
+        await assertNativeDiffTransition(
+          modifierPage.getByRole('button', { name: 'README.md', exact: true }).first(), 'Alt', null);
+
+        await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
+        await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        await modifierPage.evaluate(() => { window.__diffCalls = []; });
+        await modifierPage.evaluate(snippets.runeDiffs);
+        await modifierPage.evaluate(() => {
+          const toggle = [...document.querySelectorAll('[data-rune-a11y] button')]
+            .find(button => button._a11yPath?.endsWith('/side-toggle'));
+          toggle?.click();
+        });
+        await modifierPage.locator('#review-tree-rows').waitFor({ timeout: 15000 });
+        const keyboardReviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
+          .filter({ hasText: 'README.md' }).first();
+        await keyboardReviewRow.waitFor({ timeout: 15000 });
+        const keyboardBefore = await modifierPage.evaluate(() => {
+          const row = [...document.querySelectorAll('#review-tree-rows button[role="treeitem"]')]
+            .find(element => element.textContent === 'README.md');
+          const canvas = document.querySelector('canvas[data-rune-canvas]');
+          if (!row || !canvas) return -1;
+          const rect = row.getBoundingClientRect();
+          const proxy = document.createElement('div');
+          proxy.id = '__contract_review_proxy';
+          proxy.setAttribute('role', 'treeitem');
+          proxy.setAttribute('aria-label', row.getAttribute('aria-label') || row.textContent);
+          proxy.textContent = row.textContent;
+          proxy.style.cssText = `position:fixed;pointer-events:none;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;`;
+          document.body.append(proxy);
+          canvas.focus();
+          canvas.setAttribute('aria-activedescendant', proxy.id);
+          return window.__diffCalls.length;
+        });
+        assert(keyboardBefore >= 0, 'Rune Review keyboard fixture is missing');
+        await modifierPage.waitForTimeout(50);
+        await modifierPage.keyboard.press('Enter');
+        await modifierPage.waitForFunction(count => window.__diffCalls.length === count,
+          keyboardBefore + 1, { timeout: 5000 });
+        await modifierPage.waitForTimeout(100);
+        const keyboardActivation = await modifierPage.evaluate(() => {
+          const result = { after: window.__diffCalls.length, call: window.__diffCalls.at(-1) };
+          document.getElementById('__contract_review_proxy')?.remove();
+          document.querySelector('canvas[data-rune-canvas]')?.removeAttribute('aria-activedescendant');
+          return result;
+        });
+        assert(keyboardActivation.after === keyboardBefore + 1 &&
+          keyboardActivation.call?.filePath === 'README.md' &&
+          keyboardActivation.call?.frontend === 'rune-review',
+          `${platform} Rune Review canvas-proxy Enter did not deliver exactly one IDE diff: ${JSON.stringify(keyboardActivation)}`);
+
+        const heldEnter = await keyboardReviewRow.evaluate(element => {
+          const before = window.__diffCalls.length;
+          const keydown = (repeat, altKey = false) => new KeyboardEvent('keydown', {
+            key: 'Enter', repeat, altKey, bubbles: true, cancelable: true, composed: true,
+          });
+          const keyup = (altKey = false) => new KeyboardEvent('keyup', {
+            key: 'Enter', altKey, bubbles: true, cancelable: true, composed: true,
+          });
+          element.dispatchEvent(keydown(false));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+          }));
+          const afterClick = window.__diffCalls.length;
+          element.dispatchEvent(keydown(true));
+          const afterRepeat = window.__diffCalls.length;
+          element.dispatchEvent(keyup());
+          const first = window.__diffCalls.length;
+          element.dispatchEvent(keydown(false));
+          const afterSecondPress = window.__diffCalls.length;
+          let nativeModified = 0;
+          const nativeListener = event => {
+            if (event.type === 'keydown' || event.type === 'click') nativeModified++;
+          };
+          element.addEventListener('keydown', nativeListener);
+          element.addEventListener('click', nativeListener);
+          element.dispatchEvent(keydown(true, true));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, altKey: true,
+          }));
+          element.dispatchEvent(keydown(true));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+          }));
+          element.dispatchEvent(keyup());
+          element.removeEventListener('keydown', nativeListener);
+          element.removeEventListener('click', nativeListener);
+          return {
+            before, first, afterClick, afterRepeat, afterSecondPress, nativeModified,
+            modifiedDelta: window.__diffCalls.length - afterSecondPress,
+          };
+        });
+        assert(heldEnter.first === heldEnter.before + 1 &&
+          heldEnter.afterClick === heldEnter.before && heldEnter.afterRepeat === heldEnter.before &&
+          heldEnter.afterSecondPress === heldEnter.first && heldEnter.modifiedDelta === 0 &&
+          heldEnter.nativeModified >= 4,
+          `${platform} Rune held Enter repeat lifecycle was wrong: ${JSON.stringify(heldEnter)}`);
+
+        const modifiedPendingClick = await keyboardReviewRow.evaluate(element => {
+          const before = window.__diffCalls.length;
+          let native = 0;
+          const listener = () => { native++; };
+          element.addEventListener('click', listener);
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, altKey: true,
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.removeEventListener('click', listener);
+          return { before, after: window.__diffCalls.length, native };
+        });
+        assert(modifiedPendingClick.after === modifiedPendingClick.before && modifiedPendingClick.native >= 1,
+          `${platform} modified pending click delivered IDE instead of native: ${JSON.stringify(modifiedPendingClick)}`);
+
+        const physicalPendingClick = await keyboardReviewRow.evaluate(element => {
+          const before = window.__diffCalls.length;
+          let native = 0;
+          const listener = () => { native++; };
+          element.addEventListener('click', listener);
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 1, button: 0, pointerType: 'mouse',
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          const afterPlain = window.__diffCalls.length;
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 1, button: 0,
+            pointerType: 'mouse', altKey: true,
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.removeEventListener('click', listener);
+          return { before, afterPlain, afterModified: window.__diffCalls.length, native };
+        });
+        assert(physicalPendingClick.afterPlain === physicalPendingClick.before &&
+          physicalPendingClick.afterModified === physicalPendingClick.before &&
+          physicalPendingClick.native >= 2,
+          `${platform} physical click did not cancel pending diff cleanly: ${JSON.stringify(physicalPendingClick)}`);
+
+        const pendingBefore = await modifierPage.evaluate(() => window.__diffCalls.length);
+        await keyboardReviewRow.evaluate(element => {
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+        });
+        const afterKeyUp = await modifierPage.evaluate(() => window.__diffCalls.length);
+        const modifiedPending = await keyboardReviewRow.evaluate(element => {
+          let native = 0;
+          const listener = () => { native++; };
+          element.addEventListener('click', listener);
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, altKey: true,
+          }));
+          element.removeEventListener('click', listener);
+          return { count: window.__diffCalls.length, native };
+        });
+        assert(modifiedPending.count === afterKeyUp && modifiedPending.native >= 1,
+          `${platform} immediate modified pending click was suppressed as a duplicate: ${JSON.stringify(modifiedPending)}`);
+        await modifierPage.waitForTimeout(20);
+        await keyboardReviewRow.evaluate(element => {
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+          }));
+        });
+        const afterIndependent = await modifierPage.evaluate(() => window.__diffCalls.length);
+        assert(afterKeyUp === pendingBefore + 1 && afterIndependent === afterKeyUp + 1,
+          `${platform} retained pending click blocked independent activation: ${JSON.stringify({ pendingBefore, afterKeyUp, afterIndependent })}`);
+
+        const nativeOverlay = await modifierPage.evaluate(() => {
+          const header = document.querySelector('#side-panel button[aria-expanded]');
+          const canvas = document.querySelector('canvas[data-rune-canvas]');
+          const root = document.querySelector('[data-rune-a11y]');
+          if (!header || !canvas || !root) return { error: 'Overlay fixture is missing' };
+          const rect = header.getBoundingClientRect();
+          const button = document.createElement('button');
+          button.textContent = 'Open file';
+          button._a11yPath = '/switcher/sw-command:file.browse';
+          button.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;`;
+          root.append(button);
+          let native = 0;
+          const listener = event => {
+            if (event.type === 'pointerdown' || event.type === 'click') native++;
+          };
+          canvas.addEventListener('pointerdown', listener);
+          canvas.addEventListener('click', listener);
+          const before = window.__diffCalls.length;
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 785, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          canvas.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          canvas.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+          canvas.dispatchEvent(new MouseEvent('click', { ...init, detail: 1, buttons: 0 }));
+          const result = { before, after: window.__diffCalls.length, native };
+          canvas.removeEventListener('pointerdown', listener);
+          canvas.removeEventListener('click', listener);
+          button.remove();
+          return result;
+        });
+        assert(!nativeOverlay.error && nativeOverlay.after === nativeOverlay.before &&
+          nativeOverlay.native >= 2,
+          `${platform} Rune diff stole an overlapping native control: ${JSON.stringify(nativeOverlay)}`);
+
+        const hiddenOverlay = await modifierPage.evaluate(() => {
+          const header = document.querySelector('#side-panel button[aria-expanded]');
+          const canvas = document.querySelector('canvas[data-rune-canvas]');
+          const root = document.querySelector('[data-rune-a11y]');
+          if (!header || !canvas || !root) return { error: 'Hidden overlay fixture is missing' };
+          const rect = header.getBoundingClientRect();
+          const container = document.createElement('div');
+          container.style.cssText = `visibility:hidden;position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;`;
+          const button = document.createElement('button');
+          button.textContent = 'Open file';
+          button._a11yPath = '/switcher/sw-command:file.browse';
+          container.append(button);
+          root.append(container);
+          const before = window.__diffCalls.length;
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 786, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          canvas.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          canvas.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }));
+          canvas.dispatchEvent(new MouseEvent('click', { ...init, detail: 1, buttons: 0 }));
+          const result = { before, after: window.__diffCalls.length, call: window.__diffCalls.at(-1) };
+          container.remove();
+          return result;
+        });
+        assert(!hiddenOverlay.error && hiddenOverlay.after === hiddenOverlay.before + 1 &&
+          hiddenOverlay.call?.filePath === 'README.md' && hiddenOverlay.call?.frontend === 'rune-review',
+          `${platform} hidden overlay caused false diff ambiguity: ${JSON.stringify(hiddenOverlay)}`);
+
+        const keyboardCancellation = await keyboardReviewRow.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 782, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          const before = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          const afterDown = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointercancel', { ...init, buttons: 0 }));
+          const afterCancel = window.__diffCalls.length;
+          element.dispatchEvent(new MouseEvent('click', { ...init, detail: 0, buttons: 0 }));
+          return { before, afterDown, afterCancel, afterClick: window.__diffCalls.length };
+        });
+        assert(keyboardCancellation.afterDown === keyboardCancellation.before &&
+          keyboardCancellation.afterCancel === keyboardCancellation.before &&
+          keyboardCancellation.afterClick === keyboardCancellation.before + 1,
+          `${platform} Rune canceled pointer contaminated keyboard diff: ${JSON.stringify(keyboardCancellation)}`);
+
+        const nonPrimaryUp = await keyboardReviewRow.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 784, pointerType: 'mouse', button: 0,
+          };
+          let nativeUp = false;
+          let nativeClick = false;
+          element.addEventListener('pointerup', () => { nativeUp = true; }, { once: true });
+          element.addEventListener('click', () => { nativeClick = true; }, { once: true });
+          const before = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointerdown', {
+            ...init, buttons: 1, isPrimary: true,
+          }));
+          element.dispatchEvent(new PointerEvent('pointerup', {
+            ...init, buttons: 2, button: 2, isPrimary: false,
+          }));
+          element.dispatchEvent(new PointerEvent('click', {
+            ...init, detail: 1, buttons: 2, button: 2, isPrimary: false,
+          }));
+          return { delta: window.__diffCalls.length - before, nativeUp, nativeClick };
+        });
+        assert(nonPrimaryUp.delta === 0 && nonPrimaryUp.nativeUp && nonPrimaryUp.nativeClick,
+          `${platform} Rune non-primary pointerup was suppressed or delivered to IDE: ${JSON.stringify(nonPrimaryUp)}`);
       } finally {
         await modifierContext.close();
       }
@@ -758,7 +1079,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       ` });
       const linkPage = await linkContext.newPage();
       try {
-        for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
+        for (const modifier of [null, 'Alt', primaryModifier, rejectedModifier]) {
           await linkPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
           await linkPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
           const link = linkPage.locator('[data-rune-a11y] a[aria-description="src/Edit.kt"]').first();
@@ -766,14 +1087,19 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await linkPage.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
           await linkPage.evaluate(snippets.runeFiles);
           await linkPage.evaluate(snippets.runeDiffs);
-          await link.click({ modifiers: [modifier], force: true });
+          await link.click({ modifiers: modifier ? [modifier] : [], force: true });
           await linkPage.waitForTimeout(400);
           const outcome = await linkPage.evaluate(() => ({
             files: window.__fileCalls.length,
             diffs: window.__diffCalls.length,
           }));
-          assert(outcome.files === 0 && outcome.diffs === 0,
-            `${platform} ${modifier} opened a file or diff for a native Markdown link: ${JSON.stringify(outcome)}`);
+          if (modifier === null) {
+            assert(outcome.files === 1 && outcome.diffs === 0,
+              `${platform} plain Markdown link did not open the IDE file: ${JSON.stringify(outcome)}`);
+          } else {
+            assert(outcome.files === 0 && outcome.diffs === 0,
+              `${platform} ${modifier} opened a file or diff for a native Markdown link: ${JSON.stringify(outcome)}`);
+          }
         }
       } finally {
         await linkContext.close();
@@ -908,6 +1234,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           if (test.expected) {
             assert(calls.length === 1 && calls[0] === test.expected,
               `${test.name} was not forwarded exactly once: ${JSON.stringify(calls)}`);
+            await provenance.keyboard.down('Alt');
+            await provenance.mouse.click(...point);
+            await provenance.keyboard.up('Alt');
+            await provenance.waitForTimeout(120);
+            assert(await provenance.evaluate(() => window.__codeCalls.length) === 1,
+              `${test.name} opened a modified code reference instead of native behavior`);
           } else {
             assert(calls.length === 0, `${test.name} triggered code navigation: ${JSON.stringify(calls)}`);
           }
@@ -1229,6 +1561,121 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       }
     };
     await runDispatchContractSuite();
+    const runHeldPhysicalExternalSuite = async () => {
+      for (const altKey of [false, true]) {
+        const physicalContext = await page.context().browser().newContext({
+          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+          viewport: { width: 1500, height: 1000 },
+        });
+        await physicalContext.addInitScript(() => {
+          window.__nativeOpenCalls = [];
+          window.open = (...args) => {
+            window.__nativeOpenCalls.push(args);
+            return 'native';
+          };
+        });
+        const physical = await physicalContext.newPage();
+        try {
+          await physical.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+          await physical.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+          await physical.locator('[data-rune-a11y] a[href="https://example.com"]').first()
+            .waitFor({ timeout: 30000 });
+          await physical.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
+          await physical.evaluate(snippets.runeFiles);
+          await physical.evaluate(snippets.runeExternal);
+          const outcome = await physical.evaluate(altKey => {
+            const anchor = document.querySelector('[data-rune-a11y] a[href="https://example.com"]');
+            const rect = anchor.getBoundingClientRect();
+            anchor.focus();
+            anchor.addEventListener('click', event => {
+              event.preventDefault();
+              window.open('https://example.com/held-physical');
+            });
+            anchor.dispatchEvent(new KeyboardEvent('keydown', {
+              key: 'Enter', bubbles: true, cancelable: true, composed: true,
+            }));
+            anchor.dispatchEvent(new MouseEvent('click', {
+              bubbles: true, cancelable: true, composed: true, detail: 1, button: 0,
+              pointerType: 'mouse', altKey, clientX: rect.left + rect.width / 2,
+              clientY: rect.top + rect.height / 2,
+            }));
+            anchor.dispatchEvent(new KeyboardEvent('keyup', {
+              key: 'Enter', bubbles: true, cancelable: true, composed: true,
+            }));
+            return {
+              external: window.__externalCalls.slice(), files: window.__fileCalls.slice(),
+              native: window.__nativeOpenCalls.map(args => args[0]),
+            };
+          }, altKey);
+          assert(outcome.external.length === 0 && outcome.files.length === 0 &&
+            outcome.native.filter(url => url === 'https://example.com/held-physical').length === 1,
+            `Rune held physical external click lost native window ownership (alt=${altKey}): ${JSON.stringify(outcome)}`);
+        } finally {
+          await physicalContext.close();
+        }
+      }
+    };
+    await runHeldPhysicalExternalSuite();
+    const runHeldPhysicalKeyboardTransitionSuite = async () => {
+      const transitionContext = await page.context().browser().newContext({
+        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+        viewport: { width: 1500, height: 1000 },
+      });
+      await transitionContext.addInitScript(() => {
+        window.__nativeOpenCalls = [];
+        window.open = (...args) => {
+          window.__nativeOpenCalls.push(args);
+          return 'native';
+        };
+      });
+      const transition = await transitionContext.newPage();
+      try {
+        await transition.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+        await transition.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+        await transition.locator('[data-rune-a11y] a[href="https://example.com"]').first()
+          .waitFor({ timeout: 30000 });
+        await transition.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
+        await transition.evaluate(snippets.runeFiles);
+        await transition.evaluate(snippets.runeExternal);
+        const outcome = await transition.evaluate(() => {
+          const anchor = document.querySelector('[data-rune-a11y] a[href="https://example.com"]');
+          const rect = anchor.getBoundingClientRect();
+          anchor.focus();
+          anchor.addEventListener('click', event => {
+            event.preventDefault();
+            window.open('https://example.com/held-physical');
+          });
+          anchor.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          anchor.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 1, button: 0,
+            pointerType: 'mouse', clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          }));
+          // A new keyboard activation before the old keyup must not inherit the cancelled
+          // gesture's native outcome. Its own plain click-time ownership delivers one IDE open.
+          anchor.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+          }));
+          anchor.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          return {
+            external: window.__externalCalls.slice(), files: window.__fileCalls.slice(),
+            native: window.__nativeOpenCalls.map(args => args[0]),
+          };
+        });
+        assert(JSON.stringify(outcome.external) === JSON.stringify(['https://example.com']) &&
+          outcome.files.length === 0 &&
+          outcome.native.filter(url => url === 'https://example.com/held-physical').length === 1,
+          `Rune plain physical-to-keyboard transition inherited stale native ownership: ${JSON.stringify(outcome)}`);
+      } finally {
+        await transitionContext.close();
+      }
+    };
+    await runHeldPhysicalKeyboardTransitionSuite();
     const runKeyboardLinkSuite = async () => {
       for (const target of [
         { description: 'src/Main.kt', file: 'src/Main.kt' },
@@ -2773,7 +3220,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await openReviewPanel(review);
     const reviewRow = review.locator('#review-tree-rows button[role="treeitem"]').filter({ hasText: 'README.md' }).first();
     await reviewRow.waitFor({ timeout: 15000 });
-    await reviewRow.click({ modifiers: ['Alt'], force: true });
+    await reviewRow.click({ force: true });
     await review.waitForFunction(() => window.__diffCalls.length > 0, null, { timeout: 5000 });
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
@@ -2781,7 +3228,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const reviewHeader = review.locator('#side-panel button[aria-expanded]').first();
     const clickReviewHeader = async label => {
       try {
-        await reviewHeader.click({ modifiers: ['Alt'], force: true });
+        await reviewHeader.click({ force: true });
       } catch (error) {
         throw new Error(`${label}: ${error.message}; page=${(await review.locator('body').innerText()).slice(-3000)}`);
       }
@@ -2980,9 +3427,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         }, rows);
       };
       const clickTree = async (x, y) => {
-        await geometry.keyboard.down('Alt');
         await geometry.mouse.click(x, y);
-        await geometry.keyboard.up('Alt');
         await geometry.waitForTimeout(180);
         return geometry.evaluate(() => window.__diffCalls.slice());
       };
@@ -3171,8 +3616,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       const openBrowser = async () => {
         fileAction = 'open browser';
         await files.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
-        await files.evaluate(snippets.runeFiles);
         await files.evaluate(snippets.runeDiffs);
+        await files.evaluate(snippets.runeFiles);
+        await files.evaluate(snippets.runeExternal);
+        await files.evaluate(snippets.runeCode);
         await files.evaluate(snippets.runeCommands.OpenFile);
         await files.waitForFunction(() =>
           document.querySelector('#files-tree-rows') ||
@@ -3190,8 +3637,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         }
         await files.locator('#files-tree-rows').waitFor({ timeout: 15000 });
         fileAction = 'initial rows';
-        await row('notes.md').waitFor({ timeout: 15000 });
-        await row('toolkit').waitFor({ timeout: 15000 });
+        await row('notes.md').waitFor({ state: 'attached', timeout: 15000 });
+        await row('toolkit').waitFor({ state: 'attached', timeout: 15000 });
         await files.waitForTimeout(500);
       };
       await openBrowser();
@@ -3203,73 +3650,60 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await row('notes.md').evaluateAll(elements => elements.slice(1).forEach(element => element.remove()));
       assert(await row('notes.md').count() === 1, 'Duplicate-label cleanup failed');
 
-      await clickRow('toolkit');
+      // Modified directory clicks keep OpenCode's native expansion and send no IDE callback.
+      await clickRow('toolkit', ['Alt']);
       await assertExpanded('toolkit', true);
       await assertCalls([]);
       await row('toolkit.sh').waitFor({ timeout: 5000 });
-      await clickRow('toolkit.sh', ['Alt']);
+
+      // A plain file click opens the exact IDE editor without a native Rune tab.
+      await clickRow('toolkit.sh');
       await files.waitForFunction(() => window.__fileCalls.length === 1, null, { timeout: 5000 });
       await assertCalls(['toolkit/toolkit.sh']);
       assert(await files.locator('[data-rune-a11y] button[role="tab"]')
         .filter({ hasText: /^toolkit.sh$/ }).count() === 0,
-      'Modified nested Rune file row also opened a native file tab');
+      'Plain nested Rune file row also opened a native file tab');
 
       await clickRow('toolkit', ['Alt']);
+      await assertExpanded('toolkit', false);
+      await assertCalls(['toolkit/toolkit.sh']);
+
+      // A plain directory click reveals Project View and suppresses native expansion.
+      await clickRow('toolkit');
       await files.waitForFunction(() => window.__fileCalls.length === 2, null, { timeout: 5000 });
       await assertExpanded('toolkit', false);
       await assertCalls(['toolkit/toolkit.sh', 'toolkit/']);
-      await clickRow('toolkit');
+
+      // Modified directory clicks expand natively without another IDE callback.
+      await clickRow('toolkit', ['Alt']);
       await assertExpanded('toolkit', true);
       await assertCalls(['toolkit/toolkit.sh', 'toolkit/']);
 
       const expectedCalls = ['toolkit/toolkit.sh', 'toolkit/'];
       for (const name of fileSpecialNames) {
         expectedCalls.push(name);
-        await clickRow(name, ['Alt']);
+        await clickRow(name);
         await files.waitForFunction(count => window.__fileCalls.length === count,
           expectedCalls.length, { timeout: 5000 });
       }
       if (fileNestedSpecialName) {
         expectedCalls.push(fileNestedSpecialName);
-        await clickRow(fileNestedSpecialName.split('/').pop(), ['Alt']);
+        await clickRow(fileNestedSpecialName.split('/').pop());
         await files.waitForFunction(count => window.__fileCalls.length === count,
           expectedCalls.length, { timeout: 5000 });
       }
       await assertCalls(expectedCalls);
 
       expectedCalls.push('notes.md');
-      await clickRow('notes.md', ['Alt']);
-      await files.waitForFunction(count => window.__fileCalls.length === count,
-        expectedCalls.length, { timeout: 5000 });
-      expectedCalls.push('notes.md');
-      await clickRow('notes.md', [primaryModifier]);
+      await clickRow('notes.md');
       await files.waitForFunction(count => window.__fileCalls.length === count,
         expectedCalls.length, { timeout: 5000 });
       await assertCalls(expectedCalls);
       assert(await files.locator('[data-rune-a11y] button[role="tab"]')
         .filter({ hasText: /^notes.md$/ }).count() === 0,
-      'Modified Rune file row also opened a native file tab');
+      'Plain Rune file row also opened a native file tab');
 
-      // Releasing the modifier between pointer-down and click must not lose the file-row intent.
-      const releaseRow = row('notes.md');
-      await releaseRow.scrollIntoViewIfNeeded();
-      const releaseBox = await releaseRow.boundingBox();
-      assert(releaseBox, 'Rune modifier-release row has no click geometry');
-      expectedCalls.push('notes.md');
-      await files.keyboard.down('Alt');
-      await files.mouse.move(releaseBox.x + releaseBox.width / 2, releaseBox.y + releaseBox.height / 2);
-      await files.mouse.down();
-      await files.keyboard.up('Alt');
-      await files.mouse.up();
-      await files.waitForFunction(count => window.__fileCalls.length === count,
-        expectedCalls.length, { timeout: 5000 });
-      await files.waitForTimeout(500);
-      await assertCalls(expectedCalls);
-      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
-        .filter({ hasText: /^notes.md$/ }).count() === 0,
-      'Modifier release turned an IDE file request into a native Rune tab');
-
-      // Intermediate pointer motion is not a stale destination when the click ends on the same row.
+      // Intermediate pointer motion is not stale when a plain click ends on the same row.
       const moveRow = row('notes.md');
       await moveRow.scrollIntoViewIfNeeded();
       const moveBox = await moveRow.boundingBox();
@@ -3277,29 +3711,195 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       const moveX = moveBox.x + moveBox.width / 2;
       const moveY = moveBox.y + moveBox.height / 2;
       expectedCalls.push('notes.md');
-      await files.keyboard.down('Alt');
       await files.mouse.move(moveX, moveY);
       await files.mouse.down();
       await files.mouse.move(moveX + 20, moveY, { steps: 4 });
       await files.mouse.move(moveX, moveY, { steps: 4 });
       await files.mouse.up();
-      await files.keyboard.up('Alt');
       await files.waitForFunction(count => window.__fileCalls.length === count,
         expectedCalls.length, { timeout: 5000 });
       await files.waitForTimeout(500);
       await assertCalls(expectedCalls);
       assert(await files.locator('[data-rune-a11y] button[role="tab"]')
         .filter({ hasText: /^notes.md$/ }).count() === 0,
-      'Pointer motion opened a duplicate native Rune tab');
+      'Plain pointer motion opened a duplicate native Rune tab');
 
-      await clickRow('notes.md');
+      // Releasing a modifier between pointer-down and click preserves native OpenCode behavior.
+      const releaseRow = row('notes.md');
+      await releaseRow.scrollIntoViewIfNeeded();
+      const releaseBox = await releaseRow.boundingBox();
+      assert(releaseBox, 'Rune modifier-release row has no click geometry');
+      await files.keyboard.down(primaryModifier);
+      await files.mouse.move(releaseBox.x + releaseBox.width / 2, releaseBox.y + releaseBox.height / 2);
+      await files.mouse.down();
+      await files.keyboard.up(primaryModifier);
+      await files.mouse.up();
       await files.waitForFunction(() =>
         [...document.querySelectorAll('[data-rune-a11y] button[role="tab"]')]
           .some(element => element.textContent === 'notes.md'),
       null, { timeout: 5000 });
+      await files.waitForTimeout(500);
       await assertCalls(expectedCalls);
+      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
+        .filter({ hasText: /^notes.md$/ }).count() === 1,
+      'Modified release did not preserve native Rune behavior');
 
       await openBrowser();
+
+      if (await row('toolkit').getAttribute('aria-expanded') === 'true') {
+        await clickRow('toolkit', [primaryModifier]);
+        await assertExpanded('toolkit', false);
+        await assertCalls([]);
+      }
+      fileAction = 'keyboard directory';
+      const keyboardDirectoryBefore = await files.evaluate(() => {
+        const row = [...document.querySelectorAll('#files-tree-rows button[role="treeitem"]')]
+          .find(element => element.textContent === 'toolkit');
+        const canvas = document.querySelector('canvas[data-rune-canvas]');
+        if (!row || !canvas) return -1;
+        const rect = row.getBoundingClientRect();
+        const proxy = document.createElement('div');
+        proxy.id = '__contract_directory_proxy';
+        proxy.setAttribute('role', 'treeitem');
+        proxy.setAttribute('aria-label', row.getAttribute('aria-label') || row.textContent);
+        proxy.textContent = row.textContent;
+        proxy.style.cssText = `position:fixed;pointer-events:none;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;`;
+        document.body.append(proxy);
+        canvas.focus();
+        canvas.setAttribute('aria-activedescendant', proxy.id);
+        return window.__fileCalls.length;
+      });
+      assert(keyboardDirectoryBefore >= 0, 'Rune directory keyboard fixture is missing');
+      await files.waitForTimeout(50);
+      assert(await row('toolkit').getAttribute('aria-expanded') === 'false',
+        'Rune directory keyboard fixture did not start collapsed');
+      await files.keyboard.press('Enter');
+      await files.waitForFunction(count => window.__fileCalls.length === count,
+        keyboardDirectoryBefore + 1, { timeout: 5000 });
+      await files.waitForTimeout(100);
+      assert(await files.evaluate(() => window.__fileCalls.length) === keyboardDirectoryBefore + 1 &&
+        await files.evaluate(() => window.__fileCalls.at(-1)?.href) === 'toolkit/' &&
+        await files.evaluate(() => window.__diffCalls.length) === 0,
+        'Rune canvas-proxy Enter on a directory did not deliver exactly one Project View request');
+      await assertExpanded('toolkit', false);
+      await files.evaluate(() => {
+        document.getElementById('__contract_directory_proxy')?.remove();
+        document.querySelector('canvas[data-rune-canvas]')?.removeAttribute('aria-activedescendant');
+        window.__fileCalls = []; window.__diffCalls = [];
+      });
+
+      const heldDirectory = await row('toolkit').evaluate(element => {
+        element.focus();
+        const before = window.__fileCalls.length;
+        const keydown = (repeat, altKey = false) => new KeyboardEvent('keydown', {
+          key: 'Enter', repeat, altKey, bubbles: true, cancelable: true, composed: true,
+        });
+        const keyup = (altKey = false) => new KeyboardEvent('keyup', {
+          key: 'Enter', altKey, bubbles: true, cancelable: true, composed: true,
+        });
+        element.dispatchEvent(keydown(false));
+        element.dispatchEvent(new MouseEvent('click', {
+          bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+        }));
+        const afterClick = window.__fileCalls.length;
+        element.dispatchEvent(keydown(true));
+        const afterRepeat = window.__fileCalls.length;
+        element.dispatchEvent(keyup());
+        const first = window.__fileCalls.length;
+        element.dispatchEvent(keydown(false));
+        const afterSecondPress = window.__fileCalls.length;
+        const expandedAfterHeld = element.getAttribute('aria-expanded');
+        const literalPaths = window.__fileCalls.every(call => call.href === 'toolkit/' && call.literal);
+        let nativeModified = 0;
+        const nativeListener = event => {
+          if (event.type === 'keydown' || event.type === 'click') nativeModified++;
+        };
+        element.addEventListener('keydown', nativeListener);
+        element.addEventListener('click', nativeListener);
+        element.dispatchEvent(keydown(true, true));
+        element.dispatchEvent(new MouseEvent('click', {
+          bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, altKey: true,
+        }));
+        const expandedAfterModified = element.getAttribute('aria-expanded');
+        element.dispatchEvent(keydown(true));
+        element.dispatchEvent(new MouseEvent('click', {
+          bubbles: true, cancelable: true, composed: true, detail: 0, button: 0,
+        }));
+        element.dispatchEvent(keyup());
+        element.removeEventListener('keydown', nativeListener);
+        element.removeEventListener('click', nativeListener);
+        return {
+          before, first, afterClick, afterRepeat, afterSecondPress, expandedAfterHeld,
+          expandedAfterModified, literalPaths, nativeModified,
+          modifiedDelta: window.__fileCalls.length - afterSecondPress,
+        };
+      });
+      assert(heldDirectory.first === heldDirectory.before + 1 &&
+        heldDirectory.afterClick === heldDirectory.before &&
+        heldDirectory.afterRepeat === heldDirectory.before &&
+        heldDirectory.afterSecondPress === heldDirectory.first &&
+        heldDirectory.expandedAfterHeld === 'false' && heldDirectory.expandedAfterModified === 'true' &&
+        heldDirectory.literalPaths && heldDirectory.nativeModified >= 4 &&
+        heldDirectory.modifiedDelta === 0,
+        `Rune held directory Enter repeat lifecycle was wrong: ${JSON.stringify(heldDirectory)}`);
+      const physicalHeldClick = await row('toolkit').evaluate(element => {
+        element.focus();
+        const before = window.__fileCalls.length;
+        let native = 0;
+        const listener = () => { native++; };
+        element.addEventListener('click', listener);
+        const gesture = altKey => {
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 1, button: 0,
+            pointerType: 'mouse', altKey,
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+        };
+        gesture(false);
+        const afterPlain = window.__fileCalls.length;
+        gesture(true);
+        element.removeEventListener('click', listener);
+        return { before, afterPlain, afterModified: window.__fileCalls.length, native };
+      });
+      assert(physicalHeldClick.afterPlain === physicalHeldClick.before &&
+        physicalHeldClick.afterModified === physicalHeldClick.before && physicalHeldClick.native >= 2,
+        `Rune physical click did not cancel held file gesture cleanly: ${JSON.stringify(physicalHeldClick)}`);
+      await files.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+
+      // Both modifier transition directions keep directory delivery and native expansion on the
+      // same side of the ownership decision.
+      const transitionDirectory = row('toolkit');
+      await transitionDirectory.scrollIntoViewIfNeeded();
+      if (await transitionDirectory.getAttribute('aria-expanded') === 'true') {
+        await clickRow('toolkit', [primaryModifier]);
+        await assertExpanded('toolkit', false);
+      }
+      const directoryCallsBefore = await files.evaluate(() => window.__fileCalls.length);
+      const directoryBox = await transitionDirectory.boundingBox();
+      assert(directoryBox, 'Rune directory-transition row has no click geometry');
+      await files.mouse.move(directoryBox.x + directoryBox.width / 2,
+        directoryBox.y + directoryBox.height / 2);
+      await files.mouse.down();
+      await files.keyboard.down(primaryModifier);
+      await files.mouse.up();
+      await files.keyboard.up(primaryModifier);
+      await assertExpanded('toolkit', true);
+      assert(await files.evaluate(() => window.__fileCalls.length) === directoryCallsBefore,
+        'Plain-to-modified directory click also revealed Project View');
+
+      await files.keyboard.down(primaryModifier);
+      await files.mouse.down();
+      await files.keyboard.up(primaryModifier);
+      await files.mouse.up();
+      await assertExpanded('toolkit', false);
+      assert(await files.evaluate(() => window.__fileCalls.length) === directoryCallsBefore,
+        'Modified-to-plain directory click also revealed Project View');
+
       const pointForRow = (text = 'toolkit') => row(text).evaluate(element => {
         const rect = element.getBoundingClientRect();
         return {
@@ -3312,7 +3912,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         await files.evaluate(({ type, point }) => {
           const init = {
             bubbles: true, cancelable: true, composed: true,
-            clientX: point.clientX, clientY: point.clientY, altKey: true,
+            clientX: point.clientX, clientY: point.clientY, altKey: false,
           };
           const event = type === 'click'
             ? new MouseEvent(type, { ...init, detail: 1, button: 0, buttons: 0 })
@@ -3378,7 +3978,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await dispatch('click', point);
       await assertCalls([]);
       await files.evaluate(() => window.__unknownRow.remove());
-      console.log('PASS Rune file-browser modified navigation and native plain behavior');
+      console.log('PASS Rune file-browser plain IDE navigation and modified native behavior');
     } catch (error) {
       const diagnostic = await files.evaluate(() => ({
         calls: window.__fileCalls,
