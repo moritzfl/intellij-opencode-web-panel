@@ -167,7 +167,7 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                   }
                 }
-                const pane = document.querySelector('section[aria-label="Review"]');
+                const pane = document.querySelector('#side-panel');
                 const headerButton = pane?.querySelector('button[aria-expanded]');
                 if (pane && headerButton && contains(headerButton, event)) {
                   const path = reviewHeaderPath(pane);
@@ -419,6 +419,10 @@ internal object OpenCodeRuneNavigationScripts {
                 const scopeButtonAt = (event) => {
                   const panel = document.querySelector('#side-panel');
                   if (!panel) return null;
+                  const identified = [...panel.querySelectorAll('button')].find(button =>
+                    /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || '') &&
+                    contains(button, event));
+                  if (identified) return identified;
                   const panelRect = panel.getBoundingClientRect();
                   return [...panel.querySelectorAll('button')].find(button => {
                     if (!contains(button, event) || button.hasAttribute('aria-expanded')) {
@@ -475,6 +479,10 @@ internal object OpenCodeRuneNavigationScripts {
                   const focused = focusedElement(event);
                   const panel = document.querySelector('#side-panel');
                   if (!focused || !panel) return null;
+                  const identified = [...panel.querySelectorAll('button')].find(button =>
+                    /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || '') &&
+                    sameGeometry(button, focused));
+                  if (identified) return identified;
                   const panelRect = panel.getBoundingClientRect();
                   return [...panel.querySelectorAll('button')].find(button => {
                     const rect = button.getBoundingClientRect();

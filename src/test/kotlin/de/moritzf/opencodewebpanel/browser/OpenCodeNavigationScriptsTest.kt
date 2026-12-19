@@ -219,7 +219,10 @@ class OpenCodeNavigationScriptsTest {
             script.contains("button.parentElement?.hasAttribute('data-rune-scroll-content')"),
         )
         assertTrue(script.contains("button.parentElement?.id === 'timeline'"))
+        assertTrue(script.contains("document.querySelector('#side-panel')"))
+        assertTrue(script.contains("/(?:review-mode-btn|narrow-review-scope)$/"))
         assertFalse(script.contains("button.closest('[data-rune-scroll-content]')"))
+        assertFalse(script.contains("section[aria-label=\"Review\"]"))
         assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
     }
 
