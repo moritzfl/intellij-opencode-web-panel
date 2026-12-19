@@ -196,7 +196,10 @@ internal class OpenCodePanelInjections(
                     enabled = true,
                     openFileCallback =
                         query(OpenCodeUiSetting.FILE_LINK_NAVIGATION)
-                            .inject("rawHref + '\\n' + directory + '\\n' + partID"),
+                            .inject(
+                                "(typeof payload !== 'undefined' && payload ? payload : " +
+                                    "rawHref + '\\n' + directory + '\\n' + partID)",
+                            ),
                     rune = !isSolidWebUi(),
                 )
             },

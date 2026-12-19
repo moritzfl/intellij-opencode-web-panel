@@ -1,4 +1,4 @@
-async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
+async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
@@ -1725,6 +1725,37 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
         JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
     assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
       'Rune external link was not forwarded');
+
+    // Ordinary links retain drag rejection; only modified file-tree rows tolerate intermediate motion.
+    const dragContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 1500, height: 1000 },
+    });
+    try {
+      const dragPage = await dragContext.newPage();
+      await dragPage.goto(rune.url());
+      await dragPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      const dragLink = dragPage.locator('[data-rune-a11y] a[aria-description="src/Main.kt"]').first();
+      await dragLink.waitFor();
+      await dragPage.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+      await dragPage.evaluate(snippets.runeFiles);
+      await dragLink.scrollIntoViewIfNeeded();
+      const dragBox = await dragLink.boundingBox();
+      assert(dragBox, 'Rune ordinary-link drag target has no geometry');
+      const dragX = dragBox.x + dragBox.width / 2;
+      const dragY = dragBox.y + dragBox.height / 2;
+      await dragPage.mouse.move(dragX, dragY);
+      await dragPage.mouse.down();
+      await dragPage.mouse.move(dragX + 20, dragY, { steps: 4 });
+      await dragPage.mouse.move(dragX, dragY, { steps: 4 });
+      await dragPage.mouse.up();
+      await dragPage.waitForTimeout(250);
+      assert(await dragPage.evaluate(() => window.__fileCalls.length) === 0 &&
+        await dragPage.evaluate(() => window.__diffCalls.length) === 0,
+      'Ordinary Rune link drag-away/back opened a destination');
+    } finally {
+      await dragContext.close();
+    }
     step = 'code';
     await rune.evaluate(() => { window.__codeCalls = []; });
     await rune.evaluate(snippets.runeCode);
@@ -3076,7 +3107,7 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
     step = 'file-browser';
     const fileContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
+      viewport: { width: 1500, height: 1200 },
     });
     const files = await fileContext.newPage();
     let fileAction = 'setup';
@@ -3091,15 +3122,12 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
       await files.goto(`${origin}/?session=${encodeURIComponent(fileSession.id)}&directory=${encodeURIComponent(fileWorkspace)}`);
       await files.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
       await files.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
-      await files.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
-      await files.evaluate(snippets.runeFiles);
-      await files.evaluate(snippets.runeDiffs);
       const primaryModifier = await files.evaluate(() =>
         /Mac|iPhone|iPod|iPad/.test(navigator.platform) ? 'Meta' : 'Control');
       const row = text => {
         const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         return files.locator('#files-tree-rows button[role="treeitem"]')
-          .filter({ hasText: new RegExp(`^${escaped}$`) }).first();
+          .filter({ hasText: new RegExp(`^${escaped}$`) });
       };
       const clickPath = async (suffix, modifiers = []) => {
         const handle = await files.evaluateHandle(path =>
@@ -3124,10 +3152,10 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
       const assertCalls = async expected => {
         fileAction = `calls ${expected.join(',')}`;
         const calls = await files.evaluate(() => window.__fileCalls.map(call => ({
-          href: call.href, directory: call.directory, partID: call.partID,
+          href: call.href, directory: call.directory, partID: call.partID, literal: call.literal,
         })));
         assert(JSON.stringify(calls.map(call => call.href)) === JSON.stringify(expected) &&
-          calls.every(call => call.directory === fileWorkspace && call.partID === '') &&
+          calls.every(call => call.directory === fileWorkspace && call.partID === '' && call.literal === true) &&
           await files.evaluate(() => window.__diffCalls.length) === 0,
         `Rune file-browser callbacks were wrong: ${JSON.stringify({ calls, expected })}`);
       };
@@ -3140,20 +3168,40 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
         }, { text, expected }, { timeout: 5000 });
       };
 
-      fileAction = 'open browser';
-      await files.evaluate(snippets.runeCommands.OpenFile);
-      if (!(await files.locator('#files-tree-rows').count())) {
-        await files.keyboard.type('open file');
+      const openBrowser = async () => {
+        fileAction = 'open browser';
+        await files.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+        await files.evaluate(snippets.runeFiles);
+        await files.evaluate(snippets.runeDiffs);
+        await files.evaluate(snippets.runeCommands.OpenFile);
         await files.waitForFunction(() =>
+          document.querySelector('#files-tree-rows') ||
           [...document.querySelectorAll('[data-rune-a11y] button')]
-            .some(element => element._a11yPath?.endsWith('/sw-command:file.browse')),
+            .some(element => element._a11yPath?.endsWith('/switcher-input')),
         null, { timeout: 5000 });
-        await clickPath('/sw-command:file.browse');
-      }
-      fileAction = 'initial rows';
-      await row('notes.md').waitFor({ timeout: 15000 });
-      await row('toolkit').waitFor({ timeout: 15000 });
-      await files.waitForTimeout(500);
+        if (!(await files.locator('#files-tree-rows').count())) {
+          await files.keyboard.type('open file');
+          await files.waitForFunction(() =>
+            [...document.querySelectorAll('[data-rune-a11y] button')]
+              .some(element => element._a11yPath?.endsWith('/sw-command:file.browse')),
+          null, { timeout: 5000 });
+          await files.waitForTimeout(250);
+          await clickPath('/sw-command:file.browse');
+        }
+        await files.locator('#files-tree-rows').waitFor({ timeout: 15000 });
+        fileAction = 'initial rows';
+        await row('notes.md').waitFor({ timeout: 15000 });
+        await row('toolkit').waitFor({ timeout: 15000 });
+        await files.waitForTimeout(500);
+      };
+      await openBrowser();
+      await row('notes.md').evaluate(element => {
+        const duplicate = element.cloneNode(true);
+        element.parentElement.appendChild(duplicate);
+      });
+      assert(await row('notes.md').count() === 2, 'Duplicate-label fixture was not detected');
+      await row('notes.md').evaluateAll(elements => elements.slice(1).forEach(element => element.remove()));
+      assert(await row('notes.md').count() === 1, 'Duplicate-label cleanup failed');
 
       await clickRow('toolkit');
       await assertExpanded('toolkit', true);
@@ -3174,21 +3222,162 @@ async (page, { origin, workspace, fileWorkspace, authorization, snippets }) => {
       await assertExpanded('toolkit', true);
       await assertCalls(['toolkit/toolkit.sh', 'toolkit/']);
 
+      const expectedCalls = ['toolkit/toolkit.sh', 'toolkit/'];
+      for (const name of fileSpecialNames) {
+        expectedCalls.push(name);
+        await clickRow(name, ['Alt']);
+        await files.waitForFunction(count => window.__fileCalls.length === count,
+          expectedCalls.length, { timeout: 5000 });
+      }
+      if (fileNestedSpecialName) {
+        expectedCalls.push(fileNestedSpecialName);
+        await clickRow(fileNestedSpecialName.split('/').pop(), ['Alt']);
+        await files.waitForFunction(count => window.__fileCalls.length === count,
+          expectedCalls.length, { timeout: 5000 });
+      }
+      await assertCalls(expectedCalls);
+
+      expectedCalls.push('notes.md');
       await clickRow('notes.md', ['Alt']);
-      await files.waitForFunction(() => window.__fileCalls.length === 3, null, { timeout: 5000 });
+      await files.waitForFunction(count => window.__fileCalls.length === count,
+        expectedCalls.length, { timeout: 5000 });
+      expectedCalls.push('notes.md');
       await clickRow('notes.md', [primaryModifier]);
-      await files.waitForFunction(() => window.__fileCalls.length === 4, null, { timeout: 5000 });
-      await assertCalls(['toolkit/toolkit.sh', 'toolkit/', 'notes.md', 'notes.md']);
+      await files.waitForFunction(count => window.__fileCalls.length === count,
+        expectedCalls.length, { timeout: 5000 });
+      await assertCalls(expectedCalls);
       assert(await files.locator('[data-rune-a11y] button[role="tab"]')
         .filter({ hasText: /^notes.md$/ }).count() === 0,
       'Modified Rune file row also opened a native file tab');
+
+      // Releasing the modifier between pointer-down and click must not lose the file-row intent.
+      const releaseRow = row('notes.md');
+      await releaseRow.scrollIntoViewIfNeeded();
+      const releaseBox = await releaseRow.boundingBox();
+      assert(releaseBox, 'Rune modifier-release row has no click geometry');
+      expectedCalls.push('notes.md');
+      await files.keyboard.down('Alt');
+      await files.mouse.move(releaseBox.x + releaseBox.width / 2, releaseBox.y + releaseBox.height / 2);
+      await files.mouse.down();
+      await files.keyboard.up('Alt');
+      await files.mouse.up();
+      await files.waitForFunction(count => window.__fileCalls.length === count,
+        expectedCalls.length, { timeout: 5000 });
+      await files.waitForTimeout(500);
+      await assertCalls(expectedCalls);
+      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
+        .filter({ hasText: /^notes.md$/ }).count() === 0,
+      'Modifier release turned an IDE file request into a native Rune tab');
+
+      // Intermediate pointer motion is not a stale destination when the click ends on the same row.
+      const moveRow = row('notes.md');
+      await moveRow.scrollIntoViewIfNeeded();
+      const moveBox = await moveRow.boundingBox();
+      assert(moveBox, 'Rune pointer-motion row has no click geometry');
+      const moveX = moveBox.x + moveBox.width / 2;
+      const moveY = moveBox.y + moveBox.height / 2;
+      expectedCalls.push('notes.md');
+      await files.keyboard.down('Alt');
+      await files.mouse.move(moveX, moveY);
+      await files.mouse.down();
+      await files.mouse.move(moveX + 20, moveY, { steps: 4 });
+      await files.mouse.move(moveX, moveY, { steps: 4 });
+      await files.mouse.up();
+      await files.keyboard.up('Alt');
+      await files.waitForFunction(count => window.__fileCalls.length === count,
+        expectedCalls.length, { timeout: 5000 });
+      await files.waitForTimeout(500);
+      await assertCalls(expectedCalls);
+      assert(await files.locator('[data-rune-a11y] button[role="tab"]')
+        .filter({ hasText: /^notes.md$/ }).count() === 0,
+      'Pointer motion opened a duplicate native Rune tab');
 
       await clickRow('notes.md');
       await files.waitForFunction(() =>
         [...document.querySelectorAll('[data-rune-a11y] button[role="tab"]')]
           .some(element => element.textContent === 'notes.md'),
       null, { timeout: 5000 });
-      await assertCalls(['toolkit/toolkit.sh', 'toolkit/', 'notes.md', 'notes.md']);
+      await assertCalls(expectedCalls);
+
+      await openBrowser();
+      const pointForRow = (text = 'toolkit') => row(text).evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        return {
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+          top: element.style.top,
+        };
+      });
+      const dispatch = async (type, point) => {
+        await files.evaluate(({ type, point }) => {
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: point.clientX, clientY: point.clientY, altKey: true,
+          };
+          const event = type === 'click'
+            ? new MouseEvent(type, { ...init, detail: 1, button: 0, buttons: 0 })
+            : new PointerEvent(type, {
+              ...init, pointerId: 91, pointerType: 'mouse', isPrimary: true,
+              button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+            });
+          document.querySelector('canvas[data-rune-canvas]').dispatchEvent(event);
+        }, { type, point });
+        await files.waitForTimeout(80);
+      };
+
+      let point = await pointForRow();
+      await dispatch('pointerdown', point);
+      await row('toolkit').evaluate(element => {
+        element.style.top = `${element.getBoundingClientRect().top + 140}px`;
+      });
+      await dispatch('pointerup', point);
+      await dispatch('click', point);
+      await assertCalls([]);
+      await row('toolkit').evaluate((element, top) => { element.style.top = top; }, point.top);
+
+      point = await pointForRow();
+      await dispatch('pointerdown', point);
+      await dispatch('pointercancel', point);
+      await dispatch('click', point);
+      await assertCalls([]);
+
+      const downPoint = await pointForRow('toolkit');
+      const otherPoint = await pointForRow('notes.md');
+      await dispatch('pointerdown', downPoint);
+      await dispatch('pointermove', otherPoint);
+      await dispatch('pointerup', otherPoint);
+      await dispatch('click', otherPoint);
+      await assertCalls([]);
+
+      await files.evaluate(() => {
+        const tree = document.querySelector('#files-tree-rows');
+        for (const existing of tree.querySelectorAll('button[role="treeitem"]')) {
+          existing.style.display = 'none';
+        }
+        const row = document.createElement('button');
+        row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-expanded', 'false');
+        row.textContent = 'unknown';
+        row._a11yPath = '/unknown';
+        row.style.cssText = 'position:absolute;left:625px;top:209px;width:217px;height:28px;';
+        tree.appendChild(row);
+        window.__unknownRow = row;
+      });
+      point = await pointForRow('unknown');
+      const unknownHits = await files.evaluate(({ x, y }) =>
+        [...document.querySelectorAll('#files-tree-rows button[role="treeitem"]')].filter(row => {
+          const style = getComputedStyle(row);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          const rect = row.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && x >= rect.left && x <= rect.right &&
+            y >= rect.top && y <= rect.bottom;
+        }).length, { x: point.clientX, y: point.clientY });
+      assert(unknownHits === 1, `Unknown-path fixture had ${unknownHits} geometric hits`);
+      await dispatch('pointerdown', point);
+      await dispatch('pointerup', point);
+      await dispatch('click', point);
+      await assertCalls([]);
+      await files.evaluate(() => window.__unknownRow.remove());
       console.log('PASS Rune file-browser modified navigation and native plain behavior');
     } catch (error) {
       const diagnostic = await files.evaluate(() => ({

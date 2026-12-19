@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.server
 
+import com.google.gson.JsonObject
 import com.sun.net.httpserver.HttpServer
 import java.io.File
 import java.net.InetAddress
@@ -1392,6 +1393,149 @@ class OpenCodeServerProtocolTest {
                 listOf(base.toString()),
                 allowDirectory = true,
             ),
+        )
+    }
+
+    @Test
+    fun openFileLinkPayloadMarksLiteralFileBrowserPaths() {
+        fun json(href: String) =
+            JsonObject().apply {
+                addProperty("href", href)
+                addProperty("basePath", "/tmp/project")
+                addProperty("partID", "")
+                addProperty("literal", true)
+            }
+
+        val payload =
+            OpenCodeServerProtocol.parseOpenFileLinkPayload(json("toolkit/100% #?:.md").toString())
+        assertNotNull(payload)
+        assertEquals("toolkit/100% #?:.md", payload!!.href)
+        assertEquals("/tmp/project", payload.basePath)
+        assertNull(payload.partID)
+        assertTrue(payload.literal)
+
+        val newlinePayload =
+            OpenCodeServerProtocol.parseOpenFileLinkPayload(json("line\nbreak.md").toString())
+        assertEquals("line\nbreak.md", newlinePayload!!.href)
+        assertTrue(newlinePayload.literal)
+        assertFalse(
+            OpenCodeServerProtocol.parseOpenFileLinkPayload("notes.md\n/tmp/project")!!.literal,
+        )
+    }
+
+    @Test
+    fun resolveLiteralFileLinkPreservesPercentAndFragmentNames() {
+        val base = tempDir("opencode-literal-percent")
+        val directory = Files.createDirectory(base.resolve("toolkit"))
+        val names = listOf("100%.md", "100%20.md", "notes#1.md", "percent%25.md", "\u202Enotes.md")
+        val files = names.associateWith { Files.writeString(base.resolve(it), "literal") }
+        Files.writeString(base.resolve("notes"), "wrong fragment target")
+        Files.writeString(base.resolve("notes.md"), "wrong bidi target")
+
+        for ((name, file) in files) {
+            assertEquals(
+                name,
+                file.normalize(),
+                OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                        name,
+                        listOf(base.toString()),
+                    )
+                    ?.path,
+            )
+        }
+        assertEquals(
+            directory.normalize(),
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    "toolkit/",
+                    listOf(base.toString()),
+                    allowDirectory = true,
+                )
+                ?.path,
+        )
+        assertNull(
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                "toolkit/",
+                listOf(base.toString()),
+            ),
+        )
+        assertNull(
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                "missing/100%.md",
+                listOf(base.toString()),
+            ),
+        )
+    }
+
+    @Test
+    fun resolveLiteralFileLinkPreservesWhitespaceInBasePaths() {
+        assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val root = tempDir("opencode-literal-bases")
+        val trailingBase = Files.createDirectory(root.resolve("work "))
+        val leadingBase = Files.createDirectory(root.resolve(" leading"))
+        val trailingCollision = Files.createDirectory(root.resolve("work"))
+        val leadingCollision = Files.createDirectory(root.resolve("leading"))
+        val trailingFile = Files.writeString(trailingBase.resolve("notes.md"), "trailing")
+        val leadingFile = Files.writeString(leadingBase.resolve("notes.md"), "leading")
+        Files.writeString(trailingCollision.resolve("notes.md"), "wrong trailing base")
+        Files.writeString(leadingCollision.resolve("notes.md"), "wrong leading base")
+
+        assertEquals(
+            trailingFile.normalize(),
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    "notes.md",
+                    listOf(trailingBase.toString()),
+                )
+                ?.path,
+        )
+        assertEquals(
+            leadingFile.normalize(),
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    "notes.md",
+                    listOf(leadingBase.toString()),
+                )
+                ?.path,
+        )
+        assertEquals(
+            trailingFile.normalize(),
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    "notes.md",
+                    emptyList(),
+                    guestToHostPrefixes = listOf("/guest" to trailingBase.toString()),
+                )
+                ?.path,
+        )
+    }
+
+    @Test
+    fun resolveLiteralFileLinkPreservesUnixQueryAndLocatorNames() {
+        assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val base = tempDir("opencode-literal-unix")
+        val directory = Files.createDirectory(base.resolve("toolkit"))
+        val names = listOf("what?.md", "line.md:42", " notes.md ", "line\nbreak.md", "   ")
+        val files = names.associateWith { Files.writeString(base.resolve(it), "literal") }
+        val nested = Files.writeString(directory.resolve("100% #?:.md"), "nested literal")
+        Files.writeString(base.resolve("what"), "wrong query target")
+        Files.writeString(base.resolve("line.md"), "wrong locator target")
+        Files.writeString(base.resolve("notes.md"), "wrong whitespace target")
+
+        for ((name, file) in files) {
+            assertEquals(
+                name,
+                file.normalize(),
+                OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                        name,
+                        listOf(base.toString()),
+                    )
+                    ?.path,
+            )
+        }
+        assertEquals(
+            nested.normalize(),
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    "toolkit/100% #?:.md",
+                    listOf(base.toString()),
+                )
+                ?.path,
         )
     }
 

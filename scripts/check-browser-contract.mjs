@@ -203,6 +203,8 @@ try {
     process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   }
   let fileWorkspace = '';
+  let fileSpecialNames = [];
+  let fileNestedSpecialName = '';
   if (rune && !liveModel && !openContractOnly) {
     fileWorkspace = path.join(root, 'file-workspace');
     await mkdir(path.join(fileWorkspace, 'toolkit/nested'), { recursive: true });
@@ -214,6 +216,17 @@ try {
     await writeFile(path.join(fileWorkspace, 'notes.md'), '# Untracked note\n');
     await writeFile(path.join(fileWorkspace, 'toolkit/toolkit.sh'), '#!/bin/sh\n');
     await writeFile(path.join(fileWorkspace, 'toolkit/nested/spec.yaml'), 'kind: mixin\n');
+    fileSpecialNames = ['100%.md', '100%20.md', 'notes#1.md', 'percent%25.md', '\u202Enotes.md'];
+    if (process.platform !== 'win32') {
+      fileSpecialNames.push('what?.md', 'line.md:42', ' notes.md ', 'line\nbreak.md');
+      fileNestedSpecialName = 'toolkit/100% #?:.md';
+    }
+    for (const name of fileSpecialNames) {
+      await writeFile(path.join(fileWorkspace, name), `literal ${name}\n`);
+    }
+    if (fileNestedSpecialName) {
+      await writeFile(path.join(fileWorkspace, fileNestedSpecialName), 'nested literal\n');
+    }
   }
   const scenario = await readFile(path.join(repo, openContractOnly
     ? 'scripts/rune-open-contract.js'
@@ -226,7 +239,7 @@ try {
   const serverKey = Buffer.from(origin).toString('base64url');
   const runOpen = openScenario ? `await (${openScenario})(page, args);` : '';
   const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
-  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${runOpen} return ${returnResult}; }`;
+  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${runOpen} return ${returnResult}; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh

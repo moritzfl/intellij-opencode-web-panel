@@ -180,7 +180,10 @@ object OpenCodeBrowserContractExport {
                         directory,
                         enabled = true,
                         openFileCallback =
-                            "window.__fileCalls.push({href: rawHref, directory, partID})",
+                            "(() => { const data = typeof payload !== 'undefined' && payload ? JSON.parse(payload) : " +
+                                "{ href: rawHref, basePath: directory, partID: partID, literal: false };" +
+                                "window.__fileCalls.push({href: data.href, directory: data.basePath, " +
+                                "partID: data.partID, literal: data.literal}); })()",
                         rune = true,
                     ),
                 "runeExternal" to

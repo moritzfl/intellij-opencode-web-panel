@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -159,6 +160,26 @@ internal object OpenCodeServerProtocol {
 
     fun parseOpenFileLinkPayload(payload: String?): OpenFileLinkPayload? {
         val text = payload?.takeIf { it.isNotBlank() } ?: return null
+        if (text.trimStart().startsWith("{")) {
+            val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+            if (json != null) {
+                if (json.get("literal")?.asBoolean != true) return null
+                val href = json.get("href")?.asString?.takeIf { it.isNotEmpty() } ?: return null
+                val basePath =
+                    json
+                        .get("basePath")
+                        ?.takeIf { !it.isJsonNull }
+                        ?.asString
+                        ?.takeIf { it.isNotEmpty() }
+                val partID =
+                    json
+                        .get("partID")
+                        ?.takeIf { !it.isJsonNull }
+                        ?.asString
+                        ?.takeIf { it.isNotEmpty() }
+                return OpenFileLinkPayload(href, basePath, partID, literal = true)
+            }
+        }
         val parts = text.split('\n', limit = 3)
         val href = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
         return OpenFileLinkPayload(
@@ -421,6 +442,37 @@ internal object OpenCodeServerProtocol {
             spelling.column?.coerceAtLeast(0),
             spelling.endLine?.coerceAtLeast(0),
         )
+    }
+
+    /**
+     * Resolves a file-browser row literally, without href, locator, or percent reinterpretation.
+     */
+    internal fun resolveLiteralFileLinkWithBases(
+        path: String?,
+        basePaths: List<String>,
+        guestToHostPrefixes: List<Pair<String, String>> = emptyList(),
+        home: String? = null,
+        allowDirectory: Boolean = false,
+    ): FileLinkTarget? {
+        val literalPath = path?.takeIf { it.isNotEmpty() } ?: return null
+        val parsed =
+            ParsedFileLink(
+                fileLinkPathAliases(literalPath, guestToHostPrefixes, home, includeBlank = true)
+                    .mapNotNull { spellingOf(it, null, null) }
+                    .distinctBy { it.text },
+                fallbackToProjectFileName = false,
+            )
+        if (parsed.paths.isEmpty()) return null
+        val bases =
+            (basePaths + guestToHostPrefixes.map { it.second })
+                .filter { it.isNotEmpty() }
+                .distinct()
+        if (bases.isEmpty()) return null
+        val hit =
+            candidateFileLinkPaths(parsed, bases).firstOrNull {
+                Files.isRegularFile(it.second) || (allowDirectory && Files.isDirectory(it.second))
+            } ?: return null
+        return FileLinkTarget(hit.second, null, null)
     }
 
     fun isOpenCodeSessionRouteHref(href: String?): Boolean {
@@ -1041,10 +1093,17 @@ internal object OpenCodeServerProtocol {
         path: String,
         guestToHostPrefixes: List<Pair<String, String>> = emptyList(),
         home: String? = null,
+    ): List<String> = fileLinkPathAliases(path, guestToHostPrefixes, home, includeBlank = false)
+
+    private fun fileLinkPathAliases(
+        path: String,
+        guestToHostPrefixes: List<Pair<String, String>>,
+        home: String?,
+        includeBlank: Boolean,
     ): List<String> {
         val seen = LinkedHashSet<String>()
         fun add(value: String) {
-            if (value.isNotBlank()) seen += value
+            if (if (includeBlank) value.isNotEmpty() else value.isNotBlank()) seen += value
         }
         add(path)
         add(path.replace('\\', '/'))
@@ -1481,6 +1540,7 @@ internal object OpenCodeServerProtocol {
         val href: String,
         val basePath: String?,
         val partID: String? = null,
+        val literal: Boolean = false,
     )
 
     data class DroppedFilePayload(

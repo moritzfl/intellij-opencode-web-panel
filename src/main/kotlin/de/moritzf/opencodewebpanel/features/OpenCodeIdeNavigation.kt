@@ -78,14 +78,24 @@ internal class OpenCodeIdeNavigation(
         // must not run on the browser callback thread. Neither caller uses the result.
         ApplicationManager.getApplication().executeOnPooledThread {
             val target =
-                OpenCodeServerProtocol.resolveFileLinkWithBases(
-                    targetHref,
-                    baseCandidates,
-                    guestToHostPrefixes = guestToHostPrefixes(),
-                    home = pathHome(),
-                    guessIncomplete = !directoryLink,
-                    allowDirectory = directoryLink,
-                )
+                if (payload?.literal == true) {
+                    OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                        targetHref,
+                        baseCandidates,
+                        guestToHostPrefixes = guestToHostPrefixes(),
+                        home = pathHome(),
+                        allowDirectory = directoryLink,
+                    )
+                } else {
+                    OpenCodeServerProtocol.resolveFileLinkWithBases(
+                        targetHref,
+                        baseCandidates,
+                        guestToHostPrefixes = guestToHostPrefixes(),
+                        home = pathHome(),
+                        guessIncomplete = !directoryLink,
+                        allowDirectory = directoryLink,
+                    )
+                }
             if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@executeOnPooledThread
             val virtualFile = target?.let {
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it.path)

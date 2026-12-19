@@ -116,6 +116,10 @@ class OpenCodeRuneSettingsLiveTest {
         Files.writeString(workspace.resolve("notes.md"), "note\n")
         Files.createDirectories(workspace.resolve("toolkit"))
         Files.writeString(workspace.resolve("toolkit/toolkit.sh"), "#!/bin/sh\n")
+        val specialName = if (SystemInfo.isWindows) "100% #.md" else "100% #?:.md"
+        Files.writeString(workspace.resolve(specialName), "literal\n")
+        Files.writeString(workspace.resolve("release.md"), "release\n")
+        Files.writeString(workspace.resolve("motion.md"), "motion\n")
 
         val app = ApplicationManager.getApplication()
         app.replaceService(
@@ -603,7 +607,12 @@ class OpenCodeRuneSettingsLiveTest {
                     "!!document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
                 ) == "true"
             }
-            fun clickElement(expression: String, modifiers: Int): Boolean {
+            fun clickElement(
+                expression: String,
+                modifiers: Int,
+                releaseModifiers: Int = modifiers,
+                moveAway: Boolean = false,
+            ): Boolean {
                 repeat(3) {
                     try {
                         val rectJson =
@@ -614,23 +623,42 @@ class OpenCodeRuneSettingsLiveTest {
                             )
                         check(rectJson != "null") { "Missing click target: $expression" }
                         val point = JsonParser.parseString(rectJson).asJsonObject
-                        fun dispatch(type: String) {
+                        fun dispatch(type: String, at: JsonObject = point, buttons: Int? = null) {
                             val input =
                                 JsonObject().apply {
                                     addProperty("type", type)
-                                    addProperty("x", point.get("x").asDouble)
-                                    addProperty("y", point.get("y").asDouble)
-                                    addProperty("button", "left")
-                                    addProperty("buttons", if (type == "mousePressed") 1 else 0)
+                                    addProperty("x", at.get("x").asDouble)
+                                    addProperty("y", at.get("y").asDouble)
+                                    addProperty(
+                                        "button",
+                                        if (type == "mouseMoved") "none" else "left",
+                                    )
+                                    addProperty(
+                                        "buttons",
+                                        buttons ?: if (type == "mousePressed") 1 else 0,
+                                    )
                                     addProperty("pointerType", "mouse")
-                                    addProperty("clickCount", 1)
-                                    addProperty("modifiers", modifiers)
+                                    addProperty("clickCount", if (type == "mouseMoved") 0 else 1)
+                                    addProperty(
+                                        "modifiers",
+                                        if (type == "mouseReleased") releaseModifiers
+                                        else modifiers,
+                                    )
                                 }
                             devTools
                                 .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
                                 .get(5, TimeUnit.SECONDS)
                         }
                         dispatch("mousePressed")
+                        if (moveAway) {
+                            val moved =
+                                JsonObject().apply {
+                                    addProperty("x", point.get("x").asDouble + 20)
+                                    addProperty("y", point.get("y").asDouble)
+                                }
+                            dispatch("mouseMoved", moved, 1)
+                            dispatch("mouseMoved", point, 1)
+                        }
                         dispatch("mouseReleased")
                         return true
                     } catch (_: IllegalStateException) {
@@ -688,6 +716,76 @@ class OpenCodeRuneSettingsLiveTest {
                 }
             }
             assertEquals("note\n", notesEditor.document.text)
+
+            val specialRow = fileRow(specialName)
+            OpenCodeJcefTestHelper.awaitCondition("Rune special-character row ready") {
+                evaluate("!!($specialRow)") == "true"
+            }
+            check(clickElement(specialRow, 1)) { "Rune special-character row disappeared" }
+            val specialFile =
+                checkNotNull(
+                    LocalFileSystem.getInstance()
+                        .refreshAndFindFileByNioFile(workspace.resolve(specialName)),
+                )
+            lateinit var specialEditor: Editor
+            OpenCodeJcefTestHelper.awaitCondition("Rune special-character file opens exactly", 20) {
+                val editor =
+                    (FileEditorManager.getInstance(project).getSelectedEditor(specialFile)
+                            as? TextEditor)
+                        ?.editor
+                if (editor?.document?.text == "literal\n") {
+                    specialEditor = editor
+                    true
+                } else {
+                    false
+                }
+            }
+            assertEquals("literal\n", specialEditor.document.text)
+
+            fun assertOpensInIde(name: String, expectedText: String) {
+                val file =
+                    checkNotNull(
+                        LocalFileSystem.getInstance()
+                            .refreshAndFindFileByNioFile(workspace.resolve(name)),
+                    )
+                lateinit var editor: Editor
+                OpenCodeJcefTestHelper.awaitCondition("Rune $name opens the exact IDE editor", 20) {
+                    val selected =
+                        (FileEditorManager.getInstance(project).getSelectedEditor(file)
+                                as? TextEditor)
+                            ?.editor
+                    if (selected?.document?.text == expectedText) {
+                        editor = selected
+                        true
+                    } else {
+                        false
+                    }
+                }
+                assertEquals(expectedText, editor.document.text)
+                // Native Rune activation can trail the JVM callback; let any duplicate tab arrive.
+                Thread.sleep(500)
+                assertEquals(
+                    "0",
+                    evaluate(
+                        "[...document.querySelectorAll('[data-rune-a11y] button[role=\"tab\"]')]" +
+                            ".filter(element => element.textContent === '$name').length",
+                    ),
+                )
+            }
+
+            val releaseRow = fileRow("release.md")
+            val motionRow = fileRow("motion.md")
+            OpenCodeJcefTestHelper.awaitCondition("Rune reliability rows ready") {
+                evaluate("!!($releaseRow) && !!($motionRow)") == "true"
+            }
+            check(clickElement(releaseRow, 1, releaseModifiers = 0)) {
+                "Rune modifier-release row disappeared"
+            }
+            assertOpensInIde("release.md", "release\n")
+            check(clickElement(motionRow, 1, moveAway = true)) {
+                "Rune pointer-motion row disappeared"
+            }
+            assertOpensInIde("motion.md", "motion\n")
 
             fun panelState() =
                 evaluate(
