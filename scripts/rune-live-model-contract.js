@@ -87,11 +87,35 @@ async (page, { origin, workspace, authorization, snippets, liveModel, evidenceDi
     await source.waitFor({ timeout: 30000 });
     await live.setViewportSize({ width: 1500, height: 1000 });
     await source.click({ force: true });
-    const nativeCopy = live.getByText('Copy response', { exact: true }).last();
-    await nativeCopy.waitFor({ state: 'attached', timeout: 15000 });
-    const widePoint = await nativeCopy.evaluate(element => {
-      const rect = element.getBoundingClientRect();
-      return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    await live.waitForFunction(text => {
+      const candidate = [...document.querySelectorAll('[data-rune-a11y] p')]
+        .find(element => element.textContent === text);
+      if (!candidate) return false;
+      const rect = candidate.getBoundingClientRect();
+      return [...document.querySelectorAll('[data-rune-a11y] button')].some(element => {
+        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+        const other = element.getBoundingClientRect();
+        return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
+          other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
+          other.left >= rect.left - 8 && other.left <= rect.right + 8;
+      });
+    }, 'variant proof', { timeout: 15000 });
+    const widePoint = await source.evaluate(candidate => {
+      const rect = candidate.getBoundingClientRect();
+      const copy = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+        const other = element.getBoundingClientRect();
+        return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
+          other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
+          other.left >= rect.left - 8 && other.left <= rect.right + 8;
+      }).sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return a.top - b.top || a.left - b.left;
+      })[0];
+      if (!copy) throw new Error('Live Copy anchor was not found structurally');
+      const copyRect = copy.getBoundingClientRect();
+      return [copyRect.left + copyRect.width / 2, copyRect.top + copyRect.height / 2];
     });
     await live.mouse.move(...widePoint);
     await live.waitForTimeout(1500);
@@ -113,8 +137,8 @@ async (page, { origin, workspace, authorization, snippets, liveModel, evidenceDi
           visible = true;
           break;
         }
-        // Hidden labels are positioned four pixels right of Copy response. Move into that
-        // anchor's hover margin rather than assuming the text center remains stationary.
+        // Hidden labels are positioned four pixels right of the structural copy anchor. Move
+        // into that anchor's hover margin rather than assuming the text center remains stationary.
         const copyPoint = await label.evaluate(element => {
           const rect = element.getBoundingClientRect();
           return [rect.left - 2, rect.top + rect.height / 2];

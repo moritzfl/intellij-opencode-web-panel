@@ -62,6 +62,41 @@ async (page, { origin, workspace, authorization, snippets }) => {
     }
     throw lastError || new Error('Rune response label did not enter its hover region');
   };
+  const visibleTextPoint = async (page, search, length = search.length) => page.evaluate(({ search, length }) => {
+    const root = document.querySelector('[data-rune-a11y]');
+    if (!root) throw new Error('Rune accessibility mirror is missing');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const at = (node.nodeValue || '').indexOf(search);
+      if (at < 0) continue;
+      const parent = node.parentElement;
+      const style = parent ? getComputedStyle(parent) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
+        continue;
+      }
+      const range = document.createRange();
+      range.setStart(node, at); range.setEnd(node, at + length);
+      const clips = [];
+      let hidden = false;
+      for (let ancestor = parent; ancestor; ancestor = ancestor.parentElement) {
+        const parentStyle = getComputedStyle(ancestor);
+        if (parentStyle.display === 'none') { hidden = true; break; }
+        if (!/(?:auto|scroll|hidden|clip|overlay)/.test(
+          [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
+        clips.push(ancestor.getBoundingClientRect());
+      }
+      if (hidden) continue;
+      const rect = Array.from(range.getClientRects()).map(current => clips.reduce((result, clip) => ({
+        left: Math.max(result.left, clip.left), top: Math.max(result.top, clip.top),
+        right: Math.min(result.right, clip.right), bottom: Math.min(result.bottom, clip.bottom),
+        width: Math.min(result.right, clip.right) - Math.max(result.left, clip.left),
+        height: Math.min(result.bottom, clip.bottom) - Math.max(result.top, clip.top),
+      }), current)).find(current => current.width > 0 && current.height > 0);
+      if (rect) return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    }
+    throw new Error(`Visible text not found: ${search}`);
+  }, { search, length });
   const responseModelRefreshScript = snippets.runeResponseModel.replace(
     'refresh().catch(() => {});',
     'refresh().then(() => { window.__contractOverlayRefreshes = ' +
@@ -72,10 +107,21 @@ async (page, { origin, workspace, authorization, snippets }) => {
   const appendSyntheticReply = async (page, text, sourceText = 'Plain response.') => {
     await page.evaluate(({ text, sourceText }) => {
       const root = document.querySelector('[data-rune-a11y]');
-      const copies = [...root.querySelectorAll('button')].filter(element => element.textContent === 'Copy response');
-      const copy = copies.at(-1);
       const source = [...root.querySelectorAll('p')].filter(element => element.textContent === sourceText).at(-1);
-      if (!copy || !source) throw new Error('Synthetic reply source is missing');
+      if (!source) throw new Error('Synthetic reply source is missing');
+      const rect = source.getBoundingClientRect();
+      const copy = [...root.querySelectorAll('button')].filter(element => {
+        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+        const other = element.getBoundingClientRect();
+        return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
+          other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
+          other.left >= rect.left - 8 && other.left <= rect.right + 8;
+      }).sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return a.top - b.top || a.left - b.left;
+      })[0];
+      if (!copy) throw new Error('Synthetic reply Copy anchor is missing');
       const parent = copy.parentElement;
       const left = parseFloat(copy.style.left) || 20;
       const top = (parseFloat(copy.style.top) || 0) + 40;
@@ -333,8 +379,27 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeDiffs);
     assert(await rune.evaluate(() => window.__opencodeIntellijRuneDiffNavInstalled === true),
       'Rune diff adapter did not install');
+    const waitDiffCalls = async (count, label) => {
+      try {
+        await rune.waitForFunction(expected => window.__diffCalls.length === expected, count,
+          { timeout: 15000 });
+      } catch (error) {
+        const diagnostic = await rune.evaluate(() => ({
+          calls: window.__diffCalls,
+          url: location.href,
+          text: document.body.innerText.slice(-3000),
+          buttons: [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
+            .map(button => ({
+              text: button.textContent,
+              expanded: button.getAttribute('aria-expanded'),
+              rect: button.getBoundingClientRect().toJSON(),
+            })),
+        }));
+        throw new Error(`${label}: ${error.message}; ${JSON.stringify(diagnostic)}`, { cause: error });
+      }
+    };
     await summary.click({ modifiers: ['Alt'], force: true });
-    await rune.waitForFunction(() => window.__diffCalls.length === 1, null, { timeout: 15000 });
+    await waitDiffCalls(1, 'initial summary');
     let call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === '' && call?.partID === '' &&
       call?.frontend === 'rune-summary', `Rune summary target mismatch: ${JSON.stringify(call)}`);
@@ -344,13 +409,13 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const readme = rune.getByRole('button', { name: 'README.md', exact: true }).first();
     await main.waitFor();
     await main.click({ modifiers: ['Alt'], force: true });
-    await rune.waitForFunction(() => window.__diffCalls.length === 2, null, { timeout: 15000 });
+    await waitDiffCalls(2, 'main file row');
     call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === patchID &&
       call?.frontend === 'rune', `Rune repeated-edit target mismatch: ${JSON.stringify(call)}`);
     assert(await main.getAttribute('aria-expanded') === 'false', 'Alt+Click toggled the Rune file row');
     await readme.click({ modifiers: ['Alt'], force: true });
-    await rune.waitForFunction(() => window.__diffCalls.length === 3, null, { timeout: 15000 });
+    await waitDiffCalls(3, 'README file row');
     call = await rune.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.messageID === userID && call?.filePath === 'README.md' && call?.partID === writeID &&
       call?.frontend === 'rune', `Rune write target mismatch: ${JSON.stringify(call)}`);
@@ -1409,44 +1474,53 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.evaluate(snippets.runeCode);
     await rune.waitForFunction(() => document.body.innerText.includes('src/Main.kt:L1'), null, { timeout: 10000 });
     await rune.waitForTimeout(250);
-    const codePoint = await rune.evaluate(() => {
-      const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        const at = (node.nodeValue || '').indexOf('src/Main.kt:L1');
-        if (at < 0) continue;
-        const range = document.createRange();
-        range.setStart(node, at); range.setEnd(node, at + 'src/Main.kt:L1'.length);
-        const rect = range.getBoundingClientRect();
-        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
-      }
-      throw new Error('inline reference not found');
-    });
+    const codePoint = await visibleTextPoint(rune, 'src/Main.kt:L1');
     await rune.mouse.click(...codePoint);
     await rune.waitForFunction(() => window.__codeCalls.length > 0, null, { timeout: 5000 })
       .catch(async () => {
+        const diagnostic = await rune.evaluate(({ x, y }) => {
+          const base = {
+            url: location.href,
+            calls: window.__codeCalls,
+            files: window.__fileCalls,
+            external: window.__externalCalls,
+            text: document.body.innerText.slice(-2500),
+            element: document.elementFromPoint(x, y)?.outerHTML?.slice(0, 1200) || null,
+          };
+          const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
+          let node = null;
+          let at = -1;
+          while (walker.nextNode()) {
+            at = (walker.currentNode.nodeValue || '').indexOf('src/Main.kt:L1');
+            if (at >= 0) { node = walker.currentNode; break; }
+          }
+          if (!node) return base;
+          const range = document.createRange();
+          range.setStart(node, at); range.setEnd(node, at + 'src/Main.kt:L1'.length);
+          const ancestors = [];
+          for (let element = node.parentElement; element && ancestors.length < 4; element = element.parentElement) {
+            ancestors.push({
+              tag: element.tagName, id: element.id, role: element.getAttribute('role'),
+              href: element.getAttribute('href'), text: element.textContent.slice(0, 300),
+            });
+          }
+          return {
+            ...base,
+            node: node.parentElement?.outerHTML?.slice(0, 2000),
+            ancestors,
+            range: range.getBoundingClientRect().toJSON(),
+            clientRects: Array.from(range.getClientRects()).map(rect => rect.toJSON()),
+          };
+        }, { x: codePoint[0], y: codePoint[1] });
         throw new Error('Rune code reference was not forwarded: ' + JSON.stringify({
-          calls: await rune.evaluate(() => window.__codeCalls),
-          text: (await rune.locator('body').innerText()).slice(-2500),
+          diagnostic,
           flags: await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers),
         }));
       });
     assert(await rune.evaluate(() => window.__codeCalls.at(-1)) === 'src/Main.kt:L1',
       'Rune inline code reference was not forwarded');
     const codeCalls = await rune.evaluate(() => window.__codeCalls.length);
-    const prosePoint = await rune.evaluate(() => {
-      const walker = document.createTreeWalker(document.querySelector('[data-rune-a11y]'), NodeFilter.SHOW_TEXT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        const at = (node.nodeValue || '').indexOf('Rune complete');
-        if (at < 0) continue;
-        const range = document.createRange();
-        range.setStart(node, at); range.setEnd(node, at + 'Rune'.length);
-        const rect = range.getBoundingClientRect();
-        return [rect.x + rect.width / 2, rect.y + rect.height / 2];
-      }
-      throw new Error('prose control not found');
-    });
+    const prosePoint = await visibleTextPoint(rune, 'Rune complete', 'Rune'.length);
     await rune.mouse.click(...prosePoint);
     await rune.waitForTimeout(250);
     assert(await rune.evaluate(() => window.__codeCalls.length) === codeCalls,
@@ -1984,8 +2058,11 @@ async (page, { origin, workspace, authorization, snippets }) => {
           labels: [...document.querySelectorAll('[data-opencode-intellij-response-model]')].map(element => ({
             id: element.getAttribute('data-opencode-intellij-response-model'), text: element.textContent,
           })),
-          copies: [...document.querySelectorAll('[data-rune-a11y] button')]
-            .filter(element => element.textContent === 'Copy response').length,
+          copyCandidates: [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+            if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+            const rect = element.getBoundingClientRect();
+            return rect.width >= 12 && rect.width <= 32 && Math.abs(rect.width - rect.height) <= 2;
+          }).length,
           text: document.querySelector('[data-rune-a11y]')?.textContent?.slice(-3000),
         }));
         throw new Error(`${text}/${id}: ${error.message}; ${JSON.stringify(diagnostic)}`);
@@ -2085,7 +2162,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       `Rune omitted content was treated as hidden reasoning: ${legacyReasoning}`);
     await reasoningContext.close();
     step = 'response-locale';
-    for (const [language, catalog] of [['pt-BR', 'br'], ['he-IL', 'he'], ['nb-NO', 'no']]) {
+    for (const [language, catalog] of [['de-DE', 'de'], ['pt-BR', 'br'], ['he-IL', 'he'], ['nb-NO', 'no']]) {
       const localeContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: language, serviceWorkers: 'block',
         viewport: { width: 650, height: 900 },
@@ -2113,6 +2190,14 @@ async (page, { origin, workspace, authorization, snippets }) => {
       }
       assert(!requests.some(url => url.endsWith(`/i18n/${language}.json`)),
         `Rune late locale used a BCP47 catalog filename: ${requests.join(', ')}`);
+      const localizedLabel = localized.locator('[data-opencode-intellij-response-model]');
+      await hoverResponseLabel(
+        localized,
+        localized.getByText('Plain response.', { exact: true }).first(),
+        localizedLabel.first(),
+      );
+      assert(await localizedLabel.count() === 1 && await localizedLabel.first().isVisible(),
+        `Rune response overlay was not stable for ${language}`);
       await localeContext.close();
     }
     step = 'path-hover';
@@ -2166,14 +2251,30 @@ async (page, { origin, workspace, authorization, snippets }) => {
       `Rune footer metadata has wrong model, variant, duration, or agent: ${responseText}`);
     const footerGeometry = await response.evaluate(() => {
       const label = document.querySelector('[data-opencode-intellij-response-model]');
-      const copy = [...document.querySelectorAll('[data-rune-a11y] button')]
-        .find(element => element.textContent === 'Copy response');
+      const candidate = [...document.querySelectorAll('[data-rune-a11y] p')]
+        .find(element => element.textContent === 'Plain response.');
+      if (!label || !candidate) return { copyFound: false, reason: 'label-or-candidate' };
+      const rect = candidate.getBoundingClientRect();
+      const copy = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+        const other = element.getBoundingClientRect();
+        return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
+          other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
+          other.left >= rect.left - 8 && other.left <= rect.right + 8;
+      }).sort((left, right) => {
+        const a = left.getBoundingClientRect();
+        const b = right.getBoundingClientRect();
+        return a.top - b.top || a.left - b.left;
+      })[0];
+      if (!copy) return { copyFound: false, reason: 'copy-anchor', candidateRect: rect.toJSON() };
       const labelRect = label.getBoundingClientRect();
       const copyRect = copy.getBoundingClientRect();
-      return { labelLeft: labelRect.left, labelTop: labelRect.top, labelBottom: labelRect.bottom,
+      return { copyFound: true, labelLeft: labelRect.left, labelTop: labelRect.top, labelBottom: labelRect.bottom,
         copyRight: copyRect.right, copyTop: copyRect.top, copyBottom: copyRect.bottom,
         display: getComputedStyle(label).display };
     });
+    assert(footerGeometry.copyFound === true,
+      `Rune Copy response anchor was not found structurally: ${JSON.stringify(footerGeometry)}`);
     assert(footerGeometry.display === 'flex' && footerGeometry.labelLeft >= footerGeometry.copyRight &&
       footerGeometry.labelTop >= footerGeometry.copyTop && footerGeometry.labelBottom <= footerGeometry.copyBottom,
       `Rune footer metadata is not beside Copy response: ${JSON.stringify(footerGeometry)}`);
