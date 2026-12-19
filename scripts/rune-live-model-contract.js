@@ -92,28 +92,54 @@ async (page, { origin, workspace, authorization, snippets, liveModel, evidenceDi
         .find(element => element.textContent === text);
       if (!candidate) return false;
       const rect = candidate.getBoundingClientRect();
-      return [...document.querySelectorAll('[data-rune-a11y] button')].some(element => {
-        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+      const copyVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          if (current.inert || current.getAttribute('aria-hidden') === 'true' ||
+              current.getAttribute('aria-disabled') === 'true') return false;
+          const style = getComputedStyle(current);
+          if (style.display === 'none' || style.visibility === 'hidden' ||
+              style.visibility === 'collapse' || style.opacity === '0') return false;
+        }
+        return true;
+      };
+      const candidates = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+        if (!copyVisible(element) || element.hasAttribute('aria-expanded') ||
+            element.hasAttribute('aria-haspopup')) return false;
         const other = element.getBoundingClientRect();
         return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
           other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
           other.left >= rect.left - 8 && other.left <= rect.right + 8;
       });
+      const identified = candidates.filter(element =>
+        element._a11yPath?.endsWith('/actions/copy') === true);
+      return identified.length === 1 ||
+        (identified.length === 0 && candidates.length === 1 && !candidates[0]._a11yPath);
     }, 'variant proof', { timeout: 15000 });
     const widePoint = await source.evaluate(candidate => {
       const rect = candidate.getBoundingClientRect();
-      const copy = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
-        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+      const copyVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          if (current.inert || current.getAttribute('aria-hidden') === 'true' ||
+              current.getAttribute('aria-disabled') === 'true') return false;
+          const style = getComputedStyle(current);
+          if (style.display === 'none' || style.visibility === 'hidden' ||
+              style.visibility === 'collapse' || style.opacity === '0') return false;
+        }
+        return true;
+      };
+      const candidates = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+        if (!copyVisible(element) || element.hasAttribute('aria-expanded') ||
+            element.hasAttribute('aria-haspopup')) return false;
         const other = element.getBoundingClientRect();
         return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
           other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
           other.left >= rect.left - 8 && other.left <= rect.right + 8;
-      }).sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return a.top - b.top || a.left - b.left;
-      })[0];
-      if (!copy) throw new Error('Live Copy anchor was not found structurally');
+      });
+      const identified = candidates.filter(element =>
+        element._a11yPath?.endsWith('/actions/copy') === true);
+      const copy = identified.length === 1 ? identified[0] :
+        candidates.length === 1 && !candidates[0]._a11yPath ? candidates[0] : null;
+      if (!copy) throw new Error('Live Copy anchor was not found or was ambiguous');
       const copyRect = copy.getBoundingClientRect();
       return [copyRect.left + copyRect.width / 2, copyRect.top + copyRect.height / 2];
     });

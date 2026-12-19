@@ -65,19 +65,17 @@ async (page, { origin, workspace, authorization, snippets }) => {
   const visibleTextPoint = async (page, search, length = search.length) => page.evaluate(({ search, length }) => {
     const root = document.querySelector('[data-rune-a11y]');
     if (!root) throw new Error('Rune accessibility mirror is missing');
+    if (!search) throw new Error('Visible text search must not be empty');
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
       const node = walker.currentNode;
-      const at = (node.nodeValue || '').indexOf(search);
-      if (at < 0) continue;
+      const text = node.nodeValue || '';
       const parent = node.parentElement;
       const style = parent ? getComputedStyle(parent) : null;
       if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
         continue;
       }
-      const range = document.createRange();
-      range.setStart(node, at); range.setEnd(node, at + length);
-      const clips = [];
+      const clips = [{ left: 0, top: 0, right: innerWidth, bottom: innerHeight }];
       let hidden = false;
       for (let ancestor = parent; ancestor; ancestor = ancestor.parentElement) {
         const parentStyle = getComputedStyle(ancestor);
@@ -87,13 +85,19 @@ async (page, { origin, workspace, authorization, snippets }) => {
         clips.push(ancestor.getBoundingClientRect());
       }
       if (hidden) continue;
-      const rect = Array.from(range.getClientRects()).map(current => clips.reduce((result, clip) => ({
-        left: Math.max(result.left, clip.left), top: Math.max(result.top, clip.top),
-        right: Math.min(result.right, clip.right), bottom: Math.min(result.bottom, clip.bottom),
-        width: Math.min(result.right, clip.right) - Math.max(result.left, clip.left),
-        height: Math.min(result.bottom, clip.bottom) - Math.max(result.top, clip.top),
-      }), current)).find(current => current.width > 0 && current.height > 0);
-      if (rect) return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+      let at = text.indexOf(search);
+      while (at >= 0) {
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + length);
+        const rect = Array.from(range.getClientRects()).map(current => clips.reduce((result, clip) => ({
+          left: Math.max(result.left, clip.left), top: Math.max(result.top, clip.top),
+          right: Math.min(result.right, clip.right), bottom: Math.min(result.bottom, clip.bottom),
+          width: Math.min(result.right, clip.right) - Math.max(result.left, clip.left),
+          height: Math.min(result.bottom, clip.bottom) - Math.max(result.top, clip.top),
+        }), current)).find(current => current.width > 0 && current.height > 0);
+        if (rect) return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        at = text.indexOf(search, at + search.length);
+      }
     }
     throw new Error(`Visible text not found: ${search}`);
   }, { search, length });
@@ -110,18 +114,29 @@ async (page, { origin, workspace, authorization, snippets }) => {
       const source = [...root.querySelectorAll('p')].filter(element => element.textContent === sourceText).at(-1);
       if (!source) throw new Error('Synthetic reply source is missing');
       const rect = source.getBoundingClientRect();
-      const copy = [...root.querySelectorAll('button')].filter(element => {
-        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+      const copyVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          if (current.inert || current.getAttribute('aria-hidden') === 'true' ||
+              current.getAttribute('aria-disabled') === 'true') return false;
+          const style = getComputedStyle(current);
+          if (style.display === 'none' || style.visibility === 'hidden' ||
+              style.visibility === 'collapse' || style.opacity === '0') return false;
+        }
+        return true;
+      };
+      const candidates = [...root.querySelectorAll('button')].filter(element => {
+        if (!copyVisible(element) || element.hasAttribute('aria-expanded') ||
+            element.hasAttribute('aria-haspopup')) return false;
         const other = element.getBoundingClientRect();
         return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
           other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
           other.left >= rect.left - 8 && other.left <= rect.right + 8;
-      }).sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return a.top - b.top || a.left - b.left;
-      })[0];
-      if (!copy) throw new Error('Synthetic reply Copy anchor is missing');
+      });
+      const identified = candidates.filter(element =>
+        element._a11yPath?.endsWith('/actions/copy') === true);
+      const copy = identified.length === 1 ? identified[0] :
+        candidates.length === 1 && !candidates[0]._a11yPath ? candidates[0] : null;
+      if (!copy) throw new Error('Synthetic reply Copy anchor is missing or ambiguous');
       const parent = copy.parentElement;
       const left = parseFloat(copy.style.left) || 20;
       const top = (parseFloat(copy.style.top) || 0) + 40;
@@ -423,6 +438,76 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await rune.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
       .some(button => button.textContent === 'src/Main.kt' && button.getAttribute('aria-expanded') === 'true'),
       null, { timeout: 5000 });
+    step = 'read-disclosure';
+    const readContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+      viewport: { width: 1500, height: 1000 },
+    });
+    const readPage = await readContext.newPage();
+    try {
+      await readPage.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+      await readPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+      await readPage.locator('[data-rune-a11y] button[aria-expanded]').first().waitFor({ timeout: 30000 });
+      await readPage.evaluate(() => { window.__diffCalls = []; });
+      await readPage.evaluate(snippets.runeDiffs);
+      const injected = await readPage.evaluate(() => {
+        const scroll = document.querySelector('[data-rune-scroll-content]');
+        const anchors = [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
+          .filter(button => button.closest('[data-rune-scroll-content]') &&
+            button.getBoundingClientRect().width > 0 && button.getBoundingClientRect().height > 0);
+        const anchor = anchors[0];
+        if (!scroll || !anchor) return null;
+        const anchorRect = anchor.getBoundingClientRect();
+        const wrapper = document.createElement('div');
+        wrapper.setAttribute('data-read-tool-wrapper', '');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('aria-expanded', 'false');
+        button.textContent = 'Read VeryLongReadFileName.kt';
+        button.style.cssText = anchor.style.cssText;
+        button.style.left = anchor.style.left;
+        button.style.top = `${parseFloat(anchor.style.top || anchorRect.top) - 36}px`;
+        button.style.width = anchor.style.width;
+        button.style.height = anchor.style.height;
+        wrapper.appendChild(button);
+        anchor.parentElement.insertBefore(wrapper, anchor);
+        const canvas = document.querySelector('canvas[data-rune-canvas]');
+        window.__nativeReadToggles = 0;
+        const listener = event => {
+          const rect = button.getBoundingClientRect();
+          if (event.clientX < rect.left || event.clientX > rect.right ||
+              event.clientY < rect.top || event.clientY > rect.bottom) return;
+          window.__nativeReadToggles++;
+          button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') === 'true' ? 'false' : 'true');
+        };
+        canvas.addEventListener('pointerdown', listener);
+        window.__readNativeCleanup = () => {
+          canvas.removeEventListener('pointerdown', listener);
+          wrapper.remove();
+        };
+        const rect = button.getBoundingClientRect();
+        return {
+          x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+          parentID: button.parentElement?.id || '',
+          inScrollContent: !!button.closest('[data-rune-scroll-content]'),
+        };
+      });
+      assert(injected?.inScrollContent, 'Wrapped read disclosure fixture was not installed');
+      await readPage.keyboard.down('Alt');
+      await readPage.mouse.click(injected.x, injected.y);
+      await readPage.keyboard.up('Alt');
+      await readPage.waitForTimeout(500);
+      const outcome = await readPage.evaluate(() => ({
+        toggles: window.__nativeReadToggles,
+        calls: window.__diffCalls,
+        expanded: document.querySelector('[data-read-tool-wrapper] button')?.getAttribute('aria-expanded'),
+      }));
+      assert(outcome.toggles === 1 && outcome.calls.length === 0 && outcome.expanded === 'true',
+        `Rune wrapped read disclosure was captured: ${JSON.stringify({ injected, outcome })}`);
+    } finally {
+      await readPage.evaluate(() => window.__readNativeCleanup?.()).catch(() => {});
+      await readContext.close();
+    }
     step = 'turn-ownership';
     const turnContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -2162,18 +2247,28 @@ async (page, { origin, workspace, authorization, snippets }) => {
       `Rune omitted content was treated as hidden reasoning: ${legacyReasoning}`);
     await reasoningContext.close();
     step = 'response-locale';
-    for (const [language, catalog] of [['de-DE', 'de'], ['pt-BR', 'br'], ['he-IL', 'he'], ['nb-NO', 'no']]) {
+    for (const fixture of [
+      { language: 'de-DE', catalog: 'de', unavailable: 'nicht verfügbar', seconds: 'Sek.', tps: 'Token/s' },
+      { language: 'pt-BR', catalog: 'br', unavailable: 'indisponível', seconds: 'seg.', tps: 'tokens/s' },
+      { language: 'he-IL', catalog: 'he', unavailable: 'לא זמין', seconds: 'שניות', tps: 'אסימונים/ש' },
+      { language: 'nb-NO', catalog: 'no', unavailable: 'ikke tilgjengelig', seconds: 'sek.', tps: 'token/s' },
+    ]) {
+      const { language, catalog } = fixture;
       const localeContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: language, serviceWorkers: 'block',
         viewport: { width: 650, height: 900 },
       });
       const localized = await localeContext.newPage();
-      await localized.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+      await localized.goto(`${origin}/?session=${encodeURIComponent(boundaryID)}&directory=${encodeURIComponent(workspace)}`);
       await localized.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
       const requests = [];
       await localized.route('**/i18n/*.json', route => {
         requests.push(route.request().url());
-        return route.fulfill({ contentType: 'application/json', body: '{}' });
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({
+          'dialog.model.unavailable': `{{model}} (${fixture.unavailable})`,
+          'ui.message.duration.seconds': `{{count}} ${fixture.seconds}`,
+          'ui.message.tokensPerSecond': `{{value}} ${fixture.tps}`,
+        }) });
       });
       await localized.evaluate(language => {
         window.opencodeInitialLocale = undefined;
@@ -2190,14 +2285,26 @@ async (page, { origin, workspace, authorization, snippets }) => {
       }
       assert(!requests.some(url => url.endsWith(`/i18n/${language}.json`)),
         `Rune late locale used a BCP47 catalog filename: ${requests.join(', ')}`);
-      const localizedLabel = localized.locator('[data-opencode-intellij-response-model]');
+      const localizedLabel = localized.locator(
+        `[data-opencode-intellij-response-model="msg_boundary_a_${suffix}"]`,
+      );
       await hoverResponseLabel(
         localized,
-        localized.getByText('Plain response.', { exact: true }).first(),
+        localized.getByText('Before shell.', { exact: true }).first(),
         localizedLabel.first(),
       );
-      assert(await localizedLabel.count() === 1 && await localizedLabel.first().isVisible(),
-        `Rune response overlay was not stable for ${language}`);
+      const localizedText = await localizedLabel.first().textContent();
+      const localizedSpans = await localizedLabel.first().evaluate(element =>
+        [...element.children].map(child => child.textContent));
+      const localizedNumber = new Intl.NumberFormat(language, {
+        minimumFractionDigits: 1, maximumFractionDigits: 1,
+      }).format(5000);
+      assert(await localizedLabel.count() === 1 && await localizedLabel.first().isVisible() &&
+        localizedSpans.includes(`test (${fixture.unavailable})`) &&
+        localizedSpans.includes(`4 ${fixture.seconds}`) &&
+        localizedSpans.includes(`${localizedNumber} ${fixture.tps}`) &&
+        !localizedSpans.includes('test (unavailable)'),
+        `Rune localized metadata was wrong for ${language}: ${JSON.stringify({ localizedText, localizedSpans })}`);
       await localeContext.close();
     }
     step = 'path-hover';
@@ -2249,35 +2356,99 @@ async (page, { origin, workspace, authorization, snippets }) => {
     assert(responseText.includes('test (unavailable)') && responseText.includes('High') && responseText.includes('0s') &&
       !responseText.includes('Build') && !responseText.includes('(High)'),
       `Rune footer metadata has wrong model, variant, duration, or agent: ${responseText}`);
-    const footerGeometry = await response.evaluate(() => {
+    const readFooterGeometry = () => response.evaluate(() => {
       const label = document.querySelector('[data-opencode-intellij-response-model]');
       const candidate = [...document.querySelectorAll('[data-rune-a11y] p')]
         .find(element => element.textContent === 'Plain response.');
       if (!label || !candidate) return { copyFound: false, reason: 'label-or-candidate' };
       const rect = candidate.getBoundingClientRect();
-      const copy = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
-        if (element.hasAttribute('aria-expanded') || element.hasAttribute('aria-haspopup')) return false;
+      const copyVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          if (current.inert || current.getAttribute('aria-hidden') === 'true' ||
+              current.getAttribute('aria-disabled') === 'true') return false;
+          const style = getComputedStyle(current);
+          if (style.display === 'none' || style.visibility === 'hidden' ||
+              style.visibility === 'collapse' || style.opacity === '0') return false;
+        }
+        return true;
+      };
+      const candidates = [...document.querySelectorAll('[data-rune-a11y] button')].filter(element => {
+        if (!copyVisible(element) || element.hasAttribute('aria-expanded') ||
+            element.hasAttribute('aria-haspopup')) return false;
         const other = element.getBoundingClientRect();
         return other.width >= 12 && other.width <= 32 && Math.abs(other.width - other.height) <= 2 &&
           other.top >= rect.bottom - 4 && other.top <= rect.bottom + 80 &&
           other.left >= rect.left - 8 && other.left <= rect.right + 8;
-      }).sort((left, right) => {
-        const a = left.getBoundingClientRect();
-        const b = right.getBoundingClientRect();
-        return a.top - b.top || a.left - b.left;
-      })[0];
-      if (!copy) return { copyFound: false, reason: 'copy-anchor', candidateRect: rect.toJSON() };
+      });
+      const identified = candidates.filter(element =>
+        element._a11yPath?.endsWith('/actions/copy') === true);
+      const copy = identified.length === 1 ? identified[0] :
+        candidates.length === 1 && !candidates[0]._a11yPath ? candidates[0] : null;
+      if (!copy) {
+        return { copyFound: false, reason: 'copy-anchor', candidates: candidates.length,
+          identified: identified.length, candidateRect: rect.toJSON() };
+      }
       const labelRect = label.getBoundingClientRect();
       const copyRect = copy.getBoundingClientRect();
-      return { copyFound: true, labelLeft: labelRect.left, labelTop: labelRect.top, labelBottom: labelRect.bottom,
+      return { copyFound: true, copyPath: copy._a11yPath || '',
+        labelLeft: labelRect.left, labelTop: labelRect.top, labelBottom: labelRect.bottom,
         copyRight: copyRect.right, copyTop: copyRect.top, copyBottom: copyRect.bottom,
         display: getComputedStyle(label).display };
     });
+    const footerGeometry = await readFooterGeometry();
     assert(footerGeometry.copyFound === true,
       `Rune Copy response anchor was not found structurally: ${JSON.stringify(footerGeometry)}`);
     assert(footerGeometry.display === 'flex' && footerGeometry.labelLeft >= footerGeometry.copyRight &&
       footerGeometry.labelTop >= footerGeometry.copyTop && footerGeometry.labelBottom <= footerGeometry.copyBottom,
       `Rune footer metadata is not beside Copy response: ${JSON.stringify(footerGeometry)}`);
+    await response.evaluate(() => {
+      const copy = [...document.querySelectorAll('[data-rune-a11y] button')]
+        .find(element => element._a11yPath?.endsWith('/actions/copy') === true);
+      if (!copy) throw new Error('Copy identity fixture is missing');
+      const rect = copy.getBoundingClientRect();
+      const root = document.querySelector('[data-rune-a11y]');
+      const makeControl = (path, top, hiddenAncestor) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Control';
+        button._a11yPath = path;
+        if (hiddenAncestor) {
+          const wrapper = document.createElement('div');
+          wrapper.inert = true;
+          wrapper.setAttribute('aria-hidden', 'true');
+          wrapper.style.cssText = `position:fixed;left:${rect.left}px;top:${top}px;width:20px;height:20px;`;
+          button.style.cssText = 'position:absolute;left:0;top:0;width:20px;height:20px;' +
+            'margin:0;padding:0;border:0;pointer-events:none;';
+          wrapper.appendChild(button);
+          root.appendChild(wrapper);
+          return wrapper;
+        }
+        button.style.cssText = `position:fixed;left:${rect.left}px;top:${top}px;width:20px;height:20px;` +
+          'margin:0;padding:0;border:0;pointer-events:none;';
+        root.appendChild(button);
+        return button;
+      };
+      window.__copyControls = [
+        makeControl('/actions/comment', rect.top - 2, false),
+        makeControl('/actions/copy', rect.top - 1, true),
+      ];
+    });
+    await response.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const controlledGeometry = await readFooterGeometry();
+    assert(controlledGeometry.copyFound === true &&
+      controlledGeometry.copyPath.endsWith('/actions/copy') &&
+      controlledGeometry.labelLeft === footerGeometry.labelLeft &&
+      controlledGeometry.labelTop === footerGeometry.labelTop &&
+      controlledGeometry.copyRight === footerGeometry.copyRight &&
+      controlledGeometry.copyTop === footerGeometry.copyTop,
+      `Rune Copy anchor changed for unrelated or hidden controls: ${JSON.stringify({ footerGeometry, controlledGeometry })}`);
+    await response.evaluate(() => {
+      for (const button of window.__copyControls || []) button.remove();
+      window.__copyControls = [];
+    });
+    await response.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
     let augmentedBody = null;
     let messageRequests = 0;
     await response.route(`**/api/session/${id}/message*`, async route => {
