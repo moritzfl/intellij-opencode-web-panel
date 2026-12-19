@@ -150,7 +150,7 @@ class OpenCodeNavigationScriptsTest {
                 openFileCallback = "window.intellijOpenFile(rawHref)",
             )!!
 
-        assertTrue(script.contains("if (event.defaultPrevented) return"))
+        assertTrue(script.contains("if (event.defaultPrevented ||"))
         assertTrue(script.contains("event.stopImmediatePropagation()"))
     }
 
@@ -276,7 +276,7 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
-    fun fileLinkHandlerReservesDiffGesture() {
+    fun navigationHandlersUsePlainIdeClicksAndModifiedNativeBehavior() {
         val script =
             OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
         assertTrue(script.contains("event.altKey"))
@@ -284,7 +284,42 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("event.ctrlKey"))
         assertTrue(script.contains("filesBrowserRow"))
         assertTrue(script.contains("file-tree-v2-row"))
-        assertTrue(script.contains("if (filesRow && !modified) return"))
-        assertTrue(script.contains("if (modified && !filesRow) return"))
+        assertTrue(script.contains("event.type !== 'click' && event.type !== 'keydown'"))
+        assertTrue(script.contains("if (modified) return"))
+        assertTrue(script.contains("event.button !== 0"))
+        assertTrue(script.contains("directory && !path.endsWith('/')"))
+
+        val diff =
+            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                enabled = true,
+                openDiffCallback = "callback(messageID)",
+            )!!
+        assertTrue(diff.contains("!hasNativeModifier(event)"))
+        assertTrue(diff.contains("event.type === 'click' || event.isPrimary !== false"))
+        assertTrue(diff.contains("pointer.modified || hasNativeModifier(event)"))
+        assertTrue(diff.contains("window.addEventListener('click'"))
+        assertTrue(diff.contains("const noteDiffPointer"))
+        assertFalse(diff.contains("let handledPointer"))
+        assertTrue(diff.contains("a[data-local-link], a[href], code"))
+
+        val external =
+            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                enabled = true,
+                openExternalCallback = "callback(href)",
+            )!!
+        assertTrue(external.contains("if (event.defaultPrevented || modifiedClick) return"))
+        assertTrue(external.contains("event.button !== 0"))
+
+        val code =
+            OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                enabled = true,
+                openCodeCallback = "callback(ref)",
+            )!!
+        assertTrue(
+            code.contains(
+                "event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey",
+            ),
+        )
+        assertTrue(code.contains("event.button !== 0"))
     }
 }

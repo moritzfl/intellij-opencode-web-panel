@@ -137,16 +137,25 @@ internal object OpenCodeNavigationScripts {
               };
               const nativeWindowOpen = window.open;
               window.__opencodeIntellijNativeWindowOpen = nativeWindowOpen;
+              let modifiedClick = false;
+              const noteModifiedClick = (event) => {
+                modifiedClick = event.altKey || event.ctrlKey || event.metaKey ||
+                  (typeof event.button === 'number' && event.button !== 0) ||
+                  (event.type !== 'click' && event.isPrimary === false);
+                if (event.type === 'click') setTimeout(() => { modifiedClick = false; }, 0);
+              };
+              document.addEventListener('pointerdown', noteModifiedClick, true);
               window.open = function(url, target, features) {
                 const href = externalHttpUrl(typeof url === 'string' ? url : String(url == null ? '' : url));
-                if (href) {
+                if (href && !modifiedClick) {
                   openExternal(href);
                   return null;
                 }
                 return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
               };
               document.addEventListener('click', (event) => {
-                if (event.defaultPrevented) return;
+                noteModifiedClick(event);
+                if (event.defaultPrevented || modifiedClick) return;
                 const link = event.target && event.target.closest ? event.target.closest('a') : null;
                 if (!link) return;
                 const href = externalHttpUrl(link.getAttribute('href'), link.href);
@@ -304,7 +313,8 @@ internal object OpenCodeNavigationScripts {
                 return '';
               };
               document.addEventListener('click', (event) => {
-                if (event.defaultPrevented) return;
+                if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+                    (typeof event.button === 'number' && event.button !== 0)) return;
                 const code = (event.target && event.target.closest && event.target.closest('code')) || codeBesideLocator(event);
                 const ref = (!inOutput(event.target) && code && extractRef(code)) || fileLocAtEvent(event);
                 if (!ref) return;
@@ -491,8 +501,7 @@ internal object OpenCodeNavigationScripts {
               };
               const filesBrowserRow = (node) => {
                 const row = closestElement(node, '[data-slot="file-tree-v2-row"]');
-                // Directory rows own expansion, including modified clicks.
-                if (!row || row.hasAttribute('aria-expanded')) return null;
+                if (!row) return null;
                 const path = row.getAttribute('data-path') || '';
                 if (!path) return null;
                 const sidebar = row.closest('[data-slot="session-review-v2-sidebar"]');
@@ -506,7 +515,11 @@ internal object OpenCodeNavigationScripts {
                 }
                 if (!changedButtonOnly) {
                   const filesRow = filesBrowserRow(target);
-                  if (filesRow) return { element: filesRow, href: filesRow.getAttribute('data-path') || '' };
+                  if (filesRow) {
+                    const path = filesRow.getAttribute('data-path') || '';
+                    const directory = filesRow.hasAttribute('aria-expanded');
+                    return { element: filesRow, href: path + (directory && !path.endsWith('/') ? '/' : '') };
+                  }
                 }
                 const changedFileHref = changedFileButtonLink(target);
                 const reviewV2Href = changedFileHref ? '' : reviewV2FileLink(target);
@@ -620,24 +633,27 @@ internal object OpenCodeNavigationScripts {
               let activation = 0;
               const handleFileOpenEvent = (event, changedButtonOnly) => {
                 const current = ++activation;
+                if (event.defaultPrevented ||
+                    (event.type !== 'click' && event.isPrimary === false) ||
+                    (typeof event.button === 'number' && event.button !== 0)) return;
+                const modified = event.altKey || event.ctrlKey || event.metaKey;
+                if (modified) return;
                 const icon = closestElement(event.target, toolOpenIconSelector);
+                if (event.type !== 'click' && event.type !== 'keydown') {
+                  // Only addressable file-tree rows need pointer isolation. Diff targets are owned
+                  // by the diff adapter; selects, prose, links and other controls stay native.
+                  if (!filesBrowserRow(event.target)) return;
+                  event.stopImmediatePropagation();
+                  return;
+                }
                 if (icon) {
                   event.preventDefault();
                   event.stopPropagation();
                   event.stopImmediatePropagation();
-                  if (event.type !== 'mousedown') {
-                    const iconHref = toolOpenIconLink(icon);
-                    if (iconHref) openFileInIde(iconHref, icon.getAttribute('data-part-id') || partIdOf(icon));
-                  }
+                  const iconHref = toolOpenIconLink(icon);
+                  if (iconHref) openFileInIde(iconHref, icon.getAttribute('data-part-id') || partIdOf(icon));
                   return;
                 }
-                if (event.defaultPrevented) return;
-                // Alt and Ctrl/Cmd+Click are reserved for the IDE diff gesture
-                // (buildDiffNavigationScript), except Files-tab tree rows (open the file).
-                const filesRow = filesBrowserRow(event.target);
-                const modified = event.altKey || (/Mac|iPhone|iPod|iPad/.test(navigator.platform) ? event.metaKey : event.ctrlKey);
-                if (filesRow && !modified) return;
-                if (modified && !filesRow) return;
                 const resolved = resolveFileOpenTarget(event.target, changedButtonOnly);
                 if (!resolved) return;
                 event.preventDefault();
@@ -662,6 +678,12 @@ internal object OpenCodeNavigationScripts {
               };
               window.addEventListener('pointerdown', (event) => handleFileOpenEvent(event, true), true);
               window.addEventListener('mousedown', (event) => handleFileOpenEvent(event, true), true);
+              window.addEventListener('pointerup', (event) => {
+                if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+                    event.isPrimary === false ||
+                    (typeof event.button === 'number' && event.button !== 0)) return;
+                if (filesBrowserRow(event.target)) event.stopImmediatePropagation();
+              }, true);
               window.addEventListener('click', (event) => handleFileOpenEvent(event, false), true);
               window.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter' && closestElement(event.target, 'a[data-local-link]')) {
@@ -704,8 +726,56 @@ internal object OpenCodeNavigationScripts {
                 if (!name) return '';
                 return dir ? dir.replace(/[\\/]?$/, '/') + name : name;
               };
-              const isMac = /Mac|iPhone|iPod|iPad/.test(navigator.platform);
-              const isDiffGesture = (event) => event.altKey || (isMac ? event.metaKey : event.ctrlKey);
+              const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
+              const isDiffGesture = (event) => !hasNativeModifier(event) &&
+                (event.type === 'click' || event.isPrimary !== false) &&
+                (typeof event.button !== 'number' || event.button === 0);
+              // Track pointer evidence passively. Physical delivery requires the same live route,
+              // node and resolved destination; keyboard activation remains independent.
+              let diffPointer = null;
+              const diffEventNode = (event) => event.target?.nodeType === 1
+                ? event.target : event.target?.parentElement || null;
+              const sameDiffTarget = (first, second) => {
+                if (!!first !== !!second) return false;
+                if (!first) return true;
+                return ['messageID', 'filePath', 'partID', 'vcsMode'].every(key =>
+                  (first[key] || '') === (second[key] || ''));
+              };
+              const sameDiffNode = (first, second) => {
+                if (first === second) return !!first;
+                return !!first && !!second && first.isConnected && second.isConnected &&
+                  (first.contains(second) || second.contains(first));
+              };
+              const noteDiffPointer = (event) => {
+                if (event.type === 'pointerdown') {
+                  diffPointer = {
+                    pointerId: event.pointerId, route: location.href,
+                    node: diffEventNode(event), target: resolveDiffTarget(event.target),
+                    modified: hasNativeModifier(event) || event.isPrimary === false ||
+                      (typeof event.button === 'number' && event.button !== 0),
+                    cancelled: event.defaultPrevented,
+                  };
+                  return;
+                }
+                if (!diffPointer || (diffPointer.pointerId != null && event.pointerId != null &&
+                    diffPointer.pointerId !== event.pointerId)) return;
+                diffPointer.modified = diffPointer.modified || hasNativeModifier(event) ||
+                  (event.type !== 'click' && event.isPrimary === false) ||
+                  (event.type !== 'pointermove' && typeof event.button === 'number' && event.button !== 0);
+                if (event.type === 'pointercancel') diffPointer.cancelled = true;
+              };
+              window.addEventListener('pointerdown', noteDiffPointer, true);
+              window.addEventListener('pointermove', noteDiffPointer, true);
+              window.addEventListener('pointerup', noteDiffPointer, true);
+              window.addEventListener('pointercancel', noteDiffPointer, true);
+              // Blur does not bubble: without capture this is window blur, not an accordion or
+              // button losing focus during an otherwise valid pointer sequence.
+              window.addEventListener('blur', () => {
+                if (diffPointer) diffPointer.cancelled = true;
+              });
+              window.addEventListener('keydown', (event) => {
+                if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') diffPointer = null;
+              }, true);
               const REVIEW_MODE_ATTR = 'data-opencode-intellij-review-mode';
               const reviewModeTriggerSelector = '[data-slot="session-review-v2-sidebar-header"] [data-component="select-v2"]';
               const listboxSelector = '[data-slot="select-v2-listbox"]';
@@ -783,6 +853,9 @@ internal object OpenCodeNavigationScripts {
               // Files tab file-tree rows are not diffs — file-link opens them.
               const resolveDiffTarget = (start) => {
                 if (!start || !start.closest) return null;
+                // Links and code references have their own default IDE handlers. Plain prose is
+                // not a diff target; only structural edit/review/diff rows reach this adapter.
+                if (start.closest('a[data-local-link], a[href], code')) return null;
                 if (start.closest('[data-slot="opencode-intellij-open-file"]')) return null;
                 if (filesBrowserRow(start)) return null;
                 const changesSidebar = changesSidebarOf(start);
@@ -808,17 +881,37 @@ internal object OpenCodeNavigationScripts {
                 if (editBlock) return { messageID: messageIdOf(editBlock), filePath: '', partID: partIdOf(editBlock) };
                 const indicator = start.closest('[data-component="diff-changes"]');
                 if (indicator) return { messageID: messageIdOf(indicator), filePath: '', partID: '' };
-                const turn = start.closest('[data-component="user-message"], [data-component="text-part"]');
-                if (turn) {
-                  const messageID = messageIdOf(turn);
-                  if (messageID) return { messageID: messageID, filePath: '', partID: '' };
-                }
                 return null;
               };
-              document.addEventListener('click', (event) => {
-                if (event.defaultPrevented || !isDiffGesture(event)) return;
+              // Resolve only at click time. This keeps modifier transitions and canceled pointers
+              // from emitting an early IDE request, and lets the structural resolver reject stale
+              // targets before any native click duplicate is suppressed.
+              window.addEventListener('click', (event) => {
+                const keyboardClick = event.detail === 0 && event.pointerId == null;
+                const pointer = diffPointer;
                 const target = resolveDiffTarget(event.target);
-                if (!target) return;
+                if (pointer) {
+                  const matching = pointer.route === location.href &&
+                    (pointer.pointerId == null || event.pointerId == null ||
+                      pointer.pointerId === event.pointerId) &&
+                    sameDiffNode(pointer.node, diffEventNode(event)) &&
+                    sameDiffTarget(pointer.target, target);
+                  if (!matching) {
+                    diffPointer = null;
+                    return;
+                  }
+                  if (pointer.modified || hasNativeModifier(event) ||
+                      (typeof event.button === 'number' && event.button !== 0) ||
+                      (!keyboardClick && pointer.cancelled)) {
+                    diffPointer = null;
+                    return;
+                  }
+                } else if (!keyboardClick) {
+                  // A physical click without its pointer-down evidence is not a fresh IDE gesture.
+                  return;
+                }
+                diffPointer = null;
+                if (event.defaultPrevented || !isDiffGesture(event) || !target) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 const messageID = target.messageID || '';

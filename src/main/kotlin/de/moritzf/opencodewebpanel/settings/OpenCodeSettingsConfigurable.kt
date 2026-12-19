@@ -150,8 +150,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         JBCheckBox("Also open file, class, and code references in chat")
     private val logNavigationMissesCheckBox = JBCheckBox("Log navigation misses locally")
     private val navigationLogPathButtons = OpenCodeLogPathButtons.navigation()
-    private val openDiffsInIdeCheckBox =
-        JBCheckBox("Open diffs in the IDE with Ctrl/Cmd+Click or Alt+Click")
+    private val openDiffsInIdeCheckBox = JBCheckBox("Open diffs in the IDE on plain click")
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
     private val forceCompactLayoutCheckBox = JBCheckBox("Use full-width content or compact layout")
     private val showResponseModelInCompactLayoutCheckBox =

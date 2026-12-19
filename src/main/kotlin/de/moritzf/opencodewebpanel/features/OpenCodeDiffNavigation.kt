@@ -23,11 +23,12 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
 
 /**
- * Opens the IDE's native diff viewer for a diff target the user Ctrl/Cmd+Clicked or Alt+Clicked in
- * the OpenCode page (see `OpenCodeBrowserSnippets.buildDiffNavigationScript`). The page sends
- * `messageID\nfilePath\npartID` (each optional). Chat edit/write/patch uses `partID` (`prt_…`, or a
- * comma-joined group from newer Solid timelines) and the tool parts' own patches;
- * review/turn-summary uses `messageID` + `session.diff`. Session id and directory are derived here.
+ * Opens the IDE's native diff viewer for a diff target the user clicked without Alt/Ctrl/Cmd in the
+ * OpenCode page (see `OpenCodeBrowserSnippets.buildDiffNavigationScript`). Modified clicks stay
+ * with OpenCode's native UI. The page sends `messageID\nfilePath\npartID` (each optional). Chat
+ * edit/write/patch uses `partID` (`prt_…`, or a comma-joined group from newer Solid timelines) and
+ * the tool parts' own patches; review/turn-summary uses `messageID` + `session.diff`. Session id
+ * and directory are derived here.
  */
 internal class OpenCodeDiffNavigation(
     private val project: Project,

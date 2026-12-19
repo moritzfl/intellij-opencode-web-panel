@@ -632,28 +632,36 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await group.waitFor();
         assert(await grouped.locator('[data-timeline-part-ids]').first().getAttribute('data-timeline-part-ids') === expectedIDs,
           'Grouped timeline did not expose its ordered part IDs');
-        await group.click({ modifiers: ['Alt'] });
+        await group.click();
         let call = await grouped.evaluate(() => window.__diffCalls.at(-1));
         assert(call?.messageID === userID && call?.filePath === '' && call?.partID === expectedIDs,
           `Collapsed group lost its diff target: ${JSON.stringify(call)}`);
-        await group.click();
+        const beforeNativeExpansion = await grouped.evaluate(() => window.__diffCalls.length);
+        await group.click({ modifiers: ['Alt'] });
+        assert(await grouped.evaluate(() => window.__diffCalls.length) === beforeNativeExpansion,
+          'Modified group expansion opened an IDE diff');
         const rows = group.locator('[data-slot="apply-patch-trigger-content"]');
         await rows.first().waitFor();
-        await rows.filter({ hasText: 'Main.kt' }).click({ modifiers: ['Alt'] });
+        await rows.filter({ hasText: 'Main.kt' }).click();
         call = await grouped.evaluate(() => window.__diffCalls.at(-1));
         assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === expectedIDs,
           `Grouped edit row lost its path or IDs: ${JSON.stringify(call)}`);
-        await rows.filter({ hasText: 'README.md' }).click({ modifiers: ['Alt'] });
+        await rows.filter({ hasText: 'README.md' }).click();
         call = await grouped.evaluate(() => window.__diffCalls.at(-1));
         assert(call?.filePath === 'README.md' && call?.partID === expectedIDs,
           `Grouped write row lost its path or IDs: ${JSON.stringify(call)}`);
         const turnRow = grouped.locator('[data-slot="session-turn-diffs"] [data-slot="apply-patch-trigger-content"]')
           .filter({ hasText: 'Main.kt' }).first();
         await turnRow.waitFor();
-        await turnRow.click({ modifiers: ['Alt'] });
+        await turnRow.click();
         call = await grouped.evaluate(() => window.__diffCalls.at(-1));
         assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === '',
           `Turn diff incorrectly used a tool part: ${JSON.stringify(call)}`);
+        const modifiedDiffCount = await grouped.evaluate(() => window.__diffCalls.length);
+        await turnRow.click({ modifiers: ['Alt'] });
+        await grouped.waitForTimeout(250);
+        assert(await grouped.evaluate(() => window.__diffCalls.length) === modifiedDiffCount,
+          'Modified grouped diff click opened an IDE diff instead of native behavior');
         await grouped.evaluate(() => { window.__fileCalls = []; });
         await grouped.evaluate(snippets.files);
         const icon = group.locator('[data-slot="opencode-intellij-open-file"]').first();
@@ -662,6 +670,118 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         const fileCall = await grouped.evaluate(() => window.__fileCalls.at(-1));
         assert(fileCall?.href === 'src/Main.kt' && fileCall?.partID === expectedIDs,
           `Grouped open-file icon lost its path or IDs: ${JSON.stringify(fileCall)}`);
+
+        const assertNativeTransition = async (locator, downModifier, upModifier) => {
+          const before = await grouped.evaluate(() => window.__diffCalls.length);
+          const box = await locator.boundingBox();
+          assert(box, 'Solid modifier-transition target has no click geometry');
+          await grouped.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          if (downModifier) await grouped.keyboard.down(downModifier);
+          await grouped.mouse.down();
+          if (downModifier !== upModifier) {
+            if (downModifier) await grouped.keyboard.up(downModifier);
+            if (upModifier) await grouped.keyboard.down(upModifier);
+          }
+          await grouped.mouse.up();
+          if (upModifier) await grouped.keyboard.up(upModifier);
+          await grouped.waitForTimeout(250);
+          assert(await grouped.evaluate(() => window.__diffCalls.length) === before,
+            `Solid modifier transition ${downModifier || 'plain'}->${upModifier || 'plain'} opened an IDE diff`);
+          await grouped.keyboard.press('Escape');
+        };
+        await assertNativeTransition(rows.filter({ hasText: 'Main.kt' }).first(), null, 'Alt');
+        await assertNativeTransition(rows.filter({ hasText: 'README.md' }).first(), 'Alt', null);
+
+        const cancellation = await group.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 777, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          const before = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          const afterDown = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointercancel', { ...init, buttons: 0 }));
+          const afterCancel = window.__diffCalls.length;
+          element.dispatchEvent(new MouseEvent('click', { ...init, detail: 0, buttons: 0 }));
+          return { before, afterDown, afterCancel, afterClick: window.__diffCalls.length };
+        });
+        assert(cancellation.afterDown === cancellation.before &&
+          cancellation.afterCancel === cancellation.before &&
+          cancellation.afterClick === cancellation.before + 1,
+          `Solid canceled pointer contaminated keyboard activation: ${JSON.stringify(cancellation)}`);
+
+        const canceledPhysical = await group.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true, detail: 1,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 779, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          const before = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          element.dispatchEvent(new PointerEvent('pointercancel', { ...init, buttons: 0 }));
+          element.dispatchEvent(new PointerEvent('click', { ...init, buttons: 0 }));
+          return window.__diffCalls.length - before;
+        });
+        assert(canceledPhysical === 0, 'Solid canceled physical click opened an IDE diff');
+
+        const modifiedKeyboard = await group.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 780, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          const before = window.__diffCalls.length;
+          element.dispatchEvent(new PointerEvent('pointerdown', {
+            ...init, buttons: 1, altKey: true,
+          }));
+          element.dispatchEvent(new MouseEvent('click', { ...init, detail: 0, buttons: 0, altKey: false }));
+          return window.__diffCalls.length - before;
+        });
+        assert(modifiedKeyboard === 0, 'Solid detail-zero click ignored its latched modifier');
+
+        const changedTarget = await grouped.evaluate(() => {
+          const all = [...document.querySelectorAll('[data-slot="apply-patch-trigger-content"]')];
+          const first = all.find(element => element.textContent.includes('Main.kt'));
+          const second = all.find(element => element.textContent.includes('README.md'));
+          if (!first || !second) return -1;
+          const rect = first.getBoundingClientRect();
+          const init = {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+            pointerId: 781, pointerType: 'mouse', isPrimary: true, button: 0,
+          };
+          const before = window.__diffCalls.length;
+          first.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1 }));
+          second.dispatchEvent(new PointerEvent('click', { ...init, detail: 1, buttons: 0 }));
+          return window.__diffCalls.length - before;
+        });
+        assert(changedTarget === 0, `Solid changed physical target opened an IDE diff: ${changedTarget}`);
+
+        const nonPrimary = await group.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const before = window.__diffCalls.length;
+          for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            const init = {
+              bubbles: true, cancelable: true, composed: true, button: 2, buttons: 2,
+              clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+              pointerId: 778, pointerType: 'mouse', isPrimary: false,
+            };
+            element.dispatchEvent(type.startsWith('pointer')
+              ? new PointerEvent(type, init) : new MouseEvent(type, init));
+          }
+          return window.__diffCalls.length - before;
+        });
+        assert(nonPrimary === 0, 'Solid non-primary click opened an IDE diff');
+
+        const beforeModifiedIcon = await grouped.evaluate(() => window.__fileCalls.length);
+        await icon.click({ modifiers: ['Alt'] });
+        await grouped.waitForTimeout(250);
+        assert(await grouped.evaluate(() => window.__fileCalls.length) === beforeModifiedIcon,
+          'Modified Solid tool-open icon opened an IDE editor');
         console.log(`PASS grouped Solid diff/edit rows and turn-diff guard (newTimeline=${newTimeline})`);
       } finally { await context.close(); }
     }
@@ -685,7 +805,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     assert(await page.evaluate(() => window.__codeCalls.at(-1)) === 'example/Tool.java:99–109',
       'En dash line range was dropped from an inline path');
     const group = page.locator('[data-component="context-tool-group-trigger"]').first();
-    if (await group.count()) await group.click();
+    if (await group.count()) await group.click({ modifiers: ['Alt'] });
     const icon = page.locator('[data-slot="opencode-intellij-open-file"]').first();
     await icon.click();
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt' &&
@@ -701,16 +821,23 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       const reviewAction = page.locator('[role="tabpanel"] button:has(use[href="#opencode-v2-icon-review"])');
       if (await reviewAction.count()) await reviewAction.first().click();
     }
-    await page.locator('[data-slot="session-review-v2-file-name"]').waitFor();
-    await page.locator('[data-slot="session-review-v2-file-name"]').click({ modifiers: ['Alt'] });
-    assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'working'), 'Preview header did not open working-tree diff');
+    const reviewHeader = page.locator('[data-slot="session-review-v2-file-name"]');
+    await reviewHeader.waitFor();
+    await reviewHeader.click();
+    assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'working'),
+      'Preview header did not open working-tree diff');
     const mode = page.locator('[data-slot="session-review-v2-sidebar-header"] [data-component="select-v2"]');
     await mode.click();
     await page.locator('[data-slot="select-v2-listbox"] [data-key="branch"]').click();
     await page.waitForFunction(() => document.querySelector('[data-opencode-intellij-review-mode="branch"]'))
       .catch(() => { throw new Error('Review mode did not follow mouse selection'); });
-    await page.locator('[data-slot="session-review-v2-file-name"]').click({ modifiers: ['Alt'] });
+    await page.locator('[data-slot="session-review-v2-file-name"]').click();
     assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'branch'), 'Selected branch mode was lost');
+    const modifiedReviewCount = await page.evaluate(() => window.__diffCalls.length);
+    await page.locator('[data-slot="session-review-v2-file-name"]').click({ modifiers: ['Alt'] });
+    await page.waitForTimeout(250);
+    assert(await page.evaluate(() => window.__diffCalls.length) === modifiedReviewCount,
+      'Modified Review header click opened an IDE diff instead of native behavior');
     await mode.press('Enter');
     // Kobalte transfers focus after opening; sending Home before that loses the key.
     await page.waitForFunction(() => document.querySelector('[data-slot="select-v2-listbox"]')?.contains(document.activeElement));
@@ -740,8 +867,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await page.locator('[data-slot="session-review-content"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])').first().click();
     }
     // CLI 2.2.5 replaced the DOM file tree with a virtualized pierre web component (open shadow
-    // root, no data-path rows), so the plugin cannot intercept its rows; plain clicks must reach
-    // the component and preview the file. Older 2.x keeps data-path rows.
+    // root, no data-path rows). The plugin cannot address or guess these rows, so clicks stay
+    // native even with plain-click IDE navigation. Older 2.x keeps addressable data-path rows.
     const pierreTree = page.locator('file-tree-container');
     if (await pierreTree.count()) {
       const tree = pierreTree.first();
@@ -754,11 +881,26 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     } else {
       const folder = page.locator('[data-slot="file-tree-v2-row"][data-path="src"]');
       await folder.click();
+      assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/',
+        'Plain directory click did not reveal Project View');
+      assert(await folder.getAttribute('aria-expanded') !== 'true',
+        'Plain directory click also expanded the native tree');
+      const afterDirectoryCalls = await page.evaluate(() => window.__fileCalls.length);
+      await folder.click({ modifiers: ['Alt'] });
       await page.locator('[data-slot="file-tree-v2-row"][data-path="src/Main.kt"]').waitFor();
-      assert(await page.evaluate(() => window.__fileCalls.length === 0), 'Plain directory click was intercepted');
-      await page.locator('[data-slot="file-tree-v2-row"][data-path="README.md"]').click();
+      assert(await folder.getAttribute('aria-expanded') === 'true',
+        'Modified directory click did not expand natively');
+      assert(await page.evaluate(() => window.__fileCalls.length) === afterDirectoryCalls,
+        'Modified directory click opened an IDE destination');
+      const readmeRow = page.locator('[data-slot="file-tree-v2-row"][data-path="README.md"]');
+      await readmeRow.click();
+      assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href) === 'README.md',
+        'Plain file-tree click did not open the IDE editor');
+      const afterFileCalls = await page.evaluate(() => window.__fileCalls.length);
+      await readmeRow.click({ modifiers: ['Alt'] });
       await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').waitFor();
-      assert(await page.evaluate(() => window.__fileCalls.length === 0), 'Plain file preview was intercepted');
+      assert(await page.evaluate(() => window.__fileCalls.length) === afterFileCalls,
+        'Modified file-tree click opened an IDE destination instead of native preview');
     }
     await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').click();
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt'), 'Semantic Markdown file link was ignored');
@@ -767,8 +909,11 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     await absolute.press('Enter');
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt'), 'Keyboard/root-relative Markdown link was ignored');
     if (!(await pierreTree.count())) {
+      const beforeModifiedTree = await page.evaluate(() => window.__fileCalls.length);
       await page.locator('[data-slot="file-tree-v2-row"][data-path="src/Main.kt"]').click({ modifiers: ['Alt'] });
-      assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt'), 'Modified file-tree click was ignored');
+      await page.waitForTimeout(250);
+      assert(await page.evaluate(() => window.__fileCalls.length) === beforeModifiedTree,
+        'Modified file-tree click opened an IDE destination instead of native preview');
     }
   }
 
