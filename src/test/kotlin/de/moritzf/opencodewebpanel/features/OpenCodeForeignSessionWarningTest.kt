@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
@@ -381,7 +382,15 @@ class OpenCodeForeignSessionWarningTest {
         sessions[session.id] = session
         warning.onDisplayedSessionChanged(session.id)
         assertEquals(repo.toString(), resolved.single().directory)
+        // Prime the path cache while the alias still resolves. Windows keys are lexical.
+        OpenCodeServerProtocol.filesystemPathKey(alias.toString())
+        Files.delete(alias)
+        warning.recheck()
+        assertEquals(alias.toString(), resolved.last().directory)
         val nested = Files.createDirectory(repo.resolve("nested")).toString()
+        Files.createSymbolicLink(alias, repo.resolve("nested"))
+        warning.recheck()
+        assertEquals(alias.toString(), resolved.last().directory)
         sessions[session.id] = session.copy(directory = nested)
         warning.recheck()
         assertEquals(nested, resolved.last().directory)

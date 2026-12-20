@@ -48,10 +48,10 @@ internal class OpenCodeAutoAcceptSession(
                 "OpenCode has no project-specific permission scope for this conversation."
             info.projectID != connection.projectID ->
                 "This conversation belongs to a different OpenCode project."
-            !OpenCodeServerProtocol.isSameFilesystemPath(
-                info.directory,
-                connection.locationDirectory,
-            ) -> "The conversation directory differs from this panel’s OpenCode directory."
+            // OpenCodeDisplayedSession already resolved aliases on the worker. Never
+            // consult the path cache or touch the filesystem during an action update.
+            info.directory != connection.locationDirectory ->
+                "The conversation directory differs from this panel’s OpenCode directory."
             OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
                 it >= MINIMUM
             } != true -> "Project Auto-Accept requires OpenCode 2.0.28 or later."

@@ -154,9 +154,13 @@ internal class OpenCodeDisplayedSession(
         )
             return info
         val path = if (SystemInfo.isWindows) windowsSessionPath(directory) else directory
-        return if (OpenCodeForeignSessionPolicy.sameFolder(path, location))
-            info.copy(directory = location)
-        else info
+        // A cached real path can outlive a removed or retargeted link. Only a live
+        // comparison may authorize an alias for project-scoped permission changes.
+        val same = runCatching {
+            Files.isSameFile(Path.of(path), Path.of(location))
+        }
+            .getOrDefault(false)
+        return if (same) info.copy(directory = location) else info
     }
 
     /** A menu refresh must not restart the lookup whose result it is waiting for. */

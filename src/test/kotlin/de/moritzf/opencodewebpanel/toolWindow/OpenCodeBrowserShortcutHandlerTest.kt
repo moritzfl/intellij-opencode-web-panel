@@ -64,6 +64,13 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertFalse(
             verified.matchesSharedProject(service.copy(locationDirectory = "/project"), url),
         )
+        // Only the worker may turn an alternate spelling into the verified Location.
+        val unresolved =
+            OpenCodeAutoAcceptSession(
+                session.copy(directory = "/project/nested/"),
+                service.generation,
+            )
+        assertFalse(unresolved.matchesSharedProject(service, url))
         assertFalse(verified.matchesSharedProject(service.copy(projectID = "other"), url))
         assertFalse(verified.matchesSharedProject(service, "${service.browserUrl}/new-session"))
         assertFalse(verified.matchesSharedProject(service, url.replace("ses_test", "ses_other")))
