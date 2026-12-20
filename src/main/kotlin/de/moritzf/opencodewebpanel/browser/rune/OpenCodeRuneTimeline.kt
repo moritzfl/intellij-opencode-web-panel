@@ -1,6 +1,6 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
-import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeTimelineEvidence
 import org.intellij.lang.annotations.Language
 
 /** Resolves Rune timeline keys against a bounded, newest-first session history. */
@@ -48,6 +48,7 @@ internal object OpenCodeRuneTimeline {
             block: script?.[1], patch: script?.[2], head, path: label };
         };
         ${OpenCodeRuneStorage.settingsReader}
+        ${OpenCodeTimelineEvidence.history}
         ${OpenCodeRuneToolSteps.script}
         // Rune always places answers separately. Provider phases take priority; unlabeled
         // prose before the last tool is commentary. A settled run must keep a final answer
@@ -197,14 +198,6 @@ internal object OpenCodeRuneTimeline {
               !/^[\w.:|+=-]+$/.test(id) || conflicts.has(id) || !/^msg_[\w-]+$/.test(assistant))) return null;
           return owner;
         };
-        const displayedPath = (file, directory) => {
-          if (typeof file !== 'string' || !file || file.includes('\0')) return '';
-          const windows = /^[A-Za-z]:/.test(directory) || directory.includes('\\');
-          const normalize = value => windows
-            ? value.replace(/\\/g, '/').replace(/^[A-Z]:/, drive => drive.toLowerCase()) : value;
-          const prefix = normalize(directory).replace(/\/+$/, '') + '/';
-          return normalize(file).startsWith(prefix) ? file.slice(prefix.length) : file;
-        };
         const timelineFileParts = (hit, run, directory) => {
           if (!run || run.stack !== hit.stack || run.script !== !!hit.block || !directory) return null;
           if (run.script) {
@@ -244,7 +237,6 @@ internal object OpenCodeRuneTimeline {
           return latest && [...paths.values()].some(row => row.key === hit.head && row.path === hit.path) ? [latest] : null;
         };
         const resolveTimeline = async (session, hit, current) => {
-          const root = '/api/session/' + encodeURIComponent(session);
           const options = { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(5000) };
           const read = async url => {
             const response = await fetch(url, options);
@@ -252,8 +244,6 @@ internal object OpenCodeRuneTimeline {
             return response.json();
           };
           const history = [];
-          const cursors = new Set();
-          const messages = new Set();
           const settings = readRuneSettings();
           let directory, full;
           const sessionDirectory = async () => {
@@ -261,21 +251,8 @@ internal object OpenCodeRuneTimeline {
             const path = await readSessionDirectory(session, options.signal);
             return current() ? directory = path : '';
           };
-          const params = new URLSearchParams({ limit: '${OpenCodeApiContract.MESSAGE_PAGE_LIMIT}' });
-          for (let page = 0; page < ${OpenCodeApiContract.MESSAGE_PAGE_MAX}; page++) {
-            const json = await read(root + '/message?' + params);
-            // Rune gets a next cursor even on a short page. Only the empty terminal page
-            // proves the start of history; a steering prompt can be on any earlier page.
-            if (!current() || !Array.isArray(json.data) || !json.cursor ||
-                typeof json.cursor !== 'object' || Array.isArray(json.cursor)) return null;
-            const next = json.cursor.next;
-            if (json.data.length ? typeof next !== 'string' || !next.trim() || cursors.has(next)
-                : next != null) return null;
-            for (const msg of json.data) {
-              if (typeof msg?.id !== 'string' || !msg.id || messages.has(msg.id)) return null;
-              messages.add(msg.id);
-            }
-            if (hit.kind !== 'turn' && full === undefined && json.data.some(msg => msg.type === 'assistant' &&
+          for await (const { data, complete } of messagePages(session, read, current)) {
+            if (hit.kind !== 'turn' && full === undefined && data.some(msg => msg.type === 'assistant' &&
                 msg.content?.some(part => part.type === 'tool' && part.name === 'execute'))) {
               const location = await sessionDirectory();
               if (!location) return null;
@@ -284,15 +261,15 @@ internal object OpenCodeRuneTimeline {
                   typeof flags.data?.full_codemode !== 'boolean') return null;
               full = flags.data.full_codemode;
             }
-            const batch = json.data.map(msg => ({ id: msg.id, type: msg.type, outcome: msg.outcome,
+            const batch = data.map(msg => ({ id: msg.id, type: msg.type, outcome: msg.outcome,
               notice: hit.kind !== 'turn' && timelineNotice(msg),
               content: hit.kind !== 'turn' && msg.type === 'assistant'
                 ? timelineParts(msg, full, settings.newCodeModeTimeline !== false) : [] }));
             history.unshift(...batch.reverse());
             // Until the start of history or an earlier idle, the first visible user could
             // be a steering prompt. A page without either cannot establish a new owner.
-            const owner = (!next || batch.some(msg => msg.type === 'idle')) &&
-              timelineOwner(history, !next, hit, settings);
+            const owner = (complete || batch.some(msg => msg.type === 'idle')) &&
+              timelineOwner(history, complete, hit, settings);
             if (owner) {
               const { messageID } = owner;
               if (hit.kind === 'turn') return { messageID, partID: '', frontend: 'rune-turn' };
@@ -309,9 +286,6 @@ internal object OpenCodeRuneTimeline {
                 messageByPart: Object.fromEntries(parts.map(id => [id, owner.changes.get(id)])),
                 scriptFiles: scripts.length ? Object.fromEntries(scripts.map(id => [id, owner.scripts.get(id)])) : undefined };
             }
-            if (!next) break;
-            cursors.add(next);
-            params.set('cursor', next);
           }
           return null;
         };

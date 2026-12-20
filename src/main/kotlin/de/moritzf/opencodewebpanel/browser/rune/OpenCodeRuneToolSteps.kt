@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeTimelineEvidence
 import org.intellij.lang.annotations.Language
 
 /** Project actual calls onto Rune's direct, flattened and script-generated file rows. */
@@ -7,13 +8,8 @@ internal object OpenCodeRuneToolSteps {
     @Language("JavaScript")
     val script =
         """
-        const fileTools = new Set(['edit', 'write', 'patch', 'apply_patch', 'multiedit']);
-        const validChange = f => typeof f?.file === 'string' && f.file.length > 0 &&
-          (f.status === undefined || ['added', 'modified', 'deleted'].includes(f.status)) &&
-          (f.patch === undefined || typeof f.patch === 'string') &&
-          [f.additions, f.deletions].every(n => n === undefined || Number.isSafeInteger(n) && n >= 0);
-        const patchCard = f => typeof f.patch === 'string' && f.status &&
-          f.additions !== undefined && f.deletions !== undefined && (f.additions || f.deletions);
+        ${OpenCodeTimelineEvidence.files}
+        ${OpenCodeTimelineEvidence.calls}
         // A wait that merely reports job status never occupies a step. Only a claimed
         // result or failure splits the file stack. These are the wire tool's messages,
         // independent of the language in which Rune renders them.
@@ -60,55 +56,15 @@ internal object OpenCodeRuneToolSteps {
           }
           return [input?.filePath ?? input?.path ?? metadata?.filediff?.file ?? metadata?.filepath];
         };
-        // The New timeline flattens at most ten distinct consecutive calls. A synthetic
-        // ":call:n" is a display key; only its parent execute ID exists on the wire.
-        const collapsedCalls = calls => {
-          const result = [];
-          for (const call of calls) {
-            if (typeof call?.tool !== 'string' ||
-                !['completed', 'error', 'running', 'interrupted'].includes(call.status)) continue;
-            let name = call.tool, input = call.input ?? {};
-            if (name === 'Bun' && ['file', 'write'].includes(input.method)) {
-              name = input.method === 'file' ? 'read' : 'write';
-              input = { path: input.path };
-            } else if (name === 'Bun' && ['Glob', 'glob'].includes(input.method)) {
-              name = 'glob';
-              input = { pattern: input.pattern ?? input.path };
-            } else if (name === 'Bun' && typeof input.method === 'string') name += '.' + input.method;
-            else if (name === 'fetch') {
-              name = 'webfetch';
-              input = { url: input.url, method: input.method };
-            } else if (name === 'agent') name = 'subagent';
-            else if (name === 'search' || name === 'llm') name = 'codemode_' + name;
-            else if (name === 'bash') name = 'shell';
-            else if (name === 'task') name = 'subagent';
-            else if (name === 'apply_patch' || name === 'multiedit') name = 'patch';
-            const metadata = ['Bun', 'fetch', 'search', 'agent', 'llm'].includes(call.tool) ? null : call.metadata;
-            const key = JSON.stringify([name, input]);
-            const last = result.at(-1);
-            if (last?.key === key) {
-              if (last.status !== 'running' && call.status !== 'interrupted') last.status = call.status;
-              if (metadata) last.metadata = metadata;
-            } else {
-              if (result.length === 10) return [];
-              result.push({ key, name, input, status: call.status, metadata });
-            }
-          }
-          return result;
-        };
         const toolSteps = (msg, part, full, flatten) => {
           const { id, name, state } = part;
           if (name !== 'execute') return [{ id, name, state, source: id }];
           const meta = state?.metadata;
-          const completed = state?.status === 'completed';
-          const files = Array.isArray(meta?.files) ? meta.files : [];
-          const foreground = ['completed', 'running', 'error'].includes(state?.status) &&
-            meta?.jobID === undefined && !(completed && meta?.background === true);
-          const script = full && foreground && files.some(validChange);
+          const files = scriptChanges(state);
+          const script = full && files.some(validChange);
           // Keep the entire wire list even when the flag is off and the row belongs to an
           // inner edit. A background launch, partial record or malformed path cannot own it.
-          const recorded = foreground && files.length && files.every(f =>
-            validChange(f) && f.status && !f.file.includes('\0')) ? files.map(f => f.file) : null;
+          const recorded = recordedPaths(files);
           const calls = (!full || flatten) && state?.status !== 'pending' && Array.isArray(meta?.toolCalls)
             ? collapsedCalls(meta.toolCalls) : [];
           const steps = [];
