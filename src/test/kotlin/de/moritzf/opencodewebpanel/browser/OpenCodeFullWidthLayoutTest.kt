@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,7 +10,10 @@ class OpenCodeFullWidthLayoutTest {
     @Test
     fun fullWidthUsesSessionAndHomeWidthWithoutChangingTheViewportOrSavedSettings() {
         val script =
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.V2_CLI)!!
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
+                true,
+                OpenCodeWireProtocol.V2_CLI,
+            )!!
 
         assertTrue(script.contains("--container-session: 100%"))
         assertTrue(script.contains("[data-message-id][data-timeline-row]"))
@@ -27,7 +31,10 @@ class OpenCodeFullWidthLayoutTest {
     @Test
     fun fullWidthKeepsOneStylesheetAcrossEarlyInjectionRetries() {
         val script =
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.V2_CLI)!!
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
+                true,
+                OpenCodeWireProtocol.V2_CLI,
+            )!!
 
         assertTrue(
             script.contains("if (window.__opencodeIntellijFullWidthInstalled) return;"),

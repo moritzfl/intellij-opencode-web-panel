@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,20 +13,26 @@ class OpenCodeAppearanceScriptsTest {
     @Test
     fun buildCompactLayoutScriptIsMissingWhenDisabled() {
         for (protocol in OpenCodeWireProtocol.entries) assertNull(
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(false, protocol),
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(false, protocol),
         )
         assertNull(
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.UNKNOWN),
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
+                true,
+                OpenCodeWireProtocol.UNKNOWN,
+            ),
         )
     }
 
     @Test
     fun buildCompactLayoutScriptPatchesMatchMediaOnly() {
         val script =
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(true, OpenCodeWireProtocol.V1_18)!!
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
+                true,
+                OpenCodeWireProtocol.V1_18,
+            )!!
         assertEquals(
             script,
-            OpenCodeBrowserSnippets.buildCompactLayoutScript(
+            OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
                 true,
                 OpenCodeWireProtocol.V1_18_EMBEDDED_V2,
             ),
@@ -49,12 +56,12 @@ class OpenCodeAppearanceScriptsTest {
 
     @Test
     fun buildResponseModelLabelScriptIsMissingWhenDisabled() {
-        assertNull(OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = false))
+        assertNull(OpenCodeSolidFrontend.buildResponseModelLabelScript(enabled = false))
     }
 
     @Test
     fun buildResponseModelLabelScriptDecoratesTheMetaLineWithoutOwningIt() {
-        val script = OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true)!!
+        val script = OpenCodeSolidFrontend.buildResponseModelLabelScript(enabled = true)!!
 
         // DOM markers are contracts; real-page behavior is exercised by the browser gate.
         assertTrue(script.contains("[data-slot=\"text-part-meta\"]"))
@@ -78,7 +85,7 @@ class OpenCodeAppearanceScriptsTest {
 
     @Test
     fun buildHideWebsiteButtonScriptIsMissingWhenDisabled() {
-        assertNull(OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = false))
+        assertNull(OpenCodeSolidFrontend.layout.buildHideWebsiteButtonScript(enabled = false))
     }
 
     @Test
@@ -88,7 +95,7 @@ class OpenCodeAppearanceScriptsTest {
 
     @Test
     fun buildHideWebsiteButtonScriptUsesDurableHrefSelectors() {
-        val script = OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = true)!!
+        val script = OpenCodeSolidFrontend.layout.buildHideWebsiteButtonScript(enabled = true)!!
 
         assertTrue(script.contains("window.__opencodeIntellijHideWebsiteButtonInstalled"))
         assertTrue(script.contains("href^=\"https://opencode.ai\""))
@@ -128,14 +135,14 @@ class OpenCodeAppearanceScriptsTest {
     @Test
     fun buildProjectSwitchPromptSuppressionScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(enabled = false),
+            OpenCodeSolidFrontend.layout.buildProjectSwitchPromptSuppressionScript(enabled = false),
         )
     }
 
     @Test
     fun buildProjectSwitchPromptSuppressionScriptDismissesGoToSessionNotifications() {
         val script =
-            OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(enabled = true)!!
+            OpenCodeSolidFrontend.layout.buildProjectSwitchPromptSuppressionScript(enabled = true)!!
 
         assertTrue(
             script.contains("window.__opencodeIntellijProjectSwitchPromptSuppressionInstalled"),

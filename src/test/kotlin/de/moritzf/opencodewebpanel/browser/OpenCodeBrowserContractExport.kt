@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.GsonBuilder
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
@@ -170,50 +172,46 @@ object OpenCodeBrowserContractExport {
                         nativeFallback = true,
                     ),
                 "files" to
-                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                    OpenCodeSolidFrontend.buildFileLinkHandlerScript(
                         directory,
                         enabled = true,
                         openFileCallback = "window.__fileCalls.push(JSON.parse(payload))",
                     ),
                 "runeFiles" to
-                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                    OpenCodeRuneFrontend.buildFileLinkHandlerScript(
                         directory,
                         enabled = true,
                         openFileCallback =
                             "(() => { const data = JSON.parse(payload);" +
                                 "window.__fileCalls.push({href: data.href, directory: data.basePath, " +
                                 "partID: data.partID, literal: data.literal, markdown: data.markdown}); })()",
-                        rune = true,
                     ),
                 "runeExternal" to
-                    OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                    OpenCodeRuneFrontend.buildExternalLinkHandlerScript(
                         enabled = true,
                         openExternalCallback = "window.__externalCalls.push(href)",
-                        rune = true,
                     ),
                 "code" to
-                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                    OpenCodeSolidFrontend.buildCodeNavigationScript(
                         enabled = true,
                         openCodeCallback = "window.__codeCalls.push(ref)",
                     ),
                 "runeCode" to
-                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                    OpenCodeRuneFrontend.buildCodeNavigationScript(
                         enabled = true,
                         openCodeCallback = "window.__codeCalls.push(ref)",
-                        rune = true,
                     ),
                 "diffs" to
-                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                    OpenCodeSolidFrontend.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback =
                             "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
                     ),
                 "runeDiffs" to
-                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                    OpenCodeRuneFrontend.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback =
                             "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
-                        rune = true,
                     ),
                 "chunks" to
                     OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
@@ -223,17 +221,17 @@ object OpenCodeBrowserContractExport {
                 "watchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(enabled = true),
                 "pathHover" to
-                    OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+                    OpenCodeSolidFrontend.layout.buildPathHoverPreviewScript(
                         enabled = true,
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
                 "compact" to
-                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                    OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
                         true,
                         OpenCodeWireProtocol.V1_18,
                     ),
                 "fullWidth" to
-                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                    OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
                         true,
                         OpenCodeWireProtocol.V2_CLI,
                     ),
@@ -251,12 +249,9 @@ object OpenCodeBrowserContractExport {
                         heartbeatCallback = "window.__heartbeats.push(visibility)",
                     ),
                 "responseModel" to
-                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true),
+                    OpenCodeSolidFrontend.buildResponseModelLabelScript(enabled = true),
                 "runeResponseModel" to
-                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(
-                        enabled = true,
-                        rune = true,
-                    ),
+                    OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true),
                 "nativeWatchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(
                         enabled = true,

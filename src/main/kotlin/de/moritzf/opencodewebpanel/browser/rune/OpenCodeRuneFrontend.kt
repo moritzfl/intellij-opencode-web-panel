@@ -1,0 +1,39 @@
+package de.moritzf.opencodewebpanel.browser.rune
+
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeLayoutScripts
+
+internal object OpenCodeRuneFrontend : OpenCodeFrontend {
+    // Rune owns its canvas layout and session hover preview.
+    override val layout: OpenCodeLayoutScripts? = null
+
+    override fun buildResponseModelLabelScript(enabled: Boolean): String? =
+        if (enabled) OpenCodeRuneOverlays.buildResponseModelLabelScript() else null
+
+    override fun buildFileLinkHandlerScript(
+        projectBasePath: String?,
+        enabled: Boolean,
+        openFileCallback: String?,
+    ): String? {
+        if (!enabled || projectBasePath.isNullOrBlank() || openFileCallback == null) return null
+        return OpenCodeRuneLinkScripts.buildFileLinkHandlerScript(openFileCallback)
+    }
+
+    override fun buildExternalLinkHandlerScript(
+        enabled: Boolean,
+        openExternalCallback: String?,
+    ): String? {
+        if (!enabled || openExternalCallback == null) return null
+        return OpenCodeRuneLinkScripts.buildExternalLinkHandlerScript(openExternalCallback)
+    }
+
+    override fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String? {
+        if (!enabled || openCodeCallback == null) return null
+        return OpenCodeRuneLinkScripts.buildCodeNavigationScript(openCodeCallback)
+    }
+
+    override fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String?): String? {
+        if (!enabled || openDiffCallback == null) return null
+        return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
+    }
+}

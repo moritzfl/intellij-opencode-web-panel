@@ -1,17 +1,15 @@
 package de.moritzf.opencodewebpanel.browser
 
-import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneLinkScripts
-import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneNavigationScripts
-import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneOverlays
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneShortcutScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeAppearanceScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeClipboardScripts
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeRecoveryScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeNavigationScripts
-import de.moritzf.opencodewebpanel.browser.solid.OpenCodePathHoverScripts
-import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 
@@ -19,10 +17,13 @@ internal object OpenCodeBrowserSnippets {
 
     const val EVENT_STREAM_STALL_TIMEOUT_MILLIS =
         OpenCodeBrowserScriptSupport.EVENT_STREAM_STALL_TIMEOUT_MILLIS
-    const val PATH_HOVER_PREVIEW_DELAY_MILLIS =
-        OpenCodeSolidScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
     const val MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS =
         OpenCodeBrowserScriptSupport.MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS
+
+    /** Both frontends speak CLI 2.x. Older servers without a version use the original Solid UI. */
+    fun frontend(version: String?): OpenCodeFrontend =
+        if (OpenCodeServerProtocol.isRuneWebUi(version)) OpenCodeRuneFrontend
+        else OpenCodeSolidFrontend
 
     /**
      * Maps a CSS cursor computed value to the closest AWT predefined cursor type. Custom `url(...)`
@@ -118,80 +119,6 @@ internal object OpenCodeBrowserSnippets {
         requiredPageUrl: String? = null,
     ): String = OpenCodeRuneShortcutScripts.buildShortcutDispatchScript(bindings, requiredPageUrl)
 
-    fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String? =
-        buildExternalLinkHandlerScript(enabled, openExternalCallback, rune = false)
-
-    fun buildExternalLinkHandlerScript(
-        enabled: Boolean,
-        openExternalCallback: String?,
-        rune: Boolean,
-    ): String? {
-        if (rune) {
-            if (!enabled) return null
-            return openExternalCallback?.let {
-                OpenCodeRuneLinkScripts.buildExternalLinkHandlerScript(it)
-            }
-        }
-        return OpenCodeNavigationScripts.buildExternalLinkHandlerScript(
-            enabled,
-            openExternalCallback,
-        )
-    }
-
-    fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String? =
-        buildCodeNavigationScript(enabled, openCodeCallback, rune = false)
-
-    fun buildCodeNavigationScript(
-        enabled: Boolean,
-        openCodeCallback: String?,
-        rune: Boolean,
-    ): String? {
-        if (rune) {
-            if (!enabled || openCodeCallback == null) return null
-            return OpenCodeRuneLinkScripts.buildCodeNavigationScript(openCodeCallback)
-        }
-        return OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
-    }
-
-    /**
-     * Uses the available content width in CLI 2.x without changing responsive breakpoints. On 1.18
-     * the same preference selects mobile layout before the SPA reads its media queries.
-     */
-    fun buildCompactLayoutScript(enabled: Boolean, wireProtocol: OpenCodeWireProtocol): String? =
-        when (wireProtocol) {
-            OpenCodeWireProtocol.V2_CLI ->
-                OpenCodeAppearanceScripts.buildFullWidthLayoutScript(enabled)
-            OpenCodeWireProtocol.V1_18,
-            OpenCodeWireProtocol.V1_18_EMBEDDED_V2 ->
-                OpenCodeAppearanceScripts.buildCompactLayoutScript(enabled)
-            OpenCodeWireProtocol.UNKNOWN -> null
-        }
-
-    /**
-     * OpenCode 2.x drops the agent and model from a response's info line below 768px (`session-ui`
-     * `AssistantTextContent`), so the compact panel cannot show which model answered — for example
-     * the model an auto-routing provider picked. Adds them back in front of the line, matching the
-     * wide layout, via a stylesheet `::before` fed by an attribute on
-     * `[data-slot="text-part-meta"]` (OpenCode's text node stays untouched).
-     *
-     * The assistant message id comes from the text part's `data-timeline-part-id`
-     * (`<messageID>:text:<n>`). Agent and model come from the page's own `GET
-     * /api/session/{id}/message[/{messageID}]` responses and model names from its `GET /api/model`
-     * catalog; only a turn finished after load needs one `GET
-     * /api/session/{id}/message/{messageID}`, and only while the narrow layout is active. A line
-     * that already names the model (wide layout) is left alone.
-     *
-     * Must run before the SPA bundle captures `window.fetch` (`onLoadStart`). CLI 2.x only: 1.18
-     * keeps the model in the line at every width.
-     */
-    fun buildResponseModelLabelScript(enabled: Boolean): String? =
-        buildResponseModelLabelScript(enabled, rune = false)
-
-    fun buildResponseModelLabelScript(enabled: Boolean, rune: Boolean): String? {
-        if (rune) return if (enabled) OpenCodeRuneOverlays.buildResponseModelLabelScript() else null
-        return OpenCodeAppearanceScripts.buildResponseModelLabelScript(enabled)
-    }
-
     /**
      * Gives the SPA's `/global/event` reader the stall detection it does not have, so a socket the
      * OS severed silently (laptop sleep, VPN/adapter change — common on Windows, where a half-open
@@ -245,69 +172,8 @@ internal object OpenCodeBrowserSnippets {
     fun buildViewportRasterNudgeScript(): String =
         OpenCodeAppearanceScripts.buildViewportRasterNudgeScript()
 
-    /**
-     * Hides OpenCode's floating "open the website" control (help / marketing link out to
-     * opencode.ai). Inside the embedded IDE panel it only overlaps the composer.
-     *
-     * Selectors prefer durable signals (`href` to opencode.ai + icon-button / fixed chrome) over
-     * English aria labels and Tailwind position utilities. Style is kept alive with a permanent
-     * MutationObserver because the SPA can replace `<head>` after early injection.
-     */
-    fun buildHideWebsiteButtonScript(enabled: Boolean): String? =
-        OpenCodeAppearanceScripts.buildHideWebsiteButtonScript(enabled)
-
     fun buildHidePromotionalTipsScript(enabled: Boolean): String? =
         OpenCodeAppearanceScripts.buildHidePromotionalTipsScript(enabled)
-
-    /**
-     * On Solid, shortens OpenCode 1.x's session-tab path popover (Kobalte `openDelay` 2000ms) to
-     * [PATH_HOVER_PREVIEW_DELAY_MILLIS], and adds the same styled preview on home project rows and
-     * home session rows so a session's git worktree is visible before it is opened.
-     *
-     * Tab delay on 1.x: Kobalte schedules `window.setTimeout(..., 2000)` when the pointer enters
-     * `[data-component="session-tab-popover-trigger"]`. The clamp applies only to two-argument
-     * 2000ms timers scheduled within a short window of such a pointerenter, so unrelated page
-     * timers with the same 2000ms delay (copy-state reset, typewriter cursor) are untouched. CLI
-     * 2.x already opens its cold preview after 750ms and warm previews immediately. Home project
-     * rows do not put the worktree in the DOM. 1.18 maps row order onto
-     * `opencode.global.dat:server` `projects` and skips when project-row counts do not match.
-     * Session rows are not that list: a session directory can be a linked worktree of the selected
-     * project. The preview reads `data-session-id` (or a search row's `data-key`) and the directory
-     * captured from the SPA's own `GET /api/session` / `GET /session` responses
-     * (`location.directory`, else `directory`). It does not open its own requests. Ambiguous rows
-     * show nothing rather than the project root. The preview mirrors the session-tab popover:
-     * owning project label (matched like OpenCode's `projectForSession` — `worktree`/`sandboxes`,
-     * then `projectID` — so a linked-worktree session keeps its parent project's name), session
-     * title, then the session's full directory path. The overlay reuses OpenCode's
-     * `session-tab-popover` slots so it picks up the page CSS. CLI 2.x compact titlebar:
-     * `[data-slot="mobile-tabs-trigger"]` shows the current session's title but has no hover
-     * preview of its own. Hovering it shows the current route session's preview; the session is
-     * read from the `/server/.../session/<ses_>` route and the SPA-captured session fetches, so a
-     * draft or home route shows nothing. The "Tabs" drawer rows (`[data-slot="titlebar-tab-item"]`
-     * inside `[data-slot="mobile-drawer-content"]`) keep their session id in the tab link's href
-     * even though their Kobalte popover is suppressed while the drawer is open, so they get the
-     * same preview — placed above the row when the drawer sits at the viewport bottom. Must be
-     * removable by reload (safeguard); the builder returns null when disabled.
-     *
-     * Rune 2.6 provides its own session-only preview, so the Rune overload returns null rather than
-     * installing a duplicate card or guessing session identity from a tab title.
-     */
-    fun buildPathHoverPreviewScript(
-        enabled: Boolean,
-        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.UNKNOWN,
-    ): String? = buildPathHoverPreviewScript(enabled, wireProtocol, rune = false)
-
-    fun buildPathHoverPreviewScript(
-        enabled: Boolean,
-        wireProtocol: OpenCodeWireProtocol,
-        rune: Boolean,
-    ): String? {
-        if (rune) return null
-        return OpenCodePathHoverScripts.buildPathHoverPreviewScript(
-            enabled,
-            clampTabPreviewDelay = wireProtocol != OpenCodeWireProtocol.V2_CLI,
-        )
-    }
 
     /**
      * Signals the IDE that the page raised a failed lazy-chunk import — the error OpenCode's own
@@ -343,9 +209,6 @@ internal object OpenCodeBrowserSnippets {
      */
     fun buildCursorMirrorScript(enabled: Boolean, cursorCallback: String?): String? =
         OpenCodeAppearanceScripts.buildCursorMirrorScript(enabled, cursorCallback)
-
-    fun buildProjectSwitchPromptSuppressionScript(enabled: Boolean): String? =
-        OpenCodeAppearanceScripts.buildProjectSwitchPromptSuppressionScript(enabled)
 
     fun buildDispatchDroppedFilesScript(
         files: List<OpenCodeServerProtocol.DroppedFilePayload>,
@@ -455,54 +318,4 @@ internal object OpenCodeBrowserSnippets {
             nativeFallback,
             requiredPageUrl,
         )
-
-    fun buildFileLinkHandlerScript(
-        projectBasePath: String?,
-        enabled: Boolean,
-        openFileCallback: String? = null,
-    ): String? =
-        buildFileLinkHandlerScript(projectBasePath, enabled, openFileCallback, rune = false)
-
-    fun buildFileLinkHandlerScript(
-        projectBasePath: String?,
-        enabled: Boolean,
-        openFileCallback: String?,
-        rune: Boolean,
-    ): String? {
-        if (rune) {
-            if (!enabled || projectBasePath.isNullOrBlank()) return null
-            return openFileCallback?.let { OpenCodeRuneLinkScripts.buildFileLinkHandlerScript(it) }
-        }
-        return OpenCodeNavigationScripts.buildFileLinkHandlerScript(
-            projectBasePath,
-            enabled,
-            openFileCallback,
-        )
-    }
-
-    /**
-     * Installs a plain-primary-click handler that opens the IDE diff viewer for a diff target in
-     * the OpenCode page; Alt/Ctrl/Cmd+Click stays with OpenCode's native UI. Chat edit/write/patch
-     * blocks send the tool `[data-timeline-part-id]` (`prt_…`) so the JVM can load that part's
-     * `filediff`/`files`; multi-file patch rows also send the reconstructed relative path to pick
-     * the row. Review/turn-summary rows and the whole-turn indicator still send the user
-     * `messageID` (+ optional file path) for `session.diff`. CLI 2.x Changes Git/Branch adds a
-     * fourth `vcsMode` line (`working`/`branch`) and an optional fifth frontend line for Rune.
-     * Forwards these values (each may be empty) to the JVM via [openDiffCallback]. Returns null
-     * when disabled or without a callback.
-     */
-    fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String? =
-        buildDiffNavigationScript(enabled, openDiffCallback, rune = false)
-
-    fun buildDiffNavigationScript(
-        enabled: Boolean,
-        openDiffCallback: String?,
-        rune: Boolean,
-    ): String? {
-        if (rune) {
-            if (!enabled || openDiffCallback == null) return null
-            return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
-        }
-        return OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback)
-    }
 }

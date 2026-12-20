@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.io.File
@@ -65,13 +67,13 @@ class OpenCodeInjectedScriptSyntaxTest {
                         "http://127.0.0.1:60482/",
                     ),
                 "fileLink" to
-                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                    OpenCodeSolidFrontend.buildFileLinkHandlerScript(
                         "/tmp/$hostile",
                         enabled = true,
                         openFileCallback = callback,
                     ),
                 "externalLink" to
-                    OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                    OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
                         enabled = true,
                         openExternalCallback = callback,
                     ),
@@ -88,22 +90,23 @@ class OpenCodeInjectedScriptSyntaxTest {
                         textPlain = listOf("file:$hostile", "line\n$hostile"),
                     ),
                 "compact" to
-                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                    OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
                         true,
                         OpenCodeWireProtocol.V1_18,
                     ),
                 "fullWidth" to
-                    OpenCodeBrowserSnippets.buildCompactLayoutScript(
+                    OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
                         true,
                         OpenCodeWireProtocol.V2_CLI,
                     ),
                 "hideWebsite" to
-                    OpenCodeBrowserSnippets.buildHideWebsiteButtonScript(enabled = true),
+                    OpenCodeSolidFrontend.layout.buildHideWebsiteButtonScript(enabled = true),
                 "promotions" to
                     OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true),
-                "pathHover" to OpenCodeBrowserSnippets.buildPathHoverPreviewScript(enabled = true),
+                "pathHover" to
+                    OpenCodeSolidFrontend.layout.buildPathHoverPreviewScript(enabled = true),
                 "responseModel" to
-                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true),
+                    OpenCodeSolidFrontend.buildResponseModelLabelScript(enabled = true),
                 "eventWatchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(enabled = true),
                 "forceReconnect" to OpenCodeBrowserSnippets.buildForceEventReconnectScript(),
@@ -119,7 +122,7 @@ class OpenCodeInjectedScriptSyntaxTest {
                     ),
                 "raster" to OpenCodeBrowserSnippets.buildViewportRasterNudgeScript(),
                 "projectSwitch" to
-                    OpenCodeBrowserSnippets.buildProjectSwitchPromptSuppressionScript(
+                    OpenCodeSolidFrontend.layout.buildProjectSwitchPromptSuppressionScript(
                         enabled = true,
                     ),
                 "cursor" to
@@ -142,12 +145,12 @@ class OpenCodeInjectedScriptSyntaxTest {
                         enabled = true,
                     ),
                 "codeNav" to
-                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                    OpenCodeSolidFrontend.buildCodeNavigationScript(
                         enabled = true,
                         openCodeCallback = callback,
                     ),
                 "diffNav" to
-                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                    OpenCodeSolidFrontend.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback = callback,
                     ),
@@ -157,34 +160,27 @@ class OpenCodeInjectedScriptSyntaxTest {
                         listOf("Mod+N"),
                     ),
                 "runeFileLink" to
-                    OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+                    OpenCodeRuneFrontend.buildFileLinkHandlerScript(
                         "/tmp/$hostile",
                         enabled = true,
                         openFileCallback = callback,
-                        rune = true,
                     ),
                 "runeExternalLink" to
-                    OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+                    OpenCodeRuneFrontend.buildExternalLinkHandlerScript(
                         enabled = true,
                         openExternalCallback = callback,
-                        rune = true,
                     ),
                 "runeCodeNav" to
-                    OpenCodeBrowserSnippets.buildCodeNavigationScript(
+                    OpenCodeRuneFrontend.buildCodeNavigationScript(
                         enabled = true,
                         openCodeCallback = callback,
-                        rune = true,
                     ),
                 "runeResponseModel" to
-                    OpenCodeBrowserSnippets.buildResponseModelLabelScript(
-                        enabled = true,
-                        rune = true,
-                    ),
+                    OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true),
                 "runeDiffNav" to
-                    OpenCodeBrowserSnippets.buildDiffNavigationScript(
+                    OpenCodeRuneFrontend.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback = callback,
-                        rune = true,
                     ),
                 "runeShortcuts" to
                     OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(

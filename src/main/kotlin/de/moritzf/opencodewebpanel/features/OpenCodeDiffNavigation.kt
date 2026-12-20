@@ -26,8 +26,8 @@ import de.moritzf.opencodewebpanel.server.stringMember
 
 /**
  * Opens the IDE's native diff viewer for a diff target the user clicked without Alt/Ctrl/Cmd in the
- * OpenCode page (see `OpenCodeBrowserSnippets.buildDiffNavigationScript`). Modified clicks stay
- * with OpenCode's native UI. JSON preserves file names containing whitespace and newlines. Chat
+ * OpenCode page (see `OpenCodeFrontend.buildDiffNavigationScript`). Modified clicks stay with
+ * OpenCode's native UI. JSON preserves file names containing whitespace and newlines. Chat
  * edit/write/patch uses `partID` (`prt_…`, or a comma-joined group from newer Solid timelines) and
  * the tool parts' own patches; review/turn-summary uses `messageID` + `session.diff`. Session id
  * and directory are derived here.

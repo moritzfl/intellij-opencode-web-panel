@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,12 +11,12 @@ import org.junit.Test
 class OpenCodePathHoverScriptsTest {
     @Test
     fun buildPathHoverPreviewScriptIsMissingWhenDisabled() {
-        assertNull(OpenCodeBrowserSnippets.buildPathHoverPreviewScript(enabled = false))
+        assertNull(OpenCodeSolidFrontend.layout.buildPathHoverPreviewScript(enabled = false))
     }
 
     @Test
     fun buildPathHoverPreviewScriptShortensTabDelayAndOverlaysProjectRows() {
-        val script = OpenCodeBrowserSnippets.buildPathHoverPreviewScript(enabled = true)!!
+        val script = OpenCodeSolidFrontend.layout.buildPathHoverPreviewScript(enabled = true)!!
 
         // DOM markers/callbacks are contracts; real-page behavior is exercised by the browser gate.
         assertTrue(script.contains("session-tab-popover-trigger"))
@@ -29,7 +30,7 @@ class OpenCodePathHoverScriptsTest {
     @Test
     fun cliTwoKeepsNativeTabTimersAndStillOverlaysHomeAndCompactRows() {
         val script =
-            OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
+            OpenCodeSolidFrontend.layout.buildPathHoverPreviewScript(
                 enabled = true,
                 wireProtocol = OpenCodeWireProtocol.V2_CLI,
             )!!

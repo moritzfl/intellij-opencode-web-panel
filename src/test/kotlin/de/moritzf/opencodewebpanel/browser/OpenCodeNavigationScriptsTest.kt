@@ -1,18 +1,28 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
-import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Builder safeguards and external contracts; DOM behavior lives in scripts/browser-contract.js. */
 class OpenCodeNavigationScriptsTest {
     @Test
+    fun selectFrontendByVersionEvenOnTheSameWireProtocol() {
+        assertSame(OpenCodeSolidFrontend, OpenCodeBrowserSnippets.frontend("1.18.0"))
+        assertSame(OpenCodeSolidFrontend, OpenCodeBrowserSnippets.frontend("2.5.1"))
+        assertSame(OpenCodeRuneFrontend, OpenCodeBrowserSnippets.frontend("2.6.0"))
+        assertSame(OpenCodeRuneFrontend, OpenCodeBrowserSnippets.frontend("v2.6.4"))
+    }
+
+    @Test
     fun buildFileLinkHandlerScriptInterceptsLocalFileLinks() {
         val script =
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
 
         // DOM markers/callbacks are contracts; real-page behavior is exercised by the browser gate.
         assertTrue(script.contains("session-review-view-button"))
@@ -24,7 +34,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildFileLinkHandlerScriptSupportsRedesignedReviewPanelPreviewHeader() {
         val script =
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
 
         // Files previews expose their path as separate title spans.
         assertTrue(script.contains("reviewV2FileLink(target)"))
@@ -42,14 +52,14 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildFileLinkHandlerScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = false),
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript("/tmp/project", enabled = false),
         )
     }
 
     @Test
     fun buildFileLinkHandlerScriptCanUseDirectCallback() {
         val script =
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript(
                 "/tmp/project",
                 enabled = true,
                 openFileCallback = "window.intellijOpenFile(rawHref + '\\n' + directory)",
@@ -68,7 +78,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildExternalLinkHandlerScriptInterceptsOnlyExternalHttpLinks() {
         val script =
-            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+            OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
                 enabled = true,
                 openExternalCallback = "window.intellijOpenExternal(href)",
             )!!
@@ -87,7 +97,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildExternalLinkHandlerScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+            OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
                 enabled = false,
                 openExternalCallback = "callback(href)",
             ),
@@ -97,7 +107,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildExternalLinkHandlerScriptIsMissingWithoutCallback() {
         assertNull(
-            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+            OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
                 enabled = true,
                 openExternalCallback = null,
             ),
@@ -107,7 +117,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildCodeNavigationScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildCodeNavigationScript(
+            OpenCodeSolidFrontend.buildCodeNavigationScript(
                 enabled = false,
                 openCodeCallback = "callback(ref)",
             ),
@@ -117,7 +127,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildCodeNavigationScriptIsMissingWithoutCallback() {
         assertNull(
-            OpenCodeBrowserSnippets.buildCodeNavigationScript(
+            OpenCodeSolidFrontend.buildCodeNavigationScript(
                 enabled = true,
                 openCodeCallback = null,
             ),
@@ -127,7 +137,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildCodeNavigationScriptInstallsClickListenerOnCodeElements() {
         val script =
-            OpenCodeBrowserSnippets.buildCodeNavigationScript(
+            OpenCodeSolidFrontend.buildCodeNavigationScript(
                 enabled = true,
                 openCodeCallback = "window.intellijOpenCodeRef(ref)",
             )!!
@@ -144,7 +154,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildFileLinkHandlerScriptStopsAlreadyHandledClicks() {
         val script =
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript(
                 "/tmp/project",
                 enabled = true,
                 openFileCallback = "window.intellijOpenFile(rawHref)",
@@ -157,7 +167,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildDiffNavigationScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = false,
                 openDiffCallback = "cb(payload)",
             ),
@@ -167,7 +177,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildDiffNavigationScriptIsMissingWithoutCallback() {
         assertNull(
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
                 openDiffCallback = null,
             ),
@@ -177,7 +187,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildDiffNavigationScriptInstallsClickHandlerForDiffTargets() {
         val script =
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
                 openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
             )!!
@@ -192,7 +202,7 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildDiffNavigationScriptSupportsGroupedTimelineVariants() {
         val script =
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
                 openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
             )!!
@@ -206,10 +216,9 @@ class OpenCodeNavigationScriptsTest {
     @Test
     fun buildDiffNavigationScriptSupportsRuneCanvas() {
         val script =
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeRuneFrontend.buildDiffNavigationScript(
                 enabled = true,
                 openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
-                rune = true,
             )!!
 
         assertTrue(script.contains("canvas[data-rune-canvas]"))
@@ -231,8 +240,7 @@ class OpenCodeNavigationScriptsTest {
 
     @Test
     fun runeResponseOverlayUsesVisibleStructuralCopyAnchors() {
-        val script =
-            OpenCodeBrowserSnippets.buildResponseModelLabelScript(enabled = true, rune = true)!!
+        val script = OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true)!!
 
         assertTrue(script.contains("_a11yPath?.endsWith('/actions/copy')"))
         assertTrue(script.contains("current.inert"))
@@ -242,46 +250,44 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
-    fun runePathHoverUsesNativePreviewInsteadOfDuplicateAdapter() {
-        assertNull(
-            OpenCodeBrowserSnippets.buildPathHoverPreviewScript(
-                enabled = true,
-                wireProtocol = OpenCodeWireProtocol.V2_CLI,
-                rune = true,
-            ),
-        )
+    fun runeOwnsItsCanvasLayoutAndPathPreview() {
+        assertNull(OpenCodeRuneFrontend.layout)
     }
 
     @Test
     fun runeBuildersRespectDisabledSafeguards() {
         assertNull(
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
+            OpenCodeRuneFrontend.buildFileLinkHandlerScript(
                 "/tmp/project",
                 enabled = false,
                 openFileCallback = "callback(rawHref)",
-                rune = true,
             ),
         )
         assertNull(
-            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+            OpenCodeRuneFrontend.buildExternalLinkHandlerScript(
                 enabled = false,
                 openExternalCallback = "callback(href)",
-                rune = true,
             ),
         )
         assertNull(
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeRuneFrontend.buildDiffNavigationScript(
                 enabled = false,
                 openDiffCallback = "callback(messageID)",
-                rune = true,
             ),
         )
+        assertNull(OpenCodeRuneFrontend.buildCodeNavigationScript(false, "callback(ref)"))
+        assertNull(OpenCodeRuneFrontend.buildResponseModelLabelScript(false))
+        assertNull(OpenCodeRuneFrontend.buildFileLinkHandlerScript("/tmp/project", true, null))
+        assertNull(OpenCodeRuneFrontend.buildFileLinkHandlerScript(null, true, "callback(payload)"))
+        assertNull(OpenCodeRuneFrontend.buildExternalLinkHandlerScript(true, null))
+        assertNull(OpenCodeRuneFrontend.buildCodeNavigationScript(true, null))
+        assertNull(OpenCodeRuneFrontend.buildDiffNavigationScript(true, null))
     }
 
     @Test
     fun navigationHandlersUsePlainIdeClicksAndModifiedNativeBehavior() {
         val script =
-            OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
         assertTrue(script.contains("event.altKey"))
         assertTrue(script.contains("event.metaKey"))
         assertTrue(script.contains("event.ctrlKey"))
@@ -293,7 +299,7 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(script.contains("directory && !path.endsWith('/')"))
 
         val diff =
-            OpenCodeBrowserSnippets.buildDiffNavigationScript(
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
                 openDiffCallback = "callback(messageID)",
             )!!
@@ -306,7 +312,7 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(diff.contains("a[data-local-link], a[href], code"))
 
         val external =
-            OpenCodeBrowserSnippets.buildExternalLinkHandlerScript(
+            OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
                 enabled = true,
                 openExternalCallback = "callback(href)",
             )!!
@@ -314,7 +320,7 @@ class OpenCodeNavigationScriptsTest {
         assertTrue(external.contains("event.button !== 0"))
 
         val code =
-            OpenCodeBrowserSnippets.buildCodeNavigationScript(
+            OpenCodeSolidFrontend.buildCodeNavigationScript(
                 enabled = true,
                 openCodeCallback = "callback(ref)",
             )!!

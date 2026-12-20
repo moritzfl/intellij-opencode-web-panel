@@ -5,6 +5,11 @@ import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.OPEN
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
 import org.intellij.lang.annotations.Language
 
+/**
+ * Home project rows use the persisted worktree list only when the counts match. Session rows,
+ * compact title bar and drawer tabs use exact session ids from Solid's own fetch responses to
+ * preserve linked worktrees. Only 1.x needs the Kobalte tab-preview delay adjustment.
+ */
 internal object OpenCodePathHoverScripts {
     fun buildPathHoverPreviewScript(enabled: Boolean, clampTabPreviewDelay: Boolean): String? {
         if (!enabled) return null
