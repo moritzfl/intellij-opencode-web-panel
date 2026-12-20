@@ -281,7 +281,7 @@ internal class OpenCodeDiffNavigation(
                 if (filePath != null && !pathsEqual(hint, filePath, directory, caseSensitive))
                     return true
                 val files = snapshot ?: return false
-                diffs.addAll(selectDiffs(files, hint, caseSensitive, directory))
+                diffs.addAll(selectDiffs(files, hint, caseSensitive, directory) ?: return false)
                 return true
             }
             for (change in changes) {
@@ -306,20 +306,20 @@ internal class OpenCodeDiffNavigation(
         ): String? = filePath?.takeIf { vcsMode == "working" && diffs.isEmpty() }
 
         /**
-         * Keeps only the requested file's diff. A path that cannot be matched yields empty — never
-         * the whole turn (basename-only matching used to open the wrong sibling file).
+         * Empty means the requested file was absent. Ambiguous aliases are a failure: accepting
+         * them as empty would open the working-tree editor for an unverified destination.
          */
         internal fun selectDiffs(
             diffs: List<OpenCodeSnapshotFileDiff>,
             filePath: String?,
             caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
             directory: String = "",
-        ): List<OpenCodeSnapshotFileDiff> {
+        ): List<OpenCodeSnapshotFileDiff>? {
             if (filePath == null) return diffs
             val literal = diffs.filter { it.file == filePath }
             if (literal.isNotEmpty()) return literal
             val exact = diffs.filter { pathsEqual(it.file, filePath, directory, caseSensitive) }
-            if (exact.map { it.file }.distinct().size > 1) return emptyList()
+            if (exact.map { it.file }.distinct().size > 1) return null
             return exact
         }
 

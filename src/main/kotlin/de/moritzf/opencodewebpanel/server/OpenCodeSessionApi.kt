@@ -133,13 +133,13 @@ internal object OpenCodeSessionApi {
         return parseSessionChildren(body)
     }
 
-    private fun sessionObject(json: String): JsonObject? {
+    private fun responseObject(json: String): JsonObject? {
         val root = parseJsonObject(json) ?: return null
         return if (root.has("data")) root.objectMember("data") else root
     }
 
     fun parseSessionInfo(json: String): OpenCodeSessionInfo? =
-        sessionObject(json)?.let(::parseSessionInfoObject)
+        responseObject(json)?.let(::parseSessionInfoObject)
 
     fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return emptyList()
@@ -211,20 +211,7 @@ internal object OpenCodeSessionApi {
                     java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8) +
                     messageParam
             }
-        return when (
-            val response =
-                httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
-        ) {
-            is OpenCodeProtocolResult.Failure -> response
-            is OpenCodeProtocolResult.Success -> {
-                val array =
-                    sessionDiffArray(response.value)
-                        ?: return OpenCodeProtocolResult.Failure(
-                            OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
-                        )
-                OpenCodeProtocolResult.Success(parseSessionDiffArray(array))
-            }
-        }
+        return fetchDiffResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
     }
 
     fun fetchVcsDiffResult(
@@ -259,20 +246,35 @@ internal object OpenCodeSessionApi {
                 normalizedMode +
                 "&" +
                 OpenCodeApiContract.locationQuery(directory)
-        return when (
-            val response =
-                httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
-        ) {
-            is OpenCodeProtocolResult.Failure -> response
-            is OpenCodeProtocolResult.Success -> {
-                val array =
-                    sessionDiffArray(response.value)
-                        ?: return OpenCodeProtocolResult.Failure(
-                            OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
-                        )
-                OpenCodeProtocolResult.Success(parseSessionDiffArray(array))
-            }
-        }
+        return fetchDiffResult(
+            url,
+            basicAuthHeader,
+            connectTimeoutMillis,
+            readTimeoutMillis,
+            directory,
+        )
+    }
+
+    private fun fetchDiffResult(
+        url: String,
+        basicAuthHeader: String,
+        connectTimeoutMillis: Int,
+        readTimeoutMillis: Int,
+        vcsDirectory: String? = null,
+    ): OpenCodeProtocolResult<List<OpenCodeSnapshotFileDiff>> {
+        val response = httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+        if (response is OpenCodeProtocolResult.Failure) return response
+        val invalid =
+            OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+        val array =
+            sessionDiffArray((response as OpenCodeProtocolResult.Success).value, vcsDirectory)
+                ?: return invalid
+        // An empty working-tree result can open a source editor. Never turn discarded or
+        // unaddressable entries into evidence that the clicked file was absent.
+        val diffs = parseSessionDiffArray(array)
+        if (diffs.size != array.size() || diffs.any { it.file == null || '\u0000' in it.file })
+            return invalid
+        return OpenCodeProtocolResult.Success(diffs)
     }
 
     fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> {
@@ -280,14 +282,18 @@ internal object OpenCodeSessionApi {
         return parseSessionDiffArray(array)
     }
 
-    private fun sessionDiffArray(json: String): JsonArray? {
+    private fun sessionDiffArray(json: String, vcsDirectory: String? = null): JsonArray? {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
-        return when {
-            parsed.isJsonArray -> parsed.asJsonArray
-            parsed.isJsonObject ->
-                parsed.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-            else -> null
-        }
+        if (parsed.isJsonArray && vcsDirectory == null) return parsed.asJsonArray
+        if (!parsed.isJsonObject) return null
+        val root = parsed.asJsonObject
+        if (
+            vcsDirectory != null &&
+                root.has("location") &&
+                root.objectMember("location")?.stringMember("directory") != vcsDirectory
+        )
+            return null
+        return root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
     }
 
     private fun parseSessionDiffArray(array: JsonArray): List<OpenCodeSnapshotFileDiff> {
@@ -412,10 +418,9 @@ internal object OpenCodeSessionApi {
                 val response =
                     httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
                 if (response is OpenCodeProtocolResult.Failure) return response
-                val json =
-                    parseJsonObject((response as OpenCodeProtocolResult.Success).value)
+                val message =
+                    responseObject((response as OpenCodeProtocolResult.Success).value)
                         ?: return invalidBody
-                val message = json.objectMember("data") ?: json
                 if (!collect(JsonArray().apply { add(message) })) return invalidBody
                 return result()
             }
@@ -899,7 +904,7 @@ internal object OpenCodeSessionApi {
         return parseSessionPage(json, maxAgeMillis, nowMillis)?.sessions.orEmpty()
     }
 
-    fun parseSessionDirectory(json: String): String? = sessionObject(json)?.let(::sessionDirectory)
+    fun parseSessionDirectory(json: String): String? = responseObject(json)?.let(::sessionDirectory)
 
     private fun sessionDirectory(session: JsonObject): String? {
         // A malformed Location is not permission to use a possibly stale legacy directory.

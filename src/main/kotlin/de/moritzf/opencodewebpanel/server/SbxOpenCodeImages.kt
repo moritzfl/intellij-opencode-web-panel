@@ -52,7 +52,14 @@ internal object SbxOpenCodeImages {
 
     /** Null when Docker Hub is unreachable or answers with something else. */
     fun fetchTags(): List<Tag>? =
-        OpenCodeHttpTransport.httpGet(TAGS_URL, null, 3_000, 5_000, MAX_RESPONSE_CHARS)
+        OpenCodeHttpTransport.httpGet(
+                TAGS_URL,
+                null,
+                3_000,
+                5_000,
+                MAX_RESPONSE_CHARS,
+                followRedirects = true,
+            )
             ?.let(::parseTags)
             ?.takeIf { it.isNotEmpty() }
 

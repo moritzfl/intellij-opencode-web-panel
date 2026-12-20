@@ -115,12 +115,14 @@ class OpenCodeDiffNavigationTest {
             OpenCodeDiffNavigation.selectDiffs(all, spaced.file, false),
         )
         assertEquals(listOf(file), OpenCodeDiffNavigation.selectDiffs(all, file.file, false))
-        assertTrue(OpenCodeDiffNavigation.selectDiffs(all, "src/file.kt", false).isEmpty())
-        assertTrue(
-            OpenCodeDiffNavigation.selectDiffs(listOf(file), "File.kt", true).isEmpty(),
+        assertNull(OpenCodeDiffNavigation.selectDiffs(all, "src/file.kt", false))
+        assertEquals(
+            emptyList<OpenCodeSnapshotFileDiff>(),
+            OpenCodeDiffNavigation.selectDiffs(listOf(file), "File.kt", true),
         )
-        assertTrue(
-            OpenCodeDiffNavigation.selectDiffs(listOf(file), spaced.file, true).isEmpty(),
+        assertEquals(
+            emptyList<OpenCodeSnapshotFileDiff>(),
+            OpenCodeDiffNavigation.selectDiffs(listOf(file), spaced.file, true),
         )
     }
 
@@ -128,7 +130,14 @@ class OpenCodeDiffNavigationTest {
     fun absoluteAndRelativePathsAreOnlyEquivalentUnderTheClickedDirectory() {
         val change = diff("/workspace/src/Main.kt")
         fun matching(path: String, caseSensitive: Boolean = true) =
-            OpenCodeDiffNavigation.selectDiffs(listOf(change), path, caseSensitive, "/workspace/")
+            checkNotNull(
+                OpenCodeDiffNavigation.selectDiffs(
+                    listOf(change),
+                    path,
+                    caseSensitive,
+                    "/workspace/",
+                ),
+            )
         assertEquals(listOf(change), matching("src/Main.kt"))
         assertEquals(listOf(change), matching("./src/Main.kt"))
         assertEquals(listOf(change), matching("src/main.kt", false))
@@ -137,6 +146,28 @@ class OpenCodeDiffNavigationTest {
         assertTrue(matching("/other/src/Main.kt").isEmpty())
         assertTrue(matching("/src/Main.kt").isEmpty())
         assertTrue(matching("workspace/src/Main.kt").isEmpty())
+    }
+
+    @Test
+    fun conflictingAliasesAreNeitherAnUntrackedFileNorAPartialTurn() {
+        val changes = listOf(diff("/workspace/src/New.kt"), diff("./src/New.kt"))
+        val file = "src/New.kt"
+        assertNull(OpenCodeDiffNavigation.selectDiffs(changes, file, true, "/workspace"))
+        assertNull(
+            OpenCodeDiffNavigation.resolveToolDiffs(
+                listOf(OpenCodeToolPartChange(emptyList(), file)),
+                file,
+                "/workspace",
+                true,
+            ) {
+                changes
+            },
+        )
+        val exact = diff(file)
+        assertEquals(
+            listOf(exact),
+            OpenCodeDiffNavigation.selectDiffs(changes + exact, file, true, "/workspace"),
+        )
     }
 
     @Test

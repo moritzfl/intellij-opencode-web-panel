@@ -6,7 +6,7 @@ import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
 
-/** Bounded HTTP transport. Protocol and endpoint decisions belong to callers. */
+/** Bounded HTTP transport. OpenCode reads must stay on the requested route and origin. */
 internal object OpenCodeHttpTransport {
     const val MAX_HTTP_RESPONSE_CHARS = 8 * 1024 * 1024
 
@@ -16,7 +16,7 @@ internal object OpenCodeHttpTransport {
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
-        followRedirects: Boolean = true,
+        followRedirects: Boolean = false,
     ): String? {
         return when (
             val result =
@@ -40,7 +40,7 @@ internal object OpenCodeHttpTransport {
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
-        followRedirects: Boolean = true,
+        followRedirects: Boolean = false,
     ): OpenCodeProtocolResult<String> {
         return when (
             val result =
@@ -65,12 +65,13 @@ internal object OpenCodeHttpTransport {
         readTimeoutMillis: Int,
         maxResponseChars: Int = MAX_HTTP_RESPONSE_CHARS,
         headerName: String? = null,
-        followRedirects: Boolean = true,
+        followRedirects: Boolean = false,
     ): OpenCodeProtocolResult<Pair<String, String?>> {
         return try {
             val connection = URI(url).toURL().openConnection() as HttpURLConnection
             try {
-                connection.instanceFollowRedirects = followRedirects
+                connection.instanceFollowRedirects =
+                    followRedirects && basicAuthHeader.isNullOrBlank()
                 connection.connectTimeout = connectTimeoutMillis
                 connection.readTimeout = readTimeoutMillis
                 connection.requestMethod = "GET"

@@ -10,6 +10,124 @@ import org.junit.Test
 
 class OpenCodeSessionApiTest {
     @Test
+    fun aMalformedWorkingTreeResponseCannotAuthorizeAnEmptyDiffFallback() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val body = AtomicReference("")
+        server.createContext("/api/vcs/diff") { exchange ->
+            val bytes = body.get().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            fun fetch(json: String): OpenCodeProtocolResult<List<OpenCodeSnapshotFileDiff>> {
+                body.set(json)
+                return OpenCodeSessionApi.fetchVcsDiffResult(
+                    "http://127.0.0.1:${server.address.port}",
+                    "Basic test",
+                    "/project",
+                    "working",
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                )
+            }
+            val invalid =
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+            for (entry in
+                listOf(
+                    "null",
+                    "{}",
+                    """{"file":null}""",
+                    """{"file":42}""",
+                    """{"file":""}""",
+                    """{"file":"bad\u0000name"}""",
+                )) {
+                assertEquals(invalid, fetch("""{"data":[$entry]}"""))
+                assertEquals(invalid, fetch("""{"data":[{"file":"real.kt"},$entry]}"""))
+            }
+            assertEquals(invalid, fetch("[]"))
+            assertEquals(invalid, fetch("""{"location":null,"data":[]}"""))
+            assertEquals(invalid, fetch("""{"location":{"directory":"/project "},"data":[]}"""))
+            val empty = OpenCodeProtocolResult.Success(emptyList<OpenCodeSnapshotFileDiff>())
+            assertEquals(empty, fetch("""{"location":{"directory":"/project"},"data":[]}"""))
+            assertEquals(empty, fetch("""{"data":[]}"""))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun navigationReadsDoNotFollowRedirectsToAnotherSessionOrLocation() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val followed = AtomicInteger()
+        server.createContext("/") { exchange ->
+            exchange.responseHeaders.add("Location", "/different-owner")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        server.createContext("/different-owner") { exchange ->
+            followed.incrementAndGet()
+            val body = """{"data":[]}""".toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        try {
+            val root = "http://127.0.0.1:${server.address.port}"
+            val protocol = OpenCodeWireProtocol.V2_CLI
+            val redirected =
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.HTTP, 302)
+            assertEquals(
+                redirected,
+                OpenCodeSessionApi.fetchSessionDiffResult(
+                    root,
+                    "Basic test",
+                    "/project",
+                    "ses_one",
+                    "msg_first",
+                    wireProtocol = protocol,
+                ),
+            )
+            assertEquals(
+                redirected,
+                OpenCodeSessionApi.fetchVcsDiffResult(
+                    root,
+                    "Basic test",
+                    "/project",
+                    "working",
+                    wireProtocol = protocol,
+                ),
+            )
+            for (owners in listOf(mapOf("call_one" to "msg_first"), emptyMap())) {
+                assertEquals(
+                    redirected,
+                    OpenCodeSessionApi.fetchToolPartChanges(
+                        root,
+                        "Basic test",
+                        "/project",
+                        "ses_one",
+                        listOf("call_one"),
+                        wireProtocol = protocol,
+                        messageByPart = owners,
+                    ),
+                )
+            }
+            assertEquals(
+                redirected,
+                OpenCodeSessionApi.fetchToolPartChanges(
+                    root,
+                    "Basic test",
+                    "/project",
+                    "ses_one",
+                    listOf("prt_one"),
+                ),
+            )
+            assertEquals(0, followed.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun sessionLookupRejectsOtherOwnersAndRedirects() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val followed = AtomicInteger()
@@ -102,6 +220,7 @@ class OpenCodeSessionApiTest {
                     assistant("msg_a", one.replace("edit", "execute"), two),
                     assistant("msg_a", one, two.replace("completed", "running")),
                     assistant("msg_a", one, two).replace("assistant", "user"),
+                    assistant("msg_a", one, two).replaceFirst("{", """{"data":null,"""),
                 )) {
                 response.set(bad)
                 assertEquals(invalid, fetch(owners))
