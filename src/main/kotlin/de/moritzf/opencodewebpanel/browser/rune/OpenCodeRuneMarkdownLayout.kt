@@ -27,7 +27,7 @@ internal object OpenCodeRuneMarkdownLayout {
           const font = parseFloat(style?.fontSize);
           const line = parseFloat(style?.lineHeight);
           if (!(font > 0 && line > 0)) return null;
-          const readable = font === 14.5 || font === 13.5 || font === 18 || font === 16;
+          const readable = [13.5, 14.5, 15.5, 16, 18].includes(font);
           const bold = readable ? '600' : '670';
           const padding = readable ? 3.5 : 4;
           const sample = node.cloneNode(false);

@@ -238,7 +238,7 @@ try {
     // Keep repeated basenames and multiple Review rows separate from the single-file fixtures.
     navigationWorkspace = path.join(root, 'navigation-workspace');
     await mkdir(path.join(navigationWorkspace, 'src/nested'), { recursive: true });
-    const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'gradle.properties', 'notes.md', 'src/Main.kt', 'src/Makefile',
+    const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'gradle.properties', 'notes.md', 'src/Main.kt', 'src/Makefile', 'src/other.txt',
       'src/nested/CHANGELOG.md', 'src/nested/100%20.md', 'src/a~b~1.md'];
     if (process.platform !== 'win32') {
       files.push('line.md:42', ' note.md ', 'src/100%20 #?.md', 'src/nested/100%20 #?:.md');
@@ -259,10 +259,13 @@ try {
     : liveModel ? 'scripts/rune-live-model-contract.js'
       : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
   const extraScenarios = [];
-  let paintedLinks = 'null';
+  const helpers = [];
   if (navigationWorkspace) {
-    paintedLinks = await readFile(path.join(repo, 'scripts/rune-canvas-links.js'), 'utf8');
-    for (const suite of ['navigation', 'rows', 'timeline']) {
+    for (const [name, file] of [['paintedLinks', 'canvas-links'], ['timelinePoint', 'timeline-point']]) {
+      const source = await readFile(path.join(repo, `scripts/rune-${file}.js`), 'utf8');
+      helpers.push(`args.${name} = (${source});`);
+    }
+    for (const suite of ['navigation', 'references', 'rows', 'timeline']) {
       const scenario = await readFile(path.join(repo, `scripts/rune-${suite}-contract.js`), 'utf8');
       extraScenarios.push(`await (${scenario})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
     }
@@ -272,7 +275,7 @@ try {
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
   const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
-  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; args.paintedLinks = (${paintedLinks}); const result = await (${scenario})(page, args); ${extraScenarios.join('\n')} return ${returnResult}; }`;
+  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; ${helpers.join('\n')} const result = await (${scenario})(page, args); ${extraScenarios.join('\n')} return ${returnResult}; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh

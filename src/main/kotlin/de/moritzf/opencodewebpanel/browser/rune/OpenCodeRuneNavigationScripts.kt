@@ -14,6 +14,7 @@ internal object OpenCodeRuneNavigationScripts {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
               $$LINK_INTENT_JS
               $$RUNE_ROW_PATH_JS
+              $${OpenCodeRuneMirror.ready}
               $${OpenCodeRuneMirror.geometry}
               $${OpenCodeRuneMirror.focus}
               $${OpenCodeRuneMirror.release}
@@ -212,12 +213,7 @@ internal object OpenCodeRuneNavigationScripts {
                 }, true);
                 return true;
               };
-              if (!install()) {
-                const observer = new MutationObserver(() => {
-                  if (install()) observer.disconnect();
-                });
-                observer.observe(document.documentElement || document, { childList: true, subtree: true });
-              }
+              whenRuneReady(install);
             })();
             """
                 .trimIndent()

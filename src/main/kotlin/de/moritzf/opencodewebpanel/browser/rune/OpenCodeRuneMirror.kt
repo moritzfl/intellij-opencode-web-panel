@@ -5,6 +5,52 @@ import org.intellij.lang.annotations.Language
 /** Canvas coordinates and focus evidence shared by the Rune navigation handlers. */
 internal object OpenCodeRuneMirror {
     @Language("JavaScript")
+    val ready =
+        """
+        // The Wasm application creates the canvas and its mirror after document load.
+        // A failed boot or an unrelated page must not leave a document observer running.
+        const whenRuneReady = install => {
+          if (install()) return;
+          const observer = new MutationObserver(() => { if (install()) stop(); });
+          const stop = () => {
+            observer.disconnect();
+            clearTimeout(timeout);
+          };
+          const timeout = setTimeout(stop, 60000);
+          observer.observe(document.documentElement || document, { childList: true, subtree: true });
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    val linkState =
+        """
+        $ready
+        const installRuneWhenReady = (channel, install) => whenRuneReady(() => {
+          const flags = window.__opencodeIntellijRuneLinkHandlers ||= {};
+          if (flags[channel]) return true;
+          if (!document.querySelector('canvas[data-rune-canvas]')) return false;
+          install();
+          flags[channel] = true;
+          return true;
+        });
+        const runeActivationState = () => window.__opencodeIntellijRuneActivationState ||= {
+          generation: 0, dispatchID: 0, gesture: null, dispatch: null, events: new WeakMap(),
+          keyboardReady: false, heldEnter: null,
+        };
+        const runeControlSelector = 'button, a, input, textarea, select, [role="treeitem"], ' +
+          '[role="button"], [role="link"], [role="textbox"], [contenteditable]:not([contenteditable="false"])';
+        const runeTranscriptSession = node => {
+          const session = node.closest('section[id^="scroll-ses_"]')?.id.slice(7);
+          const ids = new URLSearchParams(location.search).getAll('session');
+          return /^ses_[\w-]+$/.test(session || '') &&
+            node._a11yPath?.includes('/scroll-' + session + '/timeline/') &&
+            (!ids.length || (ids.length === 1 && ids[0] === session)) ? session : '';
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
     val geometry =
         """
         const cleanRuneText = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();

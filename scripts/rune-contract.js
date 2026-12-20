@@ -1243,61 +1243,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         assert(await provenance.evaluate(() => window.__fileCalls.length) === 0,
           'Rune pointer gesture reused a changed destination');
         await provenance.evaluate(() => document.querySelector('#__contract_link')?.remove());
-        await provenance.evaluate(() => { window.__codeCalls = []; });
-        await provenance.evaluate(snippets.runeCode);
-        const codeCases = [
-          { name: 'prose and/or', tag: 'p', text: 'and/or', expected: '' },
-          { name: 'prose numeric slash', tag: 'p', text: '24/7', expected: '' },
-          { name: 'prose bare filename', tag: 'p', text: 'README.md', expected: '' },
-          { name: 'prose extensionless path', tag: 'p', text: 'src/Makefile', expected: '' },
-          { name: 'prose locator without path evidence', tag: 'p', text: 'Step:2', expected: '' },
-          { name: 'prose slash locator without file evidence', tag: 'p', text: 'and/or:2', expected: '' },
-          { name: 'fenced located reference', tag: 'pre', text: 'src/Main.kt:L1', expected: '' },
-          { name: 'tool bare filename', tag: 'div', attribute: 'data-component="tool-output"', text: 'README.md', expected: '' },
-          { name: 'tool located reference', tag: 'div', attribute: 'data-component="tool-output"', text: 'src/Main.kt:L1', expected: 'src/Main.kt:L1' },
-          { name: 'prose Python filename', tag: 'p', text: 'File "README.md", line 3', expected: '' },
-          { name: 'prose Python path', tag: 'p', text: 'File "src/Main.kt", line 3', expected: '' },
-          { name: 'tool Python bare filename', tag: 'div', attribute: 'data-component="tool-output"', text: 'File "README.md", line 3', expected: '' },
-          { name: 'tool Python path', tag: 'div', attribute: 'data-component="tool-output"', text: 'File "src/Main.kt", line 3', expected: 'src/Main.kt:3' },
-          { name: 'inline bare filename', tag: 'code', text: 'README.md', expected: 'README.md' },
-        ];
-        for (const [index, test] of codeCases.entries()) {
-          const point = await provenance.evaluate(({ test, index }) => {
-            document.querySelector('#__contract_link')?.remove();
-            document.querySelector('#__contract_code')?.remove();
-            const element = document.createElement(test.tag);
-            element.id = '__contract_code';
-            if (test.attribute) element.setAttribute('data-component', 'tool-output');
-            element.textContent = test.text;
-            element.style.cssText = `position:absolute;left:${index % 2 === 0 ? 900 : 1200}px;` +
-              `top:${500 + Math.floor(index / 2) * 55}px;` +
-              'width:280px;height:30px;margin:0;padding:0;pointer-events:none;color:transparent;';
-            (document.querySelector('[data-rune-a11y]') || document.body).appendChild(element);
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            const rect = range.getBoundingClientRect();
-            window.__codeCalls = [];
-            return [rect.left + rect.width / 2, rect.top + rect.height / 2];
-          }, { test, index });
-          await provenance.mouse.click(...point);
-          await provenance.waitForTimeout(120);
-          const calls = await provenance.evaluate(() => window.__codeCalls.slice());
-          if (test.expected) {
-            assert(calls.length === 1 && calls[0] === test.expected,
-              `${test.name} was not forwarded exactly once: ${JSON.stringify(calls)}`);
-            await provenance.keyboard.down('Alt');
-            await provenance.mouse.click(...point);
-            await provenance.keyboard.up('Alt');
-            await provenance.waitForTimeout(120);
-            assert(await provenance.evaluate(() => window.__codeCalls.length) === 1,
-              `${test.name} opened a modified code reference instead of native behavior`);
-          } else {
-            assert(calls.length === 0, `${test.name} triggered code navigation: ${JSON.stringify(calls)}`);
-          }
-        }
         const enterPoint = await provenance.evaluate(() => {
           document.querySelector('#__contract_link')?.remove();
-          document.querySelector('#__contract_code')?.remove();
           document.querySelector('#__contract_focus')?.remove();
           const anchor = document.createElement('a');
           anchor.id = '__contract_link';

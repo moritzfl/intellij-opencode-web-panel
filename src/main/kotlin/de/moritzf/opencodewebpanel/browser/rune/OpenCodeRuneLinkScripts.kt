@@ -12,6 +12,7 @@ internal object OpenCodeRuneLinkScripts {
         """
         ${OpenCodeRuneMirror.geometry}
         ${OpenCodeRuneMirror.release}
+        ${OpenCodeRuneMirror.linkState}
         $RUNE_ROW_PATH_JS
         const runeFileRowSelector = '#files-tree-rows button[role="treeitem"], ' +
           '#review-tree-rows button[role="treeitem"][aria-expanded], ' +
@@ -53,19 +54,6 @@ internal object OpenCodeRuneLinkScripts {
           const element = target?.nodeType === 1 ? target : target?.parentElement;
           const anchor = element?.closest?.('a[href]');
           return anchor && anchor.closest('[data-rune-a11y]') ? anchor : null;
-        };
-        const runeControlSelector = 'button, a, input, textarea, select, [role="treeitem"], ' +
-          '[role="button"], [role="link"], [role="textbox"], [contenteditable]:not([contenteditable="false"])';
-        const runeControlAt = (event) => {
-          const root = document.querySelector('[data-rune-a11y]');
-          if (!root) return null;
-          const target = event.target;
-          const element = target?.nodeType === 1 ? target : target?.parentElement;
-          const closest = element?.closest?.(runeControlSelector);
-          if (closest && root.contains(closest)) return closest;
-          // The mirror is click-through, so the event target is commonly the canvas.
-          return Array.from(root.querySelectorAll(runeControlSelector))
-            .find(control => runePointInTarget(control, event)) || null;
         };
         const runeAnchorHref = (anchor) => {
           const treePath = runeFileTreePath(anchor);
@@ -320,27 +308,6 @@ internal object OpenCodeRuneLinkScripts {
           // Native browsers always have an activeElement; the fallback helps synthetic events.
           return document.activeElement == null ? target : null;
         };
-        const installRuneWhenReady = (channel, install) => {
-          const tryInstall = () => {
-            const flags = window.__opencodeIntellijRuneLinkHandlers ||= {};
-            if (flags[channel]) return true;
-            // Never install a second handler on the Solid DOM.
-            if (document.querySelector('[data-component="session-composer-dock"], [data-slot="titlebar-v2"]')) return true;
-            if (!document.querySelector('canvas[data-rune-canvas]')) return false;
-            install();
-            flags[channel] = true;
-            return true;
-          };
-          if (tryInstall()) return;
-          const observer = new MutationObserver(() => {
-            if (tryInstall()) observer.disconnect();
-          });
-          observer.observe(document.documentElement || document, { childList: true, subtree: true });
-        };
-        const runeActivationState = () => window.__opencodeIntellijRuneActivationState ||= {
-          generation: 0, dispatchID: 0, gesture: null, dispatch: null, events: new WeakMap(),
-          keyboardReady: false, heldEnter: null,
-        };
         // Rune's proportional accessibility anchor can cover a different canvas link.
         // Give the canvas the press, like Rune's own link-drag bridge. It captures the
         // physical pointer, preserving native selection and a modifier added mid-press.
@@ -349,16 +316,20 @@ internal object OpenCodeRuneLinkScripts {
           state.forwardedPointer = forwarded;
           try { canvas.dispatchEvent(forwarded); } finally { state.forwardedPointer = null; }
         };
-        const runeMarkdownPress = (state, event, gesture) => {
+        const runeTranscriptPress = (state, event, gesture) => {
           const anchor = gesture.anchor;
           const block = gesture.markdown = state.markdown?.at(event, anchor);
+          if (!block && !anchor && !gesture.modified) {
+            gesture.output = state.outputAt?.(event);
+          }
           if (!event.isTrusted || event.pointerType !== 'mouse') return;
           let canvas = block?.canvas;
           if (!canvas && state.openExternal && !state.inlineCode) {
             // External-only navigation still needs Rune to decide whether the painted
             // destination is a URL or a file. Only Rune's actual window.open is ours.
             const node = anchor?.closest('p,h1,h2,h3,h4,h5,h6');
-            if (node?._a11yPath?.includes('-markdown/') && node.textContent !== anchor.textContent &&
+            if (/(?:-markdown\/|\/bubble\/text-msg_)/.test(node?._a11yPath || '') &&
+                node.textContent !== anchor.textContent &&
                 [...node.querySelectorAll('a[href]')].some(state.externalTarget)) {
               canvas = document.querySelector('canvas[data-rune-canvas]');
             }
@@ -450,7 +421,7 @@ internal object OpenCodeRuneLinkScripts {
                   (gesture.pointerId != null && event.pointerId !== gesture.pointerId)) return;
               // File-browser rows preserve native intent through early modifier release. Ordinary
               // links retain their established click-time ownership contract.
-              if (channel === 'file' && (gesture.markdown || (gesture.anchor &&
+              if (channel === 'file' && (gesture.markdown || gesture.output || (gesture.anchor &&
                   (runeFileTreeRow(gesture.anchor) || runeLocalHref(gesture.anchor))))) {
                 gesture.modified = gesture.modified || runeModifiedEvent(event);
               }
@@ -497,7 +468,7 @@ internal object OpenCodeRuneLinkScripts {
                 gesture = runeNewGesture(state, event, 'pointer', anchor, true);
                 gesture.cancelled = !runePrimaryEvent(event);
                 if (!gesture.cancelled && !event.defaultPrevented) {
-                  runeMarkdownPress(state, event, gesture);
+                  runeTranscriptPress(state, event, gesture);
                 }
                 state.keyboardReady = false;
               }
@@ -676,6 +647,17 @@ internal object OpenCodeRuneLinkScripts {
               }
               if (!keyboardClick && current.nativeCanvas) {
                 runeRecordOutcome(dispatch, current, channel, 'native');
+                return;
+              }
+              if (!keyboardClick && channel === 'file' && current.output) {
+                if (!current.cancelled && !current.modified && !current.moved && !runeModifiedEvent(event) &&
+                    current.route === location.href && current.pointerId === event.pointerId &&
+                    window.getSelection()?.isCollapsed !== false && current.output.matches(event)) {
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                  runeRecordOutcome(dispatch, current, channel, 'handled');
+                  state.inlineCode(current.output.ref);
+                }
                 return;
               }
               // The file handler owns the source lookup for a claimed Markdown press,
@@ -899,202 +881,6 @@ internal object OpenCodeRuneLinkScripts {
                 const path = runeFileTreePath(anchor);
                 if (path) openRuneFile(path + '/', '', true);
               }, { at: markdownAt, anchor: markdownAnchor, claim: claimMarkdown, same: sameMarkdown, open: openMarkdown });
-            })();
-            """
-                .trimIndent()
-        return script
-    }
-
-    fun buildCodeNavigationScript(openCodeCallback: String): String {
-        @Language("JavaScript")
-        val script =
-            $$"""
-            (() => {
-              $$KIT
-              $$SOURCE_LOCATOR_JS
-              const sourceExtension = /\.(?:kt|kts|java|ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|c|h|cc|cpp|hpp|cs|swift|m|mm|scala|groovy|gradle|xml|json|yml|yaml|md|txt|toml|properties|sql|sh|bash|zsh|xsd|xsl|xslt|wsdl|html|css|scss|vue|svelte|proto)$/i;
-              const qualified = /^(?:[a-zA-Z_][a-zA-Z0-9_]*\.)+[A-Z][a-zA-Z0-9_]*(?:[.#][a-z_][a-zA-Z0-9_]*)?(?:\(.*\))?$/;
-              const cleanReference = (value) => value.trim().replace(/^[\u0060\u00B4'"]+/, '')
-                .replace(/[\u0060\u00B4'",;!?]+$/, '').replace(/\.$/, '');
-              const referenceCandidate = (value, allowSpaces = false, inline = false) => {
-                const cleaned = cleanReference(value);
-                if (!cleaned || cleaned.length > 512 || /[\r\n]/.test(cleaned)) return '';
-                if (!allowSpaces && /\s/.test(cleaned)) return '';
-                if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return '';
-                const match = locatorAtEnd.exec(cleaned);
-                const path = match ? cleaned.slice(0, match.index) : cleaned;
-                if (!path || (allowSpaces && /\s[\\/]|[\\/]\s/.test(path))) return '';
-                const located = !!match;
-                const separated = /[\\/]/.test(path);
-                const explicitPath = /^(?:[\\/]|[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/])/.test(path);
-                const fileEvidence = sourceExtension.test(path) || explicitPath;
-                const strongPath = separated && fileEvidence;
-                // A locator is not enough by itself: Step:2 and and/or:2 are prose, not paths.
-                // Bare filenames and slash-only prose (and/or, 24/7, src/Makefile) are not
-                // references. Inline code is positive provenance and may name a bare file.
-                const accepted = (located && fileEvidence) || strongPath || qualified.test(path) ||
-                  (inline && sourceExtension.test(path));
-                return accepted ? cleaned : '';
-              };
-              const pythonReference = (path, line) => {
-                const cleaned = cleanReference(path);
-                if (!cleaned || cleaned.length > 512 || /[\r\n]/.test(cleaned) ||
-                    /^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned) || !/[\\/]/.test(cleaned)) return '';
-                const candidate = cleaned + ':' + line;
-                return referenceCandidate(candidate) ? candidate : '';
-              };
-              const inlineSelector = 'code, [data-inline-code-kind]';
-              const inlineContainer = (node) => {
-                const inline = node.parentElement?.closest?.(inlineSelector);
-                return inline && !inline.closest('pre') ? inline : null;
-              };
-              const adjacentLocator = (inline) => {
-                let node = inline.nextSibling;
-                while (node && node.nodeType === 3 && !/\S/.test(node.nodeValue || '')) node = node.nextSibling;
-                if (!node || node.nodeType !== 3) return null;
-                const match = locatorAtStart.exec(node.nodeValue || '');
-                if (!match) return null;
-                return {
-                  node, value: match[1], start: match[0].length - match[1].length, length: match[1].length,
-                };
-              };
-              const inlineReference = (inline) => {
-                if (inline.closest('pre, a')) return '';
-                const kind = inline.getAttribute('data-inline-code-kind');
-                if (kind === 'url') return '';
-                const text = cleanRuneText(inline.textContent);
-                let value = referenceCandidate(text, true, true);
-                // An explicit path marker is positive provenance, including extensionless paths.
-                if (!value && kind === 'path') {
-                  const cleaned = cleanReference(text);
-                  if (cleaned && cleaned.length <= 512 && !/[\r\n]/.test(cleaned) &&
-                      !/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned) && !/\s[\\/]|[\\/]\s/.test(cleaned)) {
-                    value = cleaned;
-                  }
-                }
-                if (!value || locatorAtEnd.test(value)) return value;
-                const adjacent = adjacentLocator(inline);
-                return adjacent ? value + adjacent.value : value;
-              };
-              const referenceAt = (event) => {
-                const root = document.querySelector('[data-rune-a11y]');
-                if (!root) return '';
-                const handledInline = new Set();
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                while (walker.nextNode()) {
-                  const node = walker.currentNode;
-                  if (node.parentElement?.closest?.(runeControlSelector)) continue;
-                  const text = node.nodeValue || '';
-                  const parent = node.parentElement;
-                  const toolOutput = parent?.closest?.('[data-slot="bash-pre"], [data-component="tool-output"], [data-rune-tool-output]');
-                  // Fenced code is not a navigation surface. Tool output keeps only strict
-                  // stack-style references below, never arbitrary prose or qualified names.
-                  if (parent?.closest?.('pre') && !toolOutput) continue;
-                  const inline = inlineContainer(node);
-                  if (inline) {
-                    if (handledInline.has(inline)) continue;
-                    handledInline.add(inline);
-                    const value = inlineReference(inline);
-                    if (!value || (toolOutput && !locatorAtEnd.test(value))) continue;
-                    const range = document.createRange();
-                    range.selectNodeContents(inline);
-                    if (runePointInTarget(range, event)) return value;
-                    const adjacent = adjacentLocator(inline);
-                    if (adjacent && !locatorAtEnd.test(cleanRuneText(inline.textContent))) {
-                      const locatorRange = document.createRange();
-                      locatorRange.setStart(adjacent.node, adjacent.start);
-                      locatorRange.setEnd(adjacent.node, adjacent.start + adjacent.length);
-                      if (runePointInTarget(locatorRange, event)) return value;
-                    }
-                    continue;
-                  }
-                  const occupied = [];
-                  const python = /\bFile\s+(["'])(.*?)\1,\s+line\s+(\d+)/gi;
-                  let match;
-                  while ((match = python.exec(text))) {
-                    const start = match.index;
-                    const end = start + match[0].length;
-                    occupied.push({ start, end });
-                    // Never let generic token fallback reinterpret prose as a path. Only a
-                    // validated stack/tool-output match may navigate from this span.
-                    if (!toolOutput) continue;
-                    const ref = pythonReference(match[2], match[3]);
-                    if (!ref) continue;
-                    const range = document.createRange();
-                    range.setStart(node, start);
-                    range.setEnd(node, end);
-                    if (runePointInTarget(range, event)) return ref;
-                  }
-                  const backticks = /`([^`\r\n]+)`/g;
-                  while ((match = backticks.exec(text))) {
-                    const start = match.index;
-                    const after = start + match[0].length;
-                    const adjacent = locatorAtStart.exec(text.slice(after));
-                    const end = after + (adjacent ? adjacent[0].length : 0);
-                    occupied.push({ start, end });
-                    const value = referenceCandidate(match[1], true, true);
-                    if (!value) continue;
-                    const ref = value + (adjacent && !locatorAtEnd.test(value) ? adjacent[1] : '');
-                    if (toolOutput && !locatorAtEnd.test(ref)) continue;
-                    const range = document.createRange();
-                    range.setStart(node, start);
-                    range.setEnd(node, end);
-                    if (runePointInTarget(range, event)) return ref;
-                  }
-                  const tokens = [...text.matchAll(/\S+/g)];
-                  for (const token of tokens) {
-                    const start = token.index;
-                    const end = start + token[0].length;
-                    if (occupied.some(range => start < range.end && end > range.start)) continue;
-                    const value = referenceCandidate(token[0]);
-                    if (!value || (toolOutput && !locatorAtEnd.test(value))) continue;
-                    const range = document.createRange();
-                    range.setStart(node, start);
-                    range.setEnd(node, end);
-                    if (runePointInTarget(range, event)) return value;
-                  }
-                }
-                return '';
-              };
-              installRuneWhenReady('code', () => {
-                const state = runeActivationState();
-                state.inlineCandidate = text => !!referenceCandidate(text, true, true) ||
-                  /^(?:Makefile|Dockerfile|LICENSE|README)$/.test(text) ||
-                  /^(?:[\w.-]+\/)+(?:[A-Z][\w.-]*)?$/.test(text);
-                state.textReferences = (text, spans) => {
-                  // Plain stack references share a block with flattened code runs. Measure all
-                  // offsets in that same layout so a nearby proportional token cannot steal a hit.
-                  const occupied = spans.map(span =>
-                    [span.start, span.start + span.value.length + (span.suffix?.length || 0)]);
-                  for (const match of text.matchAll(/\S+/g)) {
-                    const start = match.index;
-                    const value = match[0];
-                    if (occupied.some(([a, b]) => start < b && start + value.length > a)) continue;
-                    const reference = referenceCandidate(value);
-                    if (reference) spans.push({ start, value, reference });
-                  }
-                  spans.sort((a, b) => a.start - b.start);
-                };
-                state.inlineCode = (ref) => {
-                  try {
-                    $${openCodeCallback};
-                  } catch (error) {
-                    window.console?.warn('Failed to forward Rune code reference to IntelliJ', error);
-                  }
-                };
-                window.addEventListener('click', (event) => {
-                  if (event.defaultPrevented || !runePrimaryEvent(event)) return;
-                  const gesture = state.events.get(event)?.gesture;
-                  if (runeModifiedEvent(event) || runeControlAt(event) || window.getSelection()?.isCollapsed === false ||
-                      (gesture?.kind === 'pointer' && (gesture.modified || gesture.cancelled ||
-                        gesture.moved || gesture.route !== location.href || gesture.markdown))) return;
-                  const ref = referenceAt(event);
-                  if (!ref) return;
-                  event.preventDefault();
-                  event.stopImmediatePropagation();
-                  state.inlineCode(ref);
-                }, true);
-              });
             })();
             """
                 .trimIndent()

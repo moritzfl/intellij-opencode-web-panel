@@ -1,6 +1,6 @@
 // Real Rune projection and canvas input. Supply missing Git snapshots for imported turns and
 // exercise both values of the Location's Code Mode flag without changing server configuration.
-async (page, { origin, workspace, authorization, snippets }) => {
+async (page, { origin, workspace, authorization, snippets, timelinePoint }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     viewport: { width: 1450, height: 1280 },
@@ -88,30 +88,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
       current = suffix;
       return id;
     };
-    const point = async key => {
-      const handle = await tab.waitForFunction(key => {
-        const nodes = [...document.querySelectorAll('section[id^="scroll-ses_"] button')]
-          .filter(b => b._a11yPath?.endsWith(key));
-        if (nodes.length !== 1) return false;
-        const row = nodes[0], r = row.getBoundingClientRect();
-        const x = r.left + r.width / 2, y = r.top + r.height / 2;
-        if (!r.width || !r.height || !document.elementFromPoint(x, y)?.matches('canvas[data-rune-canvas]')) return false;
-        // The mirror exposes aria-expanded before the following rows finish sliding. Require
-        // a fresh stable position for each press, even when clicking a disclosure twice.
-        const current = [key, x, y, r.width, r.height, row.getAttribute('aria-expanded')].join('|');
-        const previous = window.__timelinePoint;
-        if (previous?.key !== current || previous.node !== row) {
-          window.__timelinePoint = { key: current, node: row, time: performance.now(), frames: 1 };
-          return false;
-        }
-        if (++previous.frames < 4 || performance.now() - previous.time < 80) return false;
-        delete window.__timelinePoint;
-        return { x, y, expanded: row.getAttribute('aria-expanded') };
-      }, key, { timeout: 6000 });
-      const result = await handle.jsonValue();
-      await handle.dispose();
-      return result;
-    };
+    const point = key => timelinePoint(tab, key);
     const click = async (key, modifier = '') => {
       step = (modifier || 'plain') + ' ' + key;
       const { x, y, expanded } = await point(key);

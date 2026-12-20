@@ -34,7 +34,7 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
 
     override fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String? {
         if (!enabled || openCodeCallback == null) return null
-        return OpenCodeRuneLinkScripts.buildCodeNavigationScript(openCodeCallback)
+        return OpenCodeRuneCodeReferences.buildScript(openCodeCallback)
     }
 
     override fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String?): String? {

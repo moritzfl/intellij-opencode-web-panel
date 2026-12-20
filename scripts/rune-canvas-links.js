@@ -4,7 +4,7 @@ async (page, fragment, count, occurrence = 0) => {
   const points = await page.waitForFunction(({ fragment, count, occurrence }) => {
     const canvas = document.querySelector('canvas[data-rune-canvas]');
     const paragraph = [...document.querySelectorAll('[data-rune-a11y] p')]
-      .filter(p => p._a11yPath?.includes('-markdown/') && !p._a11yPath.includes('/card/') &&
+      .filter(p => /(?:-markdown\/|\/bubble\/text-msg_)/.test(p._a11yPath || '') && !p._a11yPath.includes('/card/') &&
         p.textContent.includes(fragment))[occurrence];
     if (!canvas || !paragraph) return false;
     const rect = paragraph.getBoundingClientRect();

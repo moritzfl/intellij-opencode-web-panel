@@ -2,30 +2,31 @@ package de.moritzf.opencodewebpanel.browser.rune
 
 import org.intellij.lang.annotations.Language
 
-/**
- * Source and hit evidence for assistant Markdown flattened by Rune's canvas accessibility mirror.
- */
+/** Source and hit evidence for prompt and reply text flattened by Rune's accessibility mirror. */
 internal object OpenCodeRuneMarkdown {
     @Language("JavaScript")
     val script =
         $$"""
         const markdownBlock = (node) => {
           const path = node?._a11yPath || '';
-          const match = /\/timeline\/t-(msg_[\w-]+)-(\d+)\/#\d+\/t-\1-\2-markdown\/(?:g\d+\/c\d+\/)?b(\d+)(\/.*)?$/.exec(path);
-          if (!match || path.includes('/card/')) return null;
-          const session = node.closest('section[id^="scroll-ses_"]')?.id.slice(7);
-          const query = new URLSearchParams(location.search);
-          if (!/^ses_[\w-]+$/.test(session || '') ||
-              query.getAll('session').length > 1 || (query.has('session') && query.get('session') !== session) ||
-              !node.textContent || node.textContent.length > 16384) return null;
+          if (path.includes('/card/')) return null;
+          const reply = /\/timeline\/t-(msg_[\w-]+)-(\d+)\/#\d+\/t-\1-\2-markdown\/(?:g\d+\/c\d+\/)?b(\d+)(\/.*)?$/.exec(path);
+          // A prompt has one text field. Its compact bubble drops the block suffix for
+          // plain text; the nearby one-pixel turn heading also repeats the raw prompt.
+          const prompt = !reply && /\/timeline\/u-(msg_[\w-]+)\/#\d+\/#\d+\/bubble\/text-\1(?:\/b(\d+)(\/.*)?)?$/.exec(path);
+          if (!reply && !prompt) return null;
+          const session = runeTranscriptSession(node);
+          if (!session || !node.textContent || node.textContent.length > 16384) return null;
           // Early 2.6 flattens a whole task item into one read-only checkbox. Later
           // versions expose its text separately and key the small checkbox /control.
           const task = node.matches('button[role=checkbox][aria-readonly=true]');
           if (task && !/\/i\d+$/.test(path)) return null;
           const anchors = [...node.querySelectorAll('a[href]')];
           if (anchors.length > 512) return null;
-          return { node, path, session, message: match[1], part: Number(match[2]), task,
-            index: match[4] ? null : Number(match[3]), text: node.textContent, signature: node._sig,
+          const owner = reply ?
+            { type: 'assistant', message: reply[1], part: Number(reply[2]), index: reply[4] ? null : Number(reply[3]) } :
+            { type: 'user', message: prompt[1], index: prompt[3] ? null : Number(prompt[2] || 0) };
+          return { node, path, session, ...owner, task, text: node.textContent, signature: node._sig,
             anchors, identities: anchors.map(a => markdownIdentity(node, a)), rect: node.getBoundingClientRect() };
         };
         // Rune arms and disarms a link by changing its inline cursor and pointer-events.
@@ -324,14 +325,15 @@ internal object OpenCodeRuneMarkdown {
           if (!response.ok) return;
           const json = await response.json();
           const message = json.data || json;
-          if (message.id !== block.message || message.type !== 'assistant') return;
+          if (message.id !== block.message || message.type !== block.type) return;
           const state = runeActivationState();
           if (generation !== linkIntent.generation || gesture.id !== state.generation ||
               gesture.route !== location.href || gesture.cancelled || !sameMarkdown(block, event) ||
               (!focused && window.getSelection()?.isCollapsed === false)) return;
           const anchor = focused || block.anchors[block.direct];
-          const part = message.content?.filter(part => part.type === 'text')[block.part];
-          const parsed = markdownSpans(part?.text, block, anchor);
+          const source = block.type === 'user' ? message.text :
+            message.content?.filter(part => part.type === 'text')[block.part]?.text;
+          const parsed = markdownSpans(source, block, anchor);
           if (!parsed) return;
           const { spans } = parsed;
           if (block.task) {

@@ -10,9 +10,9 @@ internal object OpenCodeRuneOverlays {
             """
 
             (() => {
+              ${OpenCodeRuneMirror.ready}
               const install = () => {
                 if (window.__opencodeIntellijRuneResponseModelInstalled) return true;
-                if (document.querySelector('[data-component="session-composer-dock"], [data-slot="titlebar-v2"]')) return true;
                 const canvas = document.querySelector('canvas[data-rune-canvas]');
                 if (!canvas) return false;
                 const root = document.querySelector('[data-rune-a11y]');
@@ -550,12 +550,7 @@ internal object OpenCodeRuneOverlays {
                 queue();
                 return true;
               };
-              if (!install()) {
-                const observer = new MutationObserver(() => {
-                  if (install()) observer.disconnect();
-                });
-                observer.observe(document.documentElement || document, { childList: true, subtree: true });
-              }
+              whenRuneReady(install);
             })();
             """
                 .trimIndent()
