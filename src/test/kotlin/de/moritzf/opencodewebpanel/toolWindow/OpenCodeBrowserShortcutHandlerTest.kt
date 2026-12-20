@@ -68,6 +68,30 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertFalse(verified.matchesSharedProject(service, "${service.browserUrl}/new-session"))
         assertFalse(verified.matchesSharedProject(service, url.replace("ses_test", "ses_other")))
         assertFalse(verified.matchesSharedProject(service, url.replace("ocwp-a", "ocwp-b")))
+        val wrongKey =
+            url.replace(
+                OpenCodeServerProtocol.encodeDirectory(service.browserUrl),
+                OpenCodeServerProtocol.encodeDirectory(service.url),
+            )
+        assertFalse(verified.matchesSharedProject(service, wrongKey))
+        for (owned in listOf(false, true)) {
+            for (page in
+                listOf(
+                    wrongKey,
+                    "${service.browserUrl}/?session=ses_test",
+                    OpenCodeServerProtocol.buildServerSessionUrl(service.url, session.id),
+                )) {
+                assertFalse(
+                    page,
+                    OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                        service,
+                        page,
+                        owned,
+                        verified,
+                    ),
+                )
+            }
+        }
         val global =
             OpenCodeAutoAcceptSession(session.copy(projectID = "global"), service.generation)
         assertFalse(global.matchesSharedProject(service.copy(projectID = "global"), url))
@@ -236,7 +260,7 @@ class OpenCodeBrowserShortcutHandlerTest {
             OpenCodeBrowserShortcutHandler.isCommandAvailable(
                 OpenCodeBrowserCommand.OPEN_FILE,
                 origin,
-                "$origin/server/key/session/ses_123",
+                OpenCodeServerProtocol.buildServerSessionUrl(origin, "ses_123"),
                 OpenCodeWireProtocol.V2_CLI,
                 OpenCodeSolidFrontend,
                 settingsBarrier = true,
@@ -336,7 +360,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(
             OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
                 connection,
-                session,
+                OpenCodeServerProtocol.buildServerSessionUrl(origin, "ses_123"),
                 ownsProcess = true,
                 verifiedSession = null,
                 frontend = OpenCodeSolidFrontend,
@@ -392,7 +416,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     fun draftAndConversationShortcutsOnlyRunOnTheirOwnRoutes() {
         val origin = "http://127.0.0.1:4141"
         val draft = "$origin/new-session?draftId=example"
-        val session = "$origin/server/key/session/ses_123"
+        val session = OpenCodeServerProtocol.buildServerSessionUrl(origin, "ses_123")
         fun available(
             command: OpenCodeBrowserCommand,
             url: String,
@@ -415,6 +439,24 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, draft))
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
         assertFalse(available(OpenCodeBrowserCommand.FOCUS_INPUT, "$origin/"))
+        for (page in
+            listOf(
+                "$origin/server/key/session/ses_123",
+                "$origin/?session=ses_123",
+                "$session?session=ses_123",
+                "$origin/x/session/ses_123",
+            )) {
+            assertFalse(page, available(OpenCodeBrowserCommand.FOCUS_INPUT, page))
+            assertFalse(page, available(OpenCodeBrowserCommand.FIND_IN_SESSION, page))
+            assertFalse(page, available(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, page))
+        }
+        assertTrue(
+            available(
+                OpenCodeBrowserCommand.CHOOSE_MODEL,
+                "$origin/L3RtcA/session",
+                OpenCodeWireProtocol.V1_18,
+            ),
+        )
         assertFalse(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
     }
 
@@ -683,7 +725,7 @@ class OpenCodeBrowserShortcutHandlerTest {
             OpenCodeBrowserShortcutHandler.isCommandAvailable(
                 OpenCodeBrowserCommand.CHOOSE_MODEL,
                 serverUrl,
-                "$serverUrl/server/key/session/ses_123",
+                OpenCodeServerProtocol.buildServerSessionUrl(serverUrl, "ses_123"),
                 OpenCodeWireProtocol.V2_CLI,
                 OpenCodeSolidFrontend,
             ),

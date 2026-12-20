@@ -17,19 +17,28 @@ internal data class OpenCodeResolvedKeybinds(val newLayout: List<String>, val cl
 internal object OpenCodeSolidShortcutScripts : OpenCodeShortcutScripts {
     override val autoAcceptPreviewMillis = 500
     override val verifyOwnedAutoAcceptSession = false
-    private val sessionPath = Regex("/session(?:/|$)")
 
     override fun isAvailable(
         command: OpenCodeBrowserCommand,
         pageUrl: String,
         settingsBarrier: Boolean,
     ): Boolean {
-        val path = runCatching { URI(pageUrl).path }.getOrNull() ?: return false
+        if (
+            command.scope == OpenCodeCommandScope.PANEL &&
+                command != OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT
+        )
+            return true
+        val uri = runCatching { URI(pageUrl) }.getOrNull() ?: return false
+        val route =
+            OpenCodeServerProtocol.navigationRoute(uri, OpenCodeServerProtocol.queryParameters(uri))
+                ?: return false
+        val path = uri.rawPath.removeSuffix("/")
+        if (path.isEmpty() && route.sessionID != null) return false
         return when (command.scope) {
             OpenCodeCommandScope.PANEL -> true
             OpenCodeCommandScope.COMPOSER ->
-                path == "/new-session" || sessionPath.containsMatchIn(path)
-            OpenCodeCommandScope.SESSION -> OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) != null
+                path == "/new-session" || route.sessionID != null || path.endsWith("/session")
+            OpenCodeCommandScope.SESSION -> route.sessionID != null
             OpenCodeCommandScope.DRAFT -> path == "/new-session"
         }
     }

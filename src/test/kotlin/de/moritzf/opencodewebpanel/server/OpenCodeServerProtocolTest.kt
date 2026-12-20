@@ -453,16 +453,16 @@ class OpenCodeServerProtocolTest {
             ),
         )
         assertEquals("ses_abc123", OpenCodeServerProtocol.sessionIdFromUrl(rune))
+        val solid =
+            OpenCodeServerProtocol.buildServerSessionUrl("http://127.0.0.1:60482", "ses_abc123")
         assertEquals(
             "ses_abc123",
-            OpenCodeServerProtocol.sessionIdFromUrl(
-                "http://127.0.0.1:60482/server/key/session/ses_abc123",
-            ),
+            OpenCodeServerProtocol.sessionIdFromUrl(solid),
         )
         assertTrue(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                 "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/key/session/ses_abc123",
+                solid,
                 rune,
             ),
         )
@@ -544,11 +544,12 @@ class OpenCodeServerProtocolTest {
     @Test
     fun solidLocationQueriesKeepExactRouteHandling() {
         val server = "http://127.0.0.1:60482"
+        val path = OpenCodeServerProtocol.buildSessionRoute(server, "/tmp", "ses_abc123")
         assertFalse(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                 server,
-                "$server/server/key/session/ses_abc123?location%5Bdirectory%5D=%2Ftmp%2Fone",
-                "/server/key/session/ses_abc123?location%5Bdirectory%5D=%2Ftmp%2Ftwo",
+                "$server$path?location%5Bdirectory%5D=%2Ftmp%2Fone",
+                "$path?location%5Bdirectory%5D=%2Ftmp%2Ftwo",
             ),
         )
     }
@@ -853,7 +854,10 @@ class OpenCodeServerProtocolTest {
         assertEquals(
             "ses_abc123",
             OpenCodeServerProtocol.sessionIdFromUrl(
-                "http://127.0.0.1:1234/server/key/session/ses_abc123?x=1#frag",
+                OpenCodeServerProtocol.buildServerSessionUrl(
+                    "http://127.0.0.1:1234",
+                    "ses_abc123",
+                ) + "?x=1#frag",
             ),
         )
         assertNull(OpenCodeServerProtocol.sessionIdFromUrl(null))
@@ -864,6 +868,84 @@ class OpenCodeServerProtocolTest {
                 "http://127.0.0.1:1234/x/session/ses%2F..%2Fevil",
             ),
         )
+    }
+
+    @Test
+    fun onlyTheLivePanelCanDismissSessionNotifications() {
+        val origin = "http://ocwp-a.localhost:4096"
+        val other = "http://ocwp-b.localhost:4096"
+        for (version in listOf("1.19.6", "2.5.1", "2.6.4")) {
+            val url = OpenCodeServerProtocol.buildServerSessionUrl(origin, "ses_a", version)
+            assertEquals("ses_a", OpenCodeServerProtocol.sessionIdForPage(origin, url))
+            assertNull(OpenCodeServerProtocol.sessionIdForPage(other, url))
+            assertNull(OpenCodeServerProtocol.sessionIdForPage(null, url))
+            assertNull(OpenCodeServerProtocol.sessionIdForPage(origin, "about:blank"))
+        }
+        val foreign =
+            OpenCodeServerProtocol.buildServerSessionUrl(other, "ses_a").replace(other, origin)
+        assertNull(OpenCodeServerProtocol.sessionIdForPage(origin, foreign))
+        assertNull(
+            OpenCodeServerProtocol.sessionIdForPage(origin, "$origin/?session=ses_a&session=ses_b"),
+        )
+    }
+
+    @Test
+    fun serverRoutesBelongToTheirExactBrowserOrigin() {
+        val origin = "http://ocwp-a.localhost:4096"
+        val path = OpenCodeServerProtocol.buildSessionRoute(origin, "/workspace", "ses_a")
+        val session = origin + path
+        val loopback = "http://127.0.0.1:4096"
+        val other = OpenCodeServerProtocol.buildSessionRoute(loopback, "/workspace", "ses_a")
+        assertTrue(OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, session, path))
+        for (invalid in
+            listOf(
+                origin + other,
+                "$origin/prefix$path",
+                "$origin/session/ses_a",
+                "$origin/invalid/session/ses_a",
+                "$origin/server/other/session/ses_a",
+                "$session?session=ses_a",
+                "$session//",
+                session.replace("ses_a", "ses%5Fa"),
+                session.replace("/session/", "/%73ession/"),
+                session.removePrefix("http:"),
+            )) {
+            assertNull(invalid, OpenCodeServerProtocol.navigationRoute(invalid))
+            assertFalse(
+                invalid,
+                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, invalid, invalid),
+            )
+            assertFalse(
+                invalid,
+                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, session, invalid),
+            )
+        }
+        assertFalse(OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, session, other))
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, session, loopback + other),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, session, loopback + path),
+        )
+        for ((server, browser) in
+            listOf(
+                "http://LOCALHOST:80" to "http://localhost",
+                "https://LOCALHOST:443" to "https://localhost",
+            )) {
+            val url = OpenCodeServerProtocol.buildServerSessionUrl(server, "ses_a")
+            assertEquals(
+                "$server/server/${OpenCodeServerProtocol.encodeDirectory(browser)}/session/ses_a",
+                url,
+            )
+            assertEquals("ses_a", OpenCodeServerProtocol.sessionIdFromUrl(url))
+            assertTrue(
+                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                    server,
+                    url.replace(server, browser),
+                    url,
+                ),
+            )
+        }
     }
 
     @Test
@@ -2516,6 +2598,8 @@ class OpenCodeServerProtocolTest {
 
     @Test
     fun isOpenCodeRouteAlreadyOpenMatchesCurrentRoute() {
+        val server = "http://127.0.0.1:60482"
+        val session = OpenCodeServerProtocol.buildServerSessionUrl(server, "ses_123")
         assertTrue(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                 "http://127.0.0.1:60482",
@@ -2527,15 +2611,15 @@ class OpenCodeServerProtocolTest {
         assertTrue(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                 "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/abc/session/ses_123",
+                session,
                 "/L3RtcC9wcm9qZWN0/session/ses_123",
             ),
         )
         assertTrue(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                 "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/abc/session/ses_123",
-                OpenCodeServerProtocol.buildServerSessionUrl("http://127.0.0.1:60482", "ses_123"),
+                session,
+                OpenCodeServerProtocol.buildSessionRoute(server, "/tmp/project", "ses_123"),
             ),
         )
     }
@@ -2560,26 +2644,28 @@ class OpenCodeServerProtocolTest {
 
     @Test
     fun isOpenCodeRouteAlreadyOpenIncludesQueryButIgnoresTrailingPathSlash() {
+        val server = "http://127.0.0.1:60482"
+        val path = OpenCodeServerProtocol.buildSessionRoute(server, "/tmp", "ses_123")
         assertTrue(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/abc/session/ses_123/?tab=ask",
-                "/server/abc/session/ses_123?tab=ask",
+                server,
+                "$server$path/?tab=ask",
+                "$path?tab=ask",
             ),
         )
         assertFalse(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/abc/session/ses_123?tab=ask",
-                "/server/abc/session/ses_123?tab=review",
+                server,
+                "$server$path?tab=ask",
+                "$path?tab=review",
             ),
         )
         // A trailing slash inside a query value is significant, not path noise.
         assertFalse(
             OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                "http://127.0.0.1:60482",
-                "http://127.0.0.1:60482/server/abc/session/ses_123?tab=ask/",
-                "/server/abc/session/ses_123?tab=ask",
+                server,
+                "$server$path?tab=ask/",
+                "$path?tab=ask",
             ),
         )
     }

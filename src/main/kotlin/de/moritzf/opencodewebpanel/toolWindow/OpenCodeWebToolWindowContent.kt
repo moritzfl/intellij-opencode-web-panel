@@ -506,7 +506,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                 return@invokeLater
                             val sameLoad =
                                 pageLifecycle.loadInProgress &&
-                                    OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                                    OpenCodePageLoadWatchdog.matchesTarget(
                                         liveUrl,
                                         pageLifecycle.targetUrl,
                                         frameUrl,
@@ -1951,12 +1951,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun isOpenCodeProjectRootRoute(frameUrl: String?): Boolean {
         val serverUrl = serverManager.getBrowserUrl() ?: return false
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return false
-        if (OpenCodeServerProtocol.sessionIdFromUrl(frameUrl) != null) return false
+        val route = frameUrl?.let(OpenCodeServerProtocol::navigationRoute) ?: return false
+        if (route.sessionID != null) return false
         val path = runCatching { java.net.URI(frameUrl).path?.trimEnd('/') }.getOrNull().orEmpty()
         if (path.endsWith("/session") && path.contains("/server/")) return true
         val projectDirectory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return false
         val projectUrl = OpenCodeServerProtocol.buildProjectUrl(serverUrl, projectDirectory)
-        return frameUrl?.trimEnd('/') == projectUrl.trimEnd('/')
+        return frameUrl.trimEnd('/') == projectUrl.trimEnd('/')
     }
 
     private fun scheduleOpenProjectScript() {
@@ -2538,9 +2539,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             clearDisplayedSession()
             return
         }
-        val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(url)
+        // A tab owned by another Solid server cannot supply a local session or a global draft.
+        val sessionID =
+            (url?.let(OpenCodeServerProtocol::navigationRoute) ?: return clearDisplayedSession())
+                .sessionID
         val changed = sessionID != displayedSession.displayedSessionID
-        if (!changed && !force) return
+        // Returning from an unrelated tab to Home also restores the global permission report.
+        if (!changed && !force && sessionID != null) return
         sessionRetryAlarm.cancelAllRequests()
         clearAutoAcceptPreview()
         nativeAutoAcceptRevision++
@@ -2611,12 +2616,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     }
 
-    private fun displayedPermissionAutoAcceptSessionID(): String? {
-        val url = currentPageUrl()
-        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverManager.getBrowserUrl(), url))
-            return null
-        return OpenCodeServerProtocol.sessionIdFromUrl(url)
-    }
+    private fun displayedPermissionAutoAcceptSessionID(): String? =
+        OpenCodeServerProtocol.sessionIdForPage(serverManager.getBrowserUrl(), currentPageUrl())
 
     /** Session-scoped and includes subagent children through their parent lineage. */
     internal fun isPermissionAutoAcceptEnabled(): Boolean {
@@ -2648,9 +2649,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             }
             val connection = serverManager.getConnection() ?: return@invokeLater
             val url = currentPageUrl()
-            if (!OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url))
-                return@invokeLater
-            val id = OpenCodeServerProtocol.sessionIdFromUrl(url) ?: return@invokeLater
+            val id =
+                OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url)
+                    ?: return@invokeLater
             if (
                 displayedSession.isResolving(id) ||
                     nativeAutoAcceptSession?.isCurrent(connection, url) == true
@@ -2692,10 +2693,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 )
         )
             return null
-        if (
-            !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url) ||
-                OpenCodeServerProtocol.sessionIdFromUrl(url) == null
-        ) {
+        if (OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url) == null) {
             if (owned) return "Waiting for OpenCode to finish changing conversations."
             return "Open a conversation first. On Home or a draft, OpenCode changes the global default."
         }

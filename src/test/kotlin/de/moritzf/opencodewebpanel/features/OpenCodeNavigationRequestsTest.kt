@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
@@ -21,6 +22,8 @@ class OpenCodeNavigationRequestsTest {
             browserUrl = "http://ocwp-abc.localhost:4096",
         )
     private var connection: OpenCodeServerConnection? = service
+    private val solid =
+        "/server/${OpenCodeServerProtocol.encodeDirectory(service.browserUrl)}/session"
     private var url = "${service.browserUrl}/?session=ses_first"
     private var revision = 1L
     private var disposed = false
@@ -52,7 +55,7 @@ class OpenCodeNavigationRequestsTest {
                 "/?session=ses_first",
                 "/?directory=/wrong&session=ses_first",
                 "/?location%5Bdirectory%5D=/wrong&session=ses_first",
-                "/server/key/session/ses_first",
+                "$solid/ses_first",
             )) {
             url = service.browserUrl + route
             val request = checkNotNull(requests.begin())
@@ -101,17 +104,22 @@ class OpenCodeNavigationRequestsTest {
         }
         for (path in
             listOf(
-                "/server/key/session/invalid",
-                "/server/key/session//ses_first",
-                "/server/key/session/invalid?session=ses_first",
-                "/server/key/session/ses_first?session=ses_other",
-                "/server/key/session/ses_first?session=ses_first",
-                "/server/key/session/ses_first/extra",
-                "/server/key/%73ession/ses_first",
-                "/server/key/session%2Fses_first",
+                "$solid/invalid",
+                "$solid//ses_first",
+                "$solid/invalid?session=ses_first",
+                "$solid/ses_first?session=ses_other",
+                "$solid/ses_first?session=ses_first",
+                "$solid/ses_first/extra",
+                "${solid.replace("/session", "/%73ession")}/ses_first",
+                "$solid%2Fses_first",
                 "/new-session?session=ses_first",
-                "/server/key/session/ses_first/session/ses_other",
-                "/server/key/session/ses_first%2Fother",
+                "$solid/ses_first/session/ses_other",
+                "$solid/ses_first%2Fother",
+                "/server/${OpenCodeServerProtocol.encodeDirectory(service.url)}/session/ses_first",
+                "/server/foreign/session/ses_first",
+                "/extra$solid/ses_first",
+                "/settings/session/ses_first",
+                "/session/ses_first",
             )) {
             url = service.browserUrl + path
             assertNull(path, requests.begin())
@@ -135,8 +143,10 @@ class OpenCodeNavigationRequestsTest {
         url = "${service.browserUrl}/?directory=/draft"
         assertEquals(listOf("/draft", "/project"), requests.begin()!!.resolveBases("/project"))
         connection = service.copy(wireProtocol = OpenCodeWireProtocol.V1_18, version = "1.19.6")
-        url = "${service.browserUrl}/server/key/session/ses_first"
+        url = "${service.browserUrl}$solid/ses_first"
         assertEquals(listOf("/project"), requests.begin()!!.resolveBases("/project"))
+        url = "${service.browserUrl}/L3RtcA/session/ses_first"
+        assertEquals(listOf("/tmp", "/project"), requests.begin()!!.resolveBases("/project"))
         connection = service.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN)
         assertNull(requests.begin())
         parked = service.browserUrl

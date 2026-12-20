@@ -34,6 +34,12 @@ internal object OpenCodePageLoadWatchdog {
         return elapsedMillis >= timeoutMillis
     }
 
+    /** A reload of Settings or an unrecognized page still spends the same retry budget. */
+    fun matchesTarget(serverUrl: String, requestedUrl: String?, frameUrl: String?): Boolean =
+        if (requestedUrl == frameUrl)
+            OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)
+        else OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(serverUrl, requestedUrl, frameUrl)
+
     fun retryTarget(serverUrl: String, requestedUrl: String?, currentUrl: String?): String {
         return requestedUrl?.takeIf { OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, it) }
             ?: currentUrl?.takeIf { OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, it) }

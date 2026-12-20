@@ -170,20 +170,23 @@ internal class OpenCodeSystemNotifications(
         return !disposed && panelIsInView()
     }
 
-    /** True when the panel is in view and the browser URL is [sessionID]. */
+    private fun viewedSessionID(): String? {
+        if (!isPanelInView()) return null
+        return OpenCodeServerProtocol.sessionIdForPage(
+            serverManager.getBrowserUrl(),
+            browser.cefBrowser.url,
+        )
+    }
+
     private fun isViewingSession(sessionID: String): Boolean {
         if (!OpenCodeServerProtocol.isSessionId(sessionID)) return false
-        if (!isPanelInView()) return false
-        return OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) == sessionID
+        return viewedSessionID() == sessionID
     }
 
     private fun dismissNotificationsForViewedSession() {
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed) return@invokeLater
-            if (!isPanelInView()) return@invokeLater
-            val sessionID =
-                OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url)
-                    ?: return@invokeLater
+            val sessionID = viewedSessionID() ?: return@invokeLater
             dismissByKeyNow("${serverManager.backendId}/session:$sessionID")
         }
     }
@@ -194,22 +197,27 @@ internal class OpenCodeSystemNotifications(
 
     private fun openSession(sessionID: String, identity: OpenCodeNotificationServerIdentity) {
         if (!isCurrentServer(identity)) return
-        val serverUrl = serverManager.getBrowserUrl() ?: return
+        val connection = serverManager.getConnection() ?: return
         if (!isProjectOpen()) return
-        // Always use the 1.18 server session URL. Legacy directory routes force a reload/redirect
-        // even when the panel is already on the same session under /server/.../session/<id>.
+        // The Solid server key belongs to the project-specific browser origin. Rune restores
+        // the conversation from query parameters on that same origin.
         val targetUrl =
             OpenCodeServerProtocol.buildServerSessionUrl(
-                serverUrl,
+                connection.browserUrl,
                 sessionID.takeIf(OpenCodeServerProtocol::isSessionId),
-                serverManager.getServerVersion(),
-                serverManager.getConnection()?.locationDirectory,
+                connection.version,
+                connection.locationDirectory,
             )
         activatePanel {
-            if (project.isDisposed || !isCurrentServer(identity)) return@activatePanel
+            if (
+                project.isDisposed ||
+                    !isCurrentServer(identity) ||
+                    connection != serverManager.getConnection()
+            )
+                return@activatePanel
             if (
                 !OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                    serverUrl,
+                    connection.browserUrl,
                     browser.cefBrowser.url,
                     targetUrl,
                 )

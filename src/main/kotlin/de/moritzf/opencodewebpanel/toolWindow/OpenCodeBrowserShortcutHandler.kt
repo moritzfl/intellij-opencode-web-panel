@@ -32,9 +32,7 @@ internal class OpenCodeAutoAcceptSession(
 ) {
     fun isCurrent(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean {
         if (connection == null || connection.generation != generation) return false
-        if (!OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, pageUrl))
-            return false
-        return info.id == OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) &&
+        return info.id == OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, pageUrl) &&
             !info.projectID.isNullOrBlank() &&
             !info.directory.isNullOrBlank()
     }
@@ -245,11 +243,21 @@ internal class OpenCodeBrowserShortcutHandler(
             verifiedSession: OpenCodeAutoAcceptSession?,
             frontend: OpenCodeFrontend? = OpenCodeBrowserSnippets.knownFrontend(connection.version),
         ): Boolean {
-            if (frontend == null || pageUrl == null) return false
+            if (
+                frontend == null ||
+                    pageUrl == null ||
+                    !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, pageUrl) ||
+                    !frontend.shortcuts.isAvailable(
+                        OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                        pageUrl,
+                        false,
+                    )
+            )
+                return false
             if (!ownsProcess)
                 return verifiedSession?.matchesSharedProject(connection, pageUrl) == true
-            val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
             if (!frontend.shortcuts.verifyOwnedAutoAcceptSession) return true
+            val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
             return if (route.sessionID != null) {
                 verifiedSession?.isCurrent(connection, pageUrl) == true
             } else {

@@ -202,11 +202,6 @@ internal object OpenCodeServerProtocol {
         return path + query
     }
 
-    private fun normalizedRoute(route: String?): String? {
-        val text = route?.trim()?.takeIf { it.startsWith('/') } ?: return null
-        return runCatching { URI(text).rawPathWithQuery() }.getOrNull()
-    }
-
     /** Preserve duplicate keys so route consumers can reject ambiguous session or directory IDs. */
     internal fun queryParameters(uri: URI): List<Pair<String, String>> =
         uri.rawQuery
@@ -219,7 +214,8 @@ internal object OpenCodeServerProtocol {
 
     internal data class NavigationRoute(val sessionID: String?, val directory: String?)
 
-    private val SESSION_PATH = Regex("/session/([^/]*)")
+    private val SERVER_SESSION = Regex("/server/([\\w-]+)/session(?:/([\\w-]+))?")
+    private val CLASSIC_PROJECT = Regex("/([\\w-]+)(?:/session(?:/([\\w-]+))?)?")
 
     /** A malformed session route must never be treated as a draft in the IDE's project. */
     internal fun navigationRoute(url: String): NavigationRoute? {
@@ -242,22 +238,34 @@ internal object OpenCodeServerProtocol {
                 directories.any { !isAbsoluteDirectory(it.second) }
         )
             return null
-        // Inspect raw segments so an encoded slash cannot truncate an invalid ID.
-        val path = uri.rawPath.orEmpty().trimEnd('/')
-        if (path.contains("%2F", ignoreCase = true)) return null
-        // Query sessions are only valid at the Rune root. Solid owns the final path
-        // segment, so even identical IDs in both places are conflicting route evidence.
-        if (path.isNotEmpty() && sessions.isNotEmpty()) return null
-        val match = SESSION_PATH.find(path)
-        if (match == null && SESSION_PATH.containsMatchIn(uri.path.orEmpty().trimEnd('/')))
-            return null
-        if (match != null && match.range.last != path.lastIndex) return null
-        val id =
-            if (match == null) sessions.singleOrNull()?.second
-            else URLDecoder.decode(match.groupValues[1], StandardCharsets.UTF_8)
+        // Match raw segments. An encoded separator or an extra prefix must not manufacture a
+        // session, and a query session is only meaningful at the Rune root.
+        val path = uri.rawPath?.removeSuffix("/") ?: return null
+        if (path.isEmpty()) {
+            val id = sessions.singleOrNull()?.second
+            if (id != null && !isSessionId(id)) return null
+            return NavigationRoute(id, directories.singleOrNull()?.second)
+        }
+        if (sessions.isNotEmpty()) return null
+        if (path == "/new-session") return NavigationRoute(null, null)
+        val server = SERVER_SESSION.matchEntire(path)
+        val match = server ?: CLASSIC_PROJECT.matchEntire(path) ?: return null
+        val key = match.groupValues[1]
+        val id = match.groups[2]?.value
         if (id != null && !isSessionId(id)) return null
-        val directory =
-            if (path.isEmpty()) directories.singleOrNull()?.second else pathDirectory(uri)
+        if (server != null) {
+            // A Solid tab can refer to a different server on this same SPA origin. The
+            // encoded key must name the browser origin (including per-project localhost).
+            if (
+                uri.host == null ||
+                    defaultPort(uri.scheme) < 0 ||
+                    key != encodeDirectory(origin(uri))
+            )
+                return null
+            return NavigationRoute(id, null)
+        }
+        val directory = decodeDirectory(key)?.takeIf(::isAbsoluteDirectory) ?: return null
+        if (encodeDirectory(directory) != key) return null
         return NavigationRoute(id, directory)
     }
 
@@ -287,89 +295,29 @@ internal object OpenCodeServerProtocol {
         currentUrl: String?,
         route: String?,
     ): Boolean {
-        if (!isOpenCodeServerPage(serverUrl, currentUrl)) return false
-        val targetRoute =
-            normalizedRoute(route)
-                ?: normalizedRoute(runCatching { URI(route).rawPathWithQuery() }.getOrNull())
-        val currentRoute =
-            normalizedRoute(runCatching { URI(currentUrl).rawPathWithQuery() }.getOrNull())
-        val targetRuneRoute = runeQueryRoute(route)
-        val currentRuneRoute = runeQueryRoute(currentUrl)
-        if (
-            hasRuneQueryParameters(route) &&
-                hasRuneQueryParameters(currentUrl) &&
-                (targetRuneRoute == null || currentRuneRoute == null)
-        ) {
-            // Duplicate or malformed Rune query keys are not a route match, even when the raw
-            // URLs are identical. Never fall through to the generic first-session comparison.
+        if (serverUrl == null || route == null || !isOpenCodeServerPage(serverUrl, currentUrl))
             return false
+        val targetUrl = if (route.startsWith('/')) buildServerRootUrl(serverUrl) + route else route
+        if (!isOpenCodeServerPage(serverUrl, targetUrl)) return false
+        val current = URI(currentUrl)
+        val target = URI(targetUrl)
+        val currentParams = queryParameters(current)
+        val targetParams = queryParameters(target)
+        // Check ownership before exact equality, including malformed but identical routes.
+        val from = navigationRoute(current, currentParams) ?: return false
+        val to = navigationRoute(target, targetParams) ?: return false
+        if (current.rawPathWithQuery() == target.rawPathWithQuery()) return true
+        if (to.sessionID == null || from.sessionID != to.sessionID) return false
+        if (current.rawPath.length <= 1 && target.rawPath.length <= 1) {
+            // Rune normalizes only its session and optional directory. Views require exact URLs.
+            return from.directory == to.directory &&
+                (currentParams + targetParams).all { (name, _) ->
+                    name == "session" || name == "directory" || name == "location[directory]"
+                }
         }
-        if (targetRoute != null && currentRoute != null && targetRoute == currentRoute) {
-            return true
-        }
-        if (targetRuneRoute != null && currentRuneRoute != null) {
-            if (targetRuneRoute.hasViewParams || currentRuneRoute.hasViewParams) return false
-            return targetRuneRoute.sessionId == currentRuneRoute.sessionId &&
-                targetRuneRoute.directory == currentRuneRoute.directory
-        }
-        // Same session under different path shapes (legacy directory route vs /server/.../session)
-        // still counts as already open — notification clicks must not force a reload. A target that
-        // pins a query (e.g. ?tab=) still requires an exact route match above.
-        if (targetRoute?.contains('?') == true && hasNonSessionQuery(route)) return false
-        val targetSession =
-            sessionIdFromUrl(route) ?: sessionIdFromUrl(absoluteRouteUrl(serverUrl, route))
-        val currentSession = sessionIdFromUrl(currentUrl)
-        return targetSession != null && currentSession != null && targetSession == currentSession
-    }
-
-    private fun hasNonSessionQuery(route: String?): Boolean {
-        val query = runCatching { URI(route).rawQuery }.getOrNull() ?: return false
-        return query.split('&').any { it.substringBefore('=') != "session" }
-    }
-
-    private fun hasRuneQueryParameters(url: String?): Boolean {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return false
-        if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return false
-        return uri.rawQuery.orEmpty().split('&').any { parameter ->
-            val name = runCatching {
-                URLDecoder.decode(parameter.substringBefore('='), StandardCharsets.UTF_8)
-            }
-                .getOrNull()
-            name == "session" || name == "directory" || name == "location[directory]"
-        }
-    }
-
-    private data class RuneQueryRoute(
-        val sessionId: String,
-        val directory: String?,
-        val hasViewParams: Boolean,
-    )
-
-    /**
-     * Rune puts the session and optional directory in the root query string. Only these route
-     * parameters are normalized; view-pinned queries require the exact match above. Solid paths and
-     * their shared-service location filters never enter this comparison.
-     */
-    private fun runeQueryRoute(url: String?): RuneQueryRoute? {
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return null
-        val parameters = runCatching { queryParameters(uri) }.getOrNull() ?: return null
-        val route = navigationRoute(uri, parameters) ?: return null
-        return RuneQueryRoute(
-            route.sessionID ?: return null,
-            route.directory,
-            parameters.any {
-                it.first != "session" &&
-                    it.first != "directory" &&
-                    it.first != "location[directory]"
-            },
-        )
-    }
-
-    private fun absoluteRouteUrl(serverUrl: String?, route: String?): String? {
-        val path = route?.trim()?.takeIf { it.startsWith('/') } ?: return null
-        val root = serverUrl?.let(::buildServerRootUrl) ?: return null
-        return root + path
+        // A notification can name the same session through a legacy directory route. A
+        // view-pinned target (e.g. ?tab=review) still requires the exact match above.
+        return targetParams.all { it.first == "session" }
     }
 
     fun resolveFileLink(href: String?, projectBasePath: String?): FileLinkTarget? {
@@ -1648,7 +1596,9 @@ internal object OpenCodeServerProtocol {
         return try {
             val server = URI(buildServerRootUrl(serverUrl))
             val request = URI(requestUrl)
-            server.scheme.equals(request.scheme, ignoreCase = true) &&
+            server.host != null &&
+                defaultPort(server.scheme) >= 0 &&
+                server.scheme.equals(request.scheme, ignoreCase = true) &&
                 server.host.equals(request.host, ignoreCase = true) &&
                 effectivePort(server) == effectivePort(request)
         } catch (_: Exception) {
@@ -2096,10 +2046,12 @@ internal object OpenCodeServerProtocol {
             .getOrNull()
     }
 
-    internal fun buildOrigin(serverUrl: String): String {
-        val uri = URI(buildServerRootUrl(serverUrl))
-        val port = if (uri.port >= 0) ":${uri.port}" else ""
-        return "${uri.scheme}://${uri.host}$port"
+    internal fun buildOrigin(serverUrl: String): String = origin(URI(buildServerRootUrl(serverUrl)))
+
+    /** Match Chromium's location.origin, which omits default ports. */
+    private fun origin(uri: URI): String {
+        val port = if (uri.port >= 0 && uri.port != defaultPort(uri.scheme)) ":${uri.port}" else ""
+        return "${uri.scheme.lowercase()}://${uri.host.lowercase()}$port"
     }
 
     private fun defaultPort(scheme: String?): Int {
@@ -2334,6 +2286,10 @@ internal object OpenCodeServerProtocol {
 
     /** All route consumers must agree on the displayed session, including permission shortcuts. */
     fun sessionIdFromUrl(url: String?): String? = url?.let(::navigationRoute)?.sessionID
+
+    /** A well-formed session route can still belong to a different panel or server. */
+    fun sessionIdForPage(serverUrl: String?, pageUrl: String?): String? =
+        if (isOpenCodeServerPage(serverUrl, pageUrl)) sessionIdFromUrl(pageUrl) else null
 
     /** The last path segment of a project directory, for human-readable notification texts. */
     fun projectDisplayName(directory: String): String {
