@@ -3,19 +3,13 @@ package de.moritzf.opencodewebpanel.browser
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.DECODE_ROUTE_DIRECTORY_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.POINTER_CURSOR_KIT_JS
+import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodeNavigationScripts {
-    private const val SOURCE_LOCATOR_JS =
-        """
-              const locator = /(?:[:#]L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:[ \t]*,[ \t]*L?\d+)?\))/i.source;
-              const locatorAtStart = new RegExp('^[ \\t]*(' + locator + ')', 'i');
-              const locatorAtEnd = new RegExp(locator + '$', 'i');
-    """
-
     /** Older trees and filtered results use data-path. Pierre retargets events to its host. */
     @Language("JavaScript")
     private const val TREE_ROW_JS =

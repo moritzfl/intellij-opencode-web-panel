@@ -61,15 +61,55 @@ internal object OpenCodeBrowserScriptSupport {
         const linkIntent = window.__opencodeIntellijLinkIntent ||= { generation: 0 };
         if (!linkIntent.installed) {
           linkIntent.installed = true;
-          const invalidate = () => { linkIntent.generation++; };
-          for (const type of ['pointerdown', 'click', 'popstate', 'hashchange', 'pagehide']) {
+          const invalidate = () => { linkIntent.generation++; linkIntent.enter = null; };
+          for (const type of ['pointerdown', 'pointercancel', 'popstate', 'hashchange', 'pagehide']) {
             window.addEventListener(type, invalidate, true);
           }
+          window.addEventListener('click', event => {
+            // Chromium can send a detail-zero PointerEvent (pointerId -1) after Enter.
+            // Its duplicate must not cancel the original keyup's asynchronous lookup.
+            if (!linkIntent.enter || event.detail !== 0 || event.pointerType) invalidate();
+          }, true);
           window.addEventListener('keydown', event => {
-            if (['Tab', 'Enter', ' ', 'Escape'].includes(event.key)) invalidate();
+            if (event.key === 'Enter' && !event.repeat) {
+              invalidate();
+              linkIntent.enter = linkIntent.generation;
+            } else if (['Tab', ' ', 'Escape'].includes(event.key)) invalidate();
+          }, true);
+          window.addEventListener('keyup', event => {
+            if (event.key !== 'Enter' || !linkIntent.enter) return;
+            const current = linkIntent.enter;
+            setTimeout(() => { if (linkIntent.enter === current) linkIntent.enter = null; }, 0);
           }, true);
           window.addEventListener('blur', invalidate);
         }
+        """
+            .trimIndent()
+
+    /** Keep source references and adjacent Markdown coordinates aligned across both frontends. */
+    @Language("JavaScript")
+    val SOURCE_LOCATOR_JS =
+        """
+        const locator = /(?:[:#]L?\d+(?::\d+)?(?:[-\u2013\u2014]L?\d+)?|\(L?\d+(?:[ \t]*,[ \t]*L?\d+)?\))/i.source;
+        const locatorAtStart = new RegExp('^[ \\t]*(' + locator + ')', 'i');
+        const locatorAtEnd = new RegExp(locator + '$', 'i');
+        """
+            .trimIndent()
+
+    /** Rune keys are literal except for the escaped `#!` segment used for paths containing `/`. */
+    @Language("JavaScript")
+    val RUNE_ROW_PATH_JS =
+        """
+        const runeRowPath = (row, kind) => {
+          const match = /(?:^|\/)(#!)?(ft|ff|sw-file|rt|rf):([^/]+)$/.exec(row?._a11yPath || '');
+          if (!match || match[2] !== kind) return '';
+          try {
+            const path = match[1] ? decodeURIComponent(match[3]) : match[3];
+            return path.includes('\0') || path.split('/').some(part => !part || part === '.' || part === '..') ? '' : path;
+          } catch (_) {
+            return '';
+          }
+        };
         """
             .trimIndent()
 

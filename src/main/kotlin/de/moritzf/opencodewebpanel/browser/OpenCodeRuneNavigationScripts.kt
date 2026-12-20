@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
+import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.RUNE_ROW_PATH_JS
 import org.intellij.lang.annotations.Language
 
 /** Diff/edit hit-testing for OpenCode 2.6's canvas UI and its semantic accessibility mirror. */
@@ -10,6 +12,8 @@ internal object OpenCodeRuneNavigationScripts {
             $$"""
             (() => {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
+              $$LINK_INTENT_JS
+              $$RUNE_ROW_PATH_JS
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
               const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
               // Plain primary clicks own IDE diffs. Alt/Ctrl/Cmd stays with OpenCode.
@@ -47,7 +51,8 @@ internal object OpenCodeRuneNavigationScripts {
                 const clips = [];
                 for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
                   const parentStyle = styleOf(ancestor);
-                  if (parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
+                  if (ancestor.inert || ancestor.getAttribute('aria-hidden') === 'true' ||
+                      parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
                       parentStyle?.visibility === 'collapse') return [];
                   if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
                     [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
@@ -103,6 +108,9 @@ internal object OpenCodeRuneNavigationScripts {
                 return !!owner && [...owner.querySelectorAll('button[aria-expanded]')].some(pathFor);
               };
               const treePath = (items, index) => {
+                // A keyed row carries its full path, even with repeated basenames. Only older,
+                // unkeyed mirrors need reconstruction from the mounted hierarchy.
+                if (items[index]?._a11yPath) return runeRowPath(items[index], 'rt');
                 const parts = [];
                 let needed = Number(items[index]?.getAttribute('aria-level') || 1);
                 let cursor = index;
@@ -140,7 +148,9 @@ internal object OpenCodeRuneNavigationScripts {
                 const tree = document.querySelector('#review-tree-rows');
                 if (!tree) return '';
                 const items = [...tree.querySelectorAll('button[role="treeitem"]')];
-                const selected = items.findIndex(item => item.getAttribute('aria-selected') === 'true');
+                const selectedRows = items.filter(item => item.getAttribute('aria-selected') === 'true');
+                if (selectedRows.length > 1) return '';
+                const selected = items.indexOf(selectedRows[0]);
                 if (selected >= 0) {
                   // Directories own expansion, including dotted and nested directories.
                   return items[selected].hasAttribute('aria-expanded') ? '' : treePath(items, selected);
@@ -150,13 +160,13 @@ internal object OpenCodeRuneNavigationScripts {
                   .filter(({ item }) => !item.hasAttribute('aria-expanded'));
                 return files.length === 1 ? treePath(items, files[0].index) : '';
               };
-              const reviewHeaderPath = (pane) => {
-                // A heading mixes filenames and localized stats. Only a structural selected row
-                // is authoritative; if the tree is absent or incomplete, fail closed.
-                return document.querySelector('#review-tree-rows') ? selectedTreePath() : '';
-              };
               const reviewHit = (event) => {
                 const session = sessionFromLocation();
+                for (const row of document.querySelectorAll('#review-filter-rows button[role="option"]')) {
+                  if (!contains(row, event)) continue;
+                  const path = runeRowPath(row, 'rf');
+                  return path ? { kind: 'review', path, mode: reviewMode(session), node: row } : null;
+                }
                 const tree = document.querySelector('#review-tree-rows');
                 if (tree) {
                   const items = [...tree.querySelectorAll('button[role="treeitem"]')];
@@ -170,11 +180,13 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                   }
                 }
-                const pane = document.querySelector('#side-panel');
-                const headerButton = pane?.querySelector('button[aria-expanded]');
-                if (pane && headerButton && contains(headerButton, event)) {
-                  const path = reviewHeaderPath(pane);
-                  if (path) return { kind: 'review', path, mode: reviewMode(session), node: headerButton };
+                // The first expanded button can be Add tab, the panel toggle, or a folder.
+                // The selected tree row identifies the file only for a single diff header.
+                const headers = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
+                  .filter(button => button._a11yPath?.endsWith('/inner/file-header'));
+                if (headers.length === 1 && contains(headers[0], event)) {
+                  const path = selectedTreePath();
+                  if (path) return { kind: 'review', path, mode: reviewMode(session), node: headers[0] };
                 }
                 return null;
               };
@@ -253,18 +265,21 @@ internal object OpenCodeRuneNavigationScripts {
               };
               const keyboardButtons = () => [...new Set([
                 ...rows(),
-                ...document.querySelectorAll('#review-tree-rows button[role="treeitem"], #side-panel button[aria-expanded]'),
+                ...document.querySelectorAll('#review-tree-rows button[role="treeitem"], #review-filter-rows button[role="option"]'),
               ])];
               const keyboardButtonFor = (candidate) => {
-                const direct = candidate.matches?.('button[aria-expanded], button[role="treeitem"]')
-                  ? candidate : candidate.closest?.('button[aria-expanded], button[role="treeitem"]');
+                const direct = candidate.closest?.('button[aria-expanded], button[role="treeitem"], button[role="option"]');
                 if (direct) return direct;
+                if (candidate.matches?.('input, textarea, [role="combobox"], [role="textbox"]')) return null;
                 const proxyRect = candidate.getBoundingClientRect?.();
                 if (!proxyRect || proxyRect.width <= 0 || proxyRect.height <= 0) return null;
                 const name = clean(candidate.getAttribute('aria-label') || candidate.textContent);
                 const description = clean(candidate.getAttribute('aria-description'));
                 let matches = keyboardButtons().filter(button => {
                   if (!button.isConnected || visibleRects(button).length === 0) return false;
+                  if (candidate.getAttribute('role') === 'option' &&
+                      (!button.closest('#review-filter-rows') ||
+                        button.getAttribute('aria-selected') !== 'true')) return false;
                   const buttonName = clean(button.getAttribute('aria-label') || button.textContent);
                   const buttonDescription = clean(button.getAttribute('aria-description'));
                   const path = pathFor(button);
@@ -277,6 +292,7 @@ internal object OpenCodeRuneNavigationScripts {
                   clientY: proxyRect.top + proxyRect.height / 2,
                 };
                 const geometric = matches.filter(button => contains(button, point));
+                if (candidate.getAttribute('role') === 'option' && !geometric.length) return null;
                 if (geometric.length > 0) matches = geometric;
                 return matches.length === 1 ? matches[0] : null;
               };
