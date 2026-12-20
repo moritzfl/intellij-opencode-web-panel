@@ -235,6 +235,7 @@ try {
   fi
   if [ "$LEVEL" -ge 500 ]; then
     MARKERS_V2+=(
+      'file-tree-container' 'data-item-path' 'data-item-type' 'search-list-results' 'search-list-row'
       'command.palette' 'mod+k' 'mod+shift+p' 'input.focus' 'ctrl+l'
       'session.search' 'mod+f' 'prompt.mode.toggle' 'mod+shift+x' 'mcp.toggle' 'mod+;'
       'message.previous' 'mod+alt+[' 'message.next' 'mod+alt+]'

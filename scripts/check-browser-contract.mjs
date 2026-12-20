@@ -148,6 +148,7 @@ try {
     ? JSON.stringify({ model: liveModel, enabled_providers: [liveModel.split('/')[0]], update: 'disable' })
     : '{}');
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nOriginal.\n');
+  await writeFile(path.join(workspace, 'nested/README.md'), '# Nested note\n');
   await writeFile(path.join(workspace, 'src/Main.kt'), 'fun main() = Unit\n');
   await run('git', ['init', '-q', '-b', 'main'], { cwd: workspace });
   await run('git', ['add', '.'], { cwd: workspace });
@@ -196,6 +197,11 @@ try {
   if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
   const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
+  if (identity && !rune && (version[1] > 2 || (version[1] === 2 && version[2] >= 5))) {
+    // Changes collapses untracked folders into a single entry. Modify a tracked file so
+    // Files, Changes and the palette all have two individually addressable README rows.
+    await writeFile(path.join(workspace, 'nested/README.md'), '# Changed nested note\n');
+  }
   if (liveModel && !rune) throw new Error('Live model lane requires Rune 2.6+');
   if (openContractOnly && !rune) throw new Error('Targeted open lane requires Rune 2.6+');
   if (!liveModel && !openContractOnly) {

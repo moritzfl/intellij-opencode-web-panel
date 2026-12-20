@@ -101,12 +101,16 @@ class OpenCodeSolidNavigationLiveTest {
         val root = temp.newFolder("solid-navigation").toPath().toRealPath()
         val workspace = Files.createDirectory(root.resolve("workspace"))
         Files.writeString(workspace.resolve("README.md"), "Solid navigation fixture\n")
+        // Solid requests untracked=folders. Keep the parent tracked so both untracked files
+        // have independent, addressable Changes rows even before any lazy folder fetch.
+        Files.createDirectories(workspace.resolve("src"))
+        Files.writeString(workspace.resolve("src/Tracked.kt"), "package fixture\n")
         fun git(vararg args: String) {
             val process = ProcessBuilder("git", *args).directory(workspace.toFile()).start()
             check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
         }
         git("init", "-q")
-        git("add", "README.md")
+        git("add", "README.md", "src/Tracked.kt")
         git(
             "-c",
             "user.name=Test",
@@ -116,7 +120,6 @@ class OpenCodeSolidNavigationLiveTest {
             "-qm",
             "Fixture",
         )
-        Files.createDirectories(workspace.resolve("src"))
         Files.writeString(workspace.resolve("src/Untracked.kt"), "new\n")
         Files.writeString(workspace.resolve("src/ZEmpty.kt"), "fallback\n")
 
@@ -439,28 +442,14 @@ class OpenCodeSolidNavigationLiveTest {
             }
             ensureReviewSidebar()
             ensureWorkingReviewMode()
-            fun pierreText(text: String) =
-                "(() => { const root = document.querySelector('file-tree-container')?.shadowRoot; " +
-                    "if (!root) return null; return root.querySelector(" +
-                    "'button[role=\"treeitem\"][aria-label=\"$text\"]') || " +
-                    "[...root.querySelectorAll('*')].find(element => " +
-                    "element.children.length === 0 && element.textContent === '$text') || null; })()"
-            fun refreshPierreViewport() {
-                evaluate(
-                    "(() => { const scroller = document.querySelector('file-tree-container')?.shadowRoot?." +
-                        "querySelector('[data-file-tree-virtualized-scroll]'); if (!scroller) return 'missing'; " +
-                        "const top = scroller.scrollTop; scroller.scrollTop = top + 1; " +
-                        "scroller.dispatchEvent(new Event('scroll', { bubbles: true })); " +
-                        "scroller.scrollTop = top; scroller.dispatchEvent(new Event('scroll', { bubbles: true })); " +
-                        "return 'ok'; })()",
-                )
-            }
-            fun awaitPierreText(text: String): String {
-                val expression = pierreText(text)
+            fun pierreRow(path: String) =
+                "($reviewSidebar)?.querySelector('file-tree-container')?.shadowRoot?.querySelector(" +
+                    "'button[role=\"treeitem\"][data-item-path=\"$path\"]')"
+            fun awaitPierreRow(path: String): String {
+                val expression = pierreRow(path)
                 try {
-                    OpenCodeJcefTestHelper.awaitCondition("Pierre row $text", 20) {
-                        refreshPierreViewport()
-                        evaluate("!!($expression)") == "true"
+                    OpenCodeJcefTestHelper.awaitCondition("Pierre row $path", 20) {
+                        elementVisible(expression)
                     }
                 } catch (error: Throwable) {
                     val diagnostic =
@@ -474,26 +463,24 @@ class OpenCodeSolidNavigationLiveTest {
                         )
                     val browserDiff = browserDiffDebug()
                     throw AssertionError(
-                        "Pierre row not found: $text; $diagnostic; browserDiff=$browserDiff",
+                        "Pierre row not found: $path; $diagnostic; browserDiff=$browserDiff",
                         error,
                     )
                 }
                 return expression
             }
             fun expandPierreDirectory(name: String) {
-                val expression = awaitPierreText(name)
+                val expression = awaitPierreRow("$name/")
                 if (evaluate("($expression)?.getAttribute('aria-expanded')") != "true") {
-                    evaluate("(() => { $expression?.click(); return 'ok'; })()")
-                    refreshPierreViewport()
+                    clickElement(expression, 1) // CDP Alt: native expansion.
                 }
                 OpenCodeJcefTestHelper.awaitCondition("Pierre directory $name expanded", 20) {
-                    val current = pierreText(name)
-                    evaluate("($current)?.getAttribute('aria-expanded')") == "true"
+                    evaluate("($expression)?.getAttribute('aria-expanded')") == "true"
                 }
             }
             expandPierreDirectory("src")
-            val untrackedRow = awaitPierreText("Untracked.kt")
-            clickElement(untrackedRow, 0)
+            val untrackedRow = awaitPierreRow("src/Untracked.kt")
+            clickElement(untrackedRow, 1)
 
             val header = "document.querySelector('[data-slot=\"session-review-v2-file-name\"]')"
             try {
@@ -574,7 +561,7 @@ class OpenCodeSolidNavigationLiveTest {
                     expandPierreDirectory("src")
                     val emptyRow =
                         try {
-                            awaitPierreText("ZEmpty.kt")
+                            awaitPierreRow("src/ZEmpty.kt")
                         } catch (error: Throwable) {
                             val state =
                                 evaluate(
@@ -586,13 +573,8 @@ class OpenCodeSolidNavigationLiveTest {
                                 error,
                             )
                         }
-                    clickElement(emptyRow, 0)
-                    OpenCodeJcefTestHelper.awaitCondition("empty-diff Solid preview header", 20) {
-                        evaluate("!!($header) && $header.textContent.includes('ZEmpty.kt')") ==
-                            "true"
-                    }
                     val responsesBeforeClick = proxy.jvmEmptyResponses.get()
-                    clickElement(header, 0)
+                    clickElement(emptyRow, 0)
                     lateinit var fallbackEditor: Editor
                     OpenCodeJcefTestHelper.awaitCondition("empty-diff fallback text editor", 20) {
                         var match: Editor? = null
@@ -619,6 +601,11 @@ class OpenCodeSolidNavigationLiveTest {
                     assertTrue(
                         "Plugin JVM did not get the empty diff response",
                         proxy.jvmEmptyResponses.get() > responsesBeforeClick,
+                    )
+                    assertEquals(
+                        "Pierre row also switched the native preview",
+                        "true",
+                        evaluate("$header.textContent.includes('Untracked.kt')"),
                     )
                     assertEquals(sessionUrl, browser.cefBrowser.url)
                     println(

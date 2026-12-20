@@ -17,6 +17,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   const version = v2 ? identity.version.match(/(\d+)\.(\d+)\.(\d+)/) : null;
   const usesProjectIds = version && (Number(version[1]) > 2 || Number(version[2]) >= 2);
   const isAtLeast25 = version && (Number(version[1]) > 2 || Number(version[2]) >= 5);
+  const usesSidePane = version && (Number(version[2]) > 2 ||
+    (Number(version[2]) === 2 && Number(version[3]) >= 5));
   const seed = usesProjectIds ? snippets.seedProjectIds : snippets.seed;
   const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
   if (version && (Number(version[2]) > 0 || Number(version[3]) >= 17)) {
@@ -134,7 +136,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     try {
       const tab = await context.newPage();
       await tab.addInitScript(seed);
-      // Separate transcript: the first answer must scroll offscreen and Archive closes the tab.
+      // Both replies must fill the viewport: reaching the end clears the URL hash, so a short
+      // final answer would make selecting its prompt indistinguishable from resuming follow.
       const id = session.id + 'keys';
       const now = Date.now();
       const imported = await tab.request.post(`${origin}/api/experimental/session/import`, {
@@ -142,7 +145,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           { id: `msg_keys_u${n}`, type: 'user', text: `Question ${n}`, time: { created: now + n * 4 } },
           { id: `msg_keys_a${n}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
             finish: 'stop', time: { created: now + n * 4 + 1, completed: now + n * 4 + 2 },
-            content: [{ type: 'text', text: n === 1 ? 'First answer.\n\n'.repeat(35) : 'Second answer.' }] },
+            content: [{ type: 'text', text: `Answer ${n}.\n\n`.repeat(35) }] },
           { id: `msg_keys_i${n}`, type: 'idle', outcome: 'succeeded', time: { created: now + n * 4 + 3 } },
         ]) },
       });
@@ -188,14 +191,18 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await exitShell.waitFor();
       await dispatch('ToggleShell');
       await exitShell.waitFor({ state: 'hidden' });
-      // The first answer spans the top of the viewport, so Next targets the second prompt.
+      // The second answer fills the viewport, so Previous targets the first prompt.
       // Advancing past the last prompt returns the timeline to follow mode.
       for (const [command, anchor] of [
-        ['NextMessage', '#message-msg_keys_u2'], ['PreviousMessage', '#message-msg_keys_u1'],
+        ['PreviousMessage', '#message-msg_keys_u1'],
         ['NextMessage', '#message-msg_keys_u2'], ['NextMessage', ''],
       ]) {
         await dispatch(command);
         await waitForURL(url + anchor, `${command} ${anchor}`);
+        if (anchor) await tab.waitForFunction(hash => {
+          const top = document.getElementById(hash.slice(1))?.getBoundingClientRect().top;
+          return top >= 0 && top < innerHeight / 3;
+        }, anchor, { timeout: navigationTimeout });
       }
       await picker('SelectProject', /search projects/i);
       await tab.waitForURL(u => u.pathname === '/new-session');
@@ -246,7 +253,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       ['Any references?', 'Inspect /app.ts:16 and src/ui/index.vue#L4-L6.',
         [['app.ts', '/app.ts:16'], ['index.vue', 'src/ui/index.vue#L4-L6']]],
       ['Can you link the changes?', 'See [first fix](src/Main.kt#L12-L15) and [second fix](docs/My%20Guide.md#L7:4).',
-        [['first fix', 'src/Main.kt#L12-L15'], ['second fix', 'docs/My Guide.md#L7:4']], 'file'],
+        [['first fix', 'src/Main.kt#L12-L15'], ['second fix', 'docs/My%20Guide.md#L7:4']], 'file'],
       ['Which line?', 'Check [source](/src/App.kt:25:6) and [handler](/src/View.cs(18,3)).',
         [['source', '/src/App.kt:25:6'], ['handler', '/src/View.cs(18,3)']], 'file'],
       ['Where to set a breakpoint?', 'In [the entry point](src/Main.kt):42:3.',
@@ -255,6 +262,12 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         [['call', 'src/foo.ts#L9']], 'file'],
       ['What if message lookup fails?', 'Try [fallback](src/bar.ts:18:6).',
         [['fallback', 'src/bar.ts#L18']], 'file'],
+      ['Which folder?', '[Explicit directory](/src/) and [implicit directory](src) and [file](/src/Makefile).',
+        [['Explicit directory', '/src/'], ['implicit directory', 'src'], ['file', '/src/Makefile']], 'file'],
+      ['How are the paths spelled?', '[percent](src/100%2520%20%23%3F.md) [colon](line.md%3A42) [spaces](%20note.md%20)',
+        [['percent', 'src/100%2520%20%23%3F.md'], ['colon', 'line.md%3A42'], ['spaces', '%20note.md%20']], 'file'],
+      ['Where are the build files?', 'Open `src/Makefile` and `src/nested/`.',
+        [['Makefile', 'src/Makefile'], ['nested', 'src/nested/']]],
     ];
     const failures = [];
     for (const [i, [question, answer, clicks, channel = 'code']] of conversations.entries()) {
@@ -301,10 +314,47 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await page.mouse.click(...point);
         if (channel === 'file') await page.waitForFunction(() => window.__fileCalls.length, null, { timeout: 2000 }).catch(() => {});
         const actual = await page.evaluate(() => [
-          ...window.__codeCalls.map(ref => `code:${ref}`), ...window.__fileCalls.map(call => `file:${call.href}`),
+          ...window.__codeCalls.map(ref => `code:${ref}`),
+          ...window.__fileCalls.map(call => `${call.markdown ? 'file' : 'missing-markdown'}:${call.href}`),
         ]);
         if (JSON.stringify(actual) !== JSON.stringify(expected ? [`${channel}:${expected}`] : []))
           failures.push({ question, word, expected, actual });
+      }
+      if (answer.includes('[first fix]')) {
+        // Hold the real source response across a newer click, then let its continuation run.
+        await page.evaluate(() => {
+          window.__fileCalls = [];
+          const fetch = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await fetch(...args);
+            if (!String(args[0]).includes('/message/')) return response;
+            window.fetch = fetch;
+            await new Promise(resolve => { window.__finishSource = resolve; });
+            return response;
+          };
+        });
+        await markdown.getByText('first fix').click();
+        await page.waitForFunction(() => !!window.__finishSource);
+        await markdown.getByText('second fix').click();
+        await page.waitForFunction(() => window.__fileCalls.length);
+        await page.evaluate(() => window.__finishSource());
+        await page.waitForTimeout(150);
+        assert(await page.evaluate(() => window.__fileCalls.length === 1 &&
+          window.__fileCalls[0].href === 'docs/My%20Guide.md#L7:4'),
+        'An older Markdown source response displaced the newer click');
+      }
+      if (answer.includes('`src/Makefile`')) {
+        // Releasing Alt before pointerup lets the app preview the file. Keep that tab
+        // independent of the Review and Files tests in the main transcript below.
+        const code = markdown.locator('code').filter({ hasText: /^src\/Makefile$/ });
+        await code.hover();
+        await page.evaluate(() => { window.__codeCalls = []; window.__fileCalls = []; });
+        await page.keyboard.down('Alt');
+        await page.mouse.down();
+        await page.keyboard.up('Alt');
+        await page.mouse.up();
+        assert(await page.evaluate(() => !window.__codeCalls.length && !window.__fileCalls.length),
+          'Solid inline click lost its modifier before release');
       }
     }
     assert(!failures.length, `Navigation failures: ${JSON.stringify(failures)}`);
@@ -497,9 +547,14 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Some Home generations keep the session id on an ancestor, others render only its title.
     // The fixture title is unique and owned by this test, independent of translated UI labels.
     const sessionRow = home.locator('[data-component="home-session-row"]').filter({ hasText: session.title });
+    // Scrolling cancels previews. Finish any scroll past the imported navigation sessions first.
+    await sessionRow.scrollIntoViewIfNeeded();
+    await sessionRow.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await sessionRow.hover();
     const preview = home.locator('[data-opencode-intellij-path-preview]');
-    await preview.waitFor();
+    await preview.waitFor({ timeout: 6000 }).catch(error => {
+      throw new Error(`Home list preview missing after hover: ${error.message}`);
+    });
     const previewPath = await preview.locator('[data-slot="detail"]').textContent();
     assert(normalizeTempPath(previewPath) === normalizeTempPath(workspace), 'Home hover lost the session directory');
     assert(await preview.locator('[data-slot="title"]').textContent() === session.title, 'Home hover lost the session title');
@@ -522,7 +577,9 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await search.fill(session.title);
       assert((await searched).ok(), 'Home session search failed on the server');
       await home.locator('[data-component="home-session-search-row"]').filter({ hasText: session.title }).hover();
-      await preview.waitFor();
+      await preview.waitFor({ timeout: 6000 }).catch(error => {
+        throw new Error(`Search result preview missing after hover: ${error.message}`);
+      });
       const resultPath = await preview.locator('[data-slot="detail"]').textContent();
       assert(normalizeTempPath(resultPath) === normalizeTempPath(workspace), 'Home search hover lost its session directory');
     }
@@ -814,15 +871,54 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Exercise real file-tree rows and Markdown rendered from a real workspace file.
     // CLI 2.2.5 moved the review panel into the side-pane tab bar: the toggle opens the pane and
     // the Review action creates the tab. Earlier 2.x opens the panel directly.
-    if (isAtLeast25) await page.evaluate(snippets.commands.ToggleReviewPanel);
-    else await page.locator('[data-slot="session-review-toggle"]').click();
-    await page.waitForTimeout(500);
-    if (!(await page.locator('[data-slot="session-review-v2-sidebar"]').count())) {
-      const reviewAction = page.locator('[role="tabpanel"] button:has(use[href="#opencode-v2-icon-review"])');
-      if (await reviewAction.count()) await reviewAction.first().click();
+    const changes = page.locator('[data-slot="session-review-v2-sidebar"]:visible [data-component="select-v2"]');
+    if (usesSidePane) {
+      const reviewAction = page.locator('[role="tabpanel"]:visible button:has(use[href="#opencode-v2-icon-review"])');
+      if (!await changes.count() && !await reviewAction.count()) await page.evaluate(snippets.commands.ToggleReviewPanel);
+      await changes.or(reviewAction).first().waitFor({ timeout: 10000 }).catch(async error => {
+        throw new Error(`Missing Review pane: ${(await page.locator('main').innerText()).slice(-400)}: ${error.message}`);
+      });
+      if (!await changes.count()) await reviewAction.first().click();
+    } else {
+      await page.locator('[data-slot="session-review-toggle"]').click();
     }
-    const reviewHeader = page.locator('[data-slot="session-review-v2-file-name"]');
+    const reviewHeader = page.locator('[data-slot="session-review-v2-file-name"]').first();
     await reviewHeader.waitFor();
+    const pierreTree = page.locator('file-tree-container:visible');
+    const usesPierre = !!await pierreTree.count();
+    if (isAtLeast25) assert(usesPierre, 'Missing the native Pierre tree in Changes');
+    const filter = page.locator('[data-slot="session-review-v2-sidebar"]:visible input[type="search"]');
+    const nestedResult = page.locator('[data-slot="file-tree-v2-row"][data-path="nested/README.md"]');
+    const filterNestedReadme = async context => {
+      await filter.fill('README');
+      await nestedResult.click({ timeout: 8000 }).catch(async error => {
+        const state = await filter.evaluate(field => ({
+          value: field.value, focused: field === document.activeElement,
+          rows: [...field.closest('[data-slot="session-review-v2-sidebar"]')
+            .querySelectorAll('[data-path]')].map(row => row.getAttribute('data-path')),
+        }));
+        throw new Error(`${context} filter: ${JSON.stringify(state)}: ${error.message}`);
+      });
+    };
+    if (usesPierre) {
+      const readme = pierreTree.locator('button[role="treeitem"][data-item-path="README.md"]');
+      const before = await page.evaluate(() => window.__diffCalls.length);
+      await readme.click();
+      assert(await page.evaluate(before => window.__diffCalls.length === before + 1 &&
+        window.__diffCalls.at(-1)?.filePath === 'README.md' &&
+        window.__diffCalls.at(-1)?.vcsMode === 'working' && !window.__fileCalls.length, before),
+      'Pierre Changes row did not deliver exactly one IDE diff');
+      await readme.click({ modifiers: ['Alt'] });
+      assert(await page.evaluate(() => window.__diffCalls.length) === before + 1,
+        'Modified Pierre Changes click opened an IDE diff');
+      await filterNestedReadme('Changes');
+      assert(await page.evaluate(before => window.__diffCalls.length === before + 2 &&
+        window.__diffCalls.at(-1)?.filePath === 'nested/README.md' &&
+        window.__diffCalls.at(-1)?.vcsMode === 'working' && !window.__fileCalls.length, before),
+      'Filtered Changes click did not preserve the nested path');
+      await filter.fill('');
+      await readme.waitFor();
+    }
     await reviewHeader.click();
     assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'working'),
       'Preview header did not open working-tree diff');
@@ -831,10 +927,10 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     await page.locator('[data-slot="select-v2-listbox"] [data-key="branch"]').click();
     await page.waitForFunction(() => document.querySelector('[data-opencode-intellij-review-mode="branch"]'))
       .catch(() => { throw new Error('Review mode did not follow mouse selection'); });
-    await page.locator('[data-slot="session-review-v2-file-name"]').click();
+    await reviewHeader.click();
     assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'branch'), 'Selected branch mode was lost');
     const modifiedReviewCount = await page.evaluate(() => window.__diffCalls.length);
-    await page.locator('[data-slot="session-review-v2-file-name"]').click({ modifiers: ['Alt'] });
+    await reviewHeader.click({ modifiers: ['Alt'] });
     await page.waitForTimeout(250);
     assert(await page.evaluate(() => window.__diffCalls.length) === modifiedReviewCount,
       'Modified Review header click opened an IDE diff instead of native behavior');
@@ -866,18 +962,51 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     } else {
       await page.locator('[data-slot="session-review-content"] [data-slot="tabs-list"] button:has(use[href="#opencode-v2-icon-plus"])').first().click();
     }
-    // CLI 2.2.5 replaced the DOM file tree with a virtualized pierre web component (open shadow
-    // root, no data-path rows). The plugin cannot address or guess these rows, so clicks stay
-    // native even with plain-click IDE navigation. Older 2.x keeps addressable data-path rows.
-    const pierreTree = page.locator('file-tree-container');
-    if (await pierreTree.count()) {
+    // Click through the open shadow root so the page receives retargeted, composed events.
+    if (usesPierre) {
       const tree = pierreTree.first();
-      await tree.getByText('src', { exact: true }).first().click();
-      await tree.getByText('Main.kt', { exact: true }).first().waitFor();
-      assert(await page.evaluate(() => window.__fileCalls.length === 0), 'Plain directory click was intercepted');
-      await tree.getByText('README.md', { exact: true }).first().click();
+      const folder = tree.locator('[data-item-path="src/"]');
+      const file = tree.locator('[data-item-path="src/Main.kt"]');
+      const readme = tree.locator('[data-item-path="README.md"]');
+      const before = await page.evaluate(() => window.__diffCalls.length);
+      // The Changes search box remains visible while the Files tab loads its own combobox.
+      await folder.waitFor();
+      await page.locator('[data-slot="session-review-v2-sidebar"]:visible input[role="combobox"]').waitFor();
+      await filterNestedReadme('Files');
+      assert(await page.evaluate(() => window.__fileCalls.length === 1 &&
+        window.__fileCalls.at(-1)?.href === 'nested/README.md' && window.__fileCalls[0].literal),
+      'Filtered Files click did not preserve the nested path');
+      await filter.focus();
+      await filter.press('Home');
+      await filter.press('ArrowDown');
+      await filter.press('Enter');
+      assert(await page.evaluate(() => window.__fileCalls.length === 2 &&
+        window.__fileCalls.at(-1)?.literal), 'Files Enter was not delivered exactly once');
+      await filter.fill('');
+      await folder.waitFor();
+      await page.evaluate(() => { window.__fileCalls = []; });
+      await folder.click();
+      assert(await page.evaluate(() => window.__fileCalls.length === 1 &&
+        window.__fileCalls[0].href === 'src/' && window.__fileCalls[0].literal) &&
+        await folder.getAttribute('aria-expanded') === 'false',
+      'Pierre folder did not reveal the literal directory exclusively');
+      await folder.click({ modifiers: ['Alt'] });
+      await file.waitFor();
+      assert(await folder.getAttribute('aria-expanded') === 'true' &&
+        await page.evaluate(() => window.__fileCalls.length) === 1,
+      'Modified Pierre directory click did not expand natively');
+      await file.click();
+      await readme.click();
+      await page.waitForTimeout(250);
+      assert(await page.evaluate(before => window.__fileCalls.length === 3 &&
+        window.__fileCalls[1].href === 'src/Main.kt' && window.__fileCalls[1].literal &&
+        window.__fileCalls[2].href === 'README.md' && window.__fileCalls[2].literal &&
+        window.__diffCalls.length === before, before) &&
+        !await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').count(),
+      'Pierre files also opened a native preview or lost the full literal path');
+      await readme.click({ modifiers: ['Alt'] });
       await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').waitFor();
-      assert(await page.evaluate(() => window.__fileCalls.length === 0), 'Plain file preview was intercepted');
+      assert(await page.evaluate(() => window.__fileCalls.length === 3), 'Modified Pierre preview was intercepted');
     } else {
       const folder = page.locator('[data-slot="file-tree-v2-row"][data-path="src"]');
       await folder.click();
@@ -908,7 +1037,25 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     await absolute.focus();
     await absolute.press('Enter');
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt'), 'Keyboard/root-relative Markdown link was ignored');
-    if (!(await pierreTree.count())) {
+    if (isAtLeast25) {
+      await page.evaluate(snippets.commands.OpenFile);
+      const field = page.locator('[role="dialog"] input[role="combobox"]');
+      await field.fill('README');
+      const option = page.locator('button[data-slot="search-list-row"][id$="-file%3Anested%2FREADME.md"]');
+      await option.waitFor();
+      await page.evaluate(() => { window.__fileCalls = []; });
+      await option.click();
+      await option.click();
+      assert(await page.evaluate(() => window.__fileCalls.length === 2 &&
+        window.__fileCalls.every(call => call.literal && call.href === 'nested/README.md')),
+      'Distinct palette clicks lost a path or were discarded as duplicates');
+      await field.focus();
+      await field.press('Enter');
+      assert(await page.evaluate(() => window.__fileCalls.length === 3 &&
+        window.__fileCalls.at(-1)?.literal), 'Palette Enter did not deliver its selected file once');
+      await page.keyboard.press('Escape');
+    }
+    if (!usesPierre) {
       const beforeModifiedTree = await page.evaluate(() => window.__fileCalls.length);
       await page.locator('[data-slot="file-tree-v2-row"][data-path="src/Main.kt"]').click({ modifiers: ['Alt'] });
       await page.waitForTimeout(250);
@@ -919,9 +1066,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
 
   // Compatibility canaries on the real page: older Markdown hrefs and future SPA routes.
   // These supplement the native V2 DOM checks, rather than substituting a synthetic page.
-  // The file handler ignores a repeated href for 750ms (double-delivery guard); let the last
-  // real click expire before replaying the same paths.
-  await page.waitForTimeout(800);
   const links = await page.evaluate(() => {
     const markdown = document.createElement('div');
     markdown.setAttribute('data-component', 'markdown');
