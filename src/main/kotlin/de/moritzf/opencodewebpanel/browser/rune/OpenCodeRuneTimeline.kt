@@ -66,6 +66,7 @@ internal object OpenCodeRuneTimeline {
             texts = [];
           };
           for (const msg of history) {
+            if (msg.notice) continue;
             if (msg.type !== 'assistant') { finish(msg.outcome !== 'interrupted'); continue; }
             for (const part of msg.content) {
               if (part.type === 'tool') tool++;
@@ -92,7 +93,7 @@ internal object OpenCodeRuneTimeline {
             return category === 'commentary' || category === 'subagents' ? 'separate' : 'grouped';
           };
           const commentary = placement('commentary') === 'separate' ? null : commentaryParts(history);
-          const place = (id, category, change = null, seedOnly = false) => {
+          const place = (id, category, change = null, seedOnly = false, shellID = null) => {
             const mode = placement(category);
             if (mode === 'hidden') return;
             const separate = mode === 'separate';
@@ -105,10 +106,10 @@ internal object OpenCodeRuneTimeline {
                 owner = group;
               }
             }
-            if (!change) {
-              if (!seedOnly) group.run = null;
-              return;
-            }
+            if (seedOnly) return;
+            group.thoughtOnly = category === 'thinking' && group.thoughtOnly !== false;
+            if (shellID) (group.shells ||= new Set()).add(shellID);
+            if (!change) { group.run = null; return; }
             if (!group.run || group.run.script !== !!change.file) {
               group.run = { stack: group.run?.stack ?? id, script: !!change.file, steps: [] };
               if (group.runs.has(id)) conflicts.add(hit.group);
@@ -135,7 +136,19 @@ internal object OpenCodeRuneTimeline {
               group = null;
               continue;
             }
-            if (msg.type !== 'assistant' || hit.kind === 'turn') { group = null; continue; }
+            if (hit.kind === 'turn') continue;
+            if (msg.notice) {
+              const { category, skip, required, shellID } = msg.notice;
+              if (skip || (!required && placement(category) === 'hidden')) continue;
+              if (category === 'notices' && placement(category) === 'grouped') {
+                if (group?.thoughtOnly) group = null;
+                place(msg.id, category);
+              } else if (shellID && group?.shells?.has(shellID)) {
+                group.run = null;
+              } else group = null;
+              continue;
+            }
+            if (msg.type !== 'assistant') { group = null; continue; }
             let thoughts = 0, texts = 0;
             for (const part of msg.content) {
               if (part.type === 'reasoning') {
@@ -154,15 +167,15 @@ internal object OpenCodeRuneTimeline {
               seen.add(part.id);
               for (const step of part.steps) {
                 const { id, name, status } = step;
-                if (name === 'todowrite') continue;
+                if (name === 'todowrite' || step.skip || step.seedOnly &&
+                    ['question', 'request_secret', 'subagent', 'task'].includes(name)) continue;
                 if (name === 'subagent' || name === 'task') {
                   if (placement('subagents') !== 'hidden') group = null;
                   continue;
                 }
                 if (name === 'question' && ['pending', 'running'].includes(status)) continue;
                 if (name === 'question' || name === 'request_secret' || name === 'wait' ||
-                    (['shell', 'bash'].includes(name) && step.background &&
-                      status === 'error' && placement('shell') !== 'hidden')) {
+                    (step.failedBackground && placement('shell') !== 'hidden')) {
                   group = null;
                   continue;
                 }
@@ -170,7 +183,7 @@ internal object OpenCodeRuneTimeline {
                 const category = edit ? 'edit' : ['shell', 'bash', 'execute'].includes(name) ? 'shell' : 'tools';
                 // Running file tools occupy their stack, but cannot own a completed patch.
                 const fileStep = edit && (step.file || ['completed', 'running', 'pending'].includes(status));
-                place(id, category, fileStep ? step : null);
+                place(id, category, fileStep ? step : null, step.seedOnly, step.shellID);
               }
             }
           }
@@ -262,6 +275,7 @@ internal object OpenCodeRuneTimeline {
               full = flags.data.full_codemode;
             }
             const batch = json.data.map(msg => ({ id: msg.id, type: msg.type, outcome: msg.outcome,
+              notice: hit.kind !== 'turn' && timelineNotice(msg),
               content: hit.kind !== 'turn' && msg.type === 'assistant'
                 ? timelineParts(msg, full, settings.newCodeModeTimeline !== false) : [] }));
             history.unshift(...batch.reverse());

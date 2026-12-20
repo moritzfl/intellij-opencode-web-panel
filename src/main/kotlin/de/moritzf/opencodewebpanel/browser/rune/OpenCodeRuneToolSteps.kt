@@ -13,6 +13,44 @@ internal object OpenCodeRuneToolSteps {
           (f.patch === undefined || typeof f.patch === 'string') &&
           [f.additions, f.deletions].every(n => n === undefined || Number.isInteger(n) && n >= 0);
         const patchCard = f => typeof f.patch === 'string' && (f.additions || f.deletions);
+        // A wait that merely reports job status never occupies a step. Only a claimed
+        // result or failure splits the file stack. These are the wire tool's messages,
+        // independent of the language in which Rune renders them.
+        const waitHasResult = state => {
+          if (state?.status !== 'completed') return false;
+          const output = (state.content || []).filter(p => p.type === 'text').map(p => p.text).join('\n')
+            .replace(/\x1b\[[\d;]*m/g, '').trim();
+          const text = output.replace(/^Wait ended early because a user message arrived\.\s*/, '');
+          if (!text || text === 'undefined' || text === 'No background jobs are currently running.') return false;
+          const trailing = text.lastIndexOf('\n\nStill running:\n');
+          const jobs = trailing < 0 ? text : text.slice(0, trailing);
+          if (jobs.startsWith('Wait timed out after ') && jobs.endsWith(' with no jobs finished.')) return false;
+          if (jobs.startsWith('Still running:\n') && jobs.split('\n').slice(1).every(s => s.startsWith('- '))) return false;
+          return !jobs.startsWith('Job ') || jobs.split('\n\nJob ').some(s =>
+            s.includes('\n') || !s.endsWith('): its result arrives as a <background-result> message.'));
+        };
+        const shellFailed = meta => meta?.timeout === true || Number.isInteger(meta?.exit) && meta.exit !== 0;
+        const stoppedCall = state => state?.status === 'error' &&
+          (state.error?.message === 'Command cancelled' || /abort|interrupt/i.test(state.error?.message || ''));
+        const timelineNotice = msg => {
+          if (msg.type === 'system') return { category: 'notices' };
+          if (msg.type !== 'synthetic') return null;
+          const meta = msg.metadata || {};
+          const required = meta.state === 'error';
+          const description = msg.description?.trim();
+          if (meta.source === 'subagent') return { category: 'subagents', required };
+          if (meta.source === 'shell') {
+            const failed = required || meta.state === 'completed' && shellFailed(meta);
+            return { category: 'shell', required: failed, shellID: !required && meta.shellID,
+              skip: !failed && !description && !msg.text?.trimStart().startsWith('<') };
+          }
+          if (description || meta.jobID || meta.source === 'codemode' || meta.notice === 'restart') {
+            return { category: 'notices', required };
+          }
+          // A synthetic prompt without a visible notice contributes no row. Legacy
+          // background reports without metadata cannot prove a launch identity.
+          return msg.text?.trimStart().startsWith('<') ? null : { skip: true };
+        };
         const changedPaths = ({ metadata, input }) => {
           if (Array.isArray(metadata?.files) && metadata.files.length) {
             // Only changed patch cards get ordinals. Count-only and unchanged files must not
@@ -97,9 +135,16 @@ internal object OpenCodeRuneToolSteps {
             const status = state?.status;
             const source = status === 'completed' ? step.source : null;
             const paths = !file && fileTools.has(name) && state ? changedPaths(state) : [];
+            const stopped = stoppedCall(state);
+            const background = (name === 'shell' || name === 'bash') && state?.input?.background === true;
+            const meta = state?.metadata;
             return { id, name, status, source, paths, groupID, assistant: msg.id, file: file?.file,
               script: file && part.id, countOnly: file?.status === 'deleted' && !patchCard(file),
-              background: state?.input?.background === true };
+              skip: name === 'wait' && (stopped || status !== 'error' && !waitHasResult(state)),
+              seedOnly: stopped && !file && !Object.keys(state.input || {}).length,
+              shellID: background && meta?.shellID,
+              failedBackground: background && !stopped &&
+                (status === 'error' || status === 'completed' && shellFailed(meta)) };
           });
           return { type, id, steps };
         });

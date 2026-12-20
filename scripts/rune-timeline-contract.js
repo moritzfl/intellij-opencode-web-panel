@@ -247,6 +247,73 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await toggle(group('call_one'));
     await diff(row('call_two'), 'adjacent', 'README.md', 'call_two');
 
+    // Job bookkeeping occupies no row. A claimed result separates adjacent file runs.
+    const wait = (id, text) => ({
+      type: 'tool', id, name: 'wait', time: time(1),
+      state: { status: 'completed', input: {}, content: [{ type: 'text', text }], metadata: {} },
+    });
+    expected = [];
+    await load('waiting', [
+      user('jobs', 0), reply(1,
+        tool('call_a', 'edit', main),
+        wait('wait_none', 'No background jobs are currently running.'),
+        tool('call_b', 'edit', 'README.md'),
+        wait('wait_more', 'Wait timed out after 2 seconds with no jobs finished.\n\nStill running:\n- sh_1'),
+        tool('call_c', 'edit', 'Makefile'),
+        wait('wait_result', 'Job sh_1 (completed):\nCompleted.'),
+        tool('call_d', 'edit', 'other.md')), idle(3),
+    ]);
+    await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c');
+    await diff(group('call_d'), 'jobs', '', 'call_d');
+    await toggle(group('call_a'));
+    await diff(row('call_c'), 'jobs', 'Makefile', 'call_c');
+
+    const notice = (i, type) => ({
+      type, id: 'msg_notice' + i, text: 'Information', description: 'Information', time: { created: now + i },
+    });
+    const noticeRun = () => {
+      const start = reply(9, tool('call_a', 'edit', main));
+      start.content.pop();
+      return [user('info', 8), start, notice(11, 'synthetic'), reply(12, tool('call_b', 'edit', 'README.md')), idle(14)];
+    };
+    expected = [];
+    await load('notes', [
+      user('init', 0), notice(1, 'system'), reply(3, tool('call_init', 'edit', main)), idle(5),
+      ...noticeRun(),
+    ]);
+    await diff(group('msg_notice1_notes'), 'init', '', 'call_init');
+    await diff(group('call_a'), 'info', '', 'call_a,call_b');
+    await toggle(group('call_a'));
+    await diff(row('call_b'), 'info', 'README.md', 'call_b');
+    expected = [];
+    await load('hidden', noticeRun(), { timelineDetail: { notices: { placement: 'hidden' } } });
+    await diff(group('call_a'), 'info', '', 'call_a,call_b');
+    await toggle(group('call_a'));
+    await diff(row('call_b'), 'info', 'README.md', 'call_b');
+
+    // Only the report of a shell launched in this group folds back into the group.
+    const shell = (id, exit) => ({
+      ...tool(id, 'shell', ''), state: {
+        status: 'completed', input: { command: 'true', background: true },
+        content: [{ type: 'text', text: 'Started.' }], metadata: { shellID: 'sh_' + id, exit },
+      },
+    });
+    const report = (i, id) => ({
+      ...notice(i, 'synthetic'), metadata: { source: 'shell', shellID: 'sh_' + id, state: 'completed' },
+    });
+    const working = reply(1, shell('launch'), tool('call_a', 'edit', main));
+    const followup = reply(5, tool('call_b', 'edit', 'README.md'));
+    working.content.pop();
+    followup.content.pop();
+    expected = [];
+    await load('shells', [
+      user('background', 0), working, report(3, 'launch'), followup, report(7, 'other'),
+      reply(9, tool('call_c', 'edit', 'Makefile'), shell('failed', 1), tool('call_d', 'edit', 'other.md')), idle(11),
+    ]);
+    await diff(group('launch'), 'background', '', 'call_a,call_b');
+    await diff(group('call_c'), 'background', '', 'call_c');
+    await diff(group('call_d'), 'background', '', 'call_d');
+
     const flags = '**/api/experimental/flag*';
     let full = true;
     await tab.route(flags, async route => {
