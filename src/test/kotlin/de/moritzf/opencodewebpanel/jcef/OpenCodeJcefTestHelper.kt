@@ -6,6 +6,7 @@ import com.intellij.ui.jcef.JBCefApp
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import java.awt.BorderLayout
 import java.awt.GraphicsEnvironment
 import java.util.concurrent.CountDownLatch
@@ -54,6 +55,28 @@ internal object OpenCodeJcefTestHelper {
             }
         } finally {
             browser.jbCefClient.removeLifeSpanHandler(handler, browser.cefBrowser)
+        }
+    }
+
+    /** A JS evaluation racing the old document can lose its console callback during navigation. */
+    fun loadSession(browser: JBCefBrowserBase, origin: String, url: String) {
+        val loaded = CountDownLatch(1)
+        val handler =
+            object : CefLoadHandlerAdapter() {
+                override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
+                    if (frame?.isMain != true || status != 200) return
+                    if (OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(origin, frame.url, url)) {
+                        loaded.countDown()
+                    }
+                }
+            }
+        browser.jbCefClient.addLoadHandler(handler, browser.cefBrowser)
+        try {
+            invokeAndWaitForLatch(loaded, "session main-frame load") {
+                browser.cefBrowser.loadURL(url)
+            }
+        } finally {
+            browser.jbCefClient.removeLoadHandler(handler, browser.cefBrowser)
         }
     }
 

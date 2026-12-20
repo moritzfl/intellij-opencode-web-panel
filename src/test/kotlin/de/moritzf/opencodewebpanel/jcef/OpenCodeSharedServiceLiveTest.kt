@@ -45,6 +45,7 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -62,6 +63,30 @@ import org.junit.ClassRule
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+
+internal fun startIsolatedService(builder: ProcessBuilder, root: Path): Process =
+    builder
+        .directory(root.toFile())
+        .apply {
+            val env = environment()
+            env.keys.retainAll(setOf("PATH", "SystemRoot", "TMPDIR", "TEMP"))
+            env["HOME"] = root.toString()
+            env["USERPROFILE"] = root.toString()
+            env["OPENCODE_TEST_HOME"] = root.toString()
+            env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+            env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+            for (dir in listOf("state", "config", "cache", "data")) {
+                env["XDG_${dir.uppercase()}_HOME"] = root.resolve(dir).toString()
+            }
+        }
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.DISCARD)
+        .start()
+
+internal fun terminateIsolatedService(process: Process) {
+    process.destroy()
+    if (!process.waitFor(8, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
+}
 
 /** Opt-in. Use a foreground service in a private home; never run service stop against the host. */
 class OpenCodeSharedServiceLiveTest {
@@ -93,27 +118,8 @@ class OpenCodeSharedServiceLiveTest {
         Files.writeString(config, """{"port":$port}""")
         val launched = ConcurrentLinkedQueue<Process>()
         fun launch(builder: ProcessBuilder = ProcessBuilder(cli, "serve", "--service")) =
-            builder
-                .directory(root.toFile())
-                .apply {
-                    val env = environment()
-                    env.keys.retainAll(setOf("PATH", "SystemRoot", "TMPDIR", "TEMP"))
-                    env["HOME"] = root.toString()
-                    env["OPENCODE_TEST_HOME"] = root.toString()
-                    env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-                    env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
-                    for (dir in listOf("state", "config", "cache", "data")) {
-                        env["XDG_${dir.uppercase()}_HOME"] = root.resolve(dir).toString()
-                    }
-                }
-                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start()
-                .also(launched::add)
-        fun terminate(process: Process) {
-            process.destroy()
-            if (!process.waitFor(8, TimeUnit.SECONDS)) process.destroyForcibly().waitFor()
-        }
+            startIsolatedService(builder, root).also(launched::add)
+        fun terminate(process: Process) = terminateIsolatedService(process)
         val app = ApplicationManager.getApplication()
         val registry =
             OpenCodeServerBackendRegistry(
@@ -206,7 +212,12 @@ class OpenCodeSharedServiceLiveTest {
         fun connected(project: Project): OpenCodeSharedServiceBackend {
             OpenCodeJcefTestHelper.awaitCondition("shared connection in ${project.name}") {
                 val backend = registry.backendFor(project) as? OpenCodeSharedServiceBackend
-                assertNull(backend?.startFailureMessage())
+                assertNull(
+                    "Shared connection in ${project.name}; launches=${launched.size}, " +
+                        "last exit=${launched.lastOrNull()?.takeUnless { it.isAlive }?.exitValue()}, " +
+                        "registered=${Files.isRegularFile(registration)}",
+                    backend?.startFailureMessage(),
+                )
                 backend?.getConnection() != null
             }
             return registry.backendFor(project) as OpenCodeSharedServiceBackend
@@ -217,27 +228,35 @@ class OpenCodeSharedServiceLiveTest {
             val a = connected(alpha)
             val b = connected(beta)
             var process = launched.single()
+            val rune = OpenCodeServerProtocol.isRuneWebUi(b.getServerVersion())
+            val composer =
+                if (rune)
+                    "!!document.querySelector('canvas[data-rune-canvas]') && !!document.querySelector('#composer')"
+                else "!!document.querySelector('main [contenteditable=true]')"
             assertEquals("http://127.0.0.1:$port", a.getServerUrl())
             for (project in listOf(alpha, beta)) {
                 val backend = registry.backendFor(project)
                 OpenCodeJcefTestHelper.awaitCondition("authenticated draft in ${project.name}") {
                     assertNull(backend.startFailureMessage())
+                    val url = browser(project).cefBrowser.url.orEmpty()
+                    val draft =
+                        if (rune)
+                            url.startsWith("${backend.getBrowserUrl()}/?") &&
+                                OpenCodeServerProtocol.routeDirectoryFromUrl(url) ==
+                                    project.basePath &&
+                                OpenCodeServerProtocol.sessionIdFromUrl(url) == null
+                        else url.startsWith("${backend.getBrowserUrl()}/new-session")
                     backend.getConnection() != null &&
-                        browser(project)
-                            .cefBrowser
-                            .url
-                            .orEmpty()
-                            .startsWith("${backend.getBrowserUrl()}/new-session") &&
-                        evaluate(
-                            project,
-                            "!!document.querySelector('main [contenteditable=true]')",
-                        ) == "true"
+                        draft &&
+                        evaluate(project, composer) == "true"
                 }
                 assertEquals(
                     project.basePath,
                     evaluate(
                         project,
-                        "JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))[0].directory",
+                        if (rune) "new URLSearchParams(location.search).get('directory')"
+                        else
+                            "JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))[0].directory",
                     ),
                 )
             }
@@ -352,7 +371,12 @@ class OpenCodeSharedServiceLiveTest {
             ) {
                 val panel = checkNotNull(OpenCodePanelController.getInstance(beta).content())
                 val url =
-                    OpenCodeServerProtocol.buildServerSessionUrl(connection.browserUrl, session)
+                    OpenCodeServerProtocol.buildServerSessionUrl(
+                        connection.browserUrl,
+                        session,
+                        connection.version,
+                        beta.basePath,
+                    )
                 val client = browser(beta)
                 val action = OpenCodeAutoAcceptPermissionsAction()
                 fun eventFor(target: AnAction) =
@@ -371,16 +395,20 @@ class OpenCodeSharedServiceLiveTest {
                 }
                 fun enabled() = eventFor(action).also { action.update(it) }.presentation.isEnabled
                 assertTrue("draft must not toggle the global default", !enabled())
-                // Navigate from the draft without a document load, with workspace warnings off.
-                evaluate(
-                    beta,
-                    "(history.pushState({}, '', '$url'), window.dispatchEvent(new PopStateEvent('popstate')))",
-                )
+                if (rune) {
+                    OpenCodeJcefTestHelper.loadSession(client, connection.browserUrl, url)
+                } else {
+                    // Solid can navigate from the draft without loading a new document.
+                    evaluate(
+                        beta,
+                        "(history.pushState({}, '', '$url'), window.dispatchEvent(new PopStateEvent('popstate')))",
+                    )
+                }
                 OpenCodeJcefTestHelper.awaitCondition("verified project session") {
                     enabled() &&
                         evaluate(
                             beta,
-                            "!!document.querySelector('[data-component=composer-editor]') && !!window.__opencodeIntellijAutoAcceptStateReport",
+                            "$composer && !!window.__opencodeIntellijAutoAcceptStateReport",
                         ) == "true"
                 }
                 // Simulate losing the verified scope while the SPA stays on the same route.
@@ -412,18 +440,27 @@ class OpenCodeSharedServiceLiveTest {
                     }
                 }
                 OpenCodeJcefTestHelper.awaitCondition("newly assigned Focus Chat Input shortcut") {
-                    evaluate(beta, "document.activeElement?.isContentEditable") == "true"
+                    evaluate(
+                        beta,
+                        if (rune) "document.activeElement?.matches('textarea')"
+                        else "document.activeElement?.isContentEditable",
+                    ) == "true"
                 }
+                val settingsKey = if (rune) "opencode.global.dat:settings.v3" else "settings.v3"
+                fun approved() =
+                    evaluate(
+                        beta,
+                        "(() => { const p = JSON.parse(localStorage.getItem('$settingsKey'))?.permissions;" +
+                            "const key = 'local\\u0000${connection.projectID}';" +
+                            "return (p?.autoApproveProjects?.[key] ?? p?.projects?.[key]) === true; })()",
+                    ) == "true"
                 assertTrue(!checked())
                 app.invokeAndWait {
                     action.actionPerformed(eventFor(action))
                     assertTrue("menu update before JCEF callback", checked())
                 }
                 OpenCodeJcefTestHelper.awaitCondition("project auto-accept enabled in OpenCode") {
-                    evaluate(
-                        beta,
-                        "JSON.parse(localStorage.getItem('settings.v3'))?.permissions?.autoApproveProjects?.['local\\u0000${connection.projectID}']",
-                    ) == "true"
+                    approved()
                 }
                 assertTrue("first gear update reflects the page", checked())
                 // A modal can swallow the key. An unconfirmed check mark must revert to the
@@ -459,7 +496,13 @@ class OpenCodeSharedServiceLiveTest {
                 OpenCodeJcefTestHelper.awaitCondition("home project and checkbox restored") {
                     panel.component.border == null && enabled() && checked()
                 }
-                assertEquals(url, client.cefBrowser.url)
+                assertTrue(
+                    OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
+                        connection.browserUrl,
+                        client.cefBrowser.url,
+                        url,
+                    ),
+                )
                 app.invokeAndWait {
                     panel.togglePermissionAutoAccept()
                     assertTrue("shortcut updates the menu immediately", !checked())
@@ -467,11 +510,7 @@ class OpenCodeSharedServiceLiveTest {
                 OpenCodeJcefTestHelper.awaitCondition(
                     "project auto-accept disabled from shortcut",
                 ) {
-                    !checked() &&
-                        evaluate(
-                            beta,
-                            "!!JSON.parse(localStorage.getItem('settings.v3'))?.permissions?.autoApproveProjects?.['local\\u0000${connection.projectID}']",
-                        ) == "false"
+                    !checked() && !approved()
                 }
             }
             fun expectReload(description: String, action: () -> Unit) {
@@ -497,7 +536,9 @@ class OpenCodeSharedServiceLiveTest {
                     OpenCodeJcefTestHelper.awaitCondition("usable panel after $description") {
                         evaluate(
                             beta,
-                            "!!document.querySelector('main [contenteditable=true], [data-component=home-session-search]')",
+                            if (rune) composer
+                            else
+                                "!!document.querySelector('main [contenteditable=true], [data-component=home-session-search]')",
                         ) == "true"
                     }
                 } finally {
