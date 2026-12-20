@@ -50,7 +50,7 @@ internal class OpenCodeDiffNavigation(
             val directory =
                 request.resolveBases(serverDirectory())?.firstOrNull()
                     ?: return@executeOnPooledThread
-            // The browser used this exact Location to read Rune's persisted Review mode.
+            // The browser used this exact Location to read the session's persisted Review mode.
             // A move between that read and the IDE callback invalidates the whole target.
             if (!target.matchesLocation(sessionID, directory)) return@executeOnPooledThread
             val diffs =
@@ -197,7 +197,7 @@ internal class OpenCodeDiffNavigation(
             if (message.isEmpty() && file.isEmpty() && part.isEmpty()) return null
             if ('\u0000' in file) return null
             val reviewLocation =
-                if (frontend == "rune-review") {
+                if (frontend == "rune-review" || frontend == "solid-review") {
                     val location = data.objectMember("reviewLocation") ?: return null
                     val session =
                         location.stringMember("sessionID")?.takeIf(OpenCodeApiContract::isSessionId)
@@ -220,7 +220,7 @@ internal class OpenCodeDiffNavigation(
                 "rune-review",
                 "solid-review" ->
                     if (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()) return null
-                "" -> Unit // Solid timeline, 1.x Review, or Solid VCS
+                "" -> if (mode.isNotEmpty()) return null // Solid timeline or 1.x Review
                 else -> return null
             }
             val owners =

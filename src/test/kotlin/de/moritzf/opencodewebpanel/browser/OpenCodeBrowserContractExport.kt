@@ -20,6 +20,12 @@ object OpenCodeBrowserContractExport {
                 command.intellijActionID.substringAfterLast('.') to
                     frontend.shortcuts.buildDispatchScript(command)
             }
+        fun solidDiffs(version: String) =
+            OpenCodeSolidFrontend.buildDiffNavigationScript(
+                enabled = true,
+                openDiffCallback = "window.__diffCalls.push(diffTarget)",
+                version = version,
+            )
         val snippets =
             mapOf(
                 "seed" to OpenCodeSolidFrontend.storage.buildOpenProjectScript(directory, origin),
@@ -95,11 +101,10 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openCodeCallback = "window.__codeCalls.push(ref)",
                     ),
-                "diffs" to
-                    OpenCodeSolidFrontend.buildDiffNavigationScript(
-                        enabled = true,
-                        openDiffCallback = "window.__diffCalls.push(diffTarget)",
-                    ),
+                "diffs" to solidDiffs("2.2.0"),
+                "extensionDiffs" to solidDiffs("2.0.22"),
+                "layoutDiffs" to solidDiffs("2.0.21"),
+                "classicDiffs" to solidDiffs("1.18.0"),
                 "runeDiffs" to
                     OpenCodeRuneFrontend.buildDiffNavigationScript(
                         enabled = true,

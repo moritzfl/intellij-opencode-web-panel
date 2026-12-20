@@ -175,6 +175,7 @@ class OpenCodeInjectedScriptSyntaxTest {
                     OpenCodeSolidFrontend.buildDiffNavigationScript(
                         enabled = true,
                         openDiffCallback = callback,
+                        version = "2.5.1",
                     ),
                 "shortcuts" to
                     OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(

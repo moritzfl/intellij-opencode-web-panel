@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser.rune
 
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneRows.RUNE_ROW_PATH_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SESSION_DIRECTORY_JS
 import org.intellij.lang.annotations.Language
 
 /** Match one plain Rune gesture to one live Review or timeline row. */
@@ -19,7 +20,7 @@ internal object OpenCodeRuneNavigationScripts {
               $${OpenCodeRuneMirror.geometry}
               $${OpenCodeRuneMirror.focus}
               $${OpenCodeRuneMirror.release}
-              $${OpenCodeRuneMirror.sessionLookup}
+              $$SESSION_DIRECTORY_JS
               const contains = runePointInTarget;
               const rows = () => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
               $${OpenCodeRuneReview.script}

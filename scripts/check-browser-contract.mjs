@@ -198,6 +198,11 @@ try {
   if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
   const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
+  if (!rune) {
+    if (legacy) snippets.diffs = snippets.classicDiffs;
+    else if (version[1] === 0 && version[2] < 22) snippets.diffs = snippets.layoutDiffs;
+    else if (version[1] < 2) snippets.diffs = snippets.extensionDiffs;
+  }
   if (identity && !rune && (version[1] > 2 || (version[1] === 2 && version[2] >= 5))) {
     // Changes collapses untracked folders into a single entry. Modify a tracked file so
     // Files, Changes and the palette all have two individually addressable README rows.
@@ -255,6 +260,7 @@ try {
     }
   }
   const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
+  if (identity && !rune) suites.push('solid-review');
   const helpers = [];
   if (navigationWorkspace) {
     for (const [name, file] of [['paintedLinks', 'canvas-links'], ['timelinePoint', 'timeline-point']]) {
@@ -265,7 +271,7 @@ try {
   }
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const args = { origin, serverKey, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
+  const args = { origin, serverKey, version, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
     snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.

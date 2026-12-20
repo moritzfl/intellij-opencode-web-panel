@@ -26,7 +26,11 @@ internal interface OpenCodeFrontend {
      * The callback receives a `diffTarget` object. Tool rows identify the part and path; Rune binds
      * each part to its assistant message. The user message identifies the turn snapshot.
      */
-    fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String?
+    fun buildDiffNavigationScript(
+        enabled: Boolean,
+        openDiffCallback: String? = null,
+        version: String? = null,
+    ): String?
 }
 
 /** Optional overrides for frontends where the panel can control the native layout. */

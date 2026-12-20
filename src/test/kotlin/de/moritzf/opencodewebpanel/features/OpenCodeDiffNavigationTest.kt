@@ -33,7 +33,22 @@ class OpenCodeDiffNavigationTest {
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("reviewLocation", "unused")))
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("ses_first", "bad")))
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("/actual ", "relative")))
-        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "solid-review")))
+        val solid = json.replace("rune-review", "solid-review")
+        for (mode in listOf("working", "branch", "")) {
+            val review =
+                checkNotNull(OpenCodeDiffNavigation.parseTarget(solid.replace("working", mode)))
+            assertEquals(mode.ifEmpty { null }, review.vcsMode)
+            assertTrue(review.matchesLocation("ses_first", "/actual "))
+            assertTrue(!review.matchesLocation("ses_second", "/actual "))
+            assertTrue(!review.matchesLocation("ses_first", "/actual"))
+        }
+        assertNull(OpenCodeDiffNavigation.parseTarget(solid.replace("reviewLocation", "unused")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(solid.replace("solid-review", "")))
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(
+                """{"messageID":"","filePath":"README.md","partID":"","vcsMode":"branch","frontend":""}""",
+            ),
+        )
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("working", "unknown")))
         assertNull(
             OpenCodeDiffNavigation.parseTarget(

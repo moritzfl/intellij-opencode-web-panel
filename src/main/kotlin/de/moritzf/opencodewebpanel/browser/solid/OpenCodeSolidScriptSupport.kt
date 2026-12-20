@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.browser.solid
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.ABSOLUTE_DIRECTORY_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.ENCODE_SERVER_KEY_JS
 import org.intellij.lang.annotations.Language
 
 /** Shared by Solid's navigation and path hover scripts. */
@@ -9,6 +11,23 @@ internal object OpenCodeSolidScriptSupport {
 
     /** Panel hover delay for that popover and the injected project-row path preview. */
     const val PATH_HOVER_PREVIEW_DELAY_MILLIS = 250
+
+    /** A session on another server tab must never authorize a read on this origin. */
+    @Language("JavaScript")
+    val SESSION_ROUTE_JS =
+        """
+        $ABSOLUTE_DIRECTORY_JS
+        $ENCODE_SERVER_KEY_JS
+        const solidSession = () => {
+          const route = /^\/server\/([\w-]+)\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname);
+          if (!route || route[1] !== encodeServerKey(location.origin)) return '';
+          const query = new URLSearchParams(location.search);
+          const dirs = [...query.getAll('directory'), ...query.getAll('location[directory]')];
+          if (query.has('session') || dirs.length > 1 || (dirs.length && !absoluteDirectory(dirs[0]))) return '';
+          return route[2];
+        };
+        """
+            .trimIndent()
 
     /** Decodes a base64url route segment back to the project directory. */
     @Language("JavaScript")

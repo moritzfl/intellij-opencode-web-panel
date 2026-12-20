@@ -945,6 +945,14 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     }
     const reviewHeader = page.locator('[data-slot="session-review-v2-file-name"]').first();
     await reviewHeader.waitFor();
+    const expectReview = async (count, mode) => {
+      await page.waitForFunction(count => window.__diffCalls.length >= count, count, { timeout: 8000 });
+      const { calls, last } = await page.evaluate(() =>
+        ({ calls: window.__diffCalls.length, last: window.__diffCalls.at(-1) }));
+      assert(calls === count && last?.frontend === 'solid-review' && last.vcsMode === mode &&
+        last.reviewLocation?.sessionID === session.id && last.reviewLocation.directory === workspace,
+      `Expected ${count} Review calls in ${mode}: ${JSON.stringify({ calls, last })}`);
+    };
     const pierreTree = page.locator('file-tree-container:visible');
     const usesPierre = !!await pierreTree.count();
     // The earliest 2.0 builds show raw Markdown in Files. Exercise their real chat anchors.
@@ -969,6 +977,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       const readme = pierreTree.locator('button[role="treeitem"][data-item-path="README.md"]');
       const before = await page.evaluate(() => window.__diffCalls.length);
       await readme.click();
+      await expectReview(before + 1, 'working');
       assert(await page.evaluate(before => window.__diffCalls.length === before + 1 &&
         window.__diffCalls.at(-1)?.filePath === 'README.md' &&
         window.__diffCalls.at(-1)?.vcsMode === 'working' && !window.__fileCalls.length, before),
@@ -977,6 +986,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       assert(await page.evaluate(() => window.__diffCalls.length) === before + 1,
         'Modified Pierre Changes click opened an IDE diff');
       await filterNestedReadme('Changes');
+      await expectReview(before + 2, 'working');
       assert(await page.evaluate(before => window.__diffCalls.length === before + 2 &&
         window.__diffCalls.at(-1)?.filePath === 'nested/README.md' &&
         window.__diffCalls.at(-1)?.vcsMode === 'working' && !window.__fileCalls.length, before),
@@ -984,16 +994,16 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await filter.fill('');
       await readme.waitFor();
     }
+    const beforeHeader = await page.evaluate(() => window.__diffCalls.length);
     await reviewHeader.click();
-    assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'working'),
-      'Preview header did not open working-tree diff');
+    await expectReview(beforeHeader + 1, 'working');
     const mode = page.locator('[data-slot="session-review-v2-sidebar-header"] [data-component="select-v2"]');
     await mode.click();
     await page.locator('[data-slot="select-v2-listbox"] [data-key="branch"]').click();
     await page.waitForFunction(() => document.querySelector('[data-opencode-intellij-review-mode="branch"]'))
       .catch(() => { throw new Error('Review mode did not follow mouse selection'); });
     await reviewHeader.click();
-    assert(await page.evaluate(() => window.__diffCalls.at(-1)?.vcsMode === 'branch'), 'Selected branch mode was lost');
+    await expectReview(beforeHeader + 2, 'branch');
     const modifiedReviewCount = await page.evaluate(() => window.__diffCalls.length);
     await reviewHeader.click({ modifiers: ['Alt'] });
     await page.waitForTimeout(250);

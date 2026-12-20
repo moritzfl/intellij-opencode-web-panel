@@ -70,6 +70,30 @@ internal object OpenCodeBrowserScriptSupport {
         """
             .trimIndent()
 
+    @Language("JavaScript")
+    val ABSOLUTE_DIRECTORY_JS =
+        """
+        const absoluteDirectory = path => typeof path === 'string' && !path.includes('\0') &&
+          /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path);
+        """
+            .trimIndent()
+
+    /** CLI 2.x session stores belong to the session's Location, even on a restored route. */
+    @Language("JavaScript")
+    val SESSION_DIRECTORY_JS =
+        """
+        const readSessionDirectory = async (session, signal) => {
+          const response = await fetch('/api/session/' + encodeURIComponent(session), {
+            signal, redirect: 'error', headers: { accept: 'application/json' },
+          });
+          if (!response.ok) return '';
+          const { data } = await response.json();
+          const path = data?.location?.directory;
+          return data?.id === session && absoluteDirectory(path) ? path : '';
+        };
+        """
+            .trimIndent()
+
     /** Both 2.x renderers number text parts independently of tool and reasoning parts. */
     @Language("JavaScript")
     val MARKDOWN_SOURCE_JS =

@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.ABSOLUTE_DIRECTORY_JS
 import org.intellij.lang.annotations.Language
 
 /** Canvas coordinates and focus evidence shared by the Rune navigation handlers. */
@@ -25,8 +26,7 @@ internal object OpenCodeRuneMirror {
     @Language("JavaScript")
     val route =
         """
-        const absoluteDirectory = path => typeof path === 'string' && !path.includes('\0') &&
-          /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path);
+        $ABSOLUTE_DIRECTORY_JS
         const runeRoute = () => {
           const query = new URLSearchParams(location.search);
           const ids = query.getAll('session');
@@ -36,23 +36,6 @@ internal object OpenCodeRuneMirror {
           return { session: ids[0] || '', directory: dirs[0] || '' };
         };
         const sessionFromLocation = () => runeRoute()?.session || '';
-        """
-            .trimIndent()
-
-    @Language("JavaScript")
-    val sessionLookup =
-        """
-        // Restored routes can omit the directory or retain a previous draft's. Use the
-        // verified session Location for both persisted settings and Location-scoped reads.
-        const readSessionDirectory = async (session, signal) => {
-          const response = await fetch('/api/session/' + encodeURIComponent(session), {
-            signal, redirect: 'error', headers: { accept: 'application/json' },
-          });
-          if (!response.ok) return '';
-          const { data } = await response.json();
-          const path = data?.location?.directory;
-          return data?.id === session && absoluteDirectory(path) ? path : '';
-        };
         """
             .trimIndent()
 

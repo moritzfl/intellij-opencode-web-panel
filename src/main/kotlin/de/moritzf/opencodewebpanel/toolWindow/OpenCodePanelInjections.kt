@@ -56,11 +56,11 @@ internal class OpenCodePanelInjections(
     private val openProjectSeedFeature = EarlyInjectedFeature(buildScript = ::buildOpenProjectSeed)
 
     // A runtime switch can replace the server while this panel stays alive.
+    private val serverVersion
+        get() = serverManager.getConnection()?.version ?: serverManager.getServerVersion()
+
     private val frontend
-        get() =
-            OpenCodeBrowserSnippets.frontend(
-                serverManager.getConnection()?.version ?: serverManager.getServerVersion(),
-            )
+        get() = OpenCodeBrowserSnippets.frontend(serverVersion)
 
     fun buildOpenProjectSeed(serverUrl: String): String? {
         val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
@@ -197,12 +197,15 @@ internal class OpenCodePanelInjections(
         InjectedFeature(
             enabledInSettings = { OpenCodeSettingsState.getInstance().openDiffsInIde },
             buildScript = {
-                frontend.buildDiffNavigationScript(
-                    enabled = true,
-                    openDiffCallback =
-                        query(OpenCodeUiSetting.DIFF_NAVIGATION)
-                            .inject("JSON.stringify(diffTarget)"),
-                )
+                val version = serverVersion
+                OpenCodeBrowserSnippets.frontend(version)
+                    .buildDiffNavigationScript(
+                        enabled = true,
+                        version = version,
+                        openDiffCallback =
+                            query(OpenCodeUiSetting.DIFF_NAVIGATION)
+                                .inject("JSON.stringify(diffTarget)"),
+                    )
             },
         )
     val projectSwitchPromptSuppressionFeature =

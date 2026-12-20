@@ -37,7 +37,11 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
         return OpenCodeRuneCodeReferences.buildScript(openCodeCallback)
     }
 
-    override fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String?): String? {
+    override fun buildDiffNavigationScript(
+        enabled: Boolean,
+        openDiffCallback: String?,
+        version: String?,
+    ): String? {
         if (!enabled || openDiffCallback == null) return null
         return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
     }

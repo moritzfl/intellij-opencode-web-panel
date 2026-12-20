@@ -7,6 +7,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.V
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.DECODE_ROUTE_DIRECTORY_JS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.POINTER_CURSOR_KIT_JS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.SESSION_ROUTE_JS
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
@@ -564,6 +565,7 @@ internal object OpenCodeNavigationScripts {
               visitMatchingElements(document, toolOpenRootSelector, queueInsertToolOpenIcons);
               // Solid decodes the path and can turn :25:6 into #L25 or strip #L25:6 entirely.
               // Recover escapes and coordinates only when the rendered destination agrees.
+              $$SESSION_ROUTE_JS
               $$MARKDOWN_SOURCE_JS
               const originalHref = async (href, label, session, message, index) => {
                 const text = await readMarkdownSource(session, message, 'assistant', index, AbortSignal.timeout(4000));
@@ -622,7 +624,7 @@ internal object OpenCodeNavigationScripts {
                   const deliver = target => openFileInIde(target + (locatorAtEnd.test(target) ? '' : adjacent), '', false, true);
                   const part = partIdOf(link);
                   const owner = /^(msg_[\w-]+):text:(0|[1-9]\d*)$/.exec(part);
-                  const session = /\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname)?.[1];
+                  const session = solidSession();
                   if (owner && session) {
                     const current = linkIntent.generation;
                     const route = location.href;
@@ -666,7 +668,11 @@ internal object OpenCodeNavigationScripts {
         return script.trimIndent()
     }
 
-    fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String? {
+    fun buildDiffNavigationScript(
+        enabled: Boolean,
+        openDiffCallback: String?,
+        version: String?,
+    ): String? {
         if (!enabled || openDiffCallback == null) return null
 
         @Language("JavaScript")
@@ -705,8 +711,9 @@ internal object OpenCodeNavigationScripts {
               const sameDiffTarget = (first, second) => {
                 if (!!first !== !!second) return false;
                 if (!first) return true;
-                return ['messageID', 'filePath', 'partID', 'vcsMode', 'frontend'].every(key =>
-                  (first[key] || '') === (second[key] || ''));
+                return ['messageID', 'filePath', 'partID', 'frontend'].every(key =>
+                  (first[key] || '') === (second[key] || '')) &&
+                  ['scope', 'trigger', 'picked', 'label'].every(key => first.review?.[key] === second.review?.[key]);
               };
               const sameDiffNode = (first, second) => {
                 if (first === second) return !!first?.isConnected;
@@ -743,40 +750,7 @@ internal object OpenCodeNavigationScripts {
               window.addEventListener('keydown', (event) => {
                 if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') diffPointer = null;
               }, true);
-              const REVIEW_MODE_ATTR = 'data-opencode-intellij-review-mode';
-              const reviewModeTriggerSelector = '[data-slot="session-review-v2-sidebar-header"] [data-component="select-v2"]';
-              const listboxSelector = '[data-slot="select-v2-listbox"]';
-              const listboxTriggers = new WeakMap();
-              const syncReviewMode = (listbox) => {
-                // Cache while open: aria-controls disappears when selection closes the popup,
-                // before the observer delivers its final data-selected mutation.
-                let trigger = listboxTriggers.get(listbox);
-                if (!trigger) {
-                  trigger = Array.from(document.querySelectorAll(reviewModeTriggerSelector)).find(el => {
-                    const ids = (el.getAttribute('aria-controls') || '').split(/\s+/);
-                    return ids.some(id => document.getElementById(id)?.contains(listbox));
-                  });
-                  if (trigger) listboxTriggers.set(listbox, trigger);
-                }
-                if (!trigger || !trigger.isConnected) return;
-                const selected = listbox.querySelector('[data-key][data-selected], [data-key][aria-selected="true"]');
-                const key = selected && selected.getAttribute('data-key');
-                if (key === 'git' || key === 'branch' || key === 'turn') trigger.setAttribute(REVIEW_MODE_ATTR, key);
-              };
-              $$VISIT_MATCHING_ELEMENTS_JS
-              new MutationObserver((mutations) => {
-                const listboxes = new Set();
-                for (const mutation of mutations) {
-                  const target = mutation.target.nodeType === 1 ? mutation.target : mutation.target.parentElement;
-                  const listbox = target && target.closest(listboxSelector);
-                  if (listbox) listboxes.add(listbox);
-                  for (const node of mutation.addedNodes) {
-                    visitMatchingElements(node, listboxSelector, el => listboxes.add(el));
-                  }
-                }
-                listboxes.forEach(syncReviewMode);
-              }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-selected', 'aria-selected'] });
-              visitMatchingElements(document, listboxSelector, syncReviewMode);
+              $${OpenCodeSolidReview.buildScript(version)}
               const changesSidebarOf = (node) => {
                 if (!node || !node.closest) return null;
                 // The preview header is a sibling of the sidebar, not its descendant.
@@ -785,12 +759,6 @@ internal object OpenCodeNavigationScripts {
                   (panel && panel.querySelector('[data-slot="session-review-v2-sidebar"]'));
                 if (!sidebar || !sidebar.querySelector('[data-component="select-v2"]')) return null;
                 return sidebar;
-              };
-              const reviewModeOf = (sidebar) => {
-                const trigger = sidebar.querySelector('[data-component="select-v2"]');
-                const key = trigger ? (trigger.getAttribute(REVIEW_MODE_ATTR) || trigger.getAttribute('data-key') || '') : '';
-                if (key === 'git' || key === 'branch' || key === 'turn') return key;
-                return 'git';
               };
               const reviewFilePath = (start) => {
                 const header = start.closest('[data-slot="session-review-v2-file-title"], [data-slot="session-review-v2-file-name"], [data-slot="session-review-v2-file-path"]');
@@ -819,10 +787,8 @@ internal object OpenCodeNavigationScripts {
                 if (changesSidebar) {
                   const path = tree?.href || reviewFilePath(start);
                   if (!path) return null;
-                  const mode = reviewModeOf(changesSidebar);
-                  if (mode === 'git') return { messageID: '', filePath: path, partID: '', vcsMode: 'working' };
-                  if (mode === 'branch') return { messageID: '', filePath: path, partID: '', vcsMode: 'branch' };
-                  return { messageID: '', filePath: path, partID: '', vcsMode: '', frontend: 'solid-review' };
+                  const review = reviewSource(changesSidebar);
+                  return review ? { filePath: path, frontend: 'solid-review', review } : null;
                 }
                 const fileItem = start.closest('[data-file]');
                 if (fileItem) return { messageID: messageIdOf(fileItem), filePath: fileItem.getAttribute('data-file') || '', partID: '' };
@@ -843,6 +809,17 @@ internal object OpenCodeNavigationScripts {
               // Resolve only at click time. This keeps modifier transitions and canceled pointers
               // from emitting an early IDE request, and lets the structural resolver reject stale
               // targets before any native click duplicate is suppressed.
+              const deliverDiff = (target, review) => {
+                const diffTarget = {
+                  messageID: target.messageID || '', filePath: target.filePath || '',
+                  partID: target.partID || '', vcsMode: '', frontend: target.frontend || '', ...review
+                };
+                try {
+                  $${openDiffCallback};
+                } catch (error) {
+                  window.console?.warn('Failed to forward diff target to IntelliJ', error);
+                }
+              };
               window.addEventListener('click', (event) => {
                 const keyboardClick = event.detail === 0 && !event.pointerType;
                 const pointer = diffPointer;
@@ -871,17 +848,18 @@ internal object OpenCodeNavigationScripts {
                 if (event.defaultPrevented || !isDiffGesture(event) || !target) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
-                const diffTarget = {
-                  messageID: target.messageID || '', filePath: target.filePath || '',
-                  partID: target.partID || '', vcsMode: target.vcsMode || '', frontend: target.frontend || ''
-                };
-                try {
-                  $${openDiffCallback};
-                } catch (error) {
-                  if (window.console && window.console.warn) {
-                    window.console.warn('Failed to forward diff target to IntelliJ', error);
-                  }
-                }
+                if (!target.review) return deliverDiff(target);
+                // Chromium empties composedPath after dispatch. Retain the actual shadow row
+                // and re-resolve its current path after the session and VCS reads.
+                const generation = linkIntent.generation, nodes = event.composedPath();
+                const source = { target: event.target, composedPath: () => nodes };
+                const node = diffEventNode(source);
+                const current = () => generation === linkIntent.generation && node?.isConnected &&
+                  node.getClientRects().length && node === diffEventNode(source) &&
+                  sameDiffTarget(target, resolveDiffTarget(source));
+                resolveReview(target.review, current).then(review => {
+                  if (review && current()) deliverDiff(target, review);
+                }).catch(() => {});
               }, true);
             })();
         """

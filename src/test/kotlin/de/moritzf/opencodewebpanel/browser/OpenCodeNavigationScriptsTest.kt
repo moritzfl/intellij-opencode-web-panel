@@ -205,6 +205,29 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
+    fun solidReviewStoreFollowsTheInstalledFrontend() {
+        fun script(version: String?) =
+            checkNotNull(
+                OpenCodeSolidFrontend.buildDiffNavigationScript(true, "cb(diffTarget)", version),
+            )
+        for (version in listOf(null, "unknown", "1.18.0", "1.19.6")) {
+            assertFalse(script(version).contains("readSessionDirectory"))
+            assertFalse(script(version).contains("localStorage"))
+        }
+        for ((version, store) in
+            listOf(
+                "2.0.3" to "layout",
+                "2.0.21" to "layout",
+                "2.0.22" to "extension",
+                "v2.1.1" to "extension",
+                "2.2.0" to "plugin",
+                "2.5.1" to "plugin",
+            )) {
+            assertTrue(version, script(version).contains("const reviewStore = '$store'"))
+        }
+    }
+
+    @Test
     fun buildDiffNavigationScriptSupportsGroupedTimelineVariants() {
         val script =
             OpenCodeSolidFrontend.buildDiffNavigationScript(

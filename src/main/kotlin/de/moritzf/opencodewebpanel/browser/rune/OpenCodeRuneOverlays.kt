@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SESSION_DIRECTORY_JS
 import org.intellij.lang.annotations.Language
 
 /** Small plugin-owned HTML overlays for information Rune does not expose in its canvas. */
@@ -12,7 +13,7 @@ internal object OpenCodeRuneOverlays {
             (() => {
               ${OpenCodeRuneMirror.ready}
               ${OpenCodeRuneMirror.route}
-              ${OpenCodeRuneMirror.sessionLookup}
+              $SESSION_DIRECTORY_JS
               const install = () => {
                 if (window.__opencodeIntellijRuneResponseModelInstalled) return true;
                 const canvas = document.querySelector('canvas[data-rune-canvas]');

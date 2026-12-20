@@ -33,6 +33,10 @@ internal object OpenCodeSolidFrontend : OpenCodeFrontend {
     override fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String? =
         OpenCodeNavigationScripts.buildCodeNavigationScript(enabled, openCodeCallback)
 
-    override fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String?): String? =
-        OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback)
+    override fun buildDiffNavigationScript(
+        enabled: Boolean,
+        openDiffCallback: String?,
+        version: String?,
+    ): String? =
+        OpenCodeNavigationScripts.buildDiffNavigationScript(enabled, openDiffCallback, version)
 }

@@ -52,6 +52,7 @@ print('/api/form/request' if legacy else '/api/form')
 PY
 )"
   curl -fsu "$AUTH" "$BASE_URL$FORM_PATH?$LOCATION" -o "$WORKDIR/form.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/vcs?$LOCATION" -o "$WORKDIR/vcs.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
   if node -e 'process.exit(/^v?2\.(\d+)\./i.exec(require(process.argv[1]).version)?.[1] >= 6 ? 0 : 1)' "$WORKDIR/status.json"; then
     curl -fsu "$AUTH" "$BASE_URL/api/experimental/flag?$LOCATION" -o "$WORKDIR/flags.json"
@@ -85,6 +86,7 @@ const operations = [
   ['/api/model', 'get'],
   ...(rune ? [['/api/experimental/flag', 'get', 'experimental.flag.get']] : []),
   ['/api/session/{sessionID}/diff', 'get'],
+  ['/api/vcs', 'get', legacyForm ? 'v2.vcs.get' : 'vcs.get'],
   ['/api/vcs/diff', 'get'],
   ['/api/session/{sessionID}/prompt', 'post'],
   ['/api/permission/request', 'get'],
@@ -136,6 +138,12 @@ if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
+const vcs = load('vcs');
+const branch = vcs.data?.branch;
+if (vcs.location?.directory !== directory || !branch || typeof branch !== 'object' ||
+    Array.isArray(branch) || ['current', 'default'].some(key => key in branch && typeof branch[key] !== 'string')) {
+  failures.push('/api/vcs changed Location or branch shape');
+}
 if (rune) {
   const flags = load('flags');
   if (flags.location?.directory !== directory || typeof flags.data?.full_codemode !== 'boolean') {
@@ -164,7 +172,7 @@ if (failures.length) {
   for (const failure of failures) console.error(`FAIL: ${failure}`);
   process.exit(1);
 }
-console.log(`OK: CLI 2.x ${operations.length} operations, ${rune ? 7 : 6} live response roots; OpenCode ${status.version}`);
+console.log(`OK: CLI 2.x ${operations.length} operations, ${rune ? 8 : 7} live response roots; OpenCode ${status.version}`);
 JS
   exit 0
 fi
