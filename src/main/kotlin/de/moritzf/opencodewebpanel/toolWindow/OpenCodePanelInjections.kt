@@ -221,9 +221,7 @@ internal class OpenCodePanelInjections(
                     enabled = true,
                     openDiffCallback =
                         query(OpenCodeUiSetting.DIFF_NAVIGATION)
-                            .inject(
-                                "JSON.stringify({messageID, filePath, partID, vcsMode, frontend})",
-                            ),
+                            .inject("JSON.stringify(diffTarget)"),
                 )
             },
         )

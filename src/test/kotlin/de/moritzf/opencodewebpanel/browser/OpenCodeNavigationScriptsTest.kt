@@ -189,14 +189,14 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
-                openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
+                openDiffCallback = "window.__openDiff(diffTarget)",
             )!!
         // DOM markers/callbacks are contracts; real-page behavior is exercised by the browser gate.
         assertTrue(script.contains("[data-message-id]"))
         assertTrue(script.contains("[data-timeline-part-id]"))
         assertTrue(script.contains("session-review-v2-sidebar"))
         assertTrue(script.contains("select-v2"))
-        assertTrue(script.contains("window.__openDiff(messageID, filePath, partID)"))
+        assertTrue(script.contains("window.__openDiff(diffTarget)"))
     }
 
     @Test
@@ -204,7 +204,7 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
-                openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
+                openDiffCallback = "window.__openDiff(diffTarget)",
             )!!
 
         assertTrue(script.contains("[data-timeline-part-id], [data-timeline-part-ids]"))
@@ -218,7 +218,7 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeRuneFrontend.buildDiffNavigationScript(
                 enabled = true,
-                openDiffCallback = "window.__openDiff(messageID, filePath, partID)",
+                openDiffCallback = "window.__openDiff(diffTarget)",
             )!!
 
         assertTrue(script.contains("canvas[data-rune-canvas]"))
@@ -272,7 +272,7 @@ class OpenCodeNavigationScriptsTest {
         assertNull(
             OpenCodeRuneFrontend.buildDiffNavigationScript(
                 enabled = false,
-                openDiffCallback = "callback(messageID)",
+                openDiffCallback = "callback(diffTarget)",
             ),
         )
         assertNull(OpenCodeRuneFrontend.buildCodeNavigationScript(false, "callback(ref)"))
@@ -301,7 +301,7 @@ class OpenCodeNavigationScriptsTest {
         val diff =
             OpenCodeSolidFrontend.buildDiffNavigationScript(
                 enabled = true,
-                openDiffCallback = "callback(messageID)",
+                openDiffCallback = "callback(diffTarget)",
             )!!
         assertTrue(diff.contains("!hasNativeModifier(event)"))
         assertTrue(diff.contains("event.type === 'click' || event.isPrimary !== false"))

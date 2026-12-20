@@ -19,8 +19,8 @@ internal interface OpenCodeFrontend {
     fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String?
 
     /**
-     * Forwards a validated change as JSON. Tool rows identify the part and path; turn summaries
-     * identify the user message. Review can also specify a working-tree or branch diff.
+     * The callback receives a `diffTarget` object. Tool rows identify the part and path; Rune binds
+     * each part to its assistant message. The user message identifies the turn snapshot.
      */
     fun buildDiffNavigationScript(enabled: Boolean, openDiffCallback: String? = null): String?
 }

@@ -55,10 +55,15 @@ async (page, { origin, workspace, authorization, snippets }) => {
         ])),
       idle(15),
     ];
+    const sources = new Map();
     const load = async (suffix, messages, settings = {}, diffs = true, general = settings) => {
       step = 'load ' + suffix;
       const id = session.id + suffix;
-      for (const msg of messages) msg.id += '_' + suffix;
+      sources.clear();
+      for (const msg of messages) {
+        msg.id += '_' + suffix;
+        for (const part of msg.content || []) if (part.type === 'tool') sources.set(part.id, msg.id);
+      }
       await post('/api/experimental/session/import', { location, info: { ...session, id }, messages });
       await tab.addInitScript(({ settings, general, id }) => {
         if (new URLSearchParams(location.search).get('session') !== id) return;
@@ -84,8 +89,16 @@ async (page, { origin, workspace, authorization, snippets }) => {
         const row = nodes[0], r = row.getBoundingClientRect();
         const x = r.left + r.width / 2, y = r.top + r.height / 2;
         if (!r.width || !r.height || !document.elementFromPoint(x, y)?.matches('canvas[data-rune-canvas]')) return false;
-        const current = [key, x, y].join('|');
-        if (window.__timelinePoint !== current) { window.__timelinePoint = current; return false; }
+        // The mirror exposes aria-expanded before the following rows finish sliding. Require
+        // a fresh stable position for each press, even when clicking a disclosure twice.
+        const current = [key, x, y, r.width, r.height, row.getAttribute('aria-expanded')].join('|');
+        const previous = window.__timelinePoint;
+        if (previous?.key !== current || previous.node !== row) {
+          window.__timelinePoint = { key: current, node: row, time: performance.now() };
+          return false;
+        }
+        if (performance.now() - previous.time < 80) return false;
+        delete window.__timelinePoint;
         return { x, y, expanded: row.getAttribute('aria-expanded') };
       }, key, { timeout: 6000 });
       const result = await handle.jsonValue();
@@ -103,7 +116,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const group = id => `/timeline/c-${id}/#0/trigger`;
     const row = id => `/head/tool-${id}`;
     const calls = async () => tab.evaluate(() => ({
-      diffs: window.__diffCalls.map(c => [c.messageID, c.filePath, c.partID, c.frontend, c.vcsMode]),
+      diffs: window.__diffCalls.map(c => [c.messageID, c.filePath, c.partID, c.frontend, c.vcsMode, c.messageByPart]),
       other: [...window.__fileCalls, ...window.__codeCalls, ...window.__externalCalls],
     }));
     let expected = [], current;
@@ -115,7 +128,8 @@ async (page, { origin, workspace, authorization, snippets }) => {
     };
     const diff = async (key, user, path, part) => {
       const expanded = await click(key);
-      expected.push([`msg_${user}_${current}`, path, part, !path ? 'rune-summary' : part ? 'rune' : 'rune-turn', '']);
+      const byPart = part ? Object.fromEntries(part.split(',').map(p => [p, sources.get(p)])) : undefined;
+      expected.push([`msg_${user}_${current}`, path, part, !path ? 'rune-summary' : part ? 'rune' : 'rune-turn', '', byPart]);
       await tab.waitForFunction(n => window.__diffCalls.length >= n, expected.length, { timeout: 8000 });
       assert((await point(key)).expanded === expanded, 'IDE navigation also toggled the disclosure');
       await check();
@@ -198,6 +212,14 @@ async (page, { origin, workspace, authorization, snippets }) => {
     ], { showAgentPicker: true, ...placement }, true, { timelineDetail: {} });
     await diff(group('msg_assistant1_placement-t0'), 'notes', '', 'call_notes,call_more');
     await diff(group('call_last'), 'final', '', 'call_last');
+    expected = [];
+    const before = reply(1, tool('call_one', 'edit', main));
+    before.content.pop();
+    await load('adjacent', [user('adjacent', 0), before,
+      reply(3, tool('call_two', 'edit', 'README.md')), idle(5)]);
+    await diff(group('call_one'), 'adjacent', '', 'call_one,call_two');
+    await toggle(group('call_one'));
+    await diff(row('call_two'), 'adjacent', 'README.md', 'call_two');
 
     const flags = '**/api/experimental/flag*';
     let full = true;

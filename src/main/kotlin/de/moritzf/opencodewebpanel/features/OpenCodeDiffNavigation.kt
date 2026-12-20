@@ -21,6 +21,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.parseJsonObject
 import de.moritzf.opencodewebpanel.server.stringMember
 
@@ -140,6 +141,7 @@ internal class OpenCodeDiffNavigation(
                 sessionID,
                 partIds(partID),
                 wireProtocol = connection.wireProtocol,
+                messageByPart = target.messageByPart,
             )
         val changes = (parts as? OpenCodeProtocolResult.Success)?.value ?: return null
         // A missing user ID must never make an older write borrow the latest turn's snapshot.
@@ -153,6 +155,7 @@ internal class OpenCodeDiffNavigation(
         val filePath: String?,
         val partID: String?,
         val vcsMode: String?,
+        val messageByPart: Map<String, String>,
     )
 
     companion object {
@@ -167,8 +170,8 @@ internal class OpenCodeDiffNavigation(
             if (mode !in setOf("", "working", "branch")) return null
             if (mode.isNotEmpty() && (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()))
                 return null
+            val ids = partIds(part)
             if (part.isNotEmpty()) {
-                val ids = partIds(part)
                 if (
                     ids.distinct().joinToString(",") != part ||
                         ids.any { id -> id.any { it.isISOControl() || it.isWhitespace() } }
@@ -191,11 +194,24 @@ internal class OpenCodeDiffNavigation(
                 "" -> Unit // Solid timeline, 1.x Review, or Solid VCS
                 else -> return null
             }
+            val owners =
+                if (frontend == "rune-summary" || frontend == "rune") {
+                    val messages = data.objectMember("messageByPart") ?: return null
+                    if (messages.size() != ids.size) return null
+                    ids.associateWith { id ->
+                        messages.stringMember(id)?.takeIf(OpenCodeApiContract::isMessageId)
+                            ?: return null
+                    }
+                } else {
+                    if (data.has("messageByPart")) return null
+                    emptyMap()
+                }
             return Target(
                 message.ifEmpty { null },
                 file.ifEmpty { null },
                 part.ifEmpty { null },
                 mode.ifEmpty { null },
+                owners,
             )
         }
 

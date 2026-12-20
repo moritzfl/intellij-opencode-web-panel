@@ -111,7 +111,7 @@ internal object OpenCodeRuneTimeline {
             if (separate && !change) { if (!seedOnly) group = null; return; }
             if (!group || group.separate !== separate) {
               const key = (separate ? 'p-' : 'c-') + (change?.groupID || id);
-              group = { messageID, separate, changes: new Set(), runs: new Map(), run: null };
+              group = { messageID, separate, changes: new Map(), runs: new Map(), run: null };
               if (key === hit.group) {
                 if (owner) conflicts.add(key);
                 owner = group;
@@ -127,7 +127,7 @@ internal object OpenCodeRuneTimeline {
               group.runs.set(id, group.run);
             }
             group.run.steps.push(change);
-            if (change.source) group.changes.add(change.source);
+            if (change.source) group.changes.set(change.source, change.assistant);
           };
           for (const msg of history) {
             if (msg.type === 'idle') {
@@ -188,8 +188,8 @@ internal object OpenCodeRuneTimeline {
           }
           if (!owner || !/^msg_[\w-]+$/.test(owner.messageID) ||
               conflicts.has(hit.group) || conflicts.has(hit.group?.slice(2))) return null;
-          if (owner.changes && [...owner.changes].some(id => typeof id !== 'string' ||
-              !/^[\w.:|+=-]+$/.test(id) || conflicts.has(id))) return null;
+          if (owner.changes && [...owner.changes].some(([id, assistant]) => typeof id !== 'string' ||
+              !/^[\w.:|+=-]+$/.test(id) || conflicts.has(id) || !/^msg_[\w-]+$/.test(assistant))) return null;
           return owner;
         };
         const displayedPath = (file, directory) => {
@@ -285,11 +285,13 @@ internal object OpenCodeRuneTimeline {
               const { messageID } = owner;
               if (hit.kind === 'turn') return { messageID, partID: '', frontend: 'rune-turn' };
               if (hit.kind === 'summary') {
-                const partID = [...owner.changes].join(',');
-                return partID ? { messageID, partID, frontend: 'rune-summary' } : { native: true };
+                const partID = [...owner.changes.keys()].join(',');
+                return partID ? { messageID, partID, frontend: 'rune-summary',
+                  messageByPart: Object.fromEntries(owner.changes) } : { native: true };
               }
               const partID = timelineFilePart(hit, owner.runs.get(hit.run), await sessionDirectory());
-              return partID ? { messageID, partID, frontend: 'rune' } : null;
+              return partID ? { messageID, partID, frontend: 'rune',
+                messageByPart: { [partID]: owner.changes.get(partID) } } : null;
             }
             if (!next) break;
             cursors.add(next);

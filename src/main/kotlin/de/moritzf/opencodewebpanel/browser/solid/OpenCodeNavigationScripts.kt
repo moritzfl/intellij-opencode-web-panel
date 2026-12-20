@@ -965,11 +965,10 @@ internal object OpenCodeNavigationScripts {
                 if (event.defaultPrevented || !isDiffGesture(event) || !target) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
-                const messageID = target.messageID || '';
-                const filePath = target.filePath || '';
-                const partID = target.partID || '';
-                const vcsMode = target.vcsMode || '';
-                const frontend = target.frontend || '';
+                const diffTarget = {
+                  messageID: target.messageID || '', filePath: target.filePath || '',
+                  partID: target.partID || '', vcsMode: target.vcsMode || '', frontend: target.frontend || ''
+                };
                 try {
                   $${openDiffCallback};
                 } catch (error) {

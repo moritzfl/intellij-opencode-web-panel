@@ -204,14 +204,12 @@ object OpenCodeBrowserContractExport {
                 "diffs" to
                     OpenCodeSolidFrontend.buildDiffNavigationScript(
                         enabled = true,
-                        openDiffCallback =
-                            "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
+                        openDiffCallback = "window.__diffCalls.push(diffTarget)",
                     ),
                 "runeDiffs" to
                     OpenCodeRuneFrontend.buildDiffNavigationScript(
                         enabled = true,
-                        openDiffCallback =
-                            "window.__diffCalls.push({messageID, filePath, partID, vcsMode, frontend})",
+                        openDiffCallback = "window.__diffCalls.push(diffTarget)",
                     ),
                 "chunks" to
                     OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(

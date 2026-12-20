@@ -94,7 +94,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const deliver = (hit, route, point = center(hit.node)) => {
                   const intent = linkIntent.generation;
                   const current = () => intent === linkIntent.generation && route === location.href;
-                  const finish = (messageID, filePath, partID, frontend, vcsMode = '') => {
+                  const finish = diffTarget => {
                     if (!current()) return;
                     try {
                       $${openDiffCallback};
@@ -104,7 +104,8 @@ internal object OpenCodeRuneNavigationScripts {
                   };
                   if (hit.kind === 'review') {
                     // Rune's Last turn requests the session diff without `from`.
-                    finish('', hit.path, '', 'rune-review', hit.mode === 'turn' ? '' : hit.mode);
+                    finish({ messageID: '', filePath: hit.path, partID: '', frontend: 'rune-review',
+                      vcsMode: hit.mode === 'turn' ? '' : hit.mode });
                     return;
                   }
                   const session = sessionFromLocation();
@@ -112,7 +113,7 @@ internal object OpenCodeRuneNavigationScripts {
                   resolveTimeline(session, hit, current).catch(() => null).then(target => {
                     if (!target || !current() || !hit.node.isConnected || !sameHit(hit, hitTest(point))) return;
                     if (!target.native) {
-                      finish(target.messageID, hit.path || '', target.partID, target.frontend);
+                      finish({ ...target, filePath: hit.path || '', vcsMode: '' });
                     } else if (hit.kind === 'summary') {
                       // Rune gives explorations and edits identical disclosure keys. A group
                       // without a verified edit stays a native disclosure. Activate that exact

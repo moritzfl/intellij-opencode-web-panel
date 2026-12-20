@@ -97,7 +97,7 @@ internal object OpenCodeRuneToolSteps {
             const status = state?.status;
             const source = status === 'completed' ? step.source : null;
             const paths = !file && fileTools.has(name) && state ? changedPaths(state) : [];
-            return { id, name, status, source, paths, groupID, file: file?.file,
+            return { id, name, status, source, paths, groupID, assistant: msg.id, file: file?.file,
               script: file && part.id, countOnly: file?.status === 'deleted' && !patchCard(file),
               background: state?.input?.background === true };
           });

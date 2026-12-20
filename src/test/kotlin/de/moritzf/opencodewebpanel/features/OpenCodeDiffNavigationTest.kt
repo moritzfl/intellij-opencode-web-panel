@@ -38,8 +38,10 @@ class OpenCodeDiffNavigationTest {
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "rune-summary")))
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "other")))
         val tool =
-            """{"messageID":"msg_turn","filePath":"src/Main.kt","partID":"call-1","vcsMode":"","frontend":"rune"}"""
+            """{"messageID":"msg_turn","filePath":"src/Main.kt","partID":"call-1","vcsMode":"","frontend":"rune","messageByPart":{"call-1":"msg_answer"}}"""
         assertEquals("call-1", OpenCodeDiffNavigation.parseTarget(tool)?.partID)
+        assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("msg_answer", "msg_../file")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("messageByPart", "other")))
         for (invalid in
             listOf("", "call-1,", "call-1,,call-2", " call-1", "call-1,call-2", "bad id")) {
             assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("call-1", invalid)))
@@ -49,8 +51,17 @@ class OpenCodeDiffNavigationTest {
     @Test
     fun runeTimelineDisclosuresAndChangedFilesUseDifferentOwners() {
         val group =
-            """{"messageID":"msg_turn","filePath":"","partID":"call-1,call-2","vcsMode":"","frontend":"rune-summary"}"""
+            """{"messageID":"msg_turn","filePath":"","partID":"call-1,call-2","vcsMode":"","frontend":"rune-summary","messageByPart":{"call-1":"msg_a","call-2":"msg_b"}}"""
         assertEquals("call-1,call-2", OpenCodeDiffNavigation.parseTarget(group)?.partID)
+        assertEquals(
+            mapOf("call-1" to "msg_a", "call-2" to "msg_b"),
+            OpenCodeDiffNavigation.parseTarget(group)?.messageByPart,
+        )
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(group.replace(""""call-2":""", """"other":""")),
+        )
+        assertNull(OpenCodeDiffNavigation.parseTarget(group.replace(""","call-2":"msg_b"""", "")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(group.replace(""""msg_b"""", "null")))
         for (invalid in listOf("", "call-1,call-1", "call-1, call-2", "call-1,\\u0000")) {
             assertNull(OpenCodeDiffNavigation.parseTarget(group.replace("call-1,call-2", invalid)))
         }

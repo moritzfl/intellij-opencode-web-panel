@@ -298,7 +298,10 @@ internal object OpenCodeSessionApi {
         return results
     }
 
-    /** Loads several tool parts in one message-page walk, preserving the requested ID order. */
+    /**
+     * A call ID can recur in a later assistant message. When the page identified the owner, never
+     * accept that newer call or a partial group. Keep multi-message reads to one bounded page walk.
+     */
     fun fetchToolPartChanges(
         serverUrl: String,
         basicAuthHeader: String,
@@ -308,6 +311,7 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 5000,
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        messageByPart: Map<String, String> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
         val requested = partIDs.distinct()
         if (requested.isEmpty()) return OpenCodeProtocolResult.Success(emptyList())
@@ -317,7 +321,13 @@ internal object OpenCodeSessionApi {
         val validParts = requested.all { partID ->
             if (usesCliHttpApi(wireProtocol)) partID.isNotBlank() else isPartId(partID)
         }
-        if (!isSessionId(sessionID) || !validParts || directory.isBlank()) {
+        val bound = messageByPart.isNotEmpty()
+        val validOwners =
+            !bound ||
+                (usesCliHttpApi(wireProtocol) &&
+                    messageByPart.keys == requested.toSet() &&
+                    messageByPart.values.all(::isMessageId))
+        if (!isSessionId(sessionID) || !validParts || !validOwners || directory.isBlank()) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
@@ -325,32 +335,61 @@ internal object OpenCodeSessionApi {
         val root = buildServerRootUrl(serverUrl)
         val found = mutableMapOf<String, OpenCodeToolPartChange>()
         val remaining = requested.toMutableSet()
+        val invalidBody =
+            OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
 
-        fun collect(array: JsonArray) {
+        fun collect(array: JsonArray): Boolean {
             for (element in array) {
                 val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                if (bound && message.stringMember("type") != "assistant") continue
                 val parts =
-                    message.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
+                    message.get("parts")?.takeIf { !bound && it.isJsonArray }?.asJsonArray
                         ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
                         ?: continue
                 for (partElement in parts) {
                     val part = partElement.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                     val id = part.stringMember("id") ?: continue
-                    if (id in remaining) {
-                        found[id] = parseToolPartChange(part)
-                        remaining.remove(id)
+                    if (bound) {
+                        val owner = messageByPart[id] ?: continue
+                        if (owner != message.stringMember("id")) continue
+                        if (
+                            id in found ||
+                                part.stringMember("type") != "tool" ||
+                                part.objectMember("state")?.stringMember("status") != "completed"
+                        )
+                            return false
                     }
+                    if (remaining.remove(id)) found[id] = parseToolPartChange(part)
                 }
             }
+            return true
         }
 
-        fun result() =
-            OpenCodeProtocolResult.Success(
+        fun result(): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
+            if (bound && remaining.isNotEmpty()) return invalidBody
+            return OpenCodeProtocolResult.Success(
                 requested.map { id -> found[id] ?: OpenCodeToolPartChange(emptyList()) },
             )
+        }
 
         if (usesCliHttpApi(wireProtocol)) {
+            // A single row and most groups belong to one assistant message. A direct read avoids
+            // transferring the entire intervening conversation a second time for an older click.
+            val owner = messageByPart.values.toSet().singleOrNull()
+            if (owner != null) {
+                val url = "$root/api/session/$sessionID/message/$owner"
+                val response =
+                    httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+                if (response is OpenCodeProtocolResult.Failure) return response
+                val json =
+                    parseJsonObject((response as OpenCodeProtocolResult.Success).value)
+                        ?: return invalidBody
+                val message = json.objectMember("data") ?: json
+                if (!collect(JsonArray().apply { add(message) })) return invalidBody
+                return result()
+            }
             var cursor: String? = null
+            val cursors = mutableSetOf<String>()
             repeat(MESSAGE_PAGE_MAX) {
                 val cursorParam =
                     cursor
@@ -376,13 +415,14 @@ internal object OpenCodeSessionApi {
                                 ?: return OpenCodeProtocolResult.Failure(
                                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                                 )
-                        collect(array)
+                        if (!collect(array)) return invalidBody
                         if (remaining.isEmpty()) return result()
                         cursor =
                             parsed.objectMember("cursor")?.stringMember("next")?.takeIf {
                                 it.isNotBlank()
                             }
-                        if (cursor == null) return result()
+                        val next = cursor ?: return result()
+                        if (array.isEmpty || !cursors.add(next)) return invalidBody
                     }
                 }
             }

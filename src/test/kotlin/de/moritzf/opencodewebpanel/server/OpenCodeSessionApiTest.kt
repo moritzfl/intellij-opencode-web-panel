@@ -9,6 +9,86 @@ import org.junit.Test
 
 class OpenCodeSessionApiTest {
     @Test
+    fun toolChangesStayBoundToTheClickedAssistantEvenWhenCallIdsRecur() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val response = AtomicReference("")
+        val path = "/api/session/ses_1/message"
+        server.createContext(path) { exchange ->
+            requests.add(exchange.requestURI.toString())
+            val bytes = response.get().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            fun fetch(owners: Map<String, String>) =
+                OpenCodeServerProtocol.fetchToolPartChanges(
+                    "http://127.0.0.1:${server.address.port}",
+                    "Basic test",
+                    "/project",
+                    "ses_1",
+                    owners.keys.toList(),
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                    messageByPart = owners,
+                )
+            fun change(id: String, file: String) =
+                """{"type":"tool","id":"$id","name":"execute","state":{"status":"completed","metadata":{"files":[{"file":"$file","patch":"patch","additions":1,"deletions":1}]}}}"""
+            fun assistant(id: String, vararg parts: String) =
+                """{"type":"assistant","id":"$id","content":[${parts.joinToString(",")}]}"""
+            val one = change("call_1", "first.kt")
+            val two = change("call_2", "second.kt")
+            val other = change("call_1", "unrelated.kt")
+            val owners = mapOf("call_2" to "msg_a", "call_1" to "msg_a")
+            response.set("""{"data":${assistant("msg_a", one, two)}}""")
+            val result = fetch(owners) as OpenCodeProtocolResult.Success
+            assertEquals(
+                listOf("second.kt", "first.kt"),
+                result.value.map { it.diffs.single().file },
+            )
+            assertEquals(listOf("$path/msg_a"), requests)
+
+            val invalid =
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+            for (bad in
+                listOf(
+                    assistant("msg_a", one, one, two),
+                    assistant("msg_a", one),
+                    assistant("msg_b", other, two),
+                    assistant("msg_a", one, two.replace("completed", "running")),
+                    assistant("msg_a", one, two).replace("assistant", "user"),
+                )) {
+                response.set(bad)
+                assertEquals(invalid, fetch(owners))
+            }
+            val split = owners + ("call_2" to "msg_b")
+            response.set(
+                """{"data":[${assistant("msg_b", other, two)},${assistant("msg_a", one)}]}""",
+            )
+            val grouped = fetch(split) as OpenCodeProtocolResult.Success
+            assertEquals(
+                listOf("second.kt", "first.kt"),
+                grouped.value.map { it.diffs.single().file },
+            )
+            assertEquals("$path?limit=50", requests.last())
+            response.set("""{"data":[${assistant("msg_b", other, two)}]}""")
+            assertEquals(invalid, fetch(split))
+            response.set("""{"data":[${assistant("msg_b", two)}],"cursor":{"next":"repeat"}}""")
+            assertEquals(invalid, fetch(split))
+            val count = requests.size
+            assertEquals(
+                OpenCodeProtocolResult.Failure(
+                    OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
+                ),
+                fetch(mapOf("call_1" to "msg_a/../b")),
+            )
+            assertEquals(count, requests.size)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun pendingQuestionsUseTheFormRouteForEveryCliTwoFrontend() {
         val request = AtomicReference("")
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

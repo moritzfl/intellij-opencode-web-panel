@@ -2197,7 +2197,7 @@ internal object OpenCodeServerProtocol {
     fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> =
         OpenCodeSessionApi.parseSessionDiff(json)
 
-    /** Loads grouped tool parts in one message-page walk, preserving the requested ID order. */
+    /** Loads tool parts in order, restricted to their assistant messages when known. */
     fun fetchToolPartChanges(
         serverUrl: String,
         basicAuthHeader: String,
@@ -2207,6 +2207,7 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 5000,
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+        messageByPart: Map<String, String> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> =
         OpenCodeSessionApi.fetchToolPartChanges(
             serverUrl,
@@ -2217,6 +2218,7 @@ internal object OpenCodeServerProtocol {
             connectTimeoutMillis,
             readTimeoutMillis,
             wireProtocol,
+            messageByPart,
         )
 
     /**
