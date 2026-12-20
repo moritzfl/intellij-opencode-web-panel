@@ -196,8 +196,8 @@ internal object OpenCodeForeignSessionPolicy {
         guestToHostPrefixes: List<Pair<String, String>> = emptyList(),
         sandboxGuestPath: String? = null,
     ): Boolean {
-        val session = sessionDirectory?.trim()?.takeIf { it.isNotBlank() } ?: return false
-        val workspace = workspaceDirectory?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val session = sessionDirectory?.takeIf { it.isNotBlank() } ?: return false
+        val workspace = workspaceDirectory?.takeIf { it.isNotBlank() } ?: return false
         // An extra mount can shadow a path that also exists on the host. Translate first.
         val mapped = translateGuestPath(session, guestToHostPrefixes)
         if (mapped == null && sandboxGuestPath != null && sameFolder(session, sandboxGuestPath))

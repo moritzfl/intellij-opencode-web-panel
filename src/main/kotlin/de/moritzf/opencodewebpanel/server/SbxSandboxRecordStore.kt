@@ -33,12 +33,11 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
         synchronized(lock) {
             records = HashMap()
             state.records.forEach { (key, value) ->
-                val directory = key.trim()
-                if (directory.isEmpty()) return@forEach
+                if (key.isBlank()) return@forEach
                 val bean =
                     value.takeIf { it.sandboxId.isNotBlank() && it.name.isNotBlank() }
                         ?: return@forEach
-                records[directory] = bean.copy()
+                records[key] = bean.copy()
             }
             acknowledgedExposure =
                 HashMap(

@@ -403,8 +403,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         .getOrDefault(false)
 
     /** sbx's `path:ro` spelling in the host cell, in any case, like [currentSpec] reads it. */
-    private fun withoutReadOnlySuffix(raw: String): String {
-        val text = raw.trim()
+    private fun withoutReadOnlySuffix(text: String): String {
         return if (text.endsWith(":ro", ignoreCase = true) && text.length > 3) text.dropLast(3)
         else text
     }
@@ -1636,7 +1635,7 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         val root = runCatching { Path.of(workspace) }.getOrNull() ?: return
         val current =
             runCatching {
-                root.resolve(sbxWorkingDirectoryField.text.trim().ifBlank { "./" }).normalize()
+                root.resolve(sbxWorkingDirectoryField.text.ifBlank { "./" }).normalize()
             }
                 .getOrNull()
                 ?.takeIf { it.startsWith(root) && Files.isDirectory(it) } ?: root

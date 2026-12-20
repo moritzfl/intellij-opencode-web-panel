@@ -54,6 +54,32 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun sandboxIdentityAndQuotedPathsKeepSignificantWhitespace() {
+        org.junit.Assume.assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val directory = "/example/work "
+        val spec =
+            SbxLaunchSpec.defaults(directory)
+                .copy(
+                    workingDirectory = "./app ",
+                    extraMounts = listOf(SbxExtraMount("./docs ", "/home/agent/docs ")),
+                )
+        assertEquals(directory, spec.canonicalDirectory)
+        assertEquals(SbxCli.sandboxName(directory), spec.name)
+        assertEquals(spec, SbxLaunchSpec.parseYaml(spec.toYaml()))
+        assertEquals(directory, SbxCli.guestBindPath(directory))
+        val store = SbxSandboxRecordStore()
+        store.records[directory] =
+            SbxSandboxRecordBean().apply {
+                sandboxId = "fixture"
+                name = spec.name
+                workspace = directory
+            }
+        val restored = SbxSandboxRecordStore().apply { loadState(store.getState()) }
+        assertEquals("fixture", restored.recordFor(directory)?.sandboxId)
+        assertNull(restored.recordFor(directory.trimEnd()))
+    }
+
+    @Test
     fun fromSettingsUsesSandboxNameAndIgnoresHiddenLegacyAppDefaults() {
         val settings =
             OpenCodeSettingsState().apply {

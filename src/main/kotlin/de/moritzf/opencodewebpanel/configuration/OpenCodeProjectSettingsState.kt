@@ -99,7 +99,7 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
         }
 
         fun autoDetectedProjectDirectory(ideProjectBasePath: String?): String? {
-            return ideProjectBasePath?.trim()?.ifBlank { null }
+            return ideProjectBasePath?.ifBlank { null }
         }
     }
 }

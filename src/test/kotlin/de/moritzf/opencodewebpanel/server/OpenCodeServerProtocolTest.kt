@@ -1557,6 +1557,33 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun runtimeDirectoryIdentityDistinguishesTrailingWhitespace() {
+        assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val root = tempDir("opencode-directory-identity").toRealPath()
+        val plain = Files.createDirectory(root.resolve("work")).toString()
+        val spaced = Files.createDirectory(root.resolve("work ")).toString()
+        assertEquals(spaced, OpenCodeServerProtocol.canonicalOpenCodeDirectory(spaced))
+        assertFalse(OpenCodeServerProtocol.isSameFilesystemPath(plain, spaced))
+        assertTrue(OpenCodeServerProtocol.isSameFilesystemPath(spaced, "$spaced/"))
+        assertFalse(
+            OpenCodeServerBackend.nativeBackendId(plain) ==
+                OpenCodeServerBackend.nativeBackendId(spaced),
+        )
+        val expected = Files.writeString(Path.of(spaced, "notes.md"), "selected")
+        Files.writeString(Path.of(plain, "notes.md"), "other")
+        assertEquals(expected, OpenCodeServerProtocol.resolveFileLink("notes.md", spaced)?.path)
+        assertEquals(
+            expected,
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    "~/notes.md",
+                    listOf(plain),
+                    home = spaced,
+                )
+                ?.path,
+        )
+    }
+
+    @Test
     fun resolveLiteralFileLinkPreservesWhitespaceInBasePaths() {
         assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
         val root = tempDir("opencode-literal-bases")

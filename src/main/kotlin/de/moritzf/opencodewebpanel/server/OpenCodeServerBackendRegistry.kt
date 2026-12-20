@@ -84,9 +84,7 @@ internal constructor(
     }
 
     fun backendForCanonicalDirectory(canonicalDirectory: String?): OpenCodeServerBackend {
-        val directory =
-            OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
-                ?: canonicalDirectory?.trim()?.takeIf { it.isNotBlank() }
+        val directory = OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
         if (directory == null) {
             synchronized(lock) {
                 return nativeBackends.getOrPut("") { SharedOpenCodeServerManager("") }

@@ -75,8 +75,8 @@ internal class SbxPathChecks(private val check: (text: String, workspace: String
 
     /** Null until the check of this text has finished. */
     fun state(raw: String?, workspace: String?, repaint: JComponent): SbxPathState? {
-        val text = raw?.trim().orEmpty()
-        if (text.isEmpty() || workspace == null) return null
+        val text = raw.orEmpty()
+        if (text.isBlank() || workspace == null) return null
         val key = workspace to text
         results[key]?.let {
             return it

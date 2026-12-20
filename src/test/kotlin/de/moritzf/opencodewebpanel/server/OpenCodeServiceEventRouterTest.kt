@@ -5,6 +5,34 @@ import org.junit.Test
 
 class OpenCodeServiceEventRouterTest {
     @Test
+    fun routesOnlyToTheExactDirectoryIncludingTrailingWhitespace() {
+        val received = mutableListOf<String>()
+        val listener =
+            object : OpenCodeGlobalEventListener {
+                override fun eventReceived(event: OpenCodeGlobalEvent) {
+                    received.add(event.backendId)
+                }
+            }
+        val router =
+            OpenCodeServiceEventRouter(
+                { mapOf("/example/work" to "a", "/example/work " to "b") },
+                { "/example/work " },
+                { listener },
+            )
+        val event =
+            checkNotNull(
+                OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_1","type":"session.status","data":{"sessionID":"ses_1"}}""",
+                    null,
+                    router::resolveLocation,
+                ),
+            )
+        router.eventReceived(event)
+        router.eventReceived(event.copy(directory = "/example/work"))
+        assertEquals(listOf("b", "a"), received)
+    }
+
+    @Test
     fun movedAndDeletedSessionsInvalidateOpenPanelsWithoutPublishingForeignEvents() {
         val invalidated = mutableListOf<String>()
         val listener =

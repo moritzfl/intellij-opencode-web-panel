@@ -524,7 +524,7 @@ internal object OpenCodeServerProtocol {
      * `/private/var`, symlink aliases, Windows real casing).
      */
     fun canonicalOpenCodeDirectory(path: String?): String? {
-        val raw = path?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val raw = path?.takeIf { it.isNotBlank() } ?: return null
         val resolved =
             lookupOrCompute(canonicalDirectoryCache, raw) {
                 runCatching { Path.of(raw).toRealPath().toString() }
@@ -539,7 +539,7 @@ internal object OpenCodeServerProtocol {
     private val canonicalPathCache = ConcurrentHashMap<String, String>()
 
     fun filesystemPathKey(path: String?): String? {
-        val raw = path?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val raw = path?.takeIf { it.isNotBlank() } ?: return null
         return lookupOrCompute(canonicalPathCache, raw) {
             val lexical = raw.replace('\\', '/').trimEnd('/')
             if (Regex("^[A-Za-z]:/").containsMatchIn(lexical) || lexical.startsWith("//")) {
@@ -1013,7 +1013,7 @@ internal object OpenCodeServerProtocol {
     }
 
     internal fun expandLeadingTilde(path: String, home: String?): String {
-        val root = home?.trim()?.takeIf { it.isNotBlank() } ?: return path
+        val root = home?.takeIf { it.isNotBlank() } ?: return path
         if (path == "~") return root
         if (path.startsWith("~/") || path.startsWith("~\\")) return root + path.substring(1)
         return path

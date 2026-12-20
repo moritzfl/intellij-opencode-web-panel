@@ -75,6 +75,15 @@ class OpenCodeForeignSessionWarningTest {
     }
 
     @Test
+    fun distinctWorkspacesCanDifferOnlyInTrailingWhitespace() {
+        org.junit.Assume.assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val plain = temp.newFolder("work").absolutePath
+        val spaced = temp.newFolder("work ").absolutePath
+        assertTrue(OpenCodeForeignSessionPolicy.isForeign(spaced, plain))
+        assertTrue(OpenCodeForeignSessionPolicy.isForeign(plain, spaced))
+    }
+
+    @Test
     fun unknownDirectoryIsNotAMismatch() {
         assertFalse(OpenCodeForeignSessionPolicy.isForeign(null, workspace))
         assertFalse(OpenCodeForeignSessionPolicy.isForeign("", workspace))

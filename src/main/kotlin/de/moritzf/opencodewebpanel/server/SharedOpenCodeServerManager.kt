@@ -945,7 +945,7 @@ class SharedOpenCodeServerManager(
     }
 
     private fun rememberBasePath(projectBasePath: String?): String? {
-        val pinned = canonicalDirectory.trim().ifBlank { null }
+        val pinned = canonicalDirectory.ifBlank { null }
         return synchronized(lock) {
             if (!projectBasePath.isNullOrBlank()) {
                 preferredBasePath = projectBasePath

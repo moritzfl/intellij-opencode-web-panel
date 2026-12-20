@@ -127,10 +127,9 @@ internal data class SbxLaunchSpec(
             canonicalDirectory: String,
             hostPort: Int? = null,
         ): SbxLaunchSpec {
-            val directory = canonicalDirectory.trim()
             return SbxLaunchSpec(
-                canonicalDirectory = directory,
-                name = SbxCli.sandboxName(directory),
+                canonicalDirectory = canonicalDirectory,
+                name = SbxCli.sandboxName(canonicalDirectory),
                 memory = SbxCli.DEFAULT_MEMORY,
                 cpus = SbxCli.DEFAULT_CPUS,
                 kits = emptyList(),
@@ -247,9 +246,11 @@ internal data class SbxLaunchSpec(
                         }
                 }
             }
-            val directory = values["canonicalDirectory"]?.trim().orEmpty()
-            if (directory.isEmpty()) return ParseResult(null, "canonicalDirectory is required")
-            val workingDirectory = values["workingDirectory"]?.trim() ?: "./"
+            // Whitespace inside quotes belongs to the path. YAML padding was removed before
+            // unquote.
+            val directory = values["canonicalDirectory"].orEmpty()
+            if (directory.isBlank()) return ParseResult(null, "canonicalDirectory is required")
+            val workingDirectory = values["workingDirectory"] ?: "./"
             if (workingDirectory.isBlank()) {
                 return ParseResult(
                     null,
@@ -325,8 +326,8 @@ internal data class SbxLaunchSpec(
                     }
             val extraMounts = ArrayList<SbxExtraMount>()
             for (mount in mounts) {
-                val rawHost = mount["host"]?.trim().orEmpty()
-                if (rawHost.isEmpty())
+                val rawHost = mount["host"].orEmpty()
+                if (rawHost.isBlank())
                     return ParseResult(null, "every extraMounts entry needs a host")
                 val suffixReadOnly =
                     rawHost.endsWith(":ro", ignoreCase = true) && rawHost.length > 3
@@ -338,7 +339,7 @@ internal data class SbxLaunchSpec(
                         "false" -> suffixReadOnly
                         else -> return ParseResult(null, "readOnly must be true or false")
                     }
-                val sandbox = SbxCli.posixPath(mount["sandbox"]?.trim()?.ifBlank { null } ?: host)
+                val sandbox = SbxCli.posixPath(mount["sandbox"]?.ifBlank { null } ?: host)
                 extraMounts += SbxExtraMount(host, sandbox, readOnly)
             }
             return ParseResult(
@@ -466,7 +467,6 @@ internal data class SbxLaunchSpec(
         fun inspect(canonicalDirectory: String?): SbxLaunchSpecInspection {
             val directory =
                 OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
-                    ?: canonicalDirectory?.trim()?.takeIf { it.isNotBlank() }
                     ?: return SbxLaunchSpecInspection.Missing
             val path =
                 projectSpecCandidates(directory).firstOrNull { Files.isRegularFile(it) }
@@ -615,9 +615,7 @@ internal data class SbxLaunchSpec(
             hostPort: Int? = null,
         ): Path? {
             val directory =
-                OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
-                    ?: canonicalDirectory.trim().takeIf { it.isNotBlank() }
-                    ?: return null
+                OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory) ?: return null
             val existing = load(directory)
             // The project spec owns every sandbox option. The port is a missing-spec fallback only.
             if (existing == null && projectSpecCandidates(directory).any { Files.exists(it) })
@@ -631,7 +629,6 @@ internal data class SbxLaunchSpec(
         private fun persist(spec: SbxLaunchSpec, writeProjectSpec: Boolean): Path? {
             val directory =
                 OpenCodeServerProtocol.canonicalOpenCodeDirectory(spec.canonicalDirectory)
-                    ?: spec.canonicalDirectory.trim().takeIf { it.isNotBlank() }
                     ?: return null
             val named =
                 spec.copy(

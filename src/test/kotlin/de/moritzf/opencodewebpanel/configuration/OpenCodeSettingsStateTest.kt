@@ -424,6 +424,15 @@ class OpenCodeSettingsStateTest {
     }
 
     @Test
+    fun autoDetectedProjectDirectoryKeepsTheIdePathVerbatim() {
+        val settings = OpenCodeProjectSettingsState()
+        assertEquals("/tmp/project ", settings.effectiveProjectDirectory("/tmp/project "))
+        assertNull(settings.effectiveProjectDirectory("   "))
+        settings.projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+        assertEquals("/tmp/project ", settings.effectiveProjectDirectory("/tmp/project "))
+    }
+
+    @Test
     fun projectSettingsSanitizeConfiguredDirectory() {
         val settings = OpenCodeProjectSettingsState()
 

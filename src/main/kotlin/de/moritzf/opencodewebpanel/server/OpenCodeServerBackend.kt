@@ -109,7 +109,7 @@ interface OpenCodeServerBackend {
         }
 
         fun nativeBackendId(canonicalDirectory: String): String {
-            val directory = canonicalDirectory.trim().ifBlank { "unbound" }
+            val directory = canonicalDirectory.ifBlank { "unbound" }
             return NATIVE_ID_PREFIX + SbxCli.sandboxName(directory)
         }
     }

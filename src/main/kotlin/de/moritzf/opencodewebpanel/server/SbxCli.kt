@@ -308,7 +308,7 @@ internal object SbxCli {
     }
 
     fun posixPath(path: String): String {
-        return FileUtil.toSystemIndependentName(path.trim())
+        return FileUtil.toSystemIndependentName(path)
     }
 
     /**
@@ -346,7 +346,6 @@ internal object SbxCli {
             add(guestBindPath(mount.hostPath), mount.hostPath)
         }
         persistHostPath
-            ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?.let { host ->
                 add(persistSandboxGuestPath(), host)
