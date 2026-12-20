@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.jcef
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.jcef.JBCefApp
@@ -35,6 +37,43 @@ import org.junit.Assume
  */
 internal object OpenCodeJcefTestHelper {
     const val WAIT_BROWSER_SECONDS = 60L
+
+    /** One real assistant-owned edit for the Solid and Rune navigation tests. */
+    fun editedSession(session: JsonObject, sessionID: String): String {
+        val now = System.currentTimeMillis()
+        val messages =
+            JsonParser.parseString(
+                """
+            [
+              {"id":"msg_live_user","type":"user","text":"Edit Main.kt","time":{"created":$now}},
+              {"id":"msg_live_assistant","type":"assistant","agent":"build","finish":"stop",
+               "model":{"providerID":"test","id":"test"},"snapshot":{"files":["src/Main.kt"]},
+               "time":{"created":${now + 1},"completed":${now + 2}},
+               "content":[
+                 {"type":"tool","id":"call_live_edit","name":"edit",
+                  "time":{"created":${now + 1},"completed":${now + 2}},
+                  "state":{"status":"completed","input":{"path":"src/Main.kt"},
+                   "content":[{"type":"text","text":"Updated."}],
+                   "metadata":{"files":[
+                     {"file":"src/Main.kt","relativePath":"src/Main.kt","additions":1,"deletions":1,
+                      "status":"modified","patch":"--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-old\n+new\n"}
+                   ]}}},
+                 {"type":"text","text":"Live diff response. [Main.kt](src/Main.kt)\n\nRead `CHANGELOG.md` before continuing.\n\nSee [Makefile](Makefile).\n\nBrowse `toolkit/` here."}
+               ]},
+              {"id":"msg_live_idle","type":"idle","outcome":"succeeded","time":{"created":${now + 3}}}
+            ]
+            """
+                    .trimIndent(),
+            )
+        return JsonObject()
+            .apply {
+                // Without an explicit Location the service imports into its own working directory.
+                add("location", session.getAsJsonObject("location"))
+                add("info", session.deepCopy().apply { addProperty("id", sessionID) })
+                add("messages", messages)
+            }
+            .toString()
+    }
 
     fun assumeHarnessEnabled() {
         val enabled = System.getProperty("openCode.jcefTests") == "true"

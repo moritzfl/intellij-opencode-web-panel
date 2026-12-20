@@ -265,7 +265,7 @@ class OpenCodeSolidNavigationLiveTest {
                     connection.version,
                     workspace.toString(),
                 )
-            app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
+            OpenCodeJcefTestHelper.loadSession(browser, connection.browserUrl, sessionUrl)
             OpenCodeJcefTestHelper.awaitCondition("Solid session Review toggle") {
                 evaluate("!!document.querySelector('[data-slot=\"session-review-toggle\"]')") ==
                     "true"
@@ -619,6 +619,77 @@ class OpenCodeSolidNavigationLiveTest {
                     ProxySelector.setDefault(previousProxy)
                 }
             }
+
+            // Exercise the page's actual tool wrapper and the JVM's assistant lookup. A
+            // transcript import has no underlying Git snapshot to mask a wrong call ID.
+            val edited = workspace.resolve("src/Main.kt")
+            Files.writeString(edited, "new\n")
+            val editedFile =
+                checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(edited))
+            val editedID = session.get("id").asString + "diff"
+            val imported =
+                OpenCodeHttpTransport.httpPostJsonResponse(
+                    connection.url + "/api/experimental/session/import",
+                    auth,
+                    OpenCodeJcefTestHelper.editedSession(session, editedID),
+                    2000,
+                    8000,
+                    65536,
+                )
+            assertTrue("Import failed: $imported", imported is OpenCodeProtocolResult.Success)
+            val editedUrl =
+                OpenCodeServerProtocol.buildServerSessionUrl(
+                    connection.browserUrl,
+                    editedID,
+                    connection.version,
+                    workspace.toString(),
+                )
+            OpenCodeJcefTestHelper.loadSession(browser, connection.browserUrl, editedUrl)
+            val group =
+                """[data-component="collapsed-tool-group"][data-timeline-part-ids="call_live_edit"]"""
+            val trigger =
+                visibleElement(
+                    """$group > [data-component="collapsible"] > [data-slot="collapsible-trigger"]""",
+                )
+            OpenCodeJcefTestHelper.awaitCondition("Solid edit disclosure") {
+                evaluate(
+                    "!!window.__opencodeIntellijDiffNavInstalled && ($trigger)?.getAttribute('aria-expanded') === 'false'",
+                ) == "true"
+            }
+            clickElement(trigger, 0)
+            OpenCodeJcefTestHelper.awaitCondition("assistant edit opened in native diff viewer") {
+                FileEditorManager.getInstance(project)
+                    .selectedEditors
+                    .filterIsInstance<DiffEditorViewerFileEditor>()
+                    .any {
+                        it.isValid &&
+                            it.embeddedEditors.map { e -> e.document.text } == listOf("old", "new")
+                    }
+            }
+            assertEquals("false", evaluate("($trigger)?.getAttribute('aria-expanded')"))
+            clickElement(trigger, 1)
+            val icon =
+                visibleElement(
+                    """$group [data-slot="opencode-intellij-open-file"][data-href="src/Main.kt"]""",
+                )
+            OpenCodeJcefTestHelper.awaitCondition("modified click expanded Solid edit") {
+                evaluate("($trigger)?.getAttribute('aria-expanded') === 'true' && !!($icon)") ==
+                    "true"
+            }
+            clickElement(icon, 0)
+            OpenCodeJcefTestHelper.awaitCondition("Solid source icon opened the edited file") {
+                var match = false
+                app.invokeAndWait {
+                    val manager = FileEditorManager.getInstance(project)
+                    val editor = manager.getSelectedEditor(editedFile) as? TextEditor
+                    match =
+                        editor?.editor?.document?.text == "new\n" &&
+                            editor in manager.selectedEditors
+                }
+                match
+            }
+            assertEquals(editedUrl, browser.cefBrowser.url)
+            assertEquals("true", evaluate("($trigger)?.getAttribute('aria-expanded')"))
         } finally {
             app.invokeAndWait {
                 frame?.dispose()
