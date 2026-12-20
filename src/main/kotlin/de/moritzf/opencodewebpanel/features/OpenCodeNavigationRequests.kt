@@ -25,28 +25,29 @@ internal class OpenCodeNavigationRequests(
     ) {
         val sessionID = route.sessionID
         val routeDirectory = route.directory
-        private val locationOwner = sessionID?.takeIf {
-            connection?.wireProtocol == OpenCodeWireProtocol.V2_CLI
-        }
         val sessionScoped
-            get() = locationOwner != null
+            get() = sessionID != null
 
         /**
-         * Run on a worker. For CLI 2.x a session owns its Location, even if a restored URL still
-         * names another directory. A missing session must never fall back to a different project.
+         * Run on a worker. Server tabs across both Solid generations omit the directory. Read the
+         * session's own directory (1.x) or Location (2.x) on every navigation. Only drafts can use
+         * the configured project as a fallback.
          */
         fun resolveBases(vararg fallback: String?): List<String>? {
             if (!isCurrent()) return null
-            if (locationOwner == null || connection == null) {
+            if (sessionID == null) {
                 return listOfNotNull(routeDirectory, *fallback)
                     .filter { it.isNotBlank() }
                     .distinct()
             }
-            val info = resolveSession(connection, locationOwner) ?: return null
+            val info = resolveSession(connection ?: return null, sessionID) ?: return null
             val directory = info.directory ?: return null
             if (
                 info.id != sessionID ||
                     !OpenCodeApiContract.isAbsoluteDirectory(directory) ||
+                    (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI &&
+                        routeDirectory != null &&
+                        directory != routeDirectory) ||
                     !isCurrent()
             )
                 return null

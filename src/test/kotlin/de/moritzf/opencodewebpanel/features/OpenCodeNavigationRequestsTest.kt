@@ -39,7 +39,7 @@ class OpenCodeNavigationRequestsTest {
             { revision },
             { disposed },
             { server, id ->
-                assertEquals(service, server)
+                assertEquals(connection, server)
                 assertEquals("ses_first", id)
                 lookups++
                 onLookup()
@@ -139,14 +139,31 @@ class OpenCodeNavigationRequestsTest {
     }
 
     @Test
-    fun onlyDraftsAndConnectedOlderClientsUseLocalResolution() {
+    fun classicServerTabsResolveTheirSessionAndRejectConflictingProjectRoutes() {
+        for (protocol in
+            listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {
+            connection = service.copy(wireProtocol = protocol, version = "1.19.6")
+            url = "${service.browserUrl}$solid/ses_first"
+            val current = checkNotNull(requests.begin())
+            assertTrue(current.sessionScoped)
+            assertEquals(listOf("/actual workspace "), current.resolveBases("/project"))
+            url = "${service.browserUrl}/L3RtcA/session/ses_first"
+            assertNull(requests.begin()!!.resolveBases("/project"))
+            val key = OpenCodeServerProtocol.encodeDirectory("/actual workspace ")
+            url = "${service.browserUrl}/$key/session/ses_first"
+            assertEquals(listOf("/actual workspace "), requests.begin()!!.resolveBases("/project"))
+        }
+        session = null
+        url = "${service.browserUrl}$solid/ses_first"
+        assertNull(requests.begin()!!.resolveBases("/project"))
+        assertEquals(7, lookups)
+    }
+
+    @Test
+    fun onlyDraftsUseLocalResolution() {
         url = "${service.browserUrl}/?directory=/draft"
         assertEquals(listOf("/draft", "/project"), requests.begin()!!.resolveBases("/project"))
-        connection = service.copy(wireProtocol = OpenCodeWireProtocol.V1_18, version = "1.19.6")
-        url = "${service.browserUrl}$solid/ses_first"
-        assertEquals(listOf("/project"), requests.begin()!!.resolveBases("/project"))
         url = "${service.browserUrl}/L3RtcA/session/ses_first"
-        assertEquals(listOf("/tmp", "/project"), requests.begin()!!.resolveBases("/project"))
         connection = service.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN)
         assertNull(requests.begin())
         parked = service.browserUrl
