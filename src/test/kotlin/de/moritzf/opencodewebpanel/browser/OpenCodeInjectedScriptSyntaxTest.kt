@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -202,8 +203,13 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openDiffCallback = callback,
                     ),
                 "runeShortcuts" to
-                    OpenCodeRuneFrontend.shortcuts.buildShortcutDispatchScript(
-                        listOf("tab.new" to "mod+n,mod+t"),
+                    OpenCodeRuneFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.NEW_SESSION,
+                    ),
+                "runeDraftShortcuts" to
+                    OpenCodeRuneFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.CHOOSE_BRANCH,
+                        requiredPageUrl = hostile,
                     ),
             )
             .map { (name, script) ->

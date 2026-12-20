@@ -436,7 +436,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(available(OpenCodeBrowserCommand.FIND_IN_SESSION, session))
         assertFalse(available(OpenCodeBrowserCommand.FIND_IN_SESSION, directoryOnly))
         assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
-        assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, directoryOnly))
+        assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, directoryOnly))
         assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, session))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
@@ -494,7 +494,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     }
 
     @Test
-    fun runeDraftLocationsRequireExactPositiveDraftEvidence() {
+    fun runeDraftLocationsRequireACandidateRouteAndLiveDraftEvidence() {
         val origin = "http://127.0.0.1:4141"
         val commands =
             listOf(
@@ -515,7 +515,16 @@ class OpenCodeBrowserShortcutHandlerTest {
             assertTrue(command.name, available(command, "$origin/?draft_id=example"))
             assertTrue(command.name, available(command, "$origin/?draftId=example"))
             assertTrue(command.name, available(command, "$origin/new-session"))
-            assertFalse(command.name, available(command, "$origin/?directory=%2Ftmp%2Fproject"))
+            assertTrue(command.name, available(command, "$origin/?directory=%2Ftmp%2Fproject"))
+            assertFalse(command.name, available(command, "$origin/?directory="))
+            assertFalse(command.name, available(command, "$origin/?directory=/a&directory=/b"))
+            assertFalse(command.name, available(command, "$origin/?directory=/a&session=ses_123"))
+            assertFalse(command.name, available(command, "$origin/?directory=/a&settings"))
+            assertFalse(command.name, available(command, "$origin/"))
+            val dispatch =
+                requireNotNull(OpenCodeRuneFrontend.shortcuts.buildDispatchScript(command))
+            assertTrue(command.name, dispatch.contains("/draft-composer/composer"))
+            assertTrue(command.name, dispatch.contains("/location-pickers/location-branch"))
             assertFalse(command.name, available(command, "$origin/?notdirectory=%2Ftmp%2Fproject"))
             assertFalse(command.name, available(command, "$origin/?notdraftId=example"))
             assertFalse(command.name, available(command, "$origin/?draftId="))

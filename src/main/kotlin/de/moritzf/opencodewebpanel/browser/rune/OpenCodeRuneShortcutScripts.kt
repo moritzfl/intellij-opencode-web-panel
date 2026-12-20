@@ -43,6 +43,7 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
         if (sessions.isNotEmpty() && (session == null || draft)) return false
         if (parameters.count { it.first == "directory" || it.first == "location[directory]" } > 1)
             return false
+        val directory = parameters.any { (key, value) -> key == "directory" && value.isNotBlank() }
         when (command) {
             OpenCodeBrowserCommand.CHOOSE_MCP -> return true
             OpenCodeBrowserCommand.OPEN_FILE,
@@ -51,20 +52,38 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
         }
         return when (command.scope) {
             OpenCodeCommandScope.PANEL -> true
-            OpenCodeCommandScope.COMPOSER ->
-                session != null ||
-                    draft ||
-                    parameters.any { (key, value) -> key == "directory" && value.isNotBlank() }
+            OpenCodeCommandScope.COMPOSER -> session != null || draft || directory
             OpenCodeCommandScope.SESSION -> session != null
+            // Rune 2.6 normally publishes only ?directory=… on New Session. The dispatcher
+            // requires the live Git draft controls before sending any location shortcut.
             OpenCodeCommandScope.DRAFT ->
                 session == null &&
-                    (draft ||
+                    (directory ||
+                        draft ||
                         parameters.any { (key, value) ->
                             (key == "draft_id" || key == "draftId") && value.isNotBlank()
                         })
         }
     }
 
+    @Language("JavaScript")
+    private val draftGuard =
+        """
+        // The URL also fits Home. In 2.6.4 the underlying draft remains mounted in dialogs.
+        if (document.querySelector('[data-rune-a11y] [role="dialog"], [aria-modal="true"]')) return;
+        const forms = document.querySelectorAll('[data-rune-a11y] #composer[role="form"]');
+        const path = forms[0]?._a11yPath;
+        if (forms.length !== 1 || !path?.endsWith('/draft-composer/composer') ||
+            forms[0].closest('[inert], [aria-hidden="true"]')) return;
+        const picker = path.slice(0, -'composer'.length) + 'draft-location/location/location-pickers/location-branch';
+        const buttons = [...document.querySelectorAll('[data-rune-a11y] button')]
+          .filter(button => button._a11yPath === picker);
+        if (buttons.length !== 1 || buttons[0].closest('[inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+            buttons[0].disabled || !buttons[0].getClientRects().length) return;
+        """
+            .trimIndent()
+
+    /** Dispatches a command using Rune's live, namespaced keybind overrides. */
     override fun buildDispatchScript(
         command: OpenCodeBrowserCommand,
         requiredPageUrl: String?,
@@ -73,19 +92,8 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
         if (command == OpenCodeBrowserCommand.TOGGLE_HOME) return null
         val id =
             if (command == OpenCodeBrowserCommand.CANCEL_OR_STOP) "prompt.stop"
-            else command.commandID
-        return buildShortcutDispatchScript(listOf(id to command.defaultKeybind), requiredPageUrl)
-    }
-
-    /** Dispatches a command using Rune's live, namespaced keybind overrides. */
-    fun buildShortcutDispatchScript(
-        bindings: List<Pair<String?, String>>,
-        requiredPageUrl: String? = null,
-    ): String {
-        val configs =
-            bindings.joinToString(", ", prefix = "[", postfix = "]") { (commandID, default) ->
-                "{id: '${escapeJavaScript(commandID.orEmpty())}', default: '${escapeJavaScript(default)}'}"
-            }
+            else command.commandID ?: return null
+        val requireDraft = command.scope == OpenCodeCommandScope.DRAFT
         val guard =
             requiredPageUrl
                 ?.let { "if (location.href !== '${escapeJavaScript(it)}') return;" }
@@ -95,7 +103,8 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
             $$"""
             (async () => {
               $$guard
-              const configs = $${configs};
+              const command = '$${escapeJavaScript(id)}';
+              const fallback = '$${escapeJavaScript(command.defaultKeybind)}';
               const renames = {
                 'prompt.stop': 'session.stop', 'session.new': 'new', 'config.reload': 'reload',
                 'session.compact': 'compact', 'project.copyID': 'copy-project',
@@ -107,13 +116,11 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
               const keybinds = overrides && typeof overrides === 'object' && !Array.isArray(overrides)
                 ? overrides : {};
               const readOverride = (id) => {
-                if (!id) return { present: false };
                 for (const candidate of [id, renames[id]]) {
                   if (candidate && Object.prototype.hasOwnProperty.call(keybinds, candidate)) {
-                    return { present: true, value: keybinds[candidate] };
+                    return keybinds[candidate];
                   }
                 }
-                return { present: false };
               };
               const platform = (navigator.userAgentData?.platform || navigator.platform || '').trim();
               const isMac = /^(?:mac|iphone|ipad|ipod|ios)/i.test(platform);
@@ -356,33 +363,26 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
                 return shiftedKeys[binding.key] || binding.key;
               };
               const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
-              for (const config of configs) {
-                const override = readOverride(config.id);
-                let keybind = override.present && typeof override.value === 'string' ? override.value : config.default;
-                let alternatives = parseAlternatives(keybind);
-                if (override.present && typeof override.value === 'string' && alternatives === null) {
-                  // Native settings reject the whole malformed override and retain the default.
-                  keybind = config.default;
-                  alternatives = parseAlternatives(keybind);
+              const override = readOverride(command);
+              // An invalid binding falls back to the default. An explicit "none" parses as [].
+              const remap = typeof override === 'string' ? parseAlternatives(override) : null;
+              const alternatives = remap ?? parseAlternatives(fallback);
+              for (const sequence of alternatives || []) {
+                let handled = false;
+                for (const binding of sequence) {
+                  // Chords span animation frames. Recheck the page before every stroke.
+                  $$guard
+                  if (target !== document.querySelector('canvas[data-rune-canvas]')) return;
+                  $${if (requireDraft) draftGuard else ""}
+                  const event = new KeyboardEvent('keydown', {
+                    ...binding, key: eventKey(binding), location: binding.location || 0,
+                    bubbles: true, cancelable: true, composed: true, repeat: false, isComposing: false,
+                  });
+                  target.dispatchEvent(event);
+                  handled = handled || event.defaultPrevented;
+                  if (sequence.length > 1) await frame();
                 }
-                if (!alternatives) continue;
-                for (const sequence of alternatives) {
-                  let handled = false;
-                  for (const binding of sequence) {
-                    // Chords span animation frames. A route change or canvas replacement
-                    // invalidates the rest of the sequence, including alternative chords.
-                    $$guard
-                    if (target !== document.querySelector('canvas[data-rune-canvas]')) return;
-                    const event = new KeyboardEvent('keydown', {
-                      ...binding, key: eventKey(binding), location: binding.location || 0,
-                      bubbles: true, cancelable: true, composed: true, repeat: false, isComposing: false,
-                    });
-                    target.dispatchEvent(event);
-                    handled = handled || event.defaultPrevented;
-                    if (sequence.length > 1) await frame();
-                  }
-                  if (handled) return;
-                }
+                if (handled) return;
               }
             })();
             """

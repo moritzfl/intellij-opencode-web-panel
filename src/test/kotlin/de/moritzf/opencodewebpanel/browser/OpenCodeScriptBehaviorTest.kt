@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.Gson
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -597,8 +598,8 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "dispatch" to
-                    OpenCodeRuneFrontend.shortcuts.buildShortcutDispatchScript(
-                        listOf("settings.open" to "mod+comma"),
+                    OpenCodeRuneFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.OPEN_SETTINGS,
                         requiredPageUrl = "http://127.0.0.1:4096/",
                     ),
             ),

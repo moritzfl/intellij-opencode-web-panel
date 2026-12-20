@@ -2351,7 +2351,37 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await input.evaluate(clipboard.chat);
       await input.waitForFunction(() => window.__dropResult === true && document.activeElement === window.__prompt &&
         window.__prompt.value === 'Testfrom IDE', null, { timeout: 5000 });
+      step = 'draft location shortcuts';
+      await input.evaluate(() => {
+        window.__draftKeys = [];
+        window.addEventListener('keydown', e => window.__draftKeys.push(e.code), true);
+      });
+      const { NewSession, SelectWorktree, CycleLocation, ChooseBranch } = snippets.runeCommands;
+      for (const command of [SelectWorktree, CycleLocation, ChooseBranch]) await input.evaluate(command);
+      assert(await input.evaluate(() => !window.__draftKeys.length), 'Location keys reached a conversation');
+      await input.evaluate(NewSession);
+      const draftReady = () => input.waitForFunction(() => {
+        const query = new URLSearchParams(location.search);
+        return query.get('directory') && !query.has('session') &&
+          !document.querySelector('[data-rune-a11y] [role="dialog"]') &&
+          document.querySelector('#composer[role="form"]')?._a11yPath?.endsWith('/draft-composer/composer') &&
+          [...document.querySelectorAll('[data-rune-a11y] button')].some(b =>
+            b._a11yPath?.endsWith('/draft-location/location/location-pickers/location-branch'));
+      }, null, { timeout: 8000 });
+      await draftReady();
+      await input.evaluate(SelectWorktree);
+      await input.locator('#project-switcher[role="dialog"]').waitFor({ timeout: 5000 });
+      await input.evaluate(() => { window.__draftKeys.length = 0; });
+      await input.evaluate(CycleLocation);
+      assert(await input.evaluate(() => !window.__draftKeys.length), 'Location key reached the open picker');
+      await input.keyboard.press('Escape');
+      await draftReady();
+      await input.evaluate(CycleLocation);
+      await input.waitForFunction(() => window.__draftKeys.includes('KeyL'), null, { timeout: 5000 });
+      await input.evaluate(ChooseBranch);
+      await input.locator('#branch-picker[role="dialog"]').waitFor({ timeout: 5000 });
     } finally { await inputContext.close(); }
+    step = 'input';
     await rune.locator('#composer').waitFor({ timeout: 15000 });
     const composerPoint = await rune.evaluate(() => {
       const rect = document.querySelector('#composer').getBoundingClientRect();
