@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -17,6 +18,29 @@ class OpenCodeDiffNavigationTest {
             deletions = 1,
             status = "modified",
         )
+
+    @Test
+    fun lastTurnReviewRequiresTheVisibleUserOnlyOnClassicSolid() {
+        val turn =
+            """{"messageID":"msg_last","filePath":"readme.md","partID":"","vcsMode":"","frontend":"solid-review",
+            "reviewLocation":{"sessionID":"ses_first","directory":"/project"}}"""
+        val latest = turn.replace("msg_last", "")
+        val git = latest.replace("\"vcsMode\":\"\"", "\"vcsMode\":\"working\"")
+        for (protocol in
+            listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {
+            assertEquals("msg_last", OpenCodeDiffNavigation.parseTarget(turn, protocol)?.messageID)
+            assertNull(OpenCodeDiffNavigation.parseTarget(latest, protocol))
+            assertNull(
+                OpenCodeDiffNavigation.parseTarget(
+                    turn.replace("solid-review", "rune-review"),
+                    protocol,
+                ),
+            )
+            assertEquals("working", OpenCodeDiffNavigation.parseTarget(git, protocol)?.vcsMode)
+        }
+        assertNull(OpenCodeDiffNavigation.parseTarget(turn, OpenCodeWireProtocol.V2_CLI))
+        assertNull(OpenCodeDiffNavigation.parseTarget(latest, OpenCodeWireProtocol.UNKNOWN))
+    }
 
     @Test
     fun structuredReviewTargetsKeepLiteralPathsAndRejectMalformedOrConflictingFields() {

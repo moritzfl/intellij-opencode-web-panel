@@ -177,6 +177,12 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openDiffCallback = callback,
                         version = "2.5.1",
                     ),
+                "classicDiffNav" to
+                    OpenCodeSolidFrontend.buildDiffNavigationScript(
+                        enabled = true,
+                        openDiffCallback = callback,
+                        version = "1.18.0",
+                    ),
                 "shortcuts" to
                     OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(
                         listOf("Mod+Shift+'"),

@@ -106,6 +106,10 @@ MARKERS_COMMON=(
   'data-component=markdown'
   '"data-path"'
   'session-review-view-button'
+  'session-review-trigger-content'
+  'session-review-title'
+  'accordion-item'
+  'accordion-trigger'
   'session-review-file-info'
   'session-review-directory'
   'session-review-filename'
@@ -113,7 +117,11 @@ MARKERS_COMMON=(
   'session-review-v2-file-name'
   'session-review-v2-file-path'
   'session-review-v2-sidebar'
+  'session-review-v2-sidebar-header'
   'session-review-v2-file-header'
+  'file-tree-v2-row'
+  'select-v2'
+  'select-v2-listbox'
   'toast-icon'
   'toast-v2-icon'
   'toast-v2-actions'
@@ -125,7 +133,6 @@ MARKERS_COMMON=(
   '(max-width: 767px)'
   'tab.new'
   'mod+t'
-  'mod+n'
   'tab.close'
   'mod+w'
   'session.new'
@@ -161,6 +168,8 @@ MARKERS_V1=(
   'session-turn-diff-directory'
   'session-turn-diff-filename'
   'session-turn-diff-meta'
+  'select-select-trigger'
+  'select-select-content-list'
   'toast-action'
   'opencode-icon-'
   'prompt-input'
@@ -175,6 +184,7 @@ MARKERS_V1=(
 # `home-session-project-name` has no 1.18 counterpart (that title span only exists on CLI 2.x
 # Home rows); the shared session/search rows and 1.18 sidebar `data-session-id` live in COMMON.
 MARKERS_V2=(
+  'mod+n'
   'composer-editor'
   'session-composer-dock'
   '"data-timeline-row"'
@@ -186,26 +196,20 @@ MARKERS_V2=(
   'mobile-tabs-trigger'
   'mobile-tab-title'
   'opencode-v2-icon'
-  'file-tree-v2-row'
-  'select-v2'
-  'select-v2-listbox'
-  'session-review-v2-sidebar-header'
+  'session-review-summary-open-file'
   # Also in 1.18, but only the CLI 2.x response-model label depends on it.
   'text-part-meta'
 )
 
-# 2.0.12 introduced inert local Markdown links. Older CLI 2.x uses href/target instead.
-if [ "$CLI2X" = 1 ]; then
-  if curl -fsu "$AUTH" "$BASE_URL/api/info" | node --input-type=module -e '
+# The first two 1.18 releases only bind tab.new to mod+t. The dispatcher tries it
+# when mod+n is unhandled. The alternate chord is present from 1.18.2 onwards.
+if [ "$CLI2X" = 0 ]; then
+  if ! curl -fsu "$AUTH" "$BASE_URL/global/health" | node --input-type=module -e '
 import { readFileSync } from "node:fs";
-try {
-  const version = JSON.parse(readFileSync(0, "utf8")).version?.match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!version) process.exit(1);
-  const [major, minor, patch] = version.slice(1).map(Number);
-  process.exit(major > 2 || (major === 2 && (minor > 0 || patch >= 12)) ? 0 : 1);
-} catch { process.exit(1); }
+const health = JSON.parse(readFileSync(0, "utf8"));
+process.exit(health.healthy === true && /^v?1\.18\.[01](?:$|[-+])/.test(health.version) ? 0 : 1);
 '; then
-    MARKERS_V2+=('data-local-link')
+    MARKERS_V1+=('mod+n')
   fi
 fi
 
@@ -219,6 +223,10 @@ try {
   console.log(major > 2 ? 500 : minor * 100 + patch);
 } catch { console.log(0); }
 ' || true)
+  # 2.0.12 introduced inert local Markdown links. Older CLI 2.x uses href/target instead.
+  if [ "$LEVEL" -ge 12 ]; then
+    MARKERS_V2+=('data-local-link')
+  fi
   if [ "$LEVEL" -ge 17 ]; then
     MARKERS_V2+=('draftID' 'draftId' 'worktree' 'composer-model' 'composer-submit')
   fi

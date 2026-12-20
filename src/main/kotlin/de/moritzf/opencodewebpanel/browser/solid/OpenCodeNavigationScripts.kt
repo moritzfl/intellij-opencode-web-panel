@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.M
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidReview.REVIEW_ROW_JS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.DECODE_ROUTE_DIRECTORY_JS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.POINTER_CURSOR_KIT_JS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.SESSION_ROUTE_JS
@@ -390,21 +391,7 @@ internal object OpenCodeNavigationScripts {
                 return absoluteFilePath.test(decodeRouteDirectory(match[1]));
               };
               const cleanDisplayedPath = (value) => (value || '').replace(/[\u202A-\u202E]/g, '');
-              // Durable slot only — no locale-specific aria/title labels.
-              const changedFileButtonSelector = '[data-slot="session-review-view-button"]';
-              const changedFileButtonLink = (target) => {
-                const button = target && target.closest ? target.closest(changedFileButtonSelector) : null;
-                if (!button) return '';
-                const item = button.closest ? button.closest('[data-file], [data-path], [data-slot="session-review-accordion-item"]') : null;
-                const dataPath = item ? (item.getAttribute('data-file') || item.getAttribute('data-path') || '') : '';
-                if (dataPath) return dataPath;
-                const info = (button.closest && button.closest('[data-slot="session-review-file-info"]')) ||
-                  (item && item.querySelector ? item.querySelector('[data-slot="session-review-file-info"]') : null);
-                const directory = cleanDisplayedPath(info && info.querySelector ? info.querySelector('[data-slot="session-review-directory"]')?.textContent : '');
-                const fileName = cleanDisplayedPath(info && info.querySelector ? info.querySelector('[data-slot="session-review-filename"]')?.textContent : '');
-                if (!fileName) return '';
-                return directory ? directory.replace(/[\\/]?$/, '/') + fileName : fileName;
-              };
+              $$REVIEW_ROW_JS
               // The Files preview header opens source. Changes belongs to the diff handler,
               // including when that handler is disabled or rejects a stale click.
               const reviewV2FileButtonSelector = '[data-slot="session-review-v2-file-title"]';
@@ -489,19 +476,21 @@ internal object OpenCodeNavigationScripts {
                 }
                 const filesRow = filesBrowserRow(event);
                 if (filesRow) return filesRow;
-                const changedFileHref = changedFileButtonLink(target);
-                const reviewV2Href = changedFileHref ? '' : reviewV2FileLink(target);
-                const link = !changedFileHref && !reviewV2Href && target && target.closest ? target.closest('a') : null;
+                const source = target?.closest?.(sourceButton);
+                if (source) {
+                  const row = reviewRow(source);
+                  return row && !row.path.endsWith('/') ? { element: source, href: row.path, literal: true } : null;
+                }
+                const reviewV2Href = reviewV2FileLink(target);
+                const link = !reviewV2Href && target?.closest?.('a');
                 // V2's Markdown sanitizer makes local links inert and records their path in
                 // data-local-link. Older pages expose outbound href/target="_blank" links.
                 const localHref = link ? link.getAttribute('data-local-link') : '';
                 if (link && (!link.closest('[data-component="markdown"]') || (!localHref && link.target !== '_blank'))) return null;
-                const rawHref = changedFileHref || reviewV2Href || localHref || link?.getAttribute('href');
+                const rawHref = reviewV2Href || localHref || link?.getAttribute('href');
                 if (!rawHref || (link && !isLocalFileLink(rawHref, !!localHref))) return null;
-                const element = changedFileHref
-                  ? target.closest(changedFileButtonSelector)
-                  : (reviewV2Href ? target.closest(reviewV2FileButtonSelector) : link);
-                return { element, href: rawHref, literal: !!(changedFileHref || reviewV2Href), markdown: !!link };
+                const element = reviewV2Href ? target.closest(reviewV2FileButtonSelector) : link;
+                return { element, href: rawHref, literal: !!reviewV2Href, markdown: !!link };
               };
               const partIdOf = (node) => {
                 const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
@@ -687,6 +676,7 @@ internal object OpenCodeNavigationScripts {
               window.__opencodeIntellijDiffNavInstalled = true;
               $$LINK_INTENT_JS
               $$TREE_ROW_JS
+              $$REVIEW_ROW_JS
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '');
               const messageIdOf = (node) => {
                 const el = node && node.closest ? node.closest('[data-message-id]') : null;
@@ -776,7 +766,7 @@ internal object OpenCodeNavigationScripts {
               // Review/turn-summary/indicator: session.diff is keyed by the turn's *user*
               // message id. Chat edit/write/patch: the tool part id (prt_…) is the stable key;
               // there is no GET-by-part, so the JVM pages session.messages to find it.
-              // CLI 2.x Changes tab: Git/Branch → /api/vcs/diff; Last turn → session.diff.
+              // Changes: Git/Branch use vcs.diff; Last turn uses session.diff.
               // Files tab file-tree rows are not diffs — file-link opens them.
               const resolveDiffTarget = (event) => {
                 const start = event.target;
@@ -784,7 +774,15 @@ internal object OpenCodeNavigationScripts {
                 // Links and code references have their own default IDE handlers. Plain prose is
                 // not a diff target; only structural edit/review/diff rows reach this adapter.
                 if (start.closest('a[data-local-link], a[href], code')) return null;
-                if (start.closest('[data-slot="opencode-intellij-open-file"]')) return null;
+                if (start.closest('[data-slot="opencode-intellij-open-file"]') || start.closest(sourceButton)) return null;
+                // The accordion item also wraps the source action, comments and expanded
+                // diff content. Only the trigger itself is the navigation target.
+                if (start.closest('[data-component="session-review"]')) {
+                  const row = reviewRow(start);
+                  if (!row || row.path.endsWith('/') || start.closest('button, [role="button"], input, textarea, select, [contenteditable="true"]') !== row.trigger) return null;
+                  const review = reviewSource(row.panel);
+                  return review ? { filePath: row.path, frontend: 'solid-review', review } : null;
+                }
                 const tree = treeRow(event);
                 if (tree && (!tree.review || tree.directory)) return null;
                 const changesSidebar = tree?.sidebar || changesSidebarOf(start);
@@ -794,8 +792,6 @@ internal object OpenCodeNavigationScripts {
                   const review = reviewSource(changesSidebar);
                   return review ? { filePath: path, frontend: 'solid-review', review } : null;
                 }
-                const fileItem = start.closest('[data-file]');
-                if (fileItem) return { messageID: messageIdOf(fileItem), filePath: fileItem.getAttribute('data-file') || '', partID: '' };
                 const turnRow = start.closest('[data-slot="session-turn-diff-trigger"]');
                 if (turnRow) return { messageID: messageIdOf(turnRow), filePath: pathFrom(turnRow, '[data-slot="session-turn-diff-directory"]', '[data-slot="session-turn-diff-filename"]'), partID: '' };
                 const patchRow = start.closest('[data-slot="apply-patch-trigger-content"]');
@@ -861,7 +857,7 @@ internal object OpenCodeNavigationScripts {
                 const current = () => generation === linkIntent.generation && node?.isConnected &&
                   node.getClientRects().length && node === diffEventNode(source) &&
                   sameDiffTarget(target, resolveDiffTarget(source));
-                resolveReview(target.review, current).then(review => {
+                resolveReview(target.review, current, target.filePath).then(review => {
                   if (review && current()) deliverDiff(target, review);
                 }).catch(() => {});
               }, true);

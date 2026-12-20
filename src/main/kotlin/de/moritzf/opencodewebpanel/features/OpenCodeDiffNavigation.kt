@@ -21,6 +21,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.parseJsonObject
 import de.moritzf.opencodewebpanel.server.stringMember
@@ -30,8 +31,8 @@ import de.moritzf.opencodewebpanel.server.stringMember
  * OpenCode page (see `OpenCodeFrontend.buildDiffNavigationScript`). Modified clicks stay with
  * OpenCode's native UI. JSON preserves file names containing whitespace and newlines. Chat
  * edit/write/patch uses `partID` (a single ID or a comma-joined group) and the tool parts' own
- * patches; Review and turn rows use `messageID` + `session.diff`. Session id and directory are
- * derived here.
+ * patches. Review uses the selected VCS comparison or a turn snapshot. Session ID and directory
+ * come from the panel's current connection and page.
  */
 internal class OpenCodeDiffNavigation(
     private val project: Project,
@@ -41,9 +42,9 @@ internal class OpenCodeDiffNavigation(
     private val serverDirectory: () -> String? = projectDirectory,
 ) {
     fun openDiff(payload: String?) {
-        val target = parseTarget(payload) ?: return
         val request = navigation.begin() ?: return
         val connection = request.connection ?: return
+        val target = parseTarget(payload, connection.wireProtocol) ?: return
         val sessionID = request.sessionID
         if (target.vcsMode == null && sessionID == null) return
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -175,7 +176,11 @@ internal class OpenCodeDiffNavigation(
     }
 
     companion object {
-        internal fun parseTarget(payload: String?): Target? {
+        internal fun parseTarget(
+            payload: String?,
+            wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
+        ): Target? {
+            if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) return null
             val data = parseJsonObject(payload ?: return null) ?: return null
             val message = data.stringMember("messageID") ?: return null
             val file = data.stringMember("filePath") ?: return null
@@ -218,9 +223,15 @@ internal class OpenCodeDiffNavigation(
                 "rune-turn" ->
                     if (message.isEmpty() || file.isEmpty() || part.isNotEmpty()) return null
                 "rune-review",
-                "solid-review" ->
-                    if (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()) return null
-                "" -> if (mode.isNotEmpty()) return null // Solid timeline or 1.x Review
+                "solid-review" -> {
+                    if (file.isEmpty() || part.isNotEmpty()) return null
+                    // CLI 2.x resolves Last turn without `from`; 1.x requires the visible
+                    // user's ID. A VCS comparison never accepts a message ID.
+                    val classic = !OpenCodeApiContract.usesCliHttpApi(wireProtocol)
+                    if (classic && frontend != "solid-review") return null
+                    if (message.isNotEmpty() != (classic && mode.isEmpty())) return null
+                }
+                "" -> if (mode.isNotEmpty()) return null // Solid timeline
                 else -> return null
             }
             val owners =

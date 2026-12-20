@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { classicReviewFixture } from './classic-review-fixture.mjs';
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const cli = process.argv[2] || 'opencode';
@@ -96,23 +97,24 @@ async function run(command, args, options = {}) {
   }
 }
 
+const isolatedEnv = {
+  PATH: process.env.PATH, HOME: path.join(root, 'home'), OPENCODE_TEST_HOME: path.join(root, 'home'),
+  XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'),
+  XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
+  OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+  ...(liveModel ? {} : { OPENCODE_DISABLE_MODELS_FETCH: '1' }),
+  ...(liveModel.startsWith('mistral/') && process.env.MISTRAL_API_KEY
+    ? { MISTRAL_API_KEY: process.env.MISTRAL_API_KEY }
+    : {}),
+  OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
+};
+
 async function startServer(origin) {
   let serverLog = '';
   let spawnError;
   const { port } = new URL(origin);
   server = spawn(executable, ['serve', '--hostname', '127.0.0.1', '--port', port, '--print-logs'], {
-    cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      PATH: process.env.PATH, HOME: path.join(root, 'home'), OPENCODE_TEST_HOME: path.join(root, 'home'),
-      XDG_CONFIG_HOME: path.join(root, 'config'), XDG_DATA_HOME: path.join(root, 'data'),
-      XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
-      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-      ...(liveModel ? {} : { OPENCODE_DISABLE_MODELS_FETCH: '1' }),
-      ...(liveModel.startsWith('mistral/') && process.env.MISTRAL_API_KEY
-        ? { MISTRAL_API_KEY: process.env.MISTRAL_API_KEY }
-        : {}),
-      OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
-    },
+    cwd: workspace, stdio: ['ignore', 'pipe', 'pipe'], env: isolatedEnv,
   });
   server.stdout.on('data', data => { serverLog += data; });
   server.stderr.on('data', data => { serverLog += data; });
@@ -196,7 +198,8 @@ try {
     : (await readCliIdentity('/api/info')) ?? (await readCliIdentity('/api/status')) ??
       (await readCliIdentity('/api/health'));
   if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
-  const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
+  const version = (identity || globalHealth)?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  if (!version) throw new Error('OpenCode version missing from JSON identity');
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
   if (!rune) {
     if (legacy) snippets.diffs = snippets.classicDiffs;
@@ -261,6 +264,7 @@ try {
   }
   const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
   if (identity && !rune) suites.push('solid-review');
+  if (!rune) suites.push('solid-compact');
   const helpers = [];
   if (navigationWorkspace) {
     for (const [name, file] of [['paintedLinks', 'canvas-links'], ['buttonPoint', 'button-point']]) {
@@ -276,6 +280,13 @@ try {
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.
   await stopServer();
+  if (legacy) {
+    const fixture = classicReviewFixture(workspace, globalHealth.version);
+    const file = path.join(root, 'review-session.json');
+    await writeFile(file, JSON.stringify(fixture));
+    await run(executable, ['import', file], { cwd: workspace, env: isolatedEnv });
+    args.classicSessionID = fixture.info.id;
+  }
   await browser(['open']);
   browserOpened = true;
   await startServer(origin);

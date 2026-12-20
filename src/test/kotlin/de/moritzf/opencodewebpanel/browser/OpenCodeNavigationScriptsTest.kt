@@ -210,9 +210,17 @@ class OpenCodeNavigationScriptsTest {
             checkNotNull(
                 OpenCodeSolidFrontend.buildDiffNavigationScript(true, "cb(diffTarget)", version),
             )
-        for (version in listOf(null, "unknown", "1.18.0", "1.19.6")) {
+        for (version in listOf(null, "unknown")) {
             assertFalse(script(version).contains("readSessionDirectory"))
             assertFalse(script(version).contains("localStorage"))
+        }
+        for (version in listOf("1.18.0", "1.19.6")) {
+            val classic = script(version)
+            assertTrue(classic.contains("const reviewStore = 'layout'"))
+            assertTrue(classic.contains("'/session/'"))
+            assertTrue(classic.contains("'/vcs?directory='"))
+            assertTrue(classic.contains("X-Next-Cursor"))
+            assertFalse(classic.contains("'/api/"))
         }
         for ((version, store) in
             listOf(
@@ -223,7 +231,10 @@ class OpenCodeNavigationScriptsTest {
                 "2.2.0" to "plugin",
                 "2.5.1" to "plugin",
             )) {
-            assertTrue(version, script(version).contains("const reviewStore = '$store'"))
+            val cli = script(version)
+            assertTrue(version, cli.contains("const reviewStore = '$store'"))
+            assertTrue(cli.contains("readSessionDirectory"))
+            assertFalse(cli.contains("classicTurn"))
         }
     }
 
