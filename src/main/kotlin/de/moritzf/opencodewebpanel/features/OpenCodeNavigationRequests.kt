@@ -69,10 +69,8 @@ internal class OpenCodeNavigationRequests(
                     OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
                     directory,
                     sessionID,
-                    tool.messageByPart.keys.toList(),
+                    tool,
                     wireProtocol = connection.wireProtocol,
-                    messageByPart = tool.messageByPart,
-                    scriptFiles = tool.scriptFiles,
                 )
             if (!isCurrent()) return null
             return (result as? OpenCodeProtocolResult.Success)?.value

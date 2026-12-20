@@ -5,13 +5,12 @@ import com.google.gson.JsonObject
 /** A tool row and its source icon must resolve the same ordered calls and assistant messages. */
 internal data class OpenCodeToolSelection(
     val messageByPart: Map<String, String>,
-    val scriptFiles: Map<String, List<String>>,
+    val scriptFiles: Map<String, List<String>> = emptyMap(),
 ) {
     companion object {
         fun parse(data: JsonObject, partID: String): OpenCodeToolSelection? {
             val ids = partID.split(',')
-            if (ids.any { it.isEmpty() || it.any { c -> c.isISOControl() || c.isWhitespace() } })
-                return null
+            if (!ids.all(OpenCodeApiContract::isCliCallId)) return null
             val messages = data.objectMember("messageByPart") ?: return null
             val owners = ids.associateWith { id ->
                 messages.stringMember(id)?.takeIf(OpenCodeApiContract::isMessageId) ?: return null

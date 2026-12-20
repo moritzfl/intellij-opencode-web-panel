@@ -2212,56 +2212,28 @@ internal object OpenCodeServerProtocol {
         )
 
     @TestOnly
-    fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> =
-        OpenCodeSessionApi.parseSessionDiff(json)
+    fun parseSessionDiff(
+        json: String,
+        wireProtocol: OpenCodeWireProtocol,
+    ): List<OpenCodeSnapshotFileDiff> = OpenCodeSessionApi.parseSessionDiff(json, wireProtocol)
 
-    /** Loads tool parts in order, restricted to their assistant messages when known. */
+    /** Loads tool parts in the clicked order, each from its identified assistant message. */
     fun fetchToolPartChanges(
         serverUrl: String,
         basicAuthHeader: String,
         directory: String,
         sessionID: String,
-        partIDs: List<String>,
+        selection: OpenCodeToolSelection,
         connectTimeoutMillis: Int = 5000,
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-        messageByPart: Map<String, String> = emptyMap(),
-        scriptFiles: Map<String, List<String>> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> =
         OpenCodeSessionApi.fetchToolPartChanges(
             serverUrl,
             basicAuthHeader,
             directory,
             sessionID,
-            partIDs,
-            connectTimeoutMillis,
-            readTimeoutMillis,
-            wireProtocol,
-            messageByPart,
-            scriptFiles,
-        )
-
-    /**
-     * Loads the tool part [partID] (`prt_…`) from `GET /session/{sessionID}/message` and returns
-     * its file changes. There is no GET-by-part; pages of 50 messages are walked via
-     * `X-Next-Cursor` / `before`. Missing part → empty [OpenCodeToolPartChange], not HTTP failure.
-     */
-    fun fetchToolPartChange(
-        serverUrl: String,
-        basicAuthHeader: String,
-        directory: String,
-        sessionID: String,
-        partID: String,
-        connectTimeoutMillis: Int = 5000,
-        readTimeoutMillis: Int = 5000,
-        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<OpenCodeToolPartChange> =
-        OpenCodeSessionApi.fetchToolPartChange(
-            serverUrl,
-            basicAuthHeader,
-            directory,
-            sessionID,
-            partID,
+            selection,
             connectTimeoutMillis,
             readTimeoutMillis,
             wireProtocol,
@@ -2270,10 +2242,6 @@ internal object OpenCodeServerProtocol {
     @TestOnly
     fun parseToolPartChange(json: String): OpenCodeToolPartChange =
         OpenCodeSessionApi.parseToolPartChange(json)
-
-    @TestOnly
-    fun findToolPartInMessages(json: String, partID: String): String? =
-        OpenCodeSessionApi.findToolPartInMessages(json, partID)
 
     /**
      * Path-only SPA route for opening a session from a notification. Prefer the 1.18

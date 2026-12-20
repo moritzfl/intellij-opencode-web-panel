@@ -177,8 +177,7 @@ internal object OpenCodeSessionApi {
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
         }
-        val normalizedMessageID = messageID?.takeIf { it.isNotBlank() }
-        if (normalizedMessageID != null && !isMessageId(normalizedMessageID)) {
+        if (messageID != null && !isMessageId(messageID)) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
@@ -186,13 +185,13 @@ internal object OpenCodeSessionApi {
         val url =
             if (usesCliHttpApi(wireProtocol)) {
                 val fromParam =
-                    normalizedMessageID
+                    messageID
                         ?.let { "?from=" + java.net.URLEncoder.encode(it, StandardCharsets.UTF_8) }
                         .orEmpty()
                 buildServerRootUrl(serverUrl) + "/api/session/$sessionID/diff" + fromParam
             } else {
                 val messageParam =
-                    normalizedMessageID
+                    messageID
                         ?.let {
                             "&messageID=" + java.net.URLEncoder.encode(it, StandardCharsets.UTF_8)
                         }
@@ -271,15 +270,16 @@ internal object OpenCodeSessionApi {
                 ?: return invalid
         // An empty working-tree result can open a source editor. Never turn discarded or
         // unaddressable entries into evidence that the clicked file was absent.
-        val diffs = parseSessionDiffArray(array)
-        if (diffs.size != array.size() || diffs.any { it.file == null || '\u0000' in it.file })
-            return invalid
-        return OpenCodeProtocolResult.Success(diffs)
+        return OpenCodeProtocolResult.Success(parseSessionDiffArray(array, cli) ?: return invalid)
     }
 
-    fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> {
+    fun parseSessionDiff(
+        json: String,
+        wireProtocol: OpenCodeWireProtocol,
+    ): List<OpenCodeSnapshotFileDiff> {
+        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) return emptyList()
         val array = responseArray(json) ?: return emptyList()
-        return parseSessionDiffArray(array)
+        return parseSessionDiffArray(array, usesCliHttpApi(wireProtocol)).orEmpty()
     }
 
     private fun responseArray(json: String): JsonArray? {
@@ -296,57 +296,43 @@ internal object OpenCodeSessionApi {
         return get("data")?.takeIf { it.isJsonArray }?.asJsonArray
     }
 
-    private fun parseSessionDiffArray(array: JsonArray): List<OpenCodeSnapshotFileDiff> {
-        val results = mutableListOf<OpenCodeSnapshotFileDiff>()
-        for (element in array) {
-            val entry = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-            results.add(
-                OpenCodeSnapshotFileDiff(
-                    file = entry.stringMember("file")?.takeIf { it.isNotEmpty() },
-                    patch = entry.stringMember("patch"),
-                    additions = entry.longMember("additions") ?: 0L,
-                    deletions = entry.longMember("deletions") ?: 0L,
-                    status = entry.stringMember("status"),
-                ),
-            )
-        }
-        return results
+    private fun parseSessionDiffArray(
+        array: JsonArray,
+        cli: Boolean,
+    ): List<OpenCodeSnapshotFileDiff>? = array.map { element ->
+        if (!element.isJsonObject) return null
+        fileDiff(element.asJsonObject, restCli = cli) ?: return null
     }
 
     /**
-     * A call ID can recur in a later assistant message. When the page identified the owner, never
-     * accept that newer call or a partial group. Keep multi-message reads to one bounded page walk.
+     * A call ID can recur in a later assistant message. Never accept that newer call or a partial
+     * group. Keep multi-message reads to one bounded page walk.
      */
     fun fetchToolPartChanges(
         serverUrl: String,
         basicAuthHeader: String,
         directory: String,
         sessionID: String,
-        partIDs: List<String>,
+        selection: OpenCodeToolSelection,
         connectTimeoutMillis: Int = 5000,
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-        messageByPart: Map<String, String> = emptyMap(),
-        scriptFiles: Map<String, List<String>> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
-        val requested = partIDs.distinct()
-        if (requested.isEmpty()) return OpenCodeProtocolResult.Success(emptyList())
+        val (messageByPart, scriptFiles) = selection
+        val requested = messageByPart.keys
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
         val cli = usesCliHttpApi(wireProtocol)
         val validParts = requested.all { partID ->
-            if (cli) partID.isNotBlank() else isPartId(partID)
+            if (cli) OpenCodeApiContract.isCliCallId(partID) else isPartId(partID)
         }
-        val bound = messageByPart.isNotEmpty()
-        val validOwners =
-            !bound ||
-                (messageByPart.keys == requested.toSet() && messageByPart.values.all(::isMessageId))
         if (
             !isSessionId(sessionID) ||
+                requested.isEmpty() ||
                 !validParts ||
-                !validOwners ||
-                directory.isBlank() ||
+                !messageByPart.values.all(::isMessageId) ||
+                !OpenCodeApiContract.isAbsoluteDirectory(directory) ||
                 (!cli && scriptFiles.isNotEmpty()) ||
                 scriptFiles.any { (id, files) -> id !in messageByPart || files.isEmpty() }
         ) {
@@ -356,7 +342,6 @@ internal object OpenCodeSessionApi {
         }
         val root = buildServerRootUrl(serverUrl)
         val found = mutableMapOf<String, OpenCodeToolPartChange>()
-        val remaining = requested.toMutableSet()
         val owners = messageByPart.values.toSet()
         val seenOwners = mutableSetOf<String>()
         val invalidBody =
@@ -366,62 +351,48 @@ internal object OpenCodeSessionApi {
             for (element in array) {
                 val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                 val info = if (cli) message else message.objectMember("info")
-                val messageID = info?.stringMember("id")
-                if (bound) {
-                    if (messageID == null || messageID !in owners) continue
-                    // Two partial copies of the same assistant must not combine into one group.
-                    if (
-                        !seenOwners.add(messageID) ||
-                            info.stringMember(if (cli) "type" else "role") != "assistant" ||
-                            (!cli || info.has("sessionID")) &&
-                                info.stringMember("sessionID") != sessionID ||
-                            message.has(if (cli) "parts" else "content")
-                    )
-                        return false
-                }
+                val messageID = info?.stringMember("id") ?: continue
+                if (messageID !in owners) continue
+                // Two partial copies of the same assistant must not combine into one group.
+                if (
+                    !seenOwners.add(messageID) ||
+                        info.stringMember(if (cli) "type" else "role") != "assistant" ||
+                        (!cli || info.has("sessionID")) &&
+                            info.stringMember("sessionID") != sessionID ||
+                        message.has(if (cli) "parts" else "content")
+                )
+                    return false
                 val parts =
-                    message.get("parts")?.takeIf { (!bound || !cli) && it.isJsonArray }?.asJsonArray
-                        ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
-                        ?: continue
+                    message
+                        .get(if (cli) "content" else "parts")
+                        ?.takeIf { it.isJsonArray }
+                        ?.asJsonArray ?: return false
                 for (partElement in parts) {
                     val part = partElement.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                     val id = part.stringMember("id") ?: continue
-                    if (bound) {
-                        if (messageByPart[id] != messageID) continue
-                        if (
-                            id in found ||
-                                part.stringMember("type") != "tool" ||
-                                (!cli || part.has("sessionID")) &&
-                                    part.stringMember("sessionID") != sessionID ||
-                                (!cli || part.has("messageID")) &&
-                                    part.stringMember("messageID") != messageID
-                        )
-                            return false
-                        val recorded = scriptFiles[id]
-                        if (recorded != null) {
-                            found[id] = recordedScriptChanges(part, recorded) ?: return false
-                            remaining.remove(id)
-                            continue
-                        }
-                        // Only ordinary edits can arrive without a script manifest. Never
-                        // interpret a changed execute or a read tool as a completed edit.
-                        if (
-                            part.stringMember(if (cli) "name" else "tool") !in fileTools ||
-                                part.objectMember("state")?.stringMember("status") != "completed"
-                        )
-                            return false
-                    }
-                    if (remaining.remove(id)) found[id] = parseToolPartChange(part)
+                    if (messageByPart[id] != messageID) continue
+                    if (
+                        id in found ||
+                            part.stringMember("type") != "tool" ||
+                            part.has(if (cli) "tool" else "name") ||
+                            (!cli || part.has("sessionID")) &&
+                                part.stringMember("sessionID") != sessionID ||
+                            (!cli || part.has("messageID")) &&
+                                part.stringMember("messageID") != messageID
+                    )
+                        return false
+                    val recorded = scriptFiles[id]
+                    found[id] =
+                        if (recorded != null) recordedScriptChanges(part, recorded) ?: return false
+                        else ordinaryToolChanges(part, cli) ?: return false
                 }
             }
             return true
         }
 
         fun result(): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
-            if (bound && remaining.isNotEmpty()) return invalidBody
-            return OpenCodeProtocolResult.Success(
-                requested.map { id -> found[id] ?: OpenCodeToolPartChange(emptyList()) },
-            )
+            if (found.size != requested.size) return invalidBody
+            return OpenCodeProtocolResult.Success(requested.map(found::getValue))
         }
 
         val directoryParam =
@@ -476,7 +447,7 @@ internal object OpenCodeSessionApi {
                                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                                 )
                         if (!collect(array)) return invalidBody
-                        if (remaining.isEmpty()) return result()
+                        if (seenOwners.size == owners.size) return result()
                         cursor =
                             parsed.objectMember("cursor")?.stringMember("next")?.takeIf {
                                 it.isNotBlank()
@@ -514,7 +485,7 @@ internal object OpenCodeSessionApi {
                                 OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                             )
                     if (!collect(array)) return invalidBody
-                    if (remaining.isEmpty()) return result()
+                    if (seenOwners.size == owners.size) return result()
                     before = page.value.second?.takeIf { it.isNotBlank() }
                     val next = before ?: return result()
                     if (array.isEmpty || !cursors.add(next)) return invalidBody
@@ -524,39 +495,9 @@ internal object OpenCodeSessionApi {
         return result()
     }
 
-    fun fetchToolPartChange(
-        serverUrl: String,
-        basicAuthHeader: String,
-        directory: String,
-        sessionID: String,
-        partID: String,
-        connectTimeoutMillis: Int = 5000,
-        readTimeoutMillis: Int = 5000,
-        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<OpenCodeToolPartChange> {
-        val result =
-            fetchToolPartChanges(
-                serverUrl,
-                basicAuthHeader,
-                directory,
-                sessionID,
-                listOf(partID),
-                connectTimeoutMillis,
-                readTimeoutMillis,
-                wireProtocol,
-            )
-        return when (result) {
-            is OpenCodeProtocolResult.Failure -> result
-            is OpenCodeProtocolResult.Success ->
-                OpenCodeProtocolResult.Success(
-                    result.value.firstOrNull() ?: OpenCodeToolPartChange(emptyList()),
-                )
-        }
-    }
-
     fun parseToolPartChange(json: String): OpenCodeToolPartChange {
         val part = parseJsonObject(json) ?: return OpenCodeToolPartChange(emptyList())
-        return parseToolPartChange(part)
+        return ordinaryToolChanges(part, part.has("name")) ?: OpenCodeToolPartChange(emptyList())
     }
 
     /**
@@ -582,111 +523,111 @@ internal object OpenCodeSessionApi {
         if (files.size() != paths.size) return null
         val diffs = files.mapIndexed { index, element ->
             val file = element.takeIf { it.isJsonObject }?.asJsonObject ?: return null
-            val path = file.stringMember("file") ?: return null
-            if (path.isEmpty() || '\u0000' in path || paths[index] != path) return null
-            val kind = file.stringMember("status")
-            if (kind !in setOf("added", "modified", "deleted")) return null
-            val patch = file.stringMember("patch")
-            if (file.has("patch") && patch == null) return null
-            // Keep the browser's safe integer range; Gson's asLong truncates fractions.
-            fun count(key: String): Long? {
-                val value = file.get(key) ?: return 0L
-                if (!value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) return null
-                return runCatching { value.asBigDecimal.longValueExact() }
-                    .getOrNull()
-                    ?.takeIf { it in 0..9_007_199_254_740_991L }
-            }
-            OpenCodeSnapshotFileDiff(
-                path,
-                patch,
-                count("additions") ?: return null,
-                count("deletions") ?: return null,
-                kind,
-            )
+            if (!file.has("status") || file.stringMember("file") != paths[index]) return null
+            fileDiff(file) ?: return null
         }
         return OpenCodeToolPartChange(diffs, recordedScript = true)
     }
 
-    private fun parseToolPartChange(part: JsonObject): OpenCodeToolPartChange {
-        if (part.stringMember("type") != "tool") return OpenCodeToolPartChange(emptyList())
-        val state = part.objectMember("state")
-        if (state?.stringMember("status") in setOf("error", "failed", "pending", "running"))
-            return OpenCodeToolPartChange(emptyList())
-        val metadata = state?.objectMember("metadata")
-        val input = state?.objectMember("input")
-        val files = metadata?.get("files")?.takeIf { it.isJsonArray }?.asJsonArray
-        if (files != null && files.size() > 0) {
-            val diffs = files.mapNotNull { element ->
-                val file =
-                    element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
-                val filePath =
-                    file.stringMember("relativePath")?.takeIf { it.isNotEmpty() }
-                        ?: file.stringMember("file")?.takeIf { it.isNotEmpty() }
-                        ?: file.stringMember("filePath")?.takeIf { it.isNotEmpty() }
-                        ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
-                        ?: input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
-                OpenCodeSnapshotFileDiff(
-                    file = filePath,
-                    patch = file.stringMember("patch") ?: file.stringMember("diff"),
-                    additions = file.longMember("additions") ?: 0L,
-                    deletions = file.longMember("deletions") ?: 0L,
-                    status =
-                        when (file.stringMember("type") ?: file.stringMember("status")) {
-                            "add",
-                            "added" -> "added"
-                            "delete",
-                            "deleted" -> "deleted"
-                            else -> file.stringMember("status") ?: "modified"
-                        },
-                )
-            }
-            if (diffs.isNotEmpty()) return OpenCodeToolPartChange(diffs)
-        }
-        val filediff = metadata?.objectMember("filediff")
-        if (filediff != null) {
-            val path =
-                filediff.stringMember("file")?.takeIf { it.isNotEmpty() }
-                    ?: input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
-                    ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
+    /** A malformed list cannot become a partial change or fall through to a tool input path. */
+    private fun ordinaryToolChanges(part: JsonObject, cli: Boolean): OpenCodeToolPartChange? {
+        val name = part.stringMember(if (cli) "name" else "tool")
+        if (part.stringMember("type") != "tool" || name !in fileTools) return null
+        val state = part.objectMember("state") ?: return null
+        if (state.stringMember("status") != "completed") return null
+        val metadata = state.objectMember("metadata")
+        if (state.has("metadata") && metadata == null) return null
+        if (metadata?.has("files") == true) {
+            if (metadata.has("filediff")) return null
+            val files = metadata.get("files").takeIf { it.isJsonArray }?.asJsonArray ?: return null
+            if (files.isEmpty) return null
             return OpenCodeToolPartChange(
-                listOf(
-                    OpenCodeSnapshotFileDiff(
-                        file = path,
-                        patch = filediff.stringMember("patch"),
-                        additions = filediff.longMember("additions") ?: 0L,
-                        deletions = filediff.longMember("deletions") ?: 0L,
-                        status = filediff.stringMember("status") ?: "modified",
-                    ),
-                ),
+                files.map {
+                    if (!it.isJsonObject) return null
+                    fileDiff(it.asJsonObject, classicTool = !cli) ?: return null
+                },
             )
         }
-        val tool = part.stringMember("name") ?: part.stringMember("tool")
-        if (tool !in fileTools) return OpenCodeToolPartChange(emptyList())
-        val writePath =
-            input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
-                ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
-                ?: metadata?.stringMember("filepath")?.takeIf { it.isNotEmpty() }
-        return OpenCodeToolPartChange(emptyList(), fileHint = writePath)
-    }
-
-    fun findToolPartInMessages(json: String, partID: String): String? {
-        val array = parseJsonArray(json) ?: return null
-        return toolPartFromMessages(array, partID)?.toString()
-    }
-
-    private fun toolPartFromMessages(array: JsonArray, partID: String): JsonObject? {
-        for (element in array) {
-            val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-            val parts =
-                message.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
-                    ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
-                    ?: continue
-            for (partElement in parts) {
-                val part = partElement.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                if (part.stringMember("id") == partID) return part
-            }
+        if (metadata?.has("filediff") == true) {
+            val file = metadata.objectMember("filediff") ?: return null
+            // Unlike apply_patch's files array, filediff.file is the displayed destination.
+            // A relativePath alias must not redirect this patch to another file.
+            return OpenCodeToolPartChange(listOf(fileDiff(file) ?: return null))
         }
-        return null
+        // A completed write may have no inline patch. Its one destination can be matched
+        // against the owning turn. Patch tool input alone is never evidence of a change.
+        if (name != "write") return null
+        val input = state.objectMember("input")
+        val path =
+            when {
+                input?.has("path") == true -> input.stringMember("path")
+                input?.has("filePath") == true -> input.stringMember("filePath")
+                else -> metadata?.stringMember("filepath")
+            }
+        if (
+            path.isNullOrEmpty() ||
+                '\u0000' in path ||
+                input?.has("filePath") == true && input.stringMember("filePath") != path
+        )
+            return null
+        return OpenCodeToolPartChange(emptyList(), fileHint = path)
+    }
+
+    private fun fileDiff(
+        file: JsonObject,
+        classicTool: Boolean = false,
+        restCli: Boolean? = null,
+    ): OpenCodeSnapshotFileDiff? {
+        if (
+            restCli == true &&
+                listOf("file", "patch", "additions", "deletions", "status").any { !file.has(it) }
+        )
+            return null
+        // 1.x requires file and counts, but legitimately omits patch and status on some turns.
+        if (restCli == false && listOf("file", "additions", "deletions").any { !file.has(it) })
+            return null
+        // Classic apply_patch supplies relativePath alongside an absolute filePath. CLI 2.x
+        // renders file; an unrelated relativePath must never override that destination.
+        val path =
+            when {
+                classicTool && file.has("relativePath") -> file.stringMember("relativePath")
+                classicTool && !file.has("file") -> file.stringMember("filePath")
+                else -> file.stringMember("file")
+            }
+        if (path.isNullOrEmpty() || '\u0000' in path) return null
+        val patchKey = if (classicTool && !file.has("patch")) "diff" else "patch"
+        val patch = file.stringMember(patchKey)
+        if (file.has(patchKey) && patch == null) return null
+        val status =
+            when {
+                file.has("status") -> file.stringMember("status") ?: return null
+                classicTool && file.has("type") ->
+                    when (file.stringMember("type")) {
+                        "add" -> "added"
+                        "delete" -> "deleted"
+                        "update",
+                        "move" -> "modified"
+                        else -> return null
+                    }
+                restCli == false && !file.has("status") -> null
+                else -> "modified"
+            }
+        if (status != null && status !in setOf("added", "modified", "deleted")) return null
+        // Keep the browser's safe integer range; Gson's asLong truncates fractions.
+        fun count(key: String): Long? {
+            val value = file.get(key) ?: return 0L
+            if (!value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) return null
+            return runCatching { value.asBigDecimal.longValueExact() }
+                .getOrNull()
+                ?.takeIf { it in 0..9_007_199_254_740_991L }
+        }
+        return OpenCodeSnapshotFileDiff(
+            path,
+            patch,
+            count("additions") ?: return null,
+            count("deletions") ?: return null,
+            status,
+        )
     }
 
     fun fetchBusySessionIds(

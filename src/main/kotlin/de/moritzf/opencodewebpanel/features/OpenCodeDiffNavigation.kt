@@ -248,7 +248,7 @@ internal class OpenCodeDiffNavigation(
             caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
         ): List<OpenCodeSnapshotFileDiff>? {
             val files = changes.flatMap { it.diffs }
-            val paths = files.mapNotNull { it.file } + changes.mapNotNull { it.fileHint }
+            val paths = files.map { it.file } + changes.mapNotNull { it.fileHint }
             val selected =
                 if (path in paths) path
                 else
@@ -283,7 +283,7 @@ internal class OpenCodeDiffNavigation(
                 }
                 for (diff in change.diffs) {
                     if (change.recordedScript && diff.patch == null) {
-                        if (!addSnapshot(diff.file ?: return null)) return null
+                        if (!addSnapshot(diff.file)) return null
                     } else diffs.add(diff)
                 }
             }
@@ -317,12 +317,12 @@ internal class OpenCodeDiffNavigation(
 
         /** A tool can report an absolute path for a relative row. Never match by suffix alone. */
         private fun pathsEqual(
-            first: String?,
+            first: String,
             second: String,
             directory: String,
             caseSensitive: Boolean,
         ): Boolean {
-            if (first.isNullOrEmpty() || second.isEmpty()) return false
+            if (first.isEmpty() || second.isEmpty()) return false
             fun path(value: String): String {
                 val normalized = if (SystemInfo.isWindows) value.replace('\\', '/') else value
                 val base = directory.replace('\\', '/').trimEnd('/')

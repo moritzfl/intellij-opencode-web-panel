@@ -23,7 +23,7 @@ internal fun createOpenCodeDiffRequest(
     highlightFile: VirtualFile?,
 ): SimpleDiffRequest? {
     val sides = OpenCodeUnifiedDiff.sides(diff.patch) ?: return null
-    val name = diff.file?.takeIf { it.isNotBlank() } ?: "diff"
+    val name = diff.file.ifBlank { "diff" }
     val factory = DiffContentFactory.getInstance()
     val file = highlightFile?.takeIf { it.isValid && !it.isDirectory }
     val after =

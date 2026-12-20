@@ -4030,11 +4030,11 @@ class OpenCodeServerProtocolTest {
             [
               {"file":"src/Foo.kt","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1,"status":"modified"},
               {"file":"new.txt","patch":"@@ -0,0 +1 @@\n+x","additions":1,"deletions":0,"status":"added"},
-              {"additions":0,"deletions":0}
+              {"file":"empty.txt","additions":0,"deletions":0}
             ]
             """
                 .trimIndent()
-        val diffs = OpenCodeServerProtocol.parseSessionDiff(json)
+        val diffs = OpenCodeServerProtocol.parseSessionDiff(json, OpenCodeWireProtocol.V1_18)
         assertEquals(3, diffs.size)
         assertEquals("src/Foo.kt", diffs[0].file)
         assertEquals("@@ -1 +1 @@\n-a\n+b", diffs[0].patch)
@@ -4042,31 +4042,66 @@ class OpenCodeServerProtocolTest {
         assertEquals(1L, diffs[0].deletions)
         assertEquals("modified", diffs[0].status)
         assertEquals("added", diffs[1].status)
-        assertNull(diffs[2].file)
+        assertEquals("empty.txt", diffs[2].file)
         assertNull(diffs[2].patch)
+        assertNull(diffs[2].status)
         assertEquals(0L, diffs[2].additions)
+        assertTrue(
+            OpenCodeServerProtocol.parseSessionDiff(
+                    json.replace(
+                        """{"file":"empty.txt","additions":0,"deletions":0}""",
+                        """{"file":"empty.txt","deletions":0}""",
+                    ),
+                    OpenCodeWireProtocol.V1_18,
+                )
+                .isEmpty(),
+        )
+        // optionalKey permits an absent status, not an explicit JSON null.
+        assertTrue(
+            OpenCodeServerProtocol.parseSessionDiff(
+                    json.replace(
+                        """{"file":"empty.txt","additions":0,"deletions":0}""",
+                        """{"file":"empty.txt","additions":0,"deletions":0,"status":null}""",
+                    ),
+                    OpenCodeWireProtocol.V1_18,
+                )
+                .isEmpty(),
+        )
     }
 
     @Test
     fun parseSessionDiffReturnsEmptyForNonArray() {
-        assertTrue(OpenCodeServerProtocol.parseSessionDiff("{}").isEmpty())
-        assertTrue(OpenCodeServerProtocol.parseSessionDiff("").isEmpty())
-        assertTrue(OpenCodeServerProtocol.parseSessionDiff("not json").isEmpty())
+        assertTrue(
+            OpenCodeServerProtocol.parseSessionDiff("{}", OpenCodeWireProtocol.V1_18).isEmpty(),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.parseSessionDiff("", OpenCodeWireProtocol.V1_18).isEmpty(),
+        )
+        assertTrue(
+            OpenCodeServerProtocol.parseSessionDiff("not json", OpenCodeWireProtocol.V1_18)
+                .isEmpty(),
+        )
     }
 
     @Test
     fun parseSessionDiffUnwrapsCliDataEnvelope() {
         val json =
             """{"data":[{"file":"src/Foo.kt","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1,"status":"modified"}]}"""
-        val diffs = OpenCodeServerProtocol.parseSessionDiff(json)
+        val diffs = OpenCodeServerProtocol.parseSessionDiff(json, OpenCodeWireProtocol.V2_CLI)
         assertEquals(1, diffs.size)
         assertEquals("src/Foo.kt", diffs[0].file)
         assertTrue(
-            OpenCodeServerProtocol.parseSessionDiff(wireFixture("v2_cli/session-diff-empty.json"))
+            OpenCodeServerProtocol.parseSessionDiff(
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                    json = wireFixture("v2_cli/session-diff-empty.json"),
+                )
                 .isEmpty(),
         )
         val live =
-            OpenCodeServerProtocol.parseSessionDiff(wireFixture("v2_cli/session-diff-added.json"))
+            OpenCodeServerProtocol.parseSessionDiff(
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                json = wireFixture("v2_cli/session-diff-added.json"),
+            )
         assertEquals(1, live.size)
         assertEquals(
             "src/test/resources/de/moritzf/opencodewebpanel/server/wire/v2_cli/cli2-diff-probe.txt",
@@ -4076,7 +4111,10 @@ class OpenCodeServerProtocolTest {
         assertEquals(1L, live[0].additions)
         assertTrue(live[0].patch!!.contains("CLI2_DIFF_PROBE_EDITED"))
         val vcs =
-            OpenCodeServerProtocol.parseSessionDiff(wireFixture("v2_cli/vcs-diff-working.json"))
+            OpenCodeServerProtocol.parseSessionDiff(
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                json = wireFixture("v2_cli/vcs-diff-working.json"),
+            )
         assertEquals("fragility.md", vcs.single().file)
         assertEquals("added", vcs.single().status)
     }
@@ -4120,7 +4158,8 @@ class OpenCodeServerProtocolTest {
             for ((mode, query) in listOf("working" to "git", "branch" to "branch")) {
                 val (result, request) =
                     withCapturedHttpRequest(
-                        responseBody = """[{"file":" notes #1.md ","patch":"diff"}]""",
+                        responseBody =
+                            """[{"file":" notes #1.md ","patch":"diff","additions":0,"deletions":0}]""",
                     ) { base ->
                         OpenCodeServerProtocol.fetchVcsDiffResult(
                             base,
@@ -4195,6 +4234,15 @@ class OpenCodeServerProtocolTest {
         assertEquals("/proj/src/A.kt", change.diffs[0].file)
         assertEquals("@@ -1 +1 @@\n-a\n+b", change.diffs[0].patch)
         assertNull(change.fileHint)
+        val conflictingAlias =
+            json.replace(
+                """"file":"/proj/src/A.kt"""",
+                """"file":"/proj/src/A.kt","relativePath":"wrong.kt","filePath":"wrong.kt"""",
+            )
+        assertEquals(
+            "/proj/src/A.kt",
+            OpenCodeServerProtocol.parseToolPartChange(conflictingAlias).diffs.single().file,
+        )
     }
 
     @Test
@@ -4238,22 +4286,6 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun findToolPartInMessagesFindsCliCallIdInContent() {
-        val json =
-            """
-            [{"id":"msg_asst","type":"assistant","content":[
-              {"id":"call-abc-0","type":"tool","name":"edit","state":{"status":"completed",
-               "metadata":{"files":[{"file":"src/A.kt","patch":"p","additions":1,"deletions":0,"status":"modified"}]}}}
-            ]}]
-            """
-                .trimIndent()
-        val found = OpenCodeServerProtocol.findToolPartInMessages(json, "call-abc-0")
-        assertNotNull(found)
-        assertTrue(found!!.contains("call-abc-0"))
-        assertNull(OpenCodeServerProtocol.findToolPartInMessages(json, "prt_edit"))
-    }
-
-    @Test
     fun parseToolPartChangeWriteYieldsFileHint() {
         val json =
             """
@@ -4274,24 +4306,7 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun findToolPartInMessagesReturnsMatchingPart() {
-        val json =
-            """
-            [{"info":{"id":"msg_user","role":"user"},"parts":[]},
-             {"info":{"id":"msg_asst","role":"assistant"},"parts":[
-               {"id":"prt_other","type":"text","text":"x"},
-               {"id":"prt_edit","type":"tool","tool":"edit","state":{"status":"completed","metadata":{"filediff":{"file":"A.kt","patch":"p","additions":1,"deletions":0}}}}
-             ]}]
-            """
-                .trimIndent()
-        val found = OpenCodeServerProtocol.findToolPartInMessages(json, "prt_edit")
-        assertNotNull(found)
-        assertTrue(found!!.contains("\"id\":\"prt_edit\""))
-        assertNull(OpenCodeServerProtocol.findToolPartInMessages(json, "prt_missing"))
-    }
-
-    @Test
-    fun fetchToolPartChangePagesUntilPartIsFound() {
+    fun classicToolGroupPagesToTheEarlierAssistantAndPreservesRowOrder() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
         server.createContext("/session/ses_abc123/message") { exchange ->
@@ -4299,10 +4314,15 @@ class OpenCodeServerProtocolTest {
             seen.add(query)
             val (body, cursor) =
                 if (!query.contains("before=")) {
-                    """[{"info":{"id":"msg_1","role":"user"},"parts":[]}]""" to "cursor1"
+                    """[{"info":{"id":"msg_1","role":"assistant","sessionID":"ses_abc123"},"parts":[
+                    {"id":"prt_write","type":"tool","tool":"write","sessionID":"ses_abc123","messageID":"msg_1",
+                      "state":{"status":"completed","input":{"filePath":"B.kt"}}}
+                    ]}]""" to
+                        "cursor1 +&"
                 } else {
-                    """[{"info":{"id":"msg_2","role":"assistant"},"parts":[
-                  {"id":"prt_edit","type":"tool","tool":"edit","state":{"status":"completed",
+                    """[{"info":{"id":"msg_2","role":"assistant","sessionID":"ses_abc123"},"parts":[
+                  {"id":"prt_other","type":"text","text":"x"},
+                  {"id":"prt_edit","type":"tool","tool":"edit","messageID":"msg_2","sessionID":"ses_abc123","state":{"status":"completed",
                    "metadata":{"filediff":{"file":"A.kt","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1}}}}
                 ]}]""" to
                         null
@@ -4315,35 +4335,42 @@ class OpenCodeServerProtocolTest {
         server.start()
         try {
             val result =
-                OpenCodeServerProtocol.fetchToolPartChange(
+                OpenCodeServerProtocol.fetchToolPartChanges(
                     "http://127.0.0.1:${server.address.port}",
                     OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                     "/tmp/project",
                     "ses_abc123",
-                    "prt_edit",
+                    OpenCodeToolSelection(mapOf("prt_edit" to "msg_2", "prt_write" to "msg_1")),
                 )
             assertTrue(result is OpenCodeProtocolResult.Success)
             val change = (result as OpenCodeProtocolResult.Success).value
-            assertEquals("A.kt", change.diffs.single().file)
+            assertEquals("A.kt", change.first().diffs.single().file)
+            assertEquals("B.kt", change.last().fileHint)
             assertTrue(seen[0].contains("limit=50"))
             assertFalse(seen[0].contains("before="))
-            assertTrue(seen[1].contains("before=cursor1"))
+            assertTrue(seen[1].contains("before=cursor1+%2B%26"))
         } finally {
             server.stop(0)
         }
     }
 
     @Test
-    fun fetchToolPartChangesLoadsGroupedIdsInOnePageWalk() {
+    fun cliToolGroupPagesPastAReusedIdAndPreservesRowOrder() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
         server.createContext("/api/session/ses_abc123/message") { exchange ->
             seen.add(exchange.requestURI.rawQuery.orEmpty())
             val body =
-                """{"data":[{"id":"msg_asst","type":"assistant","content":[
-                  {"id":"call-a","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"A.kt","patch":"a","additions":1,"deletions":0}]}}},
-                  {"id":"call-b","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"B.kt","patch":"b","additions":1,"deletions":0}]}}}
-                ]}],"cursor":{}}"""
+                if (exchange.requestURI.rawQuery.contains("cursor=")) {
+                    """{"data":[{"id":"msg_asst","type":"assistant","content":[
+                  {"id":"call-b","name":"edit","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"B.kt","patch":"b","additions":1,"deletions":0}]}}}
+                ]}],"cursor":{"next":"older"}}"""
+                } else {
+                    """{"data":[{"id":"msg_new","type":"assistant","content":[
+                  {"id":"call-a","name":"edit","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"A.kt","patch":"a","additions":1,"deletions":0}]}}},
+                  {"id":"call-b","name":"edit","type":"tool","state":{"status":"completed","metadata":{"files":[{"file":"wrong.kt","patch":"wrong"}]}}}
+                ]}],"cursor":{"next":"next +&"}}"""
+                }
             val bytes = body.toByteArray()
             exchange.sendResponseHeaders(200, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
@@ -4356,14 +4383,13 @@ class OpenCodeServerProtocolTest {
                     OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                     "/tmp/project",
                     "ses_abc123",
-                    listOf("call-b", "call-a", "call-missing"),
+                    OpenCodeToolSelection(mapOf("call-b" to "msg_asst", "call-a" to "msg_new")),
                     wireProtocol = OpenCodeWireProtocol.V2_CLI,
                 )
             assertTrue(result is OpenCodeProtocolResult.Success)
             val changes = (result as OpenCodeProtocolResult.Success).value
-            assertEquals(listOf("B.kt", "A.kt"), changes.take(2).map { it.diffs.single().file })
-            assertTrue(changes[2].diffs.isEmpty())
-            assertEquals(listOf("limit=50"), seen)
+            assertEquals(listOf("B.kt", "A.kt"), changes.map { it.diffs.single().file })
+            assertEquals(listOf("limit=50", "limit=50&cursor=next+%2B%26"), seen)
         } finally {
             server.stop(0)
         }
@@ -4372,12 +4398,12 @@ class OpenCodeServerProtocolTest {
     @Test
     fun fetchToolPartChangeRejectsInvalidPartId() {
         val result =
-            OpenCodeServerProtocol.fetchToolPartChange(
+            OpenCodeServerProtocol.fetchToolPartChanges(
                 "http://127.0.0.1:1",
                 OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                 "/tmp",
                 "ses_abc123",
-                "msg_not_a_part",
+                OpenCodeToolSelection(mapOf("msg_not_a_part" to "msg_asst")),
             )
         assertEquals(
             OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
@@ -4397,18 +4423,20 @@ class OpenCodeServerProtocolTest {
                 "invalid",
             ),
         )
-        val invalidMessage =
-            OpenCodeServerProtocol.fetchSessionDiffResult(
-                "http://127.0.0.1:1",
-                auth,
-                "/tmp",
-                "ses_valid",
-                "ses_wrong_kind",
+        for (message in listOf("ses_wrong_kind", "msg_", "", " ")) {
+            val invalidMessage =
+                OpenCodeServerProtocol.fetchSessionDiffResult(
+                    "http://127.0.0.1:1",
+                    auth,
+                    "/tmp",
+                    "ses_valid",
+                    message,
+                )
+            assertEquals(
+                OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
+                (invalidMessage as OpenCodeProtocolResult.Failure).kind,
             )
-        assertEquals(
-            OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
-            (invalidMessage as OpenCodeProtocolResult.Failure).kind,
-        )
+        }
     }
 
     @Test

@@ -93,8 +93,25 @@ class OpenCodeDiffNavigationTest {
         )
         assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("msg_answer", "msg_../file")))
         assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("messageByPart", "other")))
+        assertEquals(
+            "call-1.a:b|c+=d",
+            OpenCodeDiffNavigation.parseTarget(tool.replace("call-1", "call-1.a:b|c+=d"))
+                ?.tool
+                ?.messageByPart
+                ?.keys
+                ?.single(),
+        )
         for (invalid in
-            listOf("", "call-1,", "call-1,,call-2", " call-1", "call-1,call-2", "bad id")) {
+            listOf(
+                "",
+                "call-1,",
+                "call-1,,call-2",
+                " call-1",
+                "call-1,call-2",
+                "bad id",
+                "exec:file:1:src/A.kt",
+                "call#1",
+            )) {
             assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("call-1", invalid)))
         }
     }

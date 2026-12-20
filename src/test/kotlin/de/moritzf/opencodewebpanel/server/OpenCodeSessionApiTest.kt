@@ -36,10 +36,19 @@ class OpenCodeSessionApiTest {
                 listOf(
                     "null",
                     "{}",
-                    """{"file":null}""",
-                    """{"file":42}""",
-                    """{"file":""}""",
-                    """{"file":"bad\u0000name"}""",
+                    """{"file":null,"patch":"p"}""",
+                    """{"file":42,"patch":"p"}""",
+                    """{"file":"","patch":"p"}""",
+                    """{"file":"bad\u0000name","patch":"p"}""",
+                    """{"file":"other.kt"}""",
+                    """{"file":"other.kt","patch":null}""",
+                    """{"file":"other.kt","patch":true}""",
+                    """{"file":"other.kt","patch":"p"}""",
+                    """{"file":"other.kt","patch":"p","additions":0,"deletions":0}""",
+                    """{"file":"other.kt","patch":"p","status":"modified"}""",
+                    """{"file":"other.kt","patch":"p","status":"unknown"}""",
+                    """{"file":"other.kt","patch":"p","additions":-1}""",
+                    """{"file":"other.kt","patch":"p","deletions":0.5}""",
                 )) {
                 assertEquals(
                     invalid,
@@ -48,7 +57,7 @@ class OpenCodeSessionApiTest {
                 assertEquals(
                     invalid,
                     fetch(
-                        """{"location":{"directory":"/project"},"data":[{"file":"real.kt"},$entry]}""",
+                        """{"location":{"directory":"/project"},"data":[{"file":"real.kt","patch":"p","additions":0,"deletions":0,"status":"modified"},$entry]}""",
                     ),
                 )
             }
@@ -105,7 +114,8 @@ class OpenCodeSessionApiTest {
                     wireProtocol = protocol,
                 ),
             )
-            for (owners in listOf(mapOf("call_one" to "msg_first"), emptyMap())) {
+            val one = mapOf("call_one" to "msg_first")
+            for (owners in listOf(one, one + ("call_two" to "msg_second"))) {
                 assertEquals(
                     redirected,
                     OpenCodeSessionApi.fetchToolPartChanges(
@@ -113,9 +123,8 @@ class OpenCodeSessionApiTest {
                         "Basic test",
                         "/project",
                         "ses_one",
-                        listOf("call_one"),
+                        OpenCodeToolSelection(owners),
                         wireProtocol = protocol,
-                        messageByPart = owners,
                     ),
                 )
             }
@@ -126,7 +135,9 @@ class OpenCodeSessionApiTest {
                     "Basic test",
                     "/project",
                     "ses_one",
-                    listOf("prt_one"),
+                    OpenCodeToolSelection(
+                        mapOf("prt_one" to "msg_first", "prt_two" to "msg_second"),
+                    ),
                 ),
             )
             assertEquals(0, followed.get())
@@ -197,9 +208,8 @@ class OpenCodeSessionApiTest {
                     "",
                     "/with space",
                     "ses_1",
-                    owners.keys.toList(),
+                    OpenCodeToolSelection(owners),
                     wireProtocol = protocol,
-                    messageByPart = owners,
                 )
             val part =
                 """{"type":"tool","id":"prt_1","messageID":"msg_a","sessionID":"ses_1","tool":"edit",
@@ -225,6 +235,10 @@ class OpenCodeSessionApiTest {
                     message.replace(part, "$part,$part"),
                     message.replace("edit", "read"),
                     message.replace("completed", "error"),
+                    message.replace(""""file":"src/A.kt"""", """"file":null"""),
+                    message.replace(""""patch":"first"""", """"patch":false"""),
+                    message.replace(""""filediff":""", """"files":[],"filediff":"""),
+                    message.replace(""""tool":"edit"""", """"tool":"edit","name":"read""""),
                     """{"data":$message}""",
                 )) {
                 response.set(bad)
@@ -270,10 +284,8 @@ class OpenCodeSessionApiTest {
                     "Basic test",
                     "/project",
                     "ses_1",
-                    owners.keys.toList(),
+                    OpenCodeToolSelection(owners, scripts),
                     wireProtocol = OpenCodeWireProtocol.V2_CLI,
-                    messageByPart = owners,
-                    scriptFiles = scripts,
                 )
             fun change(id: String, file: String) =
                 """{"type":"tool","id":"$id","name":"edit","state":{"status":"completed","metadata":{"files":[{"file":"$file","patch":"patch","additions":1,"deletions":1}]}}}"""
@@ -301,6 +313,11 @@ class OpenCodeSessionApiTest {
                     assistant("msg_a", one.replace("edit", "read"), two),
                     assistant("msg_a", one.replace("edit", "execute"), two),
                     assistant("msg_a", one, two.replace("completed", "running")),
+                    assistant(
+                        "msg_a",
+                        one,
+                        two.replace(""""name":"edit"""", """"tool":"read","name":"edit""""),
+                    ),
                     assistant("msg_a", one, two).replace("assistant", "user"),
                     assistant("msg_a", one, two).replaceFirst("{", """{"data":null,"""),
                     """{"id":"msg_other","data":${assistant("msg_a", one, two)}}""",
@@ -310,6 +327,49 @@ class OpenCodeSessionApiTest {
                 response.set(bad)
                 assertEquals(invalid, fetch(owners))
             }
+            val input = """"input":{"path":"written.kt"}"""
+            fun write(metadata: String) =
+                """{"type":"tool","id":"call_2","name":"write","state":{"status":"completed",$input,"metadata":$metadata}}"""
+            response.set(assistant("msg_a", one, write("{}")))
+            val writeOnly = (fetch(owners) as OpenCodeProtocolResult.Success).value.first()
+            assertEquals("written.kt", writeOnly.fileHint)
+            assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), writeOnly.diffs)
+            val valid = """{"file":"written.kt","patch":"first"}"""
+            for (bad in
+                listOf(
+                    "null",
+                    "false",
+                    "{}",
+                    """{"file":null}""",
+                    """{"file":"\u0000"}""",
+                    """{"relativePath":"another.kt"}""",
+                    """{"file":"","patch":"p"}""",
+                    """{"file":"bad.kt","patch":null}""",
+                    """{"file":"bad.kt","deletions":0.1}""",
+                    """{"file":"bad.kt","status":"unknown"}""",
+                )) {
+                response.set(assistant("msg_a", one, write("""{"files":[$valid,$bad]}""")))
+                assertEquals(bad, invalid, fetch(owners))
+            }
+            for (bad in
+                listOf(
+                    write("null"),
+                    write("""{"files":null}"""),
+                    write("""{"files":[]}"""),
+                    write("""{"filediff":null}"""),
+                    write("""{"filediff":{"patch":"p"}}"""),
+                    write("{}").replace("write", "patch"),
+                    write("{}").replace(input, """"input":{"filePath":"A.kt","path":"B.kt"}"""),
+                )) {
+                response.set(assistant("msg_a", one, bad))
+                assertEquals(bad, invalid, fetch(owners))
+            }
+            val cliPath = """{"file":"src/Main.kt","relativePath":"other.kt","patch":"ok"}"""
+            response.set(assistant("msg_a", one, write("""{"files":[$cliPath]}""")))
+            assertEquals(
+                "src/Main.kt",
+                (fetch(owners) as OpenCodeProtocolResult.Success).value.first().diffs.single().file,
+            )
             val split = owners + ("call_2" to "msg_b")
             response.set(
                 """{"data":[${assistant("msg_b", other, two)},${assistant("msg_a", one)}]}""",
@@ -375,12 +435,15 @@ class OpenCodeSessionApiTest {
             assertEquals(invalid, fetch(owners, mapOf("call_1" to paths.reversed())))
             assertEquals(invalid, fetch(owners, mapOf("call_1" to paths.take(2))))
             val count = requests.size
-            assertEquals(
-                OpenCodeProtocolResult.Failure(
-                    OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
-                ),
-                fetch(mapOf("call_1" to "msg_a/../b")),
-            )
+            for (bad in
+                listOf(emptyMap(), mapOf("call_1" to "msg_"), mapOf("call_1" to "msg_a/../b"))) {
+                assertEquals(
+                    OpenCodeProtocolResult.Failure(
+                        OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
+                    ),
+                    fetch(bad),
+                )
+            }
             assertEquals(count, requests.size)
         } finally {
             server.stop(0)

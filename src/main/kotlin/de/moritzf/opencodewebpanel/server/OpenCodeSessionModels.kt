@@ -11,7 +11,7 @@ internal data class OpenCodeSessionInfo(
 
 /** One file's diff returned by `GET /session/{id}/diff`; [patch] is a unified diff string. */
 internal data class OpenCodeSnapshotFileDiff(
-    val file: String?,
+    val file: String,
     val patch: String?,
     val additions: Long,
     val deletions: Long,

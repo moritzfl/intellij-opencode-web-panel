@@ -98,9 +98,16 @@ internal object OpenCodeApiContract {
     fun isSessionId(value: String): Boolean =
         value.startsWith("ses_") && value.length > 4 && isOpenCodeRecordId(value)
 
-    fun isMessageId(value: String): Boolean = value.startsWith("msg_") && isOpenCodeRecordId(value)
+    fun isMessageId(value: String): Boolean =
+        value.startsWith("msg_") && value.length > 4 && isOpenCodeRecordId(value)
 
-    fun isPartId(value: String): Boolean = value.startsWith("prt_") && isOpenCodeRecordId(value)
+    fun isPartId(value: String): Boolean =
+        value.startsWith("prt_") && value.length > 4 && isOpenCodeRecordId(value)
+
+    // Both timeline adapters send the original call IDs, separated by commas.
+    private val cliCallId = Regex("[A-Za-z0-9_.:|+=-]+")
+
+    fun isCliCallId(value: String): Boolean = cliCallId.matches(value)
 
     fun isPermissionId(value: String): Boolean =
         value.startsWith("per_") && isOpenCodeRecordId(value)
