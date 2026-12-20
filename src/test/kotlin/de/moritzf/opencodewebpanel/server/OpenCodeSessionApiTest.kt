@@ -174,6 +174,80 @@ class OpenCodeSessionApiTest {
     }
 
     @Test
+    fun classicToolReadsVerifyBothAssistantAndPartEnvelopes() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val response = AtomicReference("")
+        val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val path = "/session/ses_1/message"
+        server.createContext(path) { exchange ->
+            requests.add(exchange.requestURI.toString())
+            val bytes = response.get().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val one = mapOf("prt_1" to "msg_a")
+            fun fetch(
+                owners: Map<String, String> = one,
+                protocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+            ) =
+                OpenCodeSessionApi.fetchToolPartChanges(
+                    "http://127.0.0.1:${server.address.port}",
+                    "",
+                    "/with space",
+                    "ses_1",
+                    owners.keys.toList(),
+                    wireProtocol = protocol,
+                    messageByPart = owners,
+                )
+            val part =
+                """{"type":"tool","id":"prt_1","messageID":"msg_a","sessionID":"ses_1","tool":"edit",
+                "state":{"status":"completed","metadata":{"filediff":{"file":"src/A.kt","patch":"first"}}}}"""
+            val message =
+                """{"info":{"sessionID":"ses_1","id":"msg_a","role":"assistant"},"parts":[$part]}"""
+            response.set(message)
+            for (protocol in
+                listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {
+                val changes = (fetch(protocol = protocol) as OpenCodeProtocolResult.Success).value
+                assertEquals("first", changes.single().diffs.single().patch)
+                assertEquals("$path/msg_a?directory=%2Fwith+space", requests.last())
+            }
+            val invalid =
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+            for (bad in
+                listOf(
+                    message.replaceFirst("ses_1", "ses_other"),
+                    message.replaceFirst("msg_a", "msg_other"),
+                    message.replace("assistant", "user"),
+                    message.replace(part, part.replace("msg_a", "msg_other")),
+                    message.replace(part, part.replace("ses_1", "ses_other")),
+                    message.replace(part, "$part,$part"),
+                    message.replace("edit", "read"),
+                    message.replace("completed", "error"),
+                    """{"data":$message}""",
+                )) {
+                response.set(bad)
+                assertEquals(invalid, fetch())
+            }
+            val other =
+                message
+                    .replace("msg_a", "msg_b")
+                    .replace("prt_1", "prt_2")
+                    .replace("first", "second")
+            val both = mapOf("prt_2" to "msg_b", "prt_1" to "msg_a")
+            response.set("[$message,$other]")
+            val changes = (fetch(both) as OpenCodeProtocolResult.Success).value
+            assertEquals(listOf("second", "first"), changes.map { it.diffs.single().patch })
+            assertEquals("$path?directory=%2Fwith+space&limit=50", requests.last())
+            response.set("[$message,$message,$other]")
+            assertEquals(invalid, fetch(both))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun toolChangesStayBoundToTheClickedAssistantEvenWhenCallIdsRecur() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
@@ -229,6 +303,9 @@ class OpenCodeSessionApiTest {
                     assistant("msg_a", one, two.replace("completed", "running")),
                     assistant("msg_a", one, two).replace("assistant", "user"),
                     assistant("msg_a", one, two).replaceFirst("{", """{"data":null,"""),
+                    """{"id":"msg_other","data":${assistant("msg_a", one, two)}}""",
+                    assistant("msg_a", one, two).replaceFirst("{", """{"sessionID":"ses_other","""),
+                    assistant("msg_a", one.replaceFirst("{", """{"messageID":"msg_other","""), two),
                 )) {
                 response.set(bad)
                 assertEquals(invalid, fetch(owners))

@@ -90,6 +90,7 @@ const operations = !identity ? [
   ['/session/{sessionID}/children', 'get', 'session.children'],
   ['/session/{sessionID}/diff', 'get', 'session.diff'],
   ['/session/{sessionID}/message', 'get', 'session.messages'],
+  ['/session/{sessionID}/message/{messageID}', 'get', 'session.message'],
   ['/vcs', 'get', 'vcs.get'],
   ['/vcs/diff', 'get', 'vcs.diff'],
   ['/permission', 'get', 'permission.list'],

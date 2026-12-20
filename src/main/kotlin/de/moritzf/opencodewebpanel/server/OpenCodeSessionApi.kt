@@ -334,20 +334,20 @@ internal object OpenCodeSessionApi {
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
+        val cli = usesCliHttpApi(wireProtocol)
         val validParts = requested.all { partID ->
-            if (usesCliHttpApi(wireProtocol)) partID.isNotBlank() else isPartId(partID)
+            if (cli) partID.isNotBlank() else isPartId(partID)
         }
         val bound = messageByPart.isNotEmpty()
         val validOwners =
             !bound ||
-                (usesCliHttpApi(wireProtocol) &&
-                    messageByPart.keys == requested.toSet() &&
-                    messageByPart.values.all(::isMessageId))
+                (messageByPart.keys == requested.toSet() && messageByPart.values.all(::isMessageId))
         if (
             !isSessionId(sessionID) ||
                 !validParts ||
                 !validOwners ||
                 directory.isBlank() ||
+                (!cli && scriptFiles.isNotEmpty()) ||
                 scriptFiles.any { (id, files) -> id !in messageByPart || files.isEmpty() }
         ) {
             return OpenCodeProtocolResult.Failure(
@@ -365,15 +365,22 @@ internal object OpenCodeSessionApi {
         fun collect(array: JsonArray): Boolean {
             for (element in array) {
                 val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                val messageID = message.stringMember("id")
+                val info = if (cli) message else message.objectMember("info")
+                val messageID = info?.stringMember("id")
                 if (bound) {
                     if (messageID == null || messageID !in owners) continue
                     // Two partial copies of the same assistant must not combine into one group.
-                    if (!seenOwners.add(messageID) || message.stringMember("type") != "assistant")
+                    if (
+                        !seenOwners.add(messageID) ||
+                            info.stringMember(if (cli) "type" else "role") != "assistant" ||
+                            (!cli || info.has("sessionID")) &&
+                                info.stringMember("sessionID") != sessionID ||
+                            message.has(if (cli) "parts" else "content")
+                    )
                         return false
                 }
                 val parts =
-                    message.get("parts")?.takeIf { !bound && it.isJsonArray }?.asJsonArray
+                    message.get("parts")?.takeIf { (!bound || !cli) && it.isJsonArray }?.asJsonArray
                         ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
                         ?: continue
                 for (partElement in parts) {
@@ -381,7 +388,15 @@ internal object OpenCodeSessionApi {
                     val id = part.stringMember("id") ?: continue
                     if (bound) {
                         if (messageByPart[id] != messageID) continue
-                        if (id in found || part.stringMember("type") != "tool") return false
+                        if (
+                            id in found ||
+                                part.stringMember("type") != "tool" ||
+                                (!cli || part.has("sessionID")) &&
+                                    part.stringMember("sessionID") != sessionID ||
+                                (!cli || part.has("messageID")) &&
+                                    part.stringMember("messageID") != messageID
+                        )
+                            return false
                         val recorded = scriptFiles[id]
                         if (recorded != null) {
                             found[id] = recordedScriptChanges(part, recorded) ?: return false
@@ -391,7 +406,7 @@ internal object OpenCodeSessionApi {
                         // Only ordinary edits can arrive without a script manifest. Never
                         // interpret a changed execute or a read tool as a completed edit.
                         if (
-                            part.stringMember("name") !in fileTools ||
+                            part.stringMember(if (cli) "name" else "tool") !in fileTools ||
                                 part.objectMember("state")?.stringMember("status") != "completed"
                         )
                             return false
@@ -409,21 +424,30 @@ internal object OpenCodeSessionApi {
             )
         }
 
-        if (usesCliHttpApi(wireProtocol)) {
-            // A single row and most groups belong to one assistant message. A direct read avoids
-            // transferring the entire intervening conversation a second time for an older click.
-            val owner = owners.singleOrNull()
-            if (owner != null) {
-                val url = "$root/api/session/$sessionID/message/$owner"
-                val response =
-                    httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
-                if (response is OpenCodeProtocolResult.Failure) return response
-                val message =
-                    responseObject((response as OpenCodeProtocolResult.Success).value)
-                        ?: return invalidBody
-                if (!collect(JsonArray().apply { add(message) })) return invalidBody
-                return result()
-            }
+        val directoryParam =
+            "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+        // A single row and most groups belong to one assistant message. A direct read avoids
+        // transferring the entire intervening conversation a second time for an older click.
+        val owner = owners.singleOrNull()
+        if (owner != null) {
+            val url =
+                if (cli) "$root/api/session/$sessionID/message/$owner"
+                else "$root/session/$sessionID/message/$owner?$directoryParam"
+            val response =
+                httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+            if (response is OpenCodeProtocolResult.Failure) return response
+            val body =
+                parseJsonObject((response as OpenCodeProtocolResult.Success).value)
+                    ?: return invalidBody
+            val message =
+                if (body.has("data")) {
+                    if (!cli || body.has("id") || body.has("content")) return invalidBody
+                    body.objectMember("data") ?: return invalidBody
+                } else body
+            if (!collect(JsonArray().apply { add(message) })) return invalidBody
+            return result()
+        }
+        if (cli) {
             var cursor: String? = null
             val cursors = mutableSetOf<String>()
             repeat(MESSAGE_PAGE_MAX) {
@@ -464,9 +488,8 @@ internal object OpenCodeSessionApi {
             }
             return result()
         }
-        val directoryParam =
-            "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         var before: String? = null
+        val cursors = mutableSetOf<String>()
         repeat(MESSAGE_PAGE_MAX) {
             val beforeParam =
                 before
@@ -490,10 +513,11 @@ internal object OpenCodeSessionApi {
                             ?: return OpenCodeProtocolResult.Failure(
                                 OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                             )
-                    collect(array)
+                    if (!collect(array)) return invalidBody
                     if (remaining.isEmpty()) return result()
                     before = page.value.second?.takeIf { it.isNotBlank() }
-                    if (before == null) return result()
+                    val next = before ?: return result()
+                    if (array.isEmpty || !cursors.add(next)) return invalidBody
                 }
             }
         }
