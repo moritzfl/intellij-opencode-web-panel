@@ -232,6 +232,7 @@ class OpenCodeSolidNavigationLiveTest {
                 ) == "true"
             }
             Thread.sleep(1_500)
+            OpenCodeJcefTestHelper.assertPanelContextMenuSuppressed(browser)
             val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
             val response =
                 OpenCodeHttpTransport.httpPostJsonResponse(

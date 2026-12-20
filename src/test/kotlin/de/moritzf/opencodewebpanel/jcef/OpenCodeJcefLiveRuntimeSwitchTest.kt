@@ -14,7 +14,6 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.ComponentManagerEx
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.impl.FileEditorManagerImpl
-import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.keymap.impl.ActionProcessor
 import com.intellij.openapi.project.ProjectManager
@@ -47,7 +46,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.isSuccessfulOpenCodeDocumentLoad
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserContextMenuHandler
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserShortcutHandler
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanel
@@ -81,7 +79,6 @@ import javax.swing.KeyStroke
 import javax.swing.SwingUtilities
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
-import org.cef.callback.CefMenuModel
 import org.cef.handler.CefLoadHandlerAdapter
 import org.cef.network.CefRequest
 import org.junit.After
@@ -308,7 +305,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         } as OpenCodeServerBackend
 
     @Test
-    fun clipboardPasteUsesIdeActionAndContextMenuWithCaretUndoAndImages() {
+    fun clipboardPasteUsesIdeShortcutsWithCaretUndoAndImages() {
         val lifetime =
             Disposer.newCheckedDisposable().also { Disposer.register(disposable.disposable, it) }
         // Keep X11 selection ownership and native image encoders out of the IDE-to-composer test.
@@ -318,7 +315,6 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         settings.enableChatFileDrop = true
         val backend = browserBackend()
         lateinit var pasteHandler: OpenCodeFileDropHandler
-        lateinit var menu: OpenCodeBrowserContextMenuHandler
         val browser =
             open(
                 origins[0],
@@ -334,14 +330,12 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             { lifetime.isDisposed },
                             disposable.disposable,
                             waylandClipboardReader = null,
-                            ideClipboardContents = { clipboard.getContents(null) },
+                            clipboardContents = { clipboard.getContents(null) },
                         )
                     assertTrue(pasteHandler.isResultChannelAvailable())
                     pasteHandler.install()
                     OpenCodeBrowserShortcutHandler(it, backend, disposable.disposable)
                         .install(pasteHandler::paste, {})
-                    menu = OpenCodeBrowserContextMenuHandler(pasteHandler::paste)
-                    it.jbCefClient.addContextMenuHandler(menu, it.cefBrowser)
                 },
             )
         val keymap = KeymapManager.getInstance().activeKeymap
@@ -372,48 +366,35 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             )
             fun paste(
                 value: Transferable,
-                viaMenu: Boolean = false,
                 shortcut: KeyboardShortcut = remapped,
             ) {
                 ApplicationManager.getApplication().invokeAndWait {
                     clipboard.setContents(value, null)
-                    if (viaMenu) {
-                        assertTrue(
-                            menu.onContextMenuCommand(
-                                browser.cefBrowser,
-                                browser.cefBrowser.mainFrame,
-                                null,
-                                CefMenuModel.MenuId.MENU_ID_PASTE,
-                                0,
-                            ),
+                    // ApplicationRule's JFrame cannot acquire OS focus reliably. Supply that
+                    // component to the real IDE shortcut resolver, then run its selected
+                    // action.
+                    val event =
+                        KeyEvent(
+                            component,
+                            KeyEvent.KEY_PRESSED,
+                            System.currentTimeMillis(),
+                            shortcut.firstKeyStroke.modifiers,
+                            shortcut.firstKeyStroke.keyCode,
+                            KeyEvent.CHAR_UNDEFINED,
                         )
-                    } else {
-                        // ApplicationRule's JFrame cannot acquire OS focus reliably. Supply that
-                        // component to the real IDE shortcut resolver, then run its selected
-                        // action.
-                        val event =
-                            KeyEvent(
-                                component,
-                                KeyEvent.KEY_PRESSED,
-                                System.currentTimeMillis(),
-                                shortcut.firstKeyStroke.modifiers,
-                                shortcut.firstKeyStroke.keyCode,
-                                KeyEvent.CHAR_UNDEFINED,
-                            )
-                        val dispatcher = IdeEventQueue.getInstance().keyEventDispatcher
-                        dispatcher.context.inputEvent = event
-                        dispatcher.context.dataContext =
-                            DataManager.getInstance().getDataContext(component)
-                        try {
-                            dispatcher.updateCurrentContext(component, shortcut)
-                            assertSame(component, dispatcher.context.foundComponent)
-                            assertTrue(
-                                "IDE resolves the remapped Paste shortcut",
-                                dispatcher.processAction(event, object : ActionProcessor() {}),
-                            )
-                        } finally {
-                            dispatcher.context.clear()
-                        }
+                    val dispatcher = IdeEventQueue.getInstance().keyEventDispatcher
+                    dispatcher.context.inputEvent = event
+                    dispatcher.context.dataContext =
+                        DataManager.getInstance().getDataContext(component)
+                    try {
+                        dispatcher.updateCurrentContext(component, shortcut)
+                        assertSame(component, dispatcher.context.foundComponent)
+                        assertTrue(
+                            "IDE resolves the remapped Paste shortcut",
+                            dispatcher.processAction(event, object : ActionProcessor() {}),
+                        )
+                    } finally {
+                        dispatcher.context.clear()
                     }
                 }
             }
@@ -501,8 +482,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     null,
                 )
             paste(StringSelection("A"), shortcut = defaultPaste)
-            paste(StringSelection("B"), viaMenu = true)
-            OpenCodeJcefTestHelper.awaitCondition("ordered shortcut and menu pastes") {
+            paste(StringSelection("B"))
+            OpenCodeJcefTestHelper.awaitCondition("ordered default and remapped shortcut pastes") {
                 draft() == "before NEW afterAB"
             }
             assertEquals("3", evaluate(browser, "window.__pasteEvents"))
@@ -550,7 +531,6 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             else -> throw UnsupportedFlavorException(flavor)
                         }
                 },
-                viaMenu = true,
             )
             OpenCodeJcefTestHelper.awaitCondition("screenshot clipboard attachment") {
                 attachmentNames().count { it.startsWith("pasted-image-") } == 1
@@ -592,8 +572,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     fun waylandPasteSharesDestinationGuardsAndPlainInputFallback() {
         val lifetime =
             Disposer.newCheckedDisposable().also { Disposer.register(disposable.disposable, it) }
-        val clipboard = CopyPasteManager.getInstance()
-        val originalClipboard = clipboard.contents
+        val staleClipboard = StringSelection("stale X11 text")
         val settings = OpenCodeSettingsState.getInstance()
         val wasEnabled = settings.enableChatFileDrop
         settings.enableChatFileDrop = true
@@ -607,7 +586,6 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         val blocked = AtomicReference<CountDownLatch?>()
         val started = CountDownLatch(1)
         lateinit var pasteHandler: OpenCodeFileDropHandler
-        lateinit var menu: OpenCodeBrowserContextMenuHandler
         val browser =
             open(
                 origins[0],
@@ -634,18 +612,15 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                                 }
                                 result.get()
                             },
+                            clipboardContents = { staleClipboard },
                         )
                     pasteHandler.install()
-                    menu = OpenCodeBrowserContextMenuHandler(pasteHandler::paste)
                 },
             )
         try {
             OpenCodeJcefTestHelper.awaitCondition("Wayland paste composer") {
                 evaluate(browser, "!!document.querySelector('main [contenteditable=true]')") ==
                     "true"
-            }
-            ApplicationManager.getApplication().invokeAndWait {
-                clipboard.setContents(StringSelection("stale X11 text"))
             }
             evaluate(
                 browser,
@@ -656,15 +631,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 getSelection().removeAllRanges(); getSelection().addRange(range); return true;
             })()""",
             )
-            ApplicationManager.getApplication().invokeAndWait {
-                menu.onContextMenuCommand(
-                    browser.cefBrowser,
-                    browser.cefBrowser.mainFrame,
-                    null,
-                    CefMenuModel.MenuId.MENU_ID_PASTE,
-                    0,
-                )
-            }
+            ApplicationManager.getApplication().invokeAndWait { pasteHandler.paste() }
             fun draft() =
                 evaluate(
                     browser,
@@ -728,15 +695,17 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 evaluate(browser, fieldText).contains("stale X11 text")
             }
             val beforeDisable = reads.get()
+            // Disabled handling delegates to Chromium. Keep the system clipboard out of the page.
+            evaluate(
+                browser,
+                "window.addEventListener('paste', e => { e.preventDefault(); e.stopImmediatePropagation() }, { capture: true, once: true })",
+            )
             settings.enableChatFileDrop = false
             ApplicationManager.getApplication().invokeAndWait { pasteHandler.paste() }
             assertEquals(beforeDisable, reads.get())
         } finally {
             blocked.get()?.countDown()
-            ApplicationManager.getApplication().invokeAndWait {
-                clipboard.setContents(originalClipboard ?: StringSelection(""))
-                settings.enableChatFileDrop = wasEnabled
-            }
+            settings.enableChatFileDrop = wasEnabled
         }
     }
 

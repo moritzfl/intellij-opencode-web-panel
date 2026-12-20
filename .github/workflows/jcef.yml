@@ -64,7 +64,7 @@ jobs:
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.panelInjectionLifecycleDeliversHeartbeatsAndRemovesDisabledPatches' \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.homeRouteSurvivesRepeatedBackendBrowserReplacement' \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.editorTransfersKeepRealComposerDraftAndCallbacksWithoutReload' \
-            --tests '*OpenCodeJcefLiveRuntimeSwitchTest.clipboardPasteUsesIdeActionAndContextMenuWithCaretUndoAndImages' \
+            --tests '*OpenCodeJcefLiveRuntimeSwitchTest.clipboardPasteUsesIdeShortcutsWithCaretUndoAndImages' \
             --tests '*OpenCodeJcefLiveRuntimeSwitchTest.waylandPasteSharesDestinationGuardsAndPlainInputFallback'
       - name: Reject skipped integration tests
         run: |

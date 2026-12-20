@@ -647,6 +647,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
         browser.jbCefClient.addRequestHandler(requestHandler, browser.cefBrowser)
         browser.jbCefClient.addLoadHandler(loadHandler, browser.cefBrowser)
+        browser.jbCefClient.addContextMenuHandler(
+            OpenCodeBrowserContextMenuHandler,
+            browser.cefBrowser,
+        )
         // onAddressChange also fires for the SPA's history-API route changes, which full-load
         // handlers never see.
         browser.jbCefClient.addDisplayHandler(
@@ -1085,13 +1089,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             )
         fileDropHandler.install()
         shortcutHandler.install(fileDropHandler::paste, ::togglePermissionAutoAccept)
-        browser.jbCefClient.addContextMenuHandler(
-            OpenCodeBrowserContextMenuHandler(
-                fileDropHandler::paste,
-                fileDropHandler::canBridgePaste,
-            ),
-            browser.cefBrowser,
-        )
         rendererHeartbeatQuery.addHandler { visibility ->
             rendererWatchdog.handleHeartbeat(visibility)
             if (lastPanelRecovery != null) {

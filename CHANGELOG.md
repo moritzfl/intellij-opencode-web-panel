@@ -10,6 +10,8 @@
   or a directory to reveal it in Project View. **Alt/Ctrl/Cmd+Click** and non-primary clicks keep
   OpenCode's native behavior, including folder expansion. This applies to Rune, Solid, and OpenCode
   1.x. Enter on a focused Rune file or change follows the same convention.
+- The panel hides Chromium's right-click menu, including its Paste entry. OpenCode's own
+  menus and the IDE Paste shortcut remain available.
 
 ### Fixed
 

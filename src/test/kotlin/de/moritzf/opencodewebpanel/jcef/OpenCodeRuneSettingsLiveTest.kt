@@ -314,6 +314,7 @@ class OpenCodeRuneSettingsLiveTest {
             // The panel boots Home and finishes its open-project navigation before accepting a
             // test-selected session route. Loading earlier lets that initial navigation win.
             Thread.sleep(1_500)
+            OpenCodeJcefTestHelper.assertPanelContextMenuSuppressed(browser)
             val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
             fun post(path: String, body: String): JsonObject {
                 val response =

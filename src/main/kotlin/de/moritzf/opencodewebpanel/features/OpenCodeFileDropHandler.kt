@@ -42,6 +42,17 @@ internal fun createOpenCodeDropPreparationExecutor() =
         1,
     )
 
+private fun readClipboardContents(wayland: Boolean): Transferable? {
+    // Wayland AWT can be fresher than the IDE history. On macOS, incidental native
+    // flavor reads can disturb JCEF IME, so prefer the IDE clipboard there.
+    fun system() = runCatching {
+        Toolkit.getDefaultToolkit().systemClipboard.getContents(null)
+    }
+        .getOrNull()
+    fun ide() = runCatching { CopyPasteManager.getInstance().contents }.getOrNull()
+    return if (wayland) system() ?: ide() else ide() ?: system()
+}
+
 internal class OpenCodeFileDropHandler(
     private val project: Project,
     private val browser: JBCefBrowser,
@@ -52,8 +63,8 @@ internal class OpenCodeFileDropHandler(
     private val parentDisposable: Disposable,
     private val waylandClipboardReader: (() -> OpenCodeWaylandClipboard.Result)? =
         if (OpenCodeWaylandClipboard.isWaylandSession()) OpenCodeWaylandClipboard::read else null,
-    private val ideClipboardContents: () -> Transferable? = {
-        CopyPasteManager.getInstance().contents
+    private val clipboardContents: () -> Transferable? = {
+        readClipboardContents(waylandClipboardReader != null)
     },
 ) {
     private val dropResultQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
@@ -380,15 +391,14 @@ internal class OpenCodeFileDropHandler(
         return browser.component.topLevelAncestor?.takeIf { it.isShowing }
     }
 
-    /** Single entry point for the IDE Paste action and Chromium's context-menu Paste. EDT only. */
+    /** IDE Paste action. EDT only. */
     fun paste() {
         if (isDisposed()) return
         if (!canBridgePaste() || !pasteClipboardData()) nativePaste()
     }
 
-    fun canBridgePaste(): Boolean =
-        !isDisposed() &&
-            OpenCodeSettingsState.getInstance().enableChatFileDrop &&
+    private fun canBridgePaste(): Boolean =
+        OpenCodeSettingsState.getInstance().enableChatFileDrop &&
             dropResultQuery.isAvailable &&
             OpenCodeServerProtocol.isOpenCodeServerPage(
                 serverManager.getBrowserUrl(),
@@ -401,15 +411,15 @@ internal class OpenCodeFileDropHandler(
     }
 
     private fun pasteClipboardData(): Boolean {
-        val transferables = clipboardTransferables()
+        val contents = clipboardContents()
         val files =
-            transferables
-                .flatMap { clipboardFiles(it) }
-                .distinctBy { it.toPath().toAbsolutePath().normalize() }
+            contents?.let(::clipboardFiles).orEmpty().distinctBy {
+                it.toPath().toAbsolutePath().normalize()
+            }
         val pendingImages =
             if (files.isEmpty()) {
                 pendingImages(
-                    transferables,
+                    contents,
                     fileNamePrefix = "pasted-image",
                     warningDescription = "pasted image",
                 )
@@ -420,7 +430,7 @@ internal class OpenCodeFileDropHandler(
         // payload, preserving an oversized result as distinct from an unavailable flavor.
         val textResult =
             if (files.isEmpty() && pendingImages.isEmpty()) {
-                transferables.firstNotNullOfOrNull { droppedTextPayloadResult(it) }
+                contents?.let(::droppedTextPayloadResult)
             } else null
         if (textResult === OpenCodeClipboardText.ReadResult.TooLarge) {
             showFileDropWarning(
@@ -510,7 +520,7 @@ internal class OpenCodeFileDropHandler(
         preparationExecutor.execute {
             if (isDisposed()) return@execute
             // Capture above precedes this slow read. Keep the same ordered worker, destination
-            // checks and acknowledgement for shortcut/menu paste on every platform.
+            // checks and acknowledgement for the Paste action on every platform.
             val wayland = if (clipboardPaste) waylandClipboardReader?.invoke() else null
             if (
                 wayland === OpenCodeWaylandClipboard.Result.TooLarge ||
@@ -655,18 +665,18 @@ internal class OpenCodeFileDropHandler(
         // The file checks that decide whether this image flavor is incidental run later on the
         // pooled preparation thread; only capture the Transferable's image on the EDT here.
         return pendingImages(
-            listOf(transferable),
+            transferable,
             fileNamePrefix = "dropped-image",
             warningDescription = "dropped image",
         )
     }
 
     private fun pendingImages(
-        transferables: List<Transferable>,
+        transferable: Transferable?,
         fileNamePrefix: String,
         warningDescription: String,
     ): List<PendingDroppedImage> {
-        val image = transferables.firstNotNullOfOrNull(::transferableImage) ?: return emptyList()
+        val image = transferable?.let(::transferableImage) ?: return emptyList()
         return listOf(PendingDroppedImage(image, fileNamePrefix, warningDescription))
     }
 
@@ -708,24 +718,6 @@ internal class OpenCodeFileDropHandler(
     private fun clipboardFiles(transferable: Transferable): List<File> {
         return runCatching { FileCopyPasteUtil.getFileList(transferable).orEmpty() }
             .getOrDefault(emptyList())
-    }
-
-    private fun clipboardTransferables(): List<Transferable> {
-        // Native Wayland AWT can have fresher contents than the IDE clipboard-history cache.
-        // Keep macOS on CopyPasteManager: incidental native flavor reads can disturb JCEF IME.
-        if (waylandClipboardReader != null) {
-            val systemClipboard = runCatching {
-                Toolkit.getDefaultToolkit().systemClipboard.getContents(null)
-            }
-                .getOrNull()
-            if (systemClipboard != null) return listOf(systemClipboard)
-        }
-        val ideClipboard = runCatching(ideClipboardContents).getOrNull()
-        if (ideClipboard != null) return listOf(ideClipboard)
-        return listOfNotNull(
-            runCatching { Toolkit.getDefaultToolkit().systemClipboard.getContents(null) }
-                .getOrNull(),
-        )
     }
 
     private fun selectDroppedFiles(files: List<File>): DroppedFileSelection {
