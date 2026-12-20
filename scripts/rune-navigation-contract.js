@@ -325,6 +325,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
       if (phase === 'held' || phase === 'early') await tab.keyboard.down('Alt');
       await tab.mouse.down();
       if (phase === 'early') await tab.keyboard.up('Alt');
+      if (phase === 'between') await tab.keyboard.press('Alt');
       if (phase === 'late') await tab.keyboard.down('Alt');
       await tab.mouse.up();
       if (phase === 'held' || phase === 'late') await tab.keyboard.up('Alt');
@@ -334,21 +335,23 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
       await popup.waitForURL(web, { timeout: 8000 });
       await popup.close();
     };
-    for (const phase of ['early', 'held', 'late']) {
+    for (const phase of ['early', 'between', 'held', 'late']) {
       const positions = await startMixed(phase === 'late');
-      if (phase === 'early') {
+      const released = phase === 'early' || phase === 'between';
+      if (released) {
         await activate(positions[2], phase);
         await tab.waitForFunction(() => window.__externalCalls.length, null, { timeout: 8000 });
       } else await nativeWeb(() => activate(positions[2], phase));
       const actual = await snapshot();
-      const routed = phase === 'early' ? actual.external : webRequests;
+      const routed = released ? actual.external : webRequests;
       assert(!actual.files.length && !actual.code.length && !reads.length &&
         JSON.stringify(routed) === JSON.stringify([web]) &&
-        (phase === 'early' ? !webRequests.length : !actual.external.length),
+        (released ? !webRequests.length : !actual.external.length),
       `Mixed web ${phase}: ${JSON.stringify({ actual, reads, webRequests })}`);
     }
     for (const [label, phase, settings] of [
       ['early release', 'early', [false]], ['late modifier', 'late', [true]],
+      ['modifier during press', 'between', [true]],
       ['code disabled', '', [false, false]], ['external only', '', [false, false, false]],
     ]) {
       const positions = await startMixed(...settings);

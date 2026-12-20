@@ -416,6 +416,8 @@ internal object OpenCodeRuneLinkScripts {
               runeAnchorState.observer = new MutationObserver(queueRuneAnchorCache);
               runeAnchorState.observer.observe(document.documentElement || document, { childList: true, subtree: true });
             }
+            const localGesture = gesture => channel === 'file' && (gesture.markdown || gesture.output ||
+              (gesture.anchor && (runeFileTreeRow(gesture.anchor) || runeLocalHref(gesture.anchor))));
             const notePointer = (event) => {
               const gesture = state.gesture;
               if (!gesture || gesture.kind !== 'pointer' ||
@@ -423,10 +425,7 @@ internal object OpenCodeRuneLinkScripts {
               if (gesture.revision !== linkIntent.sessionRevision) gesture.cancelled = true;
               // File-browser rows preserve native intent through early modifier release. Ordinary
               // links retain their established click-time ownership contract.
-              if (channel === 'file' && (gesture.markdown || gesture.output || (gesture.anchor &&
-                  (runeFileTreeRow(gesture.anchor) || runeLocalHref(gesture.anchor))))) {
-                gesture.modified = gesture.modified || runeModifiedEvent(event);
-              }
+              if (localGesture(gesture)) gesture.modified ||= runeModifiedEvent(event);
               if (Math.abs(event.clientX - gesture.x) > 8 || Math.abs(event.clientY - gesture.y) > 8) {
                 // Unmodified IDE-owned file rows use final route/identity/rectangle checks instead
                 // of this blanket rejection. Ordinary links and native modified rows keep it.
@@ -522,6 +521,11 @@ internal object OpenCodeRuneLinkScripts {
               if (state.gesture?.kind === 'pointer') state.gesture.cancelled = true;
             });
             window.addEventListener('keydown', (event) => {
+              const gesture = state.gesture;
+              if (gesture && !gesture.clickConsumed && localGesture(gesture) && runeModifiedEvent(event)) {
+                if (gesture.kind === 'pointer') gesture.modified = true;
+                else if (state.heldEnter?.channel === channel) nativeHeldEnter(event);
+              }
               if (event.key !== 'Tab' && event.key !== 'Escape') return;
               state.heldEnter = null;
               if (state.gesture?.kind === 'keyboard') state.gesture = null;

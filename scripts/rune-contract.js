@@ -702,21 +702,22 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         const counts = () => modifierPage.evaluate(() => ({
           calls: window.__diffCalls.slice(), releases: window.__releases, reads: window.__historyReads,
         }));
-        const clickAndRead = async (key, down = '', up = down) => {
+        const clickAndRead = async (key, down = '', up = down, between = '') => {
           const { x, y, expanded } = await point(key);
           const initial = await counts();
           const before = initial.calls.length;
-          const label = `${platform} ${down || 'plain'}→${up || 'plain'} ${key}`;
+          const label = `${platform} ${down || 'plain'}→${between ? between + '→' : ''}${up || 'plain'} ${key}`;
           await modifierPage.mouse.move(x, y);
           if (down) await modifierPage.keyboard.down(down);
           await modifierPage.mouse.down();
+          if (between) await modifierPage.keyboard.press(between);
           if (down !== up) {
             if (down) await modifierPage.keyboard.up(down);
             if (up) await modifierPage.keyboard.down(up);
           }
           await modifierPage.mouse.up();
           if (up) await modifierPage.keyboard.up(up);
-          if (!down && !up) {
+          if (!down && !up && !between) {
             try {
               await modifierPage.waitForFunction(count => window.__diffCalls.length >= count,
                 before + 1, { timeout: 15000 });
@@ -739,10 +740,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
             { key, expanded }, { timeout: 5000 });
           }
           // A native Control-click can put Rune's context menu in front of the canvas.
-          if (down || up) await modifierPage.keyboard.press('Escape');
+          if (down || up || between) await modifierPage.keyboard.press('Escape');
           const after = await point(key);
           const { releases, reads, calls } = await counts();
-          if (down || up) {
+          if (down || up || between) {
             assert(releases === initial.releases + 1 && reads === initial.reads && calls.length === before,
               `${label}: modified gesture did not stay native ${JSON.stringify({ initial, releases, reads, calls })}`);
           } else {
@@ -788,6 +789,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
 
         await clickAndRead(`/head/tool-${modifierEditID}`, '', 'Alt');
         await clickAndRead(`/head/tool-${modifierWriteID}`, 'Alt', '');
+        await clickAndRead(`/head/tool-${modifierPatchID}`, '', '', 'Alt');
 
         await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
         await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -802,6 +804,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         const keyboardReviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
           .filter({ hasText: 'README.md' }).first();
         await keyboardReviewRow.waitFor({ timeout: 15000 });
+        await point(reviewRow);
         const keyboardBefore = await modifierPage.evaluate(() => {
           const row = [...document.querySelectorAll('#review-tree-rows button[role="treeitem"]')]
             .find(element => element.textContent === 'README.md');
@@ -899,6 +902,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           element.dispatchEvent(keyup());
           element.removeEventListener('keydown', nativeListener);
           element.removeEventListener('click', nativeListener);
+          element.dispatchEvent(keydown(false));
+          element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true, bubbles: true }));
+          element.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', bubbles: true }));
+          element.dispatchEvent(keyup());
           return {
             before, first, afterClick, afterRepeat, afterSecondPress, nativeModified,
             modifiedDelta: window.__diffCalls.length - afterSecondPress,
@@ -1015,6 +1022,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         assert(afterKeyUp === pendingBefore + 1 && afterIndependent === afterKeyUp + 1,
           `${platform} retained pending click blocked independent activation: ${JSON.stringify({ pendingBefore, afterKeyUp, afterIndependent })}`);
 
+        await point('/inner/file-header');
         const nativeOverlay = await modifierPage.evaluate(() => {
           const header = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
             .find(button => button._a11yPath?.endsWith('/inner/file-header'));
@@ -1052,6 +1060,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           nativeOverlay.native >= 2,
           `${platform} Rune diff stole an overlapping native control: ${JSON.stringify(nativeOverlay)}`);
 
+        // The previous gesture reached Rune and can animate the disclosure or replace
+        // its mirror node. Sample its current position before testing the hidden overlay.
+        await point('/inner/file-header');
         const hiddenOverlay = await modifierPage.evaluate(() => {
           const header = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
             .find(button => button._a11yPath?.endsWith('/inner/file-header'));
@@ -4041,6 +4052,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         element.dispatchEvent(keyup());
         element.removeEventListener('keydown', nativeListener);
         element.removeEventListener('click', nativeListener);
+        element.dispatchEvent(keydown(false));
+        element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', altKey: true, bubbles: true }));
+        element.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', bubbles: true }));
+        element.dispatchEvent(keyup());
         return {
           before, first, afterClick, afterRepeat, afterSecondPress, expandedAfterHeld,
           expandedAfterModified, literalPaths, nativeModified,
@@ -4112,6 +4127,14 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await assertExpanded('toolkit', false);
       assert(await files.evaluate(() => window.__fileCalls.length) === directoryCallsBefore,
         'Modified-to-plain directory click also revealed Project View');
+      for (const expanded of [true, false]) {
+        await files.mouse.down();
+        await files.keyboard.press(primaryModifier);
+        await files.mouse.up();
+        await assertExpanded('toolkit', expanded);
+        assert(await files.evaluate(() => window.__fileCalls.length) === directoryCallsBefore,
+          'A modifier released during a directory press also revealed Project View');
+      }
 
       const pointForRow = (text = 'toolkit') => row(text).evaluate(element => {
         const rect = element.getBoundingClientRect();

@@ -166,6 +166,12 @@ internal object OpenCodeRuneNavigationScripts {
                 window.addEventListener('pagehide', reset);
                 window.addEventListener('keydown', event => {
                   if (event.key === 'Tab' || event.key === 'Escape') { reset(); return; }
+                  // A modifier can be pressed and released between two pointer events,
+                  // or while Enter is held without an intervening repeat.
+                  if (modified(event)) {
+                    if (pointer) pointer.modified = true;
+                    if (held) held.modified = true;
+                  }
                   if (event.key !== 'Enter') return;
                   if (event.repeat) {
                     if (held) {
