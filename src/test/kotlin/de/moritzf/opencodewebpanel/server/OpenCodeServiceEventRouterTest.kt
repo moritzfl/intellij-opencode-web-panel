@@ -5,11 +5,11 @@ import org.junit.Test
 
 class OpenCodeServiceEventRouterTest {
     @Test
-    fun movesToUnboundLocationsInvalidateOpenPanelsWithoutPublishingForeignEvents() {
+    fun movedAndDeletedSessionsInvalidateOpenPanelsWithoutPublishingForeignEvents() {
         val invalidated = mutableListOf<String>()
         val listener =
             object : OpenCodeGlobalEventListener {
-                override fun sessionMoved(backendId: String, sessionID: String) {
+                override fun sessionInvalidated(backendId: String, sessionID: String) {
                     invalidated.add("$backendId:$sessionID")
                 }
 
@@ -30,7 +30,18 @@ class OpenCodeServiceEventRouterTest {
                 ),
             ),
         )
-        assertEquals(listOf("a:ses_1", "b:ses_1"), invalidated)
+        for (type in listOf("session.deleted", "session.moved")) {
+            OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_2","type":"$type","data":{"sessionID":"ses_2"}}""",
+                    null,
+                    router::resolveLocation,
+                )
+                ?.let(router::eventReceived)
+        }
+        assertEquals(
+            listOf("a:ses_1", "b:ses_1", "a:ses_2", "b:ses_2", "a:ses_2", "b:ses_2"),
+            invalidated,
+        )
     }
 
     @Test

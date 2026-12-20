@@ -115,6 +115,11 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
+    fun navigationInvalidationIsMissingWhenDisabled() {
+        assertNull(OpenCodeBrowserSnippets.buildInvalidateNavigationScript(false))
+    }
+
+    @Test
     fun buildCodeNavigationScriptIsMissingWhenDisabled() {
         assertNull(
             OpenCodeSolidFrontend.buildCodeNavigationScript(

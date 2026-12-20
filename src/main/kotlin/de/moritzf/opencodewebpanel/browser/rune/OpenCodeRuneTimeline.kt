@@ -258,9 +258,8 @@ internal object OpenCodeRuneTimeline {
           let directory, full;
           const sessionDirectory = async () => {
             if (directory) return directory;
-            const { data } = await read(root);
-            if (!current() || data?.id !== session || !data.location?.directory) return '';
-            return directory = data.location.directory;
+            const path = await readSessionDirectory(session, options.signal);
+            return current() ? directory = path : '';
           };
           const params = new URLSearchParams({ limit: '${OpenCodeApiContract.MESSAGE_PAGE_LIMIT}' });
           for (let page = 0; page < ${OpenCodeApiContract.MESSAGE_PAGE_MAX}; page++) {
@@ -298,8 +297,9 @@ internal object OpenCodeRuneTimeline {
               const { messageID } = owner;
               if (hit.kind === 'turn') return { messageID, partID: '', frontend: 'rune-turn' };
               const summary = hit.kind === 'summary';
+              if (!summary && !await sessionDirectory()) return null;
               const parts = summary ? [...owner.changes.keys()]
-                : timelineFileParts(hit, owner.runs.get(hit.run), await sessionDirectory());
+                : timelineFileParts(hit, owner.runs.get(hit.run), directory);
               if (!parts?.length) return summary ? { native: true } : null;
               if (!parts.every(id => owner.changes.has(id))) return null;
               // Recheck the ordered raw paths in the JVM. A running script may have

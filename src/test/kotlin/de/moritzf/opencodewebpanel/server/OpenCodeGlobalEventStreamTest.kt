@@ -67,8 +67,20 @@ class OpenCodeGlobalEventStreamTest {
         assertEquals("/tmp/project", event.directory)
         assertEquals("session.status", event.type)
         assertEquals("evt_1", event.recordId)
+        assertEquals("ses_1", event.sessionID)
         assertEquals("ses_1", event.properties.get("sessionID").asString)
         assertEquals("busy", event.properties.getAsJsonObject("status").get("type").asString)
+    }
+
+    @Test
+    fun classicSessionDeletionIdentifiesTheDisplayedConversationFromInfo() {
+        fun deleted(id: String) =
+            OpenCodeGlobalEventStream.parseGlobalEvent(
+                """{"directory":"/example","payload":{"id":"evt_del","type":"session.deleted","properties":{"info":{"id":"$id"}}}}""",
+            )
+        assertEquals("ses_old", deleted("ses_old")?.sessionID)
+        assertNull(deleted("msg_old")?.sessionID)
+        assertNull(deleted("ses_")?.sessionID)
     }
 
     @Test

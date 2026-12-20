@@ -85,7 +85,6 @@ import de.moritzf.opencodewebpanel.server.shouldHideEmbeddedPage
 import de.moritzf.opencodewebpanel.server.shouldShowPageOpeningStatus
 import de.moritzf.opencodewebpanel.server.shouldShowStartupError
 import de.moritzf.opencodewebpanel.server.shouldTickLifecycleStrip
-import de.moritzf.opencodewebpanel.server.stringMember
 import de.moritzf.opencodewebpanel.server.visibleRecoveryNotice
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsTab
@@ -198,6 +197,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             serverManager::getConnection,
             { pageLifecycle.browserRevision },
             { project.isDisposed || isContentDisposed() },
+            ::loadDisplayedSession,
             { if (serverManager.ownsProcess) serverManager.getAuthServerUrl() else null },
         )
     private val ideNavigation =
@@ -753,15 +753,16 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 OpenCodeGlobalEventListener.TOPIC,
                 object : OpenCodeGlobalEventListener {
                     override fun connected(backendId: String) {
-                        if (backendId == serverManager.backendId) recheckDisplayedSession()
+                        if (backendId == serverManager.backendId)
+                            recheckDisplayedSession(invalidateNavigation = true)
                     }
 
-                    override fun sessionMoved(backendId: String, sessionID: String) {
+                    override fun sessionInvalidated(backendId: String, sessionID: String) {
                         if (
                             backendId == serverManager.backendId &&
                                 sessionID == displayedSession.displayedSessionID
                         )
-                            recheckDisplayedSession()
+                            recheckDisplayedSession(invalidateNavigation = true)
                     }
 
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
@@ -769,18 +770,22 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         if (
                             !serverManager.ownsProcess &&
                                 event.type == "session.status" &&
-                                event.properties.stringMember("sessionID") ==
-                                    displayedSession.displayedSessionID &&
+                                displayedSession.displayedSessionID != null &&
+                                event.sessionID == displayedSession.displayedSessionID &&
                                 nativeAutoAcceptSession == null
                         ) {
                             retrySessionLookup()
                         }
+                        val invalidated =
+                            event.type == "session.moved" || event.type == "session.deleted"
                         if (
-                            (event.type == "session.moved" && serverManager.ownsProcess) ||
+                            (invalidated && serverManager.ownsProcess) ||
                                 event.type == "session.created"
                         ) {
-                            val id = event.properties.stringMember("sessionID") ?: return
-                            if (id == displayedSession.displayedSessionID) recheckDisplayedSession()
+                            val id = event.sessionID ?: return
+                            if (id == displayedSession.displayedSessionID) {
+                                recheckDisplayedSession(invalidateNavigation = invalidated)
+                            }
                             return
                         }
                         if (!OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent(event.type)) return
@@ -2442,12 +2447,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         connection: OpenCodeServerConnection,
         sessionID: String,
     ): OpenCodeSessionInfo? {
+        // Session-by-ID reads on CLI 2.x have no directory parameter.
         val directory =
-            OpenCodeHostPaths.serverDirectory(
-                serverManager.backendId,
-                openCodeProjectDirectory(),
-                connection.locationDirectory,
-            ) ?: return null
+            if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) ""
+            else
+                OpenCodeHostPaths.serverDirectory(
+                    serverManager.backendId,
+                    openCodeProjectDirectory(),
+                    connection.locationDirectory,
+                ) ?: return null
         return OpenCodeServerProtocol.fetchSessionInfo(
             connection.url,
             OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
@@ -2500,12 +2508,14 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         displayedSession.onDisplayedSessionChanged(null, force = true)
     }
 
-    private fun recheckDisplayedSession() {
+    private fun recheckDisplayedSession(invalidateNavigation: Boolean) {
         val id = displayedSession.displayedSessionID
         val revision = pageLifecycle.browserRevision
+        if (invalidateNavigation && id != null) navigationRequests.invalidate()
         ApplicationManager.getApplication().invokeLater {
             if (isContentDisposed() || revision != pageLifecycle.browserRevision) return@invokeLater
             if (id != null && displayedSession.displayedSessionID != id) return@invokeLater
+            if (invalidateNavigation && id != null) injections.invalidateNavigation()
             // Route identity is rechecked even for Home, drafts, and Settings with no session ID.
             onDisplayedSessionChanged(currentPageUrl(), force = true, revision = revision)
         }

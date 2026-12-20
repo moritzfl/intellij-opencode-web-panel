@@ -23,9 +23,27 @@ internal object OpenCodeRuneMirror {
             .trimIndent()
 
     @Language("JavaScript")
+    val route =
+        """
+        const absoluteDirectory = path => typeof path === 'string' && !path.includes('\0') &&
+          /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path);
+        const runeRoute = () => {
+          const query = new URLSearchParams(location.search);
+          const ids = query.getAll('session');
+          const dirs = [...query.getAll('directory'), ...query.getAll('location[directory]')];
+          if (ids.length > 1 || (ids.length && (location.pathname !== '/' || !/^ses_[\w-]+$/.test(ids[0]))) ||
+              dirs.length > 1 || (dirs.length && !absoluteDirectory(dirs[0]))) return null;
+          return { session: ids[0] || '', directory: dirs[0] || '' };
+        };
+        const sessionFromLocation = () => runeRoute()?.session || '';
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
     val linkState =
         """
         $ready
+        $route
         const installRuneWhenReady = (channel, install) => whenRuneReady(() => {
           const flags = window.__opencodeIntellijRuneLinkHandlers ||= {};
           if (flags[channel]) return true;
@@ -42,10 +60,8 @@ internal object OpenCodeRuneMirror {
           '[role="button"], [role="link"], [role="textbox"], [contenteditable]:not([contenteditable="false"])';
         const runeTranscriptSession = node => {
           const session = node.closest('section[id^="scroll-ses_"]')?.id.slice(7);
-          const ids = new URLSearchParams(location.search).getAll('session');
-          return /^ses_[\w-]+$/.test(session || '') &&
-            node._a11yPath?.includes('/scroll-' + session + '/timeline/') &&
-            (!ids.length || (ids.length === 1 && ids[0] === session)) ? session : '';
+          return session && session === sessionFromLocation() &&
+            node._a11yPath?.includes('/scroll-' + session + '/timeline/') ? session : '';
         };
         """
             .trimIndent()

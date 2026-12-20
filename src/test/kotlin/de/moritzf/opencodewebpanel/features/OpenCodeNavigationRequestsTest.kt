@@ -1,7 +1,9 @@
 package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -23,8 +25,128 @@ class OpenCodeNavigationRequestsTest {
     private var revision = 1L
     private var disposed = false
     private var parked: String? = null
+    private var session: OpenCodeSessionInfo? =
+        OpenCodeSessionInfo("", null, "ses_first", "/actual workspace ")
+    private var lookups = 0
+    private var onLookup = {}
     private val requests =
-        OpenCodeNavigationRequests({ url }, { connection }, { revision }, { disposed }, { parked })
+        OpenCodeNavigationRequests(
+            { url },
+            { connection },
+            { revision },
+            { disposed },
+            { server, id ->
+                assertEquals(service, server)
+                assertEquals("ses_first", id)
+                lookups++
+                onLookup()
+                session
+            },
+            { parked },
+        )
+
+    @Test
+    fun cliSessionsUseOnlyTheirVerifiedLocationAcrossFrontends() {
+        for (route in
+            listOf(
+                "/?session=ses_first",
+                "/?directory=/wrong&session=ses_first",
+                "/?location%5Bdirectory%5D=/wrong&session=ses_first",
+                "/server/key/session/ses_first",
+            )) {
+            url = service.browserUrl + route
+            val request = checkNotNull(requests.begin())
+            assertTrue(request.sessionScoped)
+            assertEquals(listOf("/actual workspace "), request.resolveBases("/payload", "/project"))
+        }
+        assertEquals(4, lookups)
+    }
+
+    @Test
+    fun missingMismatchedOrMovedSessionCannotFallBackToTheProject() {
+        val valid = checkNotNull(session)
+        url += "&directory=/wrong"
+        for (invalid in
+            listOf(
+                null,
+                valid.copy(id = "ses_other"),
+                valid.copy(directory = null),
+                valid.copy(directory = "relative"),
+                valid.copy(directory = "/invalid\u0000path"),
+            )) {
+            session = invalid
+            assertNull(requests.begin()!!.resolveBases("/project"))
+        }
+        session = valid
+        onLookup = { requests.invalidate() }
+        assertNull(requests.begin()!!.resolveBases("/project"))
+        onLookup = { revision++ }
+        assertNull(requests.begin()!!.resolveBases("/project"))
+    }
+
+    @Test
+    fun malformedRouteCannotBecomeADraft() {
+        for (query in
+            listOf(
+                "session=ses_first&session=ses_other",
+                "session=bad",
+                "session=",
+                "session=ses_",
+                "session=ses_first&directory=/wrong&location%5Bdirectory%5D=/actual",
+                "directory=/invalid%00dir",
+                "directory=relative",
+            )) {
+            url = "${service.browserUrl}/?$query"
+            assertNull(query, requests.begin())
+        }
+        for (path in
+            listOf(
+                "/server/key/session/invalid",
+                "/server/key/session//ses_first",
+                "/server/key/session/invalid?session=ses_first",
+                "/server/key/session/ses_first?session=ses_other",
+                "/server/key/session/ses_first?session=ses_first",
+                "/server/key/session/ses_first/extra",
+                "/server/key/%73ession/ses_first",
+                "/server/key/session%2Fses_first",
+                "/new-session?session=ses_first",
+                "/server/key/session/ses_first/session/ses_other",
+                "/server/key/session/ses_first%2Fother",
+            )) {
+            url = service.browserUrl + path
+            assertNull(path, requests.begin())
+        }
+        assertEquals(0, lookups)
+    }
+
+    @Test
+    fun newClickAfterMoveUsesTheCurrentLocationEvenWhenTheUrlDidNotChange() {
+        val first = checkNotNull(requests.begin())
+        assertEquals(listOf("/actual workspace "), first.resolveBases())
+        session = checkNotNull(session).copy(directory = "/other")
+        requests.invalidate()
+        assertFalse(first.isCurrent())
+        assertEquals(listOf("/other"), requests.begin()!!.resolveBases("/project"))
+        assertEquals(2, lookups)
+    }
+
+    @Test
+    fun onlyDraftsAndConnectedOlderClientsUseLocalResolution() {
+        url = "${service.browserUrl}/?directory=/draft"
+        assertEquals(listOf("/draft", "/project"), requests.begin()!!.resolveBases("/project"))
+        connection = service.copy(wireProtocol = OpenCodeWireProtocol.V1_18, version = "1.19.6")
+        url = "${service.browserUrl}/server/key/session/ses_first"
+        assertEquals(listOf("/project"), requests.begin()!!.resolveBases("/project"))
+        connection = service.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN)
+        assertNull(requests.begin())
+        parked = service.browserUrl
+        connection = null
+        url = "${service.browserUrl}/?session=ses_first&directory=/retained"
+        assertNull(requests.begin())
+        url = "${service.browserUrl}/?directory=/retained"
+        assertEquals(listOf("/retained", "/project"), requests.begin()!!.resolveBases("/project"))
+        assertEquals(0, lookups)
+    }
 
     @Test
     fun latestRequestWinsAcrossEditorProjectViewAndDiffLookups() {

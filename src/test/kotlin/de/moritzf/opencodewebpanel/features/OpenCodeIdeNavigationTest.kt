@@ -11,6 +11,19 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.ProjectViewTestUtil
 
 class OpenCodeIdeNavigationTest : HeavyPlatformTestCase() {
+    fun testIndexFallbackIsScopedToTheVerifiedLocationInsideTheProject() {
+        val content = createTestProjectStructure()
+        val selected = createChildDirectory(content, "selected")
+        val sibling = createChildDirectory(content, "sibling")
+        val first = createChildData(createChildDirectory(selected, "src"), "Main.kt")
+        val other = createChildData(sibling, "Main.kt")
+        val scope = codeReferenceScope(project, selected.path)
+        assertTrue(scope.contains(first))
+        assertFalse(scope.contains(other))
+        assertFalse(codeReferenceScope(project, content.path + "/missing").contains(other))
+        assertTrue(codeReferenceScope(project, null).contains(other))
+    }
+
     fun testDirectoryRevealInitializesAndSelectsProjectView() {
         val manager = ToolWindowManager.getInstance(project)
         if (manager.getToolWindow(ToolWindowId.PROJECT_VIEW) == null) {

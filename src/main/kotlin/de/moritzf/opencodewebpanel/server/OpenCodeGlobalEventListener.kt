@@ -15,7 +15,19 @@ data class OpenCodeGlobalEvent(
     val recordId: String,
     val properties: JsonObject,
     val backendId: String = OpenCodeServerBackend.NATIVE_ID,
-)
+) {
+    internal val sessionID: String?
+        get() = sessionID(properties)
+
+    internal companion object {
+        /** CLI events, unnormalized form requests, and 1.x session lifecycle payloads. */
+        fun sessionID(data: JsonObject): String? =
+            (data.stringMember("sessionID")
+                    ?: data.objectMember("form")?.stringMember("sessionID")
+                    ?: data.objectMember("info")?.stringMember("id"))
+                ?.takeIf(OpenCodeApiContract::isSessionId)
+    }
+}
 
 /**
  * Application-level stream of OpenCode server events, read from `/global/event` or `/api/event` on
@@ -31,10 +43,8 @@ interface OpenCodeGlobalEventListener {
      */
     fun connected(backendId: String) {}
 
-    /**
-     * A shared session may be on screen outside its destination Location. Invalidate by ID only.
-     */
-    fun sessionMoved(backendId: String, sessionID: String) {}
+    /** A moved or deleted session may be displayed outside its Location. Invalidate by ID only. */
+    fun sessionInvalidated(backendId: String, sessionID: String) {}
 
     fun eventReceived(event: OpenCodeGlobalEvent)
 

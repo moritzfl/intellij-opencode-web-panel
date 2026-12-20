@@ -54,6 +54,7 @@ internal object OpenCodeNavigationScripts {
                   pointer.id == null || pointer.id === event.pointerId);
                 window.addEventListener('pointerdown', event => {
                   pointer = { id: event.pointerId, route: location.href, target: resolve(event),
+                    revision: linkIntent.sessionRevision,
                     native: modified(event) || event.isPrimary === false || event.button !== 0 ||
                       event.defaultPrevented };
                 }, true);
@@ -69,6 +70,7 @@ internal object OpenCodeNavigationScripts {
                   if (event.type === 'keydown' || (event.type === 'click' &&
                       event.detail === 0 && !event.pointerType)) return true;
                   const accepted = matches(event) && !pointer.native && pointer.route === location.href &&
+                    pointer.revision === linkIntent.sessionRevision &&
                     pointer.target?.element === target.element && pointer.target?.href === target.href;
                   if (event.type === 'click') pointer = null;
                   return accepted;
@@ -147,6 +149,7 @@ internal object OpenCodeNavigationScripts {
             (() => {
               if (window.__opencodeIntellijCodeNavInstalled) return;
               window.__opencodeIntellijCodeNavInstalled = true;
+              $$LINK_INTENT_JS
               // A range separator may be a hyphen, en dash or em dash: models and review tools
               // write `Foo.java:99-109`, `Foo.java:99–109` and `Foo.java:99—109`.
               $$SOURCE_LOCATOR_JS
@@ -719,7 +722,7 @@ internal object OpenCodeNavigationScripts {
               const noteDiffPointer = (event) => {
                 if (event.type === 'pointerdown') {
                   diffPointer = {
-                    pointerId: event.pointerId, route: location.href,
+                    pointerId: event.pointerId, route: location.href, revision: linkIntent.sessionRevision,
                     node: diffEventNode(event), target: resolveDiffTarget(event),
                     modified: hasNativeModifier(event) || event.isPrimary === false ||
                       (typeof event.button === 'number' && event.button !== 0),
@@ -851,7 +854,7 @@ internal object OpenCodeNavigationScripts {
                 const pointer = diffPointer;
                 const target = resolveDiffTarget(event);
                 if (pointer) {
-                  const matching = pointer.route === location.href &&
+                  const matching = pointer.route === location.href && pointer.revision === linkIntent.sessionRevision &&
                     (pointer.pointerId == null || event.pointerId == null ||
                       pointer.pointerId === event.pointerId) &&
                     sameDiffNode(pointer.node, diffEventNode(event)) &&

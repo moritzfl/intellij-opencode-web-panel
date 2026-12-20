@@ -10,15 +10,32 @@ internal object OpenCodeRuneReview {
         $$"""
         $$ENCODE_SERVER_KEY_JS
         const reviewModes = new Map();
-        const reviewKey = (session) => {
-          const query = new URLSearchParams(location.search);
-          const directories = [...query.getAll('directory'), ...query.getAll('location[directory]')];
-          if (!session || directories.length !== 1 || !directories[0]) return '';
-          return 'plugin.review:session@local\0' + encodeServerKey(directories[0]) + '/' + session;
+        let activeScope;
+        const reviewScope = session => {
+          if (!session) return null;
+          if (activeScope?.route !== location.href || activeScope.revision !== linkIntent.sessionRevision) {
+            activeScope = { session, route: location.href, revision: linkIntent.sessionRevision };
+          }
+          return activeScope;
         };
-        const reviewMode = (session) => {
-          const key = reviewKey(session);
-          if (!key) return '';
+        const rememberMode = (scope, mode) => {
+          if (!scope.key) { scope.picked = mode; return; }
+          reviewModes.set(scope.key, mode);
+          if (reviewModes.size > 50) reviewModes.delete(reviewModes.keys().next().value);
+        };
+        const resolveReviewScope = scope => {
+          if (scope.directory) return;
+          return scope.pending ||= readSessionDirectory(scope.session, AbortSignal.timeout(5000))
+            .then(directory => {
+              if (!directory || scope !== reviewScope(sessionFromLocation())) return;
+              scope.directory = directory;
+              scope.key = 'plugin.review:session@local\0' + encodeServerKey(directory) + '/' + scope.session;
+              if (scope.picked) rememberMode(scope, scope.picked);
+            }).catch(() => {}).finally(() => { scope.pending = null; });
+        };
+        const reviewMode = scope => {
+          const { key, session } = scope;
+          if (!key) return null; // Only the initial Location lookup may defer delivery.
           // The bundled panel writes its session store asynchronously. Immediately after a
           // selection the semantic menu item owns the mode; on reload read the same scoped
           // key as Rune (including its legacy bare-session fallback). Never copy this store.
@@ -86,8 +103,9 @@ internal object OpenCodeRuneReview {
             if (!path) return null;
             const owner = /\/js:review:panel:changes:(ses_[\w-]+):/.exec(node._a11yPath || '');
             if (owner && owner[1] !== session) return null;
-            const mode = reviewMode(session);
-            return mode ? { kind: 'review', path, mode, node, key: node._a11yPath } : null;
+            const scope = reviewScope(session);
+            const mode = reviewMode(scope);
+            return mode === '' ? null : { kind: 'review', path, mode, scope, node, key: node._a11yPath };
           };
           for (const row of document.querySelectorAll('#review-filter-rows button[role="option"]')) {
             if (contains(row, event)) return target(row, runeRowPath(row, 'rf'));
@@ -114,19 +132,20 @@ internal object OpenCodeRuneReview {
             .filter(button => /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || ''));
           const scopeItems = () => [...document.querySelectorAll('#popup-menu[role="menu"] [role="menuitem"]')];
           const choose = (item) => {
-            const key = reviewKey(sessionFromLocation());
-            if (!key || key !== anchor?.key || anchor.route !== location.href || !anchor.button.isConnected) return;
+            const scope = reviewScope(sessionFromLocation());
+            if (!scope || scope !== anchor?.scope || !anchor.button.isConnected) return;
             const match = /\/popup-item-(git|branch|turn)$/.exec(item._a11yPath || '');
             if (!match) return;
             const items = scopeItems();
             if (!items.includes(item) || !['git', 'turn'].every(mode =>
                 items.some(entry => entry._a11yPath?.endsWith('/popup-item-' + mode)))) return;
-            reviewModes.set(key, match[1] === 'git' ? 'working' : match[1]);
-            if (reviewModes.size > 50) reviewModes.delete(reviewModes.keys().next().value);
+            rememberMode(scope, match[1] === 'git' ? 'working' : match[1]);
             anchor = null;
           };
           const remember = (button) => {
-            anchor = button ? { button, route: location.href, key: reviewKey(sessionFromLocation()) } : null;
+            const scope = button && reviewScope(sessionFromLocation());
+            anchor = scope ? { button, scope } : null;
+            if (scope) resolveReviewScope(scope);
           };
           const keyboard = event => {
             if (event.key === 'Escape') { anchor = pressed = null; return; }

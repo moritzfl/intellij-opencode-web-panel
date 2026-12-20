@@ -116,6 +116,8 @@ class OpenCodeInjectedScriptSyntaxTest {
                 "eventWatchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(enabled = true),
                 "forceReconnect" to OpenCodeBrowserSnippets.buildForceEventReconnectScript(),
+                "invalidateNavigation" to
+                    OpenCodeBrowserSnippets.buildInvalidateNavigationScript(true),
                 "chunkLoad" to
                     OpenCodeSolidFrontend.chunkRecovery.buildScript(
                         enabled = true,

@@ -377,6 +377,7 @@ internal object OpenCodeRuneLinkScripts {
             runeRememberAnchor(runeAnchorCandidate(anchor))) : null;
           const gesture = {
             id: ++state.generation, kind, route: location.href, pointerId: event.pointerId,
+            revision: linkIntent.sessionRevision,
             modified: runeModifiedEvent(event),
             x: event.clientX, y: event.clientY, anchor, identity: runeAnchorIdentity(candidate),
             rects: anchor ? runeVisibleRects(anchor) : [], owners: {}, outcomes: {},
@@ -419,6 +420,7 @@ internal object OpenCodeRuneLinkScripts {
               const gesture = state.gesture;
               if (!gesture || gesture.kind !== 'pointer' ||
                   (gesture.pointerId != null && event.pointerId !== gesture.pointerId)) return;
+              if (gesture.revision !== linkIntent.sessionRevision) gesture.cancelled = true;
               // File-browser rows preserve native intent through early modifier release. Ordinary
               // links retain their established click-time ownership contract.
               if (channel === 'file' && (gesture.markdown || gesture.output || (gesture.anchor &&
@@ -596,6 +598,7 @@ internal object OpenCodeRuneLinkScripts {
               }
               const resultingKeyboardClick = dispatch.clickRole === 'resulting';
               current.clickConsumed = true;
+              if (current.revision !== linkIntent.sessionRevision) current.cancelled = true;
               if (resultingKeyboardClick) {
                 // Enter ownership survives through its native click. Handled/rejected keydowns
                 // consume that click; native keydowns keep native behavior without a second IDE open.
@@ -850,8 +853,9 @@ internal object OpenCodeRuneLinkScripts {
               $$KIT
               $$SOURCE_LOCATOR_JS
               const openRuneFile = (rawHref, partID = '', literal = false, markdown = false) => {
-                const directory = new URLSearchParams(location.search).get('directory') || '';
-                const payload = JSON.stringify({ href: rawHref, basePath: directory, partID, literal, markdown });
+                const route = runeRoute();
+                if (!route) return;
+                const payload = JSON.stringify({ href: rawHref, basePath: route.directory, partID, literal, markdown });
                 try {
                   $${openFileCallback};
                 } catch (error) {

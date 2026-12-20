@@ -32,6 +32,10 @@ internal object OpenCodeBrowserScriptSupport {
         if (!linkIntent.installed) {
           linkIntent.installed = true;
           const invalidate = () => { linkIntent.generation++; linkIntent.enter = null; };
+          // A session can move without an address change. The JVM event reader also
+          // signals a reconnect, when the browser may have missed that move.
+          linkIntent.sessionRevision = 0;
+          linkIntent.invalidateSession = () => { invalidate(); linkIntent.sessionRevision++; };
           for (const type of ['pointerdown', 'pointercancel', 'popstate', 'hashchange', 'pagehide']) {
             window.addEventListener(type, invalidate, true);
           }

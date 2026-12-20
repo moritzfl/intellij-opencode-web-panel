@@ -26,8 +26,7 @@ internal object OpenCodeRuneRows {
           const match = /\/narrow-review-scroll-(ses_[\w-]+)\/narrow-review-list\/nr:([hs]):([^/:]+):[mt](\/open-file)?$/.exec(key);
           if (!match || match[2] !== kind || !!match[4] !== (kind === 's') ||
               /~(?![012])/.test(match[3])) return '';
-          const sessions = new URLSearchParams(location.search).getAll('session');
-          if (sessions.length !== 1 || sessions[0] !== match[1]) return '';
+          if (sessionFromLocation() !== match[1]) return '';
           const path = runeRelativePath(match[3].replace(/~([012])/g, (_, i) => '~/:'.charAt(Number(i))));
           return kind === 'h' && row.textContent !== path ? '' : path;
         };

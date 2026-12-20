@@ -19,16 +19,17 @@ internal class OpenCodeServiceEventRouter(
         targets().values.forEach { publish().connected(it) }
     }
 
-    private fun sessionID(data: JsonObject): String? =
-        (data.stringMember("sessionID")
-                ?: data.objectMember("form")?.stringMember("sessionID")
-                ?: data.objectMember("info")?.stringMember("id"))
-            ?.takeIf(OpenCodeApiContract::isSessionId)
-
     /** Called on the reader thread, before execution events are normalized to session.status. */
     fun resolveLocation(type: String, data: JsonObject): String? {
-        val id = sessionID(data) ?: return null
-        if (type == "session.moved" || type == "session.deleted") return sessions.remove(id)
+        val id = OpenCodeGlobalEvent.sessionID(data) ?: return null
+        if (type == "session.moved" || type == "session.deleted") {
+            // An unlocated event with no cached binding will never reach eventReceived.
+            return sessions.remove(id)
+                ?: run {
+                    invalidate(id)
+                    null
+                }
+        }
         // Never issue a REST lookup for every streaming token or sync wrapper.
         if (
             !type.startsWith("session.execution.") &&
@@ -40,15 +41,19 @@ internal class OpenCodeServiceEventRouter(
         return sessions[id] ?: sessionDirectory(id)?.also { sessions[id] = it }
     }
 
+    private fun invalidate(id: String) {
+        targets().values.forEach { publish().sessionInvalidated(it, id) }
+    }
+
     override fun eventReceived(event: OpenCodeGlobalEvent) {
-        sessionID(event.properties)?.let { id ->
+        event.sessionID?.let { id ->
             when (event.type) {
-                "session.deleted" -> sessions.remove(id)
+                "session.deleted",
                 "session.moved" -> {
                     sessions.remove(id)
                     // CLI 2.5 sends only data.location (the destination). The old panel can
                     // still be showing the session, even with no binding for the new Location.
-                    targets().values.forEach { publish().sessionMoved(it, id) }
+                    invalidate(id)
                 }
                 "session.created",
                 "session.status",

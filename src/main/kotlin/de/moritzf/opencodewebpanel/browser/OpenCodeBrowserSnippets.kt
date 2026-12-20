@@ -91,6 +91,9 @@ internal object OpenCodeBrowserSnippets {
     fun buildForceEventReconnectScript(): String =
         OpenCodeRecoveryScripts.buildForceEventReconnectScript()
 
+    fun buildInvalidateNavigationScript(enabled: Boolean): String? =
+        if (enabled) "window.__opencodeIntellijLinkIntent?.invalidateSession?.();" else null
+
     fun isInPlaceDialogRepaintEvent(type: String): Boolean =
         OpenCodeAppearanceScripts.isInPlaceDialogRepaintEvent(type)
 

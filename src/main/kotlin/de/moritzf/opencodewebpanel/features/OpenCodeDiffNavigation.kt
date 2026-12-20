@@ -44,18 +44,15 @@ internal class OpenCodeDiffNavigation(
         val target = parseTarget(payload) ?: return
         val request = navigation.begin() ?: return
         val connection = request.connection ?: return
-        val directory =
-            OpenCodeServerProtocol.routeDirectoryFromUrl(request.pageUrl)
-                ?: serverDirectory()?.takeIf { it.isNotBlank() }
-                ?: return
-        val sessionID =
-            if (target.vcsMode != null) {
-                null
-            } else {
-                OpenCodeServerProtocol.sessionIdFromUrl(request.pageUrl) ?: return
-            }
+        val sessionID = request.sessionID
+        if (target.vcsMode == null && sessionID == null) return
         ApplicationManager.getApplication().executeOnPooledThread {
-            if (!request.isCurrent()) return@executeOnPooledThread
+            val directory =
+                request.resolveBases(serverDirectory())?.firstOrNull()
+                    ?: return@executeOnPooledThread
+            // The browser used this exact Location to read Rune's persisted Review mode.
+            // A move between that read and the IDE callback invalidates the whole target.
+            if (!target.matchesLocation(sessionID, directory)) return@executeOnPooledThread
             val diffs =
                 loadDiffs(connection, directory, sessionID, target)
                     ?: run {
@@ -158,7 +155,12 @@ internal class OpenCodeDiffNavigation(
         val vcsMode: String?,
         val messageByPart: Map<String, String>,
         val scriptFiles: Map<String, List<String>>,
-    )
+        val reviewLocation: OpenCodeServerProtocol.NavigationRoute?,
+    ) {
+        fun matchesLocation(sessionID: String?, directory: String): Boolean =
+            reviewLocation == null ||
+                (sessionID == reviewLocation.sessionID && directory == reviewLocation.directory)
+    }
 
     companion object {
         internal fun parseTarget(payload: String?): Target? {
@@ -182,6 +184,21 @@ internal class OpenCodeDiffNavigation(
             }
             if (message.isEmpty() && file.isEmpty() && part.isEmpty()) return null
             if ('\u0000' in file) return null
+            val reviewLocation =
+                if (frontend == "rune-review") {
+                    val location = data.objectMember("reviewLocation") ?: return null
+                    val session =
+                        location.stringMember("sessionID")?.takeIf(OpenCodeApiContract::isSessionId)
+                            ?: return null
+                    val directory =
+                        location
+                            .stringMember("directory")
+                            ?.takeIf(OpenCodeApiContract::isAbsoluteDirectory) ?: return null
+                    OpenCodeServerProtocol.NavigationRoute(session, directory)
+                } else {
+                    if (data.has("reviewLocation")) return null
+                    null
+                }
             when (frontend) {
                 "rune-summary" ->
                     if (message.isEmpty() || file.isNotEmpty() || part.isEmpty()) return null
@@ -230,6 +247,7 @@ internal class OpenCodeDiffNavigation(
                 mode.ifEmpty { null },
                 owners,
                 scripts,
+                reviewLocation,
             )
         }
 

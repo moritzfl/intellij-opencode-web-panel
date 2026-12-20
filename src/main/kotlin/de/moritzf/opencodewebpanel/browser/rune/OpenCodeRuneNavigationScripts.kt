@@ -13,14 +13,22 @@ internal object OpenCodeRuneNavigationScripts {
             (() => {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
               $$LINK_INTENT_JS
+              $${OpenCodeRuneMirror.route}
               $$RUNE_ROW_PATH_JS
               $${OpenCodeRuneMirror.ready}
               $${OpenCodeRuneMirror.geometry}
               $${OpenCodeRuneMirror.focus}
               $${OpenCodeRuneMirror.release}
-              const sessionFromLocation = () => {
-                const ids = new URLSearchParams(location.search).getAll('session');
-                return ids.length === 1 && /^ses_[\w-]+$/.test(ids[0]) ? ids[0] : '';
+              // Restored Rune routes can omit the directory or retain a previous draft's.
+              // Like Rune, use the session's Location for storage and Location-scoped reads.
+              const readSessionDirectory = async (session, signal) => {
+                const response = await fetch('/api/session/' + encodeURIComponent(session), {
+                  signal, redirect: 'error', headers: { accept: 'application/json' },
+                });
+                if (!response.ok) return '';
+                const { data } = await response.json();
+                const path = data?.location?.directory;
+                return data?.id === session && absoluteDirectory(path) ? path : '';
               };
               const contains = runePointInTarget;
               const rows = () => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
@@ -38,7 +46,8 @@ internal object OpenCodeRuneNavigationScripts {
               };
               const sameHit = (first, second) => !!first && !!second &&
                 first.node === second.node && first.key === second.key && first.kind === second.kind &&
-                first.path === second.path && first.mode === second.mode &&
+                first.path === second.path && first.scope === second.scope &&
+                (first.mode === second.mode || first.mode === null) &&
                 first.label === second.label && first.expanded === second.expanded;
               const center = node => {
                 const rect = node.getBoundingClientRect();
@@ -104,9 +113,23 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                   };
                   if (hit.kind === 'review') {
-                    // Rune's Last turn requests the session diff without `from`.
-                    finish({ messageID: '', filePath: hit.path, partID: '', frontend: 'rune-review',
-                      vcsMode: hit.mode === 'turn' ? '' : hit.mode });
+                    const { scope } = hit;
+                    const open = mode => {
+                      if (!mode || !scope.directory) return;
+                      // Rune's Last turn requests the session diff without `from`.
+                      finish({ messageID: '', filePath: hit.path, partID: '', frontend: 'rune-review',
+                        reviewLocation: { sessionID: scope.session, directory: scope.directory },
+                        vcsMode: mode === 'turn' ? '' : mode });
+                    };
+                    // Keep the normal keyup and click path synchronous. On first use hold
+                    // only this action until the session's persisted scope is known.
+                    // A previous lookup can also finish while this key or pointer is held.
+                    if (scope.directory) open(hit.mode ?? reviewMode(scope));
+                    else resolveReviewScope(scope).then(() => {
+                      if (!current() || !scope.directory || !hit.node.isConnected) return;
+                      const live = hitTest(point);
+                      if (sameHit(hit, live)) open(live.mode);
+                    });
                     return;
                   }
                   const session = sessionFromLocation();
@@ -132,6 +155,7 @@ internal object OpenCodeRuneNavigationScripts {
                   const hit = hitTest(event);
                   if (hit && (event.target.matches?.('canvas[data-rune-canvas]') || hit.node.contains(event.target))) {
                     pointer = { id: event.pointerId, route: location.href, hit, modified: false,
+                      revision: linkIntent.sessionRevision,
                       rects: runeVisibleRects(hit.node) };
                   }
                 }, true);
@@ -206,7 +230,7 @@ internal object OpenCodeRuneNavigationScripts {
                   pointer = null;
                   if (!owned || event.defaultPrevented) return;
                   claim(event);
-                  if (press.released && press.route === location.href &&
+                  if (press.released && press.route === location.href && press.revision === linkIntent.sessionRevision &&
                       press.rects.some(rect => runePointInRect(rect, event)) && sameHit(press.hit, hitTest(event))) {
                     deliver(press.hit, press.route, { clientX: event.clientX, clientY: event.clientY });
                   }

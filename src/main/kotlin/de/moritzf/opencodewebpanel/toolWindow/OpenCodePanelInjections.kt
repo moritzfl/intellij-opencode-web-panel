@@ -354,6 +354,22 @@ internal class OpenCodePanelInjections(
         }
     }
 
+    /** Invalidate pending browser lookups even when the session URL did not change. */
+    fun invalidateNavigation() {
+        val serverUrl = serverManager.getBrowserUrl() ?: return
+        if (!isBrowserOnOpenCodeServerPage(serverUrl)) return
+        val enabled =
+            listOf(diffNavigationFeature, fileLinkFeature, externalLinkFeature).any {
+                it.scheduled && it.enabledInSettings()
+            }
+        val script = OpenCodeBrowserSnippets.buildInvalidateNavigationScript(enabled) ?: return
+        browser.cefBrowser.executeJavaScript(
+            script,
+            OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
+            0,
+        )
+    }
+
     fun resetScheduled() {
         injectedFeatures.forEach { it.scheduled = false }
         earlyInjectedFeatures.forEach { it.scheduled = false }

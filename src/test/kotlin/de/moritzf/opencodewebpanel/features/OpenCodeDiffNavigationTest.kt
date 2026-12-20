@@ -21,10 +21,19 @@ class OpenCodeDiffNavigationTest {
     @Test
     fun structuredReviewTargetsKeepLiteralPathsAndRejectMalformedOrConflictingFields() {
         val json =
-            """{"messageID":"","filePath":"  dir/\n100%20 #?:.md:42 ","partID":"","vcsMode":"working","frontend":"rune-review"}"""
+            """{"messageID":"","filePath":"  dir/\n100%20 #?:.md:42 ","partID":"","vcsMode":"working","frontend":"rune-review",
+              "reviewLocation":{"sessionID":"ses_first","directory":"/actual "}}"""
         val target = checkNotNull(OpenCodeDiffNavigation.parseTarget(json))
         assertEquals("  dir/\n100%20 #?:.md:42 ", target.filePath)
         assertEquals("working", target.vcsMode)
+        assertTrue(target.matchesLocation("ses_first", "/actual "))
+        assertTrue(!target.matchesLocation("ses_first", "/actual"))
+        assertTrue(!target.matchesLocation("ses_second", "/actual "))
+        assertTrue(!target.matchesLocation(null, "/actual "))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("reviewLocation", "unused")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("ses_first", "bad")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("/actual ", "relative")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "solid-review")))
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("working", "unknown")))
         assertNull(
             OpenCodeDiffNavigation.parseTarget(
