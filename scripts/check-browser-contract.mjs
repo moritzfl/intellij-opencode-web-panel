@@ -239,7 +239,7 @@ try {
     navigationWorkspace = path.join(root, 'navigation-workspace');
     await mkdir(path.join(navigationWorkspace, 'src/nested'), { recursive: true });
     const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'src/Main.kt', 'src/Makefile',
-      'src/nested/CHANGELOG.md', 'src/nested/100%20.md'];
+      'src/nested/CHANGELOG.md', 'src/nested/100%20.md', 'src/a~b~1.md'];
     if (process.platform !== 'win32') {
       files.push('line.md:42', ' note.md ', 'src/100%20 #?.md', 'src/nested/100%20 #?:.md');
     }
@@ -248,7 +248,9 @@ try {
     await run('git', ['add', '.'], { cwd: navigationWorkspace });
     await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid',
       'commit', '-qm', 'Fixture'], { cwd: navigationWorkspace });
-    for (const file of ['CHANGELOG.md', 'src/Main.kt', 'src/nested/CHANGELOG.md']) {
+    const changes = ['CHANGELOG.md', 'src/Main.kt', 'src/nested/CHANGELOG.md', 'src/a~b~1.md'];
+    if (process.platform !== 'win32') changes.push('src/nested/100%20 #?:.md');
+    for (const file of changes) {
       await writeFile(path.join(navigationWorkspace, file), 'Changed\n');
     }
   }
@@ -258,9 +260,11 @@ try {
       : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
   const extraScenarios = [];
   if (navigationWorkspace) {
-    const navigation = await readFile(path.join(repo, 'scripts/rune-navigation-contract.js'), 'utf8');
+    for (const suite of ['navigation', 'rows']) {
+      const scenario = await readFile(path.join(repo, `scripts/rune-${suite}-contract.js`), 'utf8');
+      extraScenarios.push(`await (${scenario})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
+    }
     const open = await readFile(path.join(repo, 'scripts/rune-open-contract.js'), 'utf8');
-    extraScenarios.push(`await (${navigation})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
     extraScenarios.push(`await (${open})(page, args);`);
   }
   const stallOrigin = rune ? null : await stallingProxy(origin);

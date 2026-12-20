@@ -384,6 +384,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     step = 'boot';
     await rune.goto(origin);
     await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    // The original 2.6.0 Wasm build never loads chunk-loader.js. The boot document
+    // opts into that module explicitly for builds with a split manifest.
+    const splitBoot = await rune.evaluate(() =>
+      JSON.parse(document.querySelector('script#page[type="application/json"]').textContent).split === true);
     const query = 'session=' + encodeURIComponent(id) + '&directory=' + encodeURIComponent(workspace);
     await rune.goto(`${origin}/?${query}`);
     const summary = rune.locator('[data-rune-a11y] button[aria-expanded]').filter({ hasText: 'Main.kt' })
@@ -642,20 +646,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           { cause: error });
       }
     };
-    const reviewScopeButton = page => page.evaluateHandle(() => {
-      const panel = document.querySelector('#side-panel');
-      if (!panel) return null;
-      const buttons = [...panel.querySelectorAll('button')];
-      const identified = buttons.find(button =>
-        /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || ''));
-      if (identified) return identified;
-      const panelRect = panel.getBoundingClientRect();
-      return buttons.find(button => {
-        if (button.hasAttribute('aria-expanded')) return false;
-        const rect = button.getBoundingClientRect();
-        return rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
-      }) || null;
-    });
+    const reviewScopeButton = page => page.waitForFunction(() =>
+      [...document.querySelectorAll('#side-panel button')]
+        .find(button => button._a11yPath?.endsWith('/review-mode-btn')), null, { timeout: 8000 });
     const runModifierSuite = async (platform, primaryModifier, rejectedModifier) => {
       step = `modifiers: ${platform} diff`;
       const modifierContext = await page.context().browser().newContext({
@@ -3143,6 +3136,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           text: (await response.locator('body').innerText()).slice(-2000),
         }));
       });
+    // Let the trailing refresh from mounting/hovering the new turn finish before measuring
+    // position-only events. It runs up to 500 ms after the preceding data load completes.
+    await response.waitForTimeout(700);
     const beforePositionEvents = messageRequests;
     await response.evaluate(() => {
       document.dispatchEvent(new Event('scroll'));
@@ -3150,7 +3146,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     });
     await response.waitForTimeout(700);
     assert(messageRequests === beforePositionEvents,
-      'Rune scroll or same-mode resize triggered a message refresh');
+      `Rune scroll or same-mode resize triggered a message refresh: ${beforePositionEvents} -> ${messageRequests}`);
     const beforeMutationBurst = messageRequests;
     let afterFirstMutation = beforeMutationBurst;
     for (let index = 0; index < 10; index++) {
@@ -3249,7 +3245,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review header target mismatch: ${JSON.stringify(call)}`);
-    const scopeButton = await reviewScopeButton(review);
+    let scopeButton = await reviewScopeButton(review);
     assert(scopeButton.asElement(), 'Rune Review scope button was not found structurally');
     const scopeItems = review.locator('#popup-menu [role="menuitem"]');
     const waitForScopeMenu = async index => {
@@ -3274,10 +3270,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           JSON.stringify({ button, diagnostic }), { cause: error });
       }
     };
-    const chooseScope = async index => {
+    const chooseScope = async mode => {
       await scopeButton.click({ force: true });
-      const item = scopeItems.nth(index);
-      await waitForScopeMenu(index);
+      await waitForScopeMenu(0);
+      const item = await review.waitForFunction(mode =>
+        [...document.querySelectorAll('#popup-menu [role="menuitem"]')]
+          .find(button => button._a11yPath?.endsWith('/popup-item-' + mode)), mode, { timeout: 5000 });
       const point = await item.evaluate(element => {
         const rect = element.getBoundingClientRect();
         return [rect.left + rect.width / 2, rect.top + rect.height / 2];
@@ -3292,15 +3290,38 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       `Rune Review exposed an unknown scope menu shape: ${scopeCount}`);
     await review.keyboard.press('Escape');
     if (scopeCount === 3) {
-      await chooseScope(1);
+      await chooseScope('branch');
       await clickReviewHeader('review branch header');
       await review.waitForFunction(() => window.__diffCalls.length > 2, null, { timeout: 5000 });
       call = await review.evaluate(() => window.__diffCalls.at(-1));
       assert(call?.messageID === '' && call?.filePath === 'README.md' && call?.partID === '' &&
         call?.vcsMode === 'branch' && call?.frontend === 'rune-review',
         `Rune branch target mismatch: ${JSON.stringify(call)}`);
+      await review.waitForFunction(() => {
+        const query = new URLSearchParams(location.search);
+        const bytes = new TextEncoder().encode(query.get('directory'));
+        const directory = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const key = 'plugin.review:session@local\0' + directory + '/' + query.get('session');
+        return JSON.parse(localStorage.getItem(key))?.mode === 'branch';
+      }, null, { timeout: 12000 });
+      const nativeBranch = review.waitForRequest(request =>
+        request.url().split('?')[0] === origin + '/api/vcs/diff' &&
+          /[?&]mode=branch(?:&|$)/.test(request.url()), { timeout: 30000 });
+      await review.reload();
+      await review.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+      await review.evaluate(() => { window.__diffCalls = []; });
+      await review.evaluate(snippets.runeDiffs);
+      if (!await reviewTreeVisible(review) && !await review.locator('#side-panel').count()) {
+        await openReviewPanel(review);
+      }
+      await nativeBranch;
+      await reviewRow.click({ force: true });
+      call = await review.evaluate(() => window.__diffCalls.at(-1));
+      assert(call?.vcsMode === 'branch' && call?.filePath === 'README.md',
+        `Rune branch scope lost on reload: ${JSON.stringify(call)}`);
+      scopeButton = await reviewScopeButton(review);
     }
-    await chooseScope(scopeCount - 1);
+    await chooseScope('turn');
     await review.waitForTimeout(500);
     const nativeLastTurnHeader = await review.evaluate(() => {
       const pane = document.querySelector('#side-panel');
@@ -3339,11 +3360,13 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           window.__syntheticReviewNodes.push(tree);
         }
         const heading = document.createElement('h2');
+        heading._a11yPath = '/side-panel/review-diff-' +
+          new URLSearchParams(location.search).get('session') + '/scroll/rows/df2';
         heading.textContent = headingText;
         heading.style.cssText = 'position:fixed;left:32px;top:200px;width:320px;height:32px;';
         const button = document.createElement('button');
         button.setAttribute('aria-expanded', 'true');
-        button._a11yPath = '/side-panel/scroll/rows/df2/inner/file-header';
+        button._a11yPath = heading._a11yPath + '/inner/file-header';
         button.textContent = 'Collapse file';
         button.style.cssText = 'position:fixed;left:32px;top:240px;width:320px;height:32px;';
         pane.prepend(heading, button);
@@ -3355,7 +3378,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await clickReviewHeader(label);
       await review.waitForFunction(count => window.__diffCalls.length > count, before, { timeout: 5000 });
       call = await review.evaluate(() => window.__diffCalls.at(-1));
-      assert(call?.messageID === userID && call?.filePath === expectedPath && call?.partID === '' &&
+      assert(call?.messageID === '' && call?.filePath === expectedPath && call?.partID === '' &&
         call?.vcsMode === '' && call?.frontend === 'rune-review',
         `${label}: ${JSON.stringify(call)}`);
     };
@@ -3387,6 +3410,11 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       'Numeric heading text opened a guessed Review target');
     await installHeader('README.md, 1, 2', 'README.md');
     await assertHeader('review structural numeric heading', 'README.md');
+    await installHeader('nested/README.md, 1 added', 'README.md');
+    const staleHeaderBefore = await review.evaluate(() => window.__diffCalls.length);
+    await clickReviewHeader('review stale selection');
+    assert(await review.evaluate(() => window.__diffCalls.length) === staleHeaderBefore,
+      'A stale Review header opened a different selected file');
     for (const heading of ['README.md, 1, 2', 'reports, 2026, 1']) {
       await installHeader(heading);
       const before = await review.evaluate(() => window.__diffCalls.length);
@@ -3464,10 +3492,14 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           (document.querySelector('[data-rune-a11y]') || document.body).appendChild(pane);
         }
         pane.setAttribute('data-contract-review-pane', '');
+        const heading = document.createElement('h2');
+        heading._a11yPath = '/side-panel/review-diff-' +
+          new URLSearchParams(location.search).get('session') + '/scroll/rows/df2';
+        heading.textContent = 'dir/Main.kt, 1 added';
         const button = document.createElement('button');
         button.setAttribute('aria-expanded', 'true');
-        button._a11yPath = '/side-panel/scroll/rows/df2/inner/file-header';
-        pane.appendChild(button);
+        button._a11yPath = heading._a11yPath + '/inner/file-header';
+        pane.append(heading, button);
         button.textContent = 'Collapse file';
         button.style.cssText = 'position:fixed;left:1200px;top:700px;width:280px;height:28px;pointer-events:none;';
       });
@@ -3492,7 +3524,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     step = 'boot-recovery';
     const runBootRecoverySuite = async () => {
-      for (const asset of ['app.js', 'app_bg.wasm', 'chunk-loader.js']) {
+      for (const asset of ['app.js', 'app_bg.wasm', ...(splitBoot ? ['chunk-loader.js'] : [])]) {
         const bootContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         });
@@ -3502,15 +3534,18 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await bootContext.addInitScript({ content: snippets.chunks });
           const assetPattern = asset === 'app.js' ? /\/app\.js(?:$|\?)/ :
             asset === 'app_bg.wasm' ? /\/app_bg\.wasm(?:$|\?)/ : /\/chunk-loader\.js(?:$|\?)/;
-          await boot.route(assetPattern, route => route.abort('failed'));
+          let aborted = 0;
+          await boot.route(assetPattern, route => { aborted++; return route.abort('failed'); });
           await boot.goto(origin).catch(() => {});
           await boot.waitForFunction(() => window.__chunkCalls.length > 0, null, { timeout: 15000 })
             .catch(async () => {
               throw new Error(`Rune ${asset} boot failure was not reported: ` + JSON.stringify({
-                calls: await boot.evaluate(() => window.__chunkCalls),
+                aborted, calls: await boot.evaluate(() => window.__chunkCalls),
                 text: await boot.locator('body').innerText().catch(() => ''),
               }));
             });
+          assert(aborted > 0 && await boot.evaluate(() => window.__chunkCalls.length === 1),
+            `Expected one recovery signal for the failed Rune ${asset} request`);
         } finally {
           await bootContext.close();
         }
@@ -3636,18 +3671,16 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         await files.evaluate(snippets.runeCode);
         await files.evaluate(snippets.runeCommands.OpenFile);
         await files.waitForFunction(() =>
-          document.querySelector('#files-tree-rows') ||
-          [...document.querySelectorAll('[data-rune-a11y] button')]
-            .some(element => element._a11yPath?.endsWith('/switcher-input')),
+          !!document.querySelector('#files-tree-rows, #switcher[role="dialog"]'),
         null, { timeout: 5000 });
         if (!(await files.locator('#files-tree-rows').count())) {
           await files.keyboard.type('open file');
-          await files.waitForFunction(() =>
+          const browse = await files.waitForFunction(() =>
             [...document.querySelectorAll('[data-rune-a11y] button')]
-              .some(element => element._a11yPath?.endsWith('/sw-command:file.browse')),
+              .find(element => /\/(?:sw|palette-row)-command:file\.browse$/.test(element._a11yPath))?._a11yPath,
           null, { timeout: 5000 });
           await files.waitForTimeout(250);
-          await clickPath('/sw-command:file.browse');
+          await clickPath(await browse.jsonValue());
         }
         await files.locator('#files-tree-rows').waitFor({ timeout: 15000 });
         fileAction = 'initial rows';
@@ -3727,13 +3760,23 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       expectedCalls.push('notes.md');
       await files.mouse.move(moveX, moveY);
       await files.mouse.down();
+      // Reproduce a canvas drag that lost native capture while the button was held.
+      // Rune used to apply the delayed file activation to the next directory click.
+      await files.evaluate(() => {
+        const canvas = document.querySelector('canvas[data-rune-canvas]');
+        if (canvas.hasPointerCapture(1)) canvas.releasePointerCapture(1);
+      });
       await files.mouse.move(moveX + 20, moveY, { steps: 4 });
+      await files.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await files.mouse.move(moveX, moveY, { steps: 4 });
       await files.mouse.up();
       await files.waitForFunction(count => window.__fileCalls.length === count,
         expectedCalls.length, { timeout: 5000 });
+      await clickRow('toolkit');
+      expectedCalls.push('toolkit/');
       await files.waitForTimeout(500);
       await assertCalls(expectedCalls);
+      await assertExpanded('toolkit', true);
       assert(await files.locator('[data-rune-a11y] button[role="tab"]')
         .filter({ hasText: /^notes.md$/ }).count() === 0,
       'Plain pointer motion opened a duplicate native Rune tab');
