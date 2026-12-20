@@ -66,6 +66,12 @@ See [Validation scope and remaining limitations](validation-limitations.md) for 
 
 This is the detailed reference linked from `AGENTS.md`. The production builders, parsers, and tests remain authoritative; update this section when their contract changes.
 
+### Shared Service recovery
+
+- One worker verifies the registered loopback service for all attached projects. Only panel open (when enabled) or explicit Start can authorize a cold launch. Health checks, Reconnect and retries are passive. Recheck registration, owner and service policy each time.
+- For the same service, `/api/info` timeouts, I/O failures and HTTP 408, 429 or 5xx keep the verified client token, reader, generation and document for about a minute. Retry after 2 seconds, 4 seconds and then every 8 seconds. Two misses show a status strip. A pending page recovery requires a successful probe and a still-current page.
+- Expiry unloads the shared client and keeps checking until Disconnect or project disposal. A changed owner, invalid configuration or failed authentication invalidates the old connection immediately. Re-pair an unchanged service only on HTTP 401/403. No retry may restart the service or reload other Locations.
+
 ### Sandbox and launcher
 
 - `SbxLaunchSpec` / `SbxCli` and the launcher's `parse_spec` must agree on strict YAML, sandbox names, mounts, environment expansion, kits, and image/version selection. Invalid YAML fails closed as a sandbox error; it never silently falls back to Host CLI. Apply merges into an existing spec so comments, key order, unknown keys, and unchanged values survive when the parse remains equivalent.

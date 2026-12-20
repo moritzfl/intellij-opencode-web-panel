@@ -49,6 +49,7 @@ internal data class OpenCodeLifecycleStripModel(
     val loggingEnabled: Boolean = true,
     val logAvailable: Boolean = true,
     val shared: Boolean = false,
+    val retrying: Boolean = false,
 )
 
 internal fun OpenCodeServerLifecycleState.label(shared: Boolean) =
@@ -94,6 +95,7 @@ internal fun formatOpenCodeLifecycleStrip(
     model: OpenCodeLifecycleStripModel,
     nowMillis: Long = System.currentTimeMillis(),
 ): String {
+    if (model.retrying) return "Reconnecting to OpenCode…"
     if (
         model.pageOpening && model.state == OpenCodeServerLifecycleState.RUNNING && !model.cancelled
     ) {
@@ -151,7 +153,7 @@ internal fun isOpenCodeLifecycleStripVisible(model: OpenCodeLifecycleStripModel)
     return model.cancelled ||
         model.state.starting ||
         (model.state == OpenCodeServerLifecycleState.RUNNING &&
-            (model.pageOpening || model.recovery != null))
+            (model.retrying || model.pageOpening || model.recovery != null))
 }
 
 internal fun shouldTickLifecycleStrip(model: OpenCodeLifecycleStripModel): Boolean {

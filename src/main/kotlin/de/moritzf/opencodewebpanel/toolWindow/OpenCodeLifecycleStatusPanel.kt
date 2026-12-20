@@ -109,7 +109,7 @@ internal class OpenCodeLifecycleStatusPanel(
         val colorState =
             when {
                 model.cancelled -> OpenCodeServerLifecycleState.STOPPED
-                model.pageOpening -> OpenCodeServerLifecycleState.STARTING
+                model.retrying || model.pageOpening -> OpenCodeServerLifecycleState.STARTING
                 else -> model.state
             }
         dot.foreground = Color.decode(colorState.colorHex)
@@ -121,7 +121,7 @@ internal class OpenCodeLifecycleStatusPanel(
                 val state = model.state.label(model.shared)
                 val time = elapsed?.let { " · $it" }.orEmpty()
                 listOf(full + time, state + time, state, elapsed ?: state)
-            } else listOf(full)
+            } else if (model.retrying) listOf(full, "Reconnecting…") else listOf(full)
         fitStatusText()
         lifecycleStatusLabel.toolTipText = buildString {
             append(full)

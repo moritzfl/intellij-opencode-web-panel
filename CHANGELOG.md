@@ -13,7 +13,8 @@
 
 ### Fixed
 
-- Shared Service connections now wait for a newly launched service to finish starting before pairing.
+- Shared Service waits for a new service to finish starting and reconnects automatically when it
+  gets busy. Brief stalls keep your current page and draft open.
 - CLI 2.x form notifications and reconnect reconciliation now use the correct form route for
   each OpenCode version, while ignoring only the global MCP elicitation sentinel.
 - Rune compact footers match native wide hover behavior: model and variant beside Copy response

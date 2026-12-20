@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit
  */
 internal class OpenCodeSharedServiceConnection(
     private val discovery: OpenCodeSharedServiceDiscovery = OpenCodeSharedServiceDiscovery(),
+    private val healthIntervalMillis: Long = 8_000,
+    private val retryWindowMillis: Long = 60_000,
 ) : Disposable {
     private val worker = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "OpenCode shared service").apply { isDaemon = true }
@@ -25,6 +27,7 @@ internal class OpenCodeSharedServiceConnection(
     private class Binding {
         val projects = mutableSetOf<Project>()
         val callbacks = mutableListOf<OpenCodeStartCallback>()
+        val verifications = mutableListOf<() -> Unit>()
         var start: Start? = null
     }
 
@@ -35,6 +38,9 @@ internal class OpenCodeSharedServiceConnection(
 
     private val bindings = mutableMapOf<OpenCodeSharedServiceBackend, Binding>()
     private var health: ScheduledFuture<*>? = null
+    private var cycle = 0L
+    private var firstMissNanos = 0L
+    private var misses = 0
     private var endpoint: Endpoint? = null
     private var reader: OpenCodeGlobalEventStream? = null
     private var disposed = false
@@ -59,7 +65,7 @@ internal class OpenCodeSharedServiceConnection(
         callback?.let(binding.callbacks::add)
         val state = backend.state
         if (!reconnect && state.connection != null) {
-            complete(backend, binding)
+            if (misses == 0) complete(backend, binding)
             return
         }
         val pending =
@@ -80,8 +86,6 @@ internal class OpenCodeSharedServiceConnection(
             val attempt = backend.state
             worker.execute { if (backend.state === attempt) refresh() }
         }
-        if (health == null)
-            health = worker.scheduleWithFixedDelay({ refresh() }, 8, 8, TimeUnit.SECONDS)
     }
 
     /**
@@ -108,7 +112,8 @@ internal class OpenCodeSharedServiceConnection(
     }
 
     @Synchronized
-    private fun requestedExecutable(): String? {
+    private fun requestedExecutable(attempt: Long): String? {
+        if (attempt != cycle || disposed) return null
         val settings = OpenCodeSettingsState.getInstance()
         val requested =
             bindings.values.any { binding ->
@@ -122,11 +127,19 @@ internal class OpenCodeSharedServiceConnection(
     @Synchronized
     fun verify(backend: OpenCodeSharedServiceBackend, active: () -> Boolean, healthy: () -> Unit) {
         val before = backend.getConnection() ?: return
+        val binding = bindings[backend] ?: return
         worker.execute {
-            refresh()
-            ApplicationManager.getApplication().invokeLater {
-                if (active() && before.sameProcess(backend.getConnection())) healthy()
+            synchronized(this) {
+                if (!current(backend, binding) || !before.sameProcess(backend.getConnection()))
+                    return@execute
+                binding.verifications.add {
+                    if (active() && before.sameProcess(backend.getConnection())) healthy()
+                }
+                // A failed main-frame load still needs its reload when the next probe succeeds.
+                // Retaining the old connection during a stall is not evidence that it is healthy.
+                if (misses > 0) return@execute
             }
+            refresh()
         }
     }
 
@@ -142,6 +155,8 @@ internal class OpenCodeSharedServiceConnection(
     }
 
     private fun disconnect() {
+        cycle++
+        misses = 0
         health?.cancel(false)
         health = null
         reader?.stop()
@@ -162,49 +177,99 @@ internal class OpenCodeSharedServiceConnection(
     private fun current(backend: OpenCodeSharedServiceBackend, binding: Binding) =
         bindings[backend] === binding
 
+    /**
+     * One timer for the entire service, including all projects waiting for initial verification.
+     */
     private fun refresh(allowStart: Boolean = false) {
-        val previous =
+        val attempt =
             synchronized(this) {
                 if (bindings.isEmpty()) return
+                health?.cancel(false)
+                cycle
+            }
+        try {
+            probe(attempt, allowStart)
+        } finally {
+            synchronized(this) {
+                if (attempt == cycle && bindings.isNotEmpty()) {
+                    val delay =
+                        when (misses) {
+                            1 -> minOf(2_000L, healthIntervalMillis)
+                            2 -> minOf(4_000L, healthIntervalMillis)
+                            else -> healthIntervalMillis
+                        }
+                    health = worker.schedule({ refresh() }, delay, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+    }
+
+    private fun probe(attempt: Long, allowStart: Boolean) {
+        val previous =
+            synchronized(this) {
+                if (attempt != cycle) return
                 endpoint
             }
         val found =
             try {
-                discovery.discover(previous, if (allowStart) ::requestedExecutable else null)
+                discovery.discover(
+                    previous,
+                    if (allowStart) ({ requestedExecutable(attempt) }) else null,
+                )
             } catch (e: Exception) {
                 val failure =
                     e as? Failure ?: Failure("Could not read the OpenCode service registration.")
                 synchronized(this) {
-                    if (endpoint !== previous) return
+                    if (attempt != cycle) return
+                    if (failure.retryable) {
+                        // Keep the live document, client token and event reader through short
+                        // stalls. Only a panel open or an explicit Start can authorize a launch;
+                        // every scheduled retry goes back through read-only discovery.
+                        val now = System.nanoTime()
+                        if (misses++ == 0) firstMissNanos = now
+                        if (
+                            TimeUnit.NANOSECONDS.toMillis(now - firstMissNanos) < retryWindowMillis
+                        ) {
+                            if (allowStart) bindings.values.forEach { it.start = null }
+                            if (misses == 2) bindings.keys.forEach { it.showRetrying(true) }
+                            return
+                        }
+                    } else misses = 0
                     reader?.stop()
                     reader = null
-                    endpoint = null
+                    // Even after the grace period expires, recheck the same client token before
+                    // asking for a new one. It is no longer published to the browser or readers.
+                    if (!failure.retryable) endpoint = null
                     bindings.forEach { (backend, binding) ->
-                        // A read-only check already in flight cannot consume a queued panel open.
-                        if (allowStart || binding.start == null) fail(backend, binding, failure)
+                        // Only a missing service can benefit from a queued launch. Revoked
+                        // credentials and invalid registrations must retire every binding now.
+                        if (allowStart || binding.start == null || !failure.canStart) {
+                            fail(backend, binding, failure)
+                        } else retireConnection(backend)
                     }
                 }
                 return
             }
         val pending =
             synchronized(this) {
-                if (bindings.isEmpty() || endpoint !== previous) return
+                if (attempt != cycle) return
+                misses = 0
                 bindings.values.forEach { it.start = null }
                 if (found !== previous) {
                     reader?.stop()
                     reader = null
                     endpoint = found
-                    bindings.keys
-                        .filter { it.getConnection() != null }
-                        .forEach {
-                            transition(
-                                it,
-                                State(
-                                    OpenCodeServerLifecycleState.RESTARTING,
-                                    it.state.generation + 1,
-                                ),
-                            )
+                    bindings.keys.forEach(::retireConnection)
+                } else {
+                    bindings.forEach { (backend, binding) ->
+                        if (backend.getConnection() == null) return@forEach
+                        backend.showRetrying(false)
+                        complete(backend, binding)
+                        binding.verifications.forEach {
+                            ApplicationManager.getApplication().invokeLater(it)
                         }
+                        binding.verifications.clear()
+                    }
                 }
                 bindings.filterKeys { it.getConnection() == null }
             }
@@ -304,7 +369,21 @@ internal class OpenCodeSharedServiceConnection(
         complete(backend, binding)
     }
 
+    private fun OpenCodeSharedServiceBackend.showRetrying(value: Boolean) {
+        if (state.connection != null && state.retrying != value)
+            transition(this, state.copy(retrying = value))
+    }
+
+    private fun retireConnection(backend: OpenCodeSharedServiceBackend) {
+        if (backend.getConnection() == null) return
+        transition(
+            backend,
+            State(OpenCodeServerLifecycleState.RESTARTING, backend.state.generation + 1),
+        )
+    }
+
     private fun transition(backend: OpenCodeSharedServiceBackend, next: State) {
+        if (next.connection == null) bindings[backend]?.verifications?.clear()
         backend.state = next
         ApplicationManager.getApplication()
             .messageBus
@@ -318,7 +397,12 @@ internal class OpenCodeSharedServiceConnection(
         binding.callbacks.clear()
         notifyOpenCodeStartCallbacks(callbacks, state.connection != null) { deliver ->
             ApplicationManager.getApplication().invokeLater {
-                if (backend.state === state) deliver()
+                val current = backend.state
+                if (
+                    current.generation == state.generation &&
+                        current.connection === state.connection
+                )
+                    deliver()
             }
         }
     }

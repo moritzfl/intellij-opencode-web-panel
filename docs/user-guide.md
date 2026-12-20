@@ -17,7 +17,9 @@ Under **Settings → Tools → OpenCode Web Panel → Server → Host CLI**, cho
 - **Dedicated Server** (OpenCode 1.18+ and 2.x) runs a separate `opencode serve` process per OpenCode directory. Choose it for process isolation or to control the executable, port, password and proxy in the IDE.
 - **Shared Service** (OpenCode 2.x from **2.0.17**) connects to the [local background service](https://opencode.ai/docs/troubleshooting#check-the-background-service). OpenCode must have the service enabled.
 
-Opening the panel starts the shared service if needed, even after a reboot. If Desktop, the TUI or another panel already started it, the panel connects to it. To start it yourself, clear **Start the shared service automatically when opening the panel** under **Server → Host CLI**. The panel then offers **Start OpenCode Service** when the service is absent. Connection or pairing errors stay visible; the panel does not replace a running service.
+Opening the panel starts the shared service if needed, even after a reboot. If Desktop, the TUI or another panel already started it, the panel connects to it. To start it yourself, clear **Start the shared service automatically when opening the panel** under **Server → Host CLI**. The panel then offers **Start OpenCode Service** when the service is absent.
+
+If a busy service temporarily stops responding, the panel keeps your current page open and retries automatically. After two missed checks, **Reconnecting to OpenCode…** appears above the page. If the service stays unavailable for about a minute, the panel shows a connection error and keeps checking in the background. These checks never start, stop, or replace a service.
 
 Each OpenCode directory keeps its own browser tabs and drafts. The panel uses its configured directory for new conversations, project configuration, IDE notifications and status. OpenCode Home can still open sessions from other projects. The separate browser origins do not restrict access to the shared service.
 
@@ -192,7 +194,7 @@ See [Docker credentials](https://docs.docker.com/ai/sandboxes/security/credentia
 **Shared Service cannot connect**
 
 - Run `opencode service status` as the same user as the IDE. Check that the IDE and CLI use the same `XDG_STATE_HOME`, `XDG_CONFIG_HOME` and `OPENCODE_CONFIG_DIR` if customized.
-- The panel requires a registered local HTTP loopback service with pairing enabled. After resolving the issue, choose **Reconnect**.
+- The panel requires a registered local HTTP loopback service with pairing enabled. The panel checks again automatically. Choose **Reconnect** to check immediately or **Disconnect** to stop checking.
 
 **An OpenCode 2 plugin opens a form that the panel cannot see**
 

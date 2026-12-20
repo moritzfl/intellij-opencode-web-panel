@@ -28,7 +28,12 @@ internal class OpenCodeSharedServiceDiscovery(
     },
     private val launch: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) {
-    class Failure(val detail: String, val canStart: Boolean = false) : Exception(detail)
+    class Failure(
+        val detail: String,
+        val canStart: Boolean = false,
+        /** Only a transient /api/info failure with no evidence of a change of owner or policy. */
+        val retryable: Boolean = false,
+    ) : Exception(detail)
 
     data class Endpoint(
         val instance: String,
@@ -181,20 +186,7 @@ internal class OpenCodeSharedServiceDiscovery(
             return info.get("pid")?.toString() == pid.toString() &&
                 info.stringMember("version") == version
         }
-        if (
-            previous != null &&
-                previous.instance == id &&
-                previous.pid == pid &&
-                previous.url == url &&
-                previous.version == version &&
-                verified(get(infoUrl, previous.auth))
-        )
-            return previous
-
-        // Only a freshly paired client token reaches JCEF. Never log codes, credentials or
-        // responses.
-        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
-        val response =
+        fun info(auth: String) =
             OpenCodeHttpTransport.httpGetResult(
                 infoUrl,
                 auth,
@@ -203,9 +195,33 @@ internal class OpenCodeSharedServiceDiscovery(
                 65536,
                 followRedirects = false,
             )
+        if (
+            previous != null &&
+                previous.instance == id &&
+                previous.pid == pid &&
+                previous.url == url &&
+                previous.version == version
+        ) {
+            // A busy service has not revoked our token. Falling through on a timeout used to
+            // send the registration password, pair again and reload every project's web client.
+            when (val probe = info(previous.auth)) {
+                is OpenCodeProtocolResult.Success ->
+                    if (verified(parse(probe.value))) return previous else unavailable()
+                is OpenCodeProtocolResult.Failure ->
+                    if (probe.statusCode != 401 && probe.statusCode != 403)
+                        unavailable(retryable = probe.isTemporary())
+            }
+        }
+
+        // Only a freshly paired client token reaches JCEF. Never log codes, credentials or
+        // responses.
+        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
+        val response = info(auth)
         if (response is OpenCodeProtocolResult.Failure) {
             if (awaitingStart && response.statusCode == 503) return null
-            unavailable()
+            // A different registration or a rejected client token invalidates the old connection
+            // immediately, even if the new owner's readiness check also times out.
+            unavailable(retryable = previous == null && !awaitingStart && response.isTemporary())
         }
         if (!verified(parse((response as OpenCodeProtocolResult.Success).value))) unavailable()
         val result =
@@ -255,9 +271,22 @@ internal class OpenCodeSharedServiceDiscovery(
     }
         .getOrNull()
 
-    private fun unavailable(): Nothing =
+    private fun OpenCodeProtocolResult.Failure.isTemporary() =
+        when (kind) {
+            OpenCodeProtocolResult.Failure.Kind.TIMEOUT,
+            OpenCodeProtocolResult.Failure.Kind.IO -> true
+            OpenCodeProtocolResult.Failure.Kind.HTTP ->
+                statusCode == 408 || statusCode == 429 || (statusCode ?: 0) in 500..599
+            else -> false
+        }
+
+    private fun unavailable(retryable: Boolean = false): Nothing =
         throw Failure(
-            "Cannot verify the registered OpenCode service. Check “opencode service status” and reconnect.",
+            if (retryable)
+                "OpenCode is not responding. The panel will keep trying to reconnect automatically."
+            else
+                "Cannot verify the registered OpenCode service. Check “opencode service status”. The panel will check again automatically.",
+            retryable = retryable,
         )
 
     companion object {

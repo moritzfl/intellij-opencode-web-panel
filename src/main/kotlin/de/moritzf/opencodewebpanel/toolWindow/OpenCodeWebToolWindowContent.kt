@@ -610,8 +610,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     )
                 )
                     return
+                val revision = pageLifecycle.documentRevision
                 ApplicationManager.getApplication().invokeLater {
-                    if (!isContentDisposed()) {
+                    if (!isContentDisposed() && pageLifecycle.documentRevision == revision) {
                         recoverFromLoadError("${errorCode?.name}: $errorText")
                     }
                 }
@@ -1012,8 +1013,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             null
         }
         chunkLoadErrorQuery.addHandler { payload ->
+            val revision = pageLifecycle.browserRevision
             ApplicationManager.getApplication().invokeLater {
-                if (isContentDisposed()) return@invokeLater
+                if (isContentDisposed() || revision != pageLifecycle.browserRevision)
+                    return@invokeLater
                 if (!OpenCodeSettingsState.getInstance().recoverFailedChunkLoads) return@invokeLater
                 val serverUrl = serverManager.getBrowserUrl() ?: return@invokeLater
                 val pageUrl = browser.cefBrowser.url
@@ -1029,10 +1032,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     .warn(
                         "OpenCode page raised a failed chunk import ($payload); verifying server health",
                     )
-                serverManager.verifyServerNow(
-                    callbackActive = { !isContentDisposed() },
-                    onHealthy = { reloadOpenCodePageOrLoad() },
-                )
+                reloadWhenHealthy(revision)
             }
             null
         }
@@ -1302,6 +1302,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 loggingEnabled = loggingEnabled,
                 logAvailable = logAvailable,
                 shared = !serverManager.ownsProcess,
+                retrying =
+                    (serverManager as? OpenCodeSharedServiceBackend)?.state?.retrying == true,
             )
         val relayout = lifecycleStatusPanel.update(model, now)
         stripTickAlarm.cancelAllRequests()
@@ -1537,8 +1539,18 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!markBrowserRecoveryAttempt()) return
         notePanelRecovery("page failed to load ($reason)")
         thisLogger().warn("OpenCode page failed to load ($reason); verifying server health")
+        reloadWhenHealthy()
+    }
+
+    private fun reloadWhenHealthy(failedRouteRevision: Long? = null) {
+        val revision = pageLifecycle.documentRevision
         serverManager.verifyServerNow(
-            callbackActive = { !isContentDisposed() },
+            callbackActive = {
+                !isContentDisposed() &&
+                    pageLifecycle.documentRevision == revision &&
+                    (failedRouteRevision == null ||
+                        pageLifecycle.browserRevision == failedRouteRevision)
+            },
             onHealthy = { reloadOpenCodePageOrLoad() },
         )
     }

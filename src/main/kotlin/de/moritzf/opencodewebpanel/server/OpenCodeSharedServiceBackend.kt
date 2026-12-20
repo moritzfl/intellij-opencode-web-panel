@@ -30,6 +30,7 @@ internal class OpenCodeSharedServiceBackend(
         val generation: Long = 0,
         val connection: OpenCodeServerConnection? = null,
         val failure: OpenCodeSharedServiceDiscovery.Failure? = null,
+        val retrying: Boolean = false,
     )
 
     @Volatile internal var state = State()

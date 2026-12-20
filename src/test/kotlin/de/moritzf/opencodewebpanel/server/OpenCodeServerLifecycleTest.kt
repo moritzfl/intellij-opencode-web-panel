@@ -9,6 +9,18 @@ import org.junit.Test
 class OpenCodeServerLifecycleTest {
 
     @Test
+    fun sharedHealthRetriesShowAStripWithoutParkingOrReloadingTheDocument() {
+        val connected =
+            OpenCodeLifecycleStripModel(OpenCodeServerLifecycleState.RUNNING, shared = true)
+        val retrying = connected.copy(retrying = true)
+        assertEquals("Reconnecting to OpenCode…", formatOpenCodeLifecycleStrip(retrying))
+        assertTrue(isOpenCodeLifecycleStripVisible(retrying))
+        assertFalse(shouldTickLifecycleStrip(retrying))
+        assertNull(parkedEmbeddedCenterCard(retrying.state))
+        assertFalse(isOpenCodeLifecycleStripVisible(connected))
+    }
+
+    @Test
     fun reloadNeedsARunningServerAndMustNotTriggerAStart() {
         assertFalse(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.STARTING))
         assertTrue(isOpenCodePageReloadEnabled(OpenCodeServerLifecycleState.RUNNING))

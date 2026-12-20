@@ -265,6 +265,69 @@ class OpenCodeSharedServiceLiveTest {
             assertEquals(connection.url, a.getServerUrl())
             assertTrue(connection.password == a.getServerPassword())
             val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+            // Suspend only the isolated foreground fixture. A busy service can miss multiple
+            // health probes while the loaded page and its unsent draft are still usable.
+            if (Files.isExecutable(Path.of("/bin/kill"))) {
+                val owner =
+                    JsonParser.parseString(Files.readString(registration))
+                        .asJsonObject
+                        .get("pid")
+                        .asLong
+                assertEquals("Fixture must own its service process", process.pid(), owner)
+                fun signal(name: String) {
+                    check(process.isAlive)
+                    check(
+                        ProcessBuilder("/bin/kill", "-$name", process.pid().toString())
+                            .start()
+                            .waitFor() == 0,
+                    )
+                }
+                val before = checkNotNull(a.getConnection())
+                val verified = CountDownLatch(1)
+                val panel = checkNotNull(OpenCodePanelController.getInstance(beta).content())
+                app.invokeAndWait {
+                    panel.dispatchOpenCodeCommand(OpenCodeBrowserCommand.FOCUS_INPUT)
+                }
+                OpenCodeJcefTestHelper.awaitCondition("focused draft before the service stalls") {
+                    evaluate(
+                        beta,
+                        if (rune) "document.activeElement?.matches('textarea')"
+                        else "document.activeElement?.isContentEditable",
+                    ) == "true"
+                }
+                assertEquals(
+                    "true",
+                    evaluate(
+                        beta,
+                        "(window.__draft = document.activeElement, document.execCommand('insertText', false, 'unsent draft'))",
+                    ),
+                )
+                fun assertDraft() {
+                    assertEquals(
+                        "unsent draft",
+                        evaluate(beta, "window.__draft?.value ?? window.__draft?.textContent"),
+                    )
+                    assertEquals("true", evaluate(beta, "window.__draft?.isConnected"))
+                }
+                assertDraft()
+                try {
+                    signal("STOP")
+                    b.verifyServerNow { verified.countDown() }
+                    OpenCodeJcefTestHelper.awaitCondition("two missed health probes", 30) {
+                        assertNull(b.startFailureMessage())
+                        a.state.retrying && b.state.retrying
+                    }
+                    assertEquals(1L, verified.count)
+                    assertDraft()
+                } finally {
+                    signal("CONT")
+                }
+                OpenCodeJcefTestHelper.await(verified, "automatic recovery after a busy service")
+                assertTrue(!a.state.retrying && !b.state.retrying)
+                assertTrue(before === a.getConnection() && connection === b.getConnection())
+                assertDraft()
+                assertEquals(1, launched.size)
+            }
             fun post(path: String, body: String): JsonObject {
                 val response =
                     OpenCodeHttpTransport.httpPostJsonResponse(
