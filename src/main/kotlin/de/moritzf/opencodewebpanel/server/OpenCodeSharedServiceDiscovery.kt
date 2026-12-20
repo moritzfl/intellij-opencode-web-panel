@@ -90,10 +90,22 @@ internal class OpenCodeSharedServiceDiscovery(
         // A launcher can exit before the daemon registers. Never retain or terminate the process.
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (System.nanoTime() < deadline) {
-            val current = read(registration)
-            if (current != null && current != record) return discover(null)
-            if (!process.isAlive && process.exitValue() != 0) break
             if (startWith() != executable) break
+            val current = read(registration)
+            if (current != null && current != record) {
+                // The CLI can save a generated password on first launch. Revalidate the policy
+                // instead of requiring a byte-for-byte match with the pre-launch configuration.
+                serviceSettings()
+                // OpenCode publishes service.json before /api/info becomes ready. Only a
+                // starting service's 503 is retryable, within the original launch deadline.
+                // Recheck the registration and owner on every attempt, never replay pairing.
+                connect(current, null, awaitingStart = true)?.let {
+                    return it
+                }
+                Thread.sleep(1000)
+                continue
+            }
+            if (!process.isAlive && process.exitValue() != 0) break
             Thread.sleep(100)
         }
         throw Failure(
@@ -123,8 +135,14 @@ internal class OpenCodeSharedServiceDiscovery(
     private fun registrationOrNull(): JsonObject? =
         if (Files.notExists(registration)) null else read(registration) ?: unavailable()
 
-    /** Only a provably obsolete registration counts as absent. All other failures are terminal. */
-    private fun connect(record: JsonObject, previous: Endpoint?): Endpoint? {
+    /**
+     * Only an obsolete registration allows a launch. During launch null also means still starting.
+     */
+    private fun connect(
+        record: JsonObject,
+        previous: Endpoint?,
+        awaitingStart: Boolean = false,
+    ): Endpoint? {
         val uri = URI(record.stringMember("url") ?: unavailable())
         if (
             uri.scheme != "http" ||
@@ -157,8 +175,9 @@ internal class OpenCodeSharedServiceDiscovery(
             }
             unavailable()
         }
-        fun verified(auth: String): Boolean {
-            val info = get(url + OpenCodeApiContract.INFO_PATH, auth) ?: return false
+        val infoUrl = url + OpenCodeApiContract.INFO_PATH
+        fun verified(info: JsonObject?): Boolean {
+            if (info == null) return false
             return info.get("pid")?.toString() == pid.toString() &&
                 info.stringMember("version") == version
         }
@@ -168,14 +187,27 @@ internal class OpenCodeSharedServiceDiscovery(
                 previous.pid == pid &&
                 previous.url == url &&
                 previous.version == version &&
-                verified(previous.auth)
+                verified(get(infoUrl, previous.auth))
         )
             return previous
 
         // Only a freshly paired client token reaches JCEF. Never log codes, credentials or
         // responses.
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
-        if (!verified(auth)) unavailable()
+        val response =
+            OpenCodeHttpTransport.httpGetResult(
+                infoUrl,
+                auth,
+                1500,
+                2500,
+                65536,
+                followRedirects = false,
+            )
+        if (response is OpenCodeProtocolResult.Failure) {
+            if (awaitingStart && response.statusCode == 503) return null
+            unavailable()
+        }
+        if (!verified(parse((response as OpenCodeProtocolResult.Success).value))) unavailable()
         val result =
             OpenCodeHttpTransport.httpPostJsonResponse(
                 "$url/api/pair",
@@ -195,7 +227,9 @@ internal class OpenCodeSharedServiceDiscovery(
         val token =
             get("$url/auth/connect/$code", null)?.stringMember("token")?.takeIf { it.isNotBlank() }
                 ?: throw Failure("OpenCode pairing failed. Reconnect to try again.")
-        return Endpoint(id, pid, url, version, token).also { if (!verified(it.auth)) unavailable() }
+        return Endpoint(id, pid, url, version, token).also {
+            if (!verified(get(infoUrl, it.auth))) unavailable()
+        }
     }
 
     private fun ownerGone(pid: Long): Boolean {

@@ -156,6 +156,93 @@ class OpenCodeSharedServiceDiscoveryTest {
     }
 
     @Test
+    fun coldStartWaitsForInfoReadinessWithoutRetryingPairingOrPassiveProbes() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val root = "http://127.0.0.1:${server.address.port}"
+        val file = temp.root.toPath().resolve("service")
+        val owner = ProcessHandle.current().pid()
+        val registration =
+            """{"id":"test","pid":$owner,"version":"2.6.4","url":"$root","password":"fixture"}"""
+        val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var startingStatus = 503
+        var pairStatus = 200
+        var launches = 0
+        val discovery =
+            OpenCodeSharedServiceDiscovery(file, file.resolveSibling("config"), { "2.6.4" }) {
+                launches++
+                Files.writeString(
+                    file.resolveSibling("config"),
+                    """{"password":"[REDACTED:env-secret:3553179fed92]"}""",
+                )
+                Files.writeString(file, registration)
+                // A launcher may exit successfully before the service is ready.
+                ProcessBuilder(
+                        java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java")
+                            .toString(),
+                        "-version",
+                    )
+                    .start()
+            }
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.path
+            calls.add(path)
+            val (status, body) =
+                when (path) {
+                    "/api/info" ->
+                        (if (calls.size == 1) startingStatus else 200) to
+                            """{"pid":$owner,"version":"2.6.4"}"""
+                    "/api/pair" -> pairStatus to """{"code":"first_code"}"""
+                    "/auth/connect/first_code" -> 200 to """{"token":"client"}"""
+                    else -> 404 to "{}"
+                }
+            val bytes = body.toByteArray()
+            exchange.sendResponseHeaders(status, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            Files.writeString(file, registration)
+            assertThrows(OpenCodeSharedServiceDiscovery.Failure::class.java) {
+                discovery.discover(null)
+            }
+            assertEquals(listOf("/api/info"), calls)
+            assertEquals(0, launches)
+            Files.delete(file)
+            calls.clear()
+            assertEquals(owner, discovery.discover(null) { "opencode" }.pid)
+            assertEquals(
+                listOf(
+                    "/api/info",
+                    "/api/info",
+                    "/api/pair",
+                    "/auth/connect/first_code",
+                    "/api/info",
+                ),
+                calls,
+            )
+            assertEquals(1, launches)
+            Files.delete(file)
+            calls.clear()
+            startingStatus = 401
+            assertThrows(OpenCodeSharedServiceDiscovery.Failure::class.java) {
+                discovery.discover(null) { "opencode" }
+            }
+            assertEquals(listOf("/api/info"), calls)
+            Files.delete(file)
+            calls.clear()
+            startingStatus = 200
+            pairStatus = 503
+            assertThrows(OpenCodeSharedServiceDiscovery.Failure::class.java) {
+                discovery.discover(null) { "opencode" }
+            }
+            assertEquals(listOf("/api/info", "/api/pair"), calls)
+            assertEquals(3, launches)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun validatesOwnerBeforePairingAndScopesSnapshotsByExactLocation() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val root = "http://127.0.0.1:${server.address.port}"
