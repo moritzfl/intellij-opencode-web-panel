@@ -4,20 +4,26 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Click** a file or code reference to open the IDE editor, a change to open the IDE diff viewer,
+  or a directory to reveal it in Project View. **Alt/Ctrl/Cmd+Click** and non-primary clicks keep
+  OpenCode's native behavior, including folder expansion. This applies to Rune, Solid, and OpenCode
+  1.x. Enter on a focused Rune file or change follows the same convention.
+
 ### Fixed
 
+- Shared Service connections now wait for a newly launched service to finish starting before pairing.
 - CLI 2.x form notifications and reconnect reconciliation now use the correct form route for
   each OpenCode version, while ignoring only the global MCP elicitation sentinel.
 - Rune compact footers match native wide hover behavior: model and variant beside Copy response
   with native duration/TPS values, clicked-turn boundaries, duplicate-label handling, and locale
   catalogs. Model and variant come only from the answering message, never an earlier step.
-- Rune link, code-reference, and Review navigation preserves clicked-turn ownership and the newest
-  equivalent edit, survives pointer and keyboard mirror rebuilds, and rejects opaque actions,
-  ambiguous paths, changed destinations, incomplete virtualized rows, unrelated disclosures, and
-  prose Python references. Gesture ownership is dispatch-scoped: modified clicks keep native
-  behavior and independent opens are not blocked by a cooldown.
+- Rune navigation keeps changes tied to the clicked turn, preserves literal filenames and avoids
+  duplicate opens. Typing Enter in the composer no longer triggers unrelated links.
 - Source navigation and the empty-diff workspace-file fallback reselect the text editor after a
-  preview provider, including Jump to Source from conversation diffs.
+  preview provider and preserve diff highlight metadata, including Jump to Source from conversation
+  diffs.
 - Async chat delivery is pinned to its originating page, file-only paste retains native fallback,
   split and double-encoded settings restore without leaking permissions, and Rune boot failures
   can trigger chunk recovery.
