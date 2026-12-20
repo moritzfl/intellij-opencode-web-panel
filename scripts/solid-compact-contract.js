@@ -72,15 +72,34 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version, 
       await markdown.locator('a[href="README.md"]').click();
       for (const turn of [2, 1]) {
         const owner = `msg_review_${turn}_user`;
+        const [before] = await counts();
         await page.locator(`[data-message-id="${owner}"] [data-slot="session-turn-diff-filename"]`).click();
+        await page.waitForFunction(n => window.__diffCalls.length > n, before, { timeout: 8000 });
         const call = await page.evaluate(() => window.__diffCalls.at(-1));
-        assert(call?.messageID === owner && call.filePath === 'src/Main.kt' && !call.partID && !call.frontend,
+        assert(call?.messageID === owner && call.filePath === 'src/Main.kt' && !call.partID &&
+          call.frontend === 'solid-turn' && !call.messageByPart,
           `Wrong turn snapshot: ${JSON.stringify(call)}`);
       }
       assert(await page.evaluate(() => window.__codeCalls.join() === 'src/Main.kt:L1' &&
         window.__fileCalls.length === 1 && window.__fileCalls[0].href === 'README.md' &&
         window.__fileCalls[0].markdown && window.__diffCalls.length === 2),
       '1.x transcript lost a code locator or delivered the wrong link');
+      step = '1.x edit, write and patch paths';
+      for (const [i, path] of ['src/Main.kt', 'README.md', 'x\u202especial.md'].entries()) {
+        const part = `prt_tool_${i}`;
+        const row = page.locator(`[data-timeline-part-id="${part}"] [data-slot="collapsible-trigger"]`).first();
+        const icon = row.locator('[data-slot="opencode-intellij-open-file"]');
+        const [diffs, files] = await counts();
+        await row.locator('[data-slot="message-part-title-filename"]').click();
+        await page.waitForFunction(n => window.__diffCalls.length > n, diffs, { timeout: 8000 });
+        await icon.click();
+        await page.waitForFunction(n => window.__fileCalls.length > n, files, { timeout: 8000 });
+        const [diff, file] = await page.evaluate(() => [window.__diffCalls.at(-1), window.__fileCalls.at(-1)]);
+        assert(diff.messageID === 'msg_review_1_user' && diff.filePath === path && file.href === path && file.literal &&
+          [diff, file].every(c => c.partID === part && c.messageByPart?.[part] === 'msg_review_1_reply') &&
+          await row.getAttribute('aria-expanded') === 'false' && String(await counts()) === `${diffs + 1},${files + 1}`,
+        `1.x tool ownership changed: ${JSON.stringify({ diff, file })}`);
+      }
       step = 'open 1.x compact Changes';
     }
     await open();

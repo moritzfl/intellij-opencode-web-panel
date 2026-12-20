@@ -26,6 +26,13 @@ object OpenCodeBrowserContractExport {
                 openDiffCallback = "window.__diffCalls.push(diffTarget)",
                 version = version,
             )
+        fun solidFiles(version: String) =
+            OpenCodeSolidFrontend.buildFileLinkHandlerScript(
+                directory,
+                enabled = true,
+                openFileCallback = "window.__fileCalls.push(JSON.parse(payload))",
+                version = version,
+            )
         val snippets =
             mapOf(
                 "seed" to OpenCodeSolidFrontend.storage.buildOpenProjectScript(directory, origin),
@@ -71,12 +78,8 @@ object OpenCodeBrowserContractExport {
                     ),
                 "solidClipboard" to clipboard(OpenCodeSolidFrontend),
                 "runeClipboard" to clipboard(OpenCodeRuneFrontend),
-                "files" to
-                    OpenCodeSolidFrontend.buildFileLinkHandlerScript(
-                        directory,
-                        enabled = true,
-                        openFileCallback = "window.__fileCalls.push(JSON.parse(payload))",
-                    ),
+                "files" to solidFiles("2.2.0"),
+                "classicFiles" to solidFiles("1.18.0"),
                 "runeFiles" to
                     OpenCodeRuneFrontend.buildFileLinkHandlerScript(
                         directory,

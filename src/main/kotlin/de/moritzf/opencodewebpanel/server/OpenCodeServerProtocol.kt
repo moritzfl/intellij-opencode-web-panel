@@ -166,13 +166,25 @@ internal object OpenCodeServerProtocol {
                 if (json.has(key) && !json.get(key).isJsonNull && json.stringMember(key) == null)
                     return null
             }
+            val partID = json.stringMember("partID")?.takeIf { it.isNotEmpty() }
+            val literal = json.booleanMember("literal") ?: return null
+            val markdown = json.booleanMember("markdown") == true
+            val tool =
+                if (partID != null) {
+                    if (!literal || markdown) return null
+                    OpenCodeToolSelection.parse(json, partID) ?: return null
+                } else {
+                    if (json.has("messageByPart") || json.has("scriptFiles")) return null
+                    null
+                }
             return OpenFileLinkPayload(
                 json.stringMember("href")?.takeIf { it.isNotEmpty() && '\u0000' !in it }
                     ?: return null,
                 json.stringMember("basePath")?.takeIf { it.isNotEmpty() },
-                json.stringMember("partID")?.takeIf { it.isNotEmpty() },
-                literal = json.booleanMember("literal") ?: return null,
-                markdown = json.booleanMember("markdown") == true,
+                partID,
+                literal = literal,
+                markdown = markdown,
+                tool = tool,
             )
         }
         val parts = text.split('\n', limit = 3)
@@ -1543,6 +1555,7 @@ internal object OpenCodeServerProtocol {
         val literal: Boolean = false,
         /** A source link may name a directory without a slash; structural file rows cannot. */
         val markdown: Boolean = false,
+        val tool: OpenCodeToolSelection? = null,
     )
 
     data class DroppedFilePayload(

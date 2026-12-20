@@ -17,11 +17,13 @@ internal object OpenCodeSolidFrontend : OpenCodeFrontend {
         projectBasePath: String?,
         enabled: Boolean,
         openFileCallback: String?,
+        version: String?,
     ): String? =
         OpenCodeNavigationScripts.buildFileLinkHandlerScript(
             projectBasePath,
             enabled,
             openFileCallback,
+            version,
         )
 
     override fun buildExternalLinkHandlerScript(

@@ -1490,6 +1490,30 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun toolSourceUsesOnlyTheAssistantAndScriptFilesBoundToItsLiteralRow() {
+        val json =
+            """{"href":"src/100%, #?.kt","literal":true,"partID":"call_2,call_1",
+            "messageByPart":{"call_1":"msg_a","call_2":"msg_b"},
+            "scriptFiles":{"call_2":["src/100%, #?.kt","other.kt"]}}"""
+        val payload = checkNotNull(OpenCodeServerProtocol.parseOpenFileLinkPayload(json))
+        val tool = checkNotNull(payload.tool)
+        assertEquals(listOf("msg_b", "msg_a"), tool.messageByPart.values.toList())
+        assertEquals(listOf(payload.href, "other.kt"), tool.scriptFiles["call_2"])
+        for (bad in
+            listOf(
+                json.replace("messageByPart", "ignored"),
+                json.replace("msg_a", "../other"),
+                json.replace("true", "false"),
+                json.replace("call_2,call_1", ""),
+                json.replace("call_2,call_1", "call_1,call_1"),
+                json.replace(""""call_2":[""", """"call_3":["""),
+                json.replace("other.kt", ""),
+            )) assertNull(OpenCodeServerProtocol.parseOpenFileLinkPayload(bad))
+        // Legacy scheme payloads carry no assistant, so they cannot trigger a tool read.
+        assertNull(OpenCodeServerProtocol.parseOpenFileLinkPayload("src/A.kt\n/work\nprt_1")?.tool)
+    }
+
+    @Test
     fun markdownPayloadAllowsExactDirectoryWithoutSlashAndPreservesPositions() {
         val base = tempDir("opencode-markdown")
         val folder = Files.createDirectories(base.resolve("src/nested"))

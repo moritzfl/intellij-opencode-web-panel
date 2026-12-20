@@ -94,6 +94,7 @@ MARKERS_COMMON=(
   '"data-message-id"'
   '"data-file"'
   'apply-patch-trigger-content'
+  'apply-patch-trigger-actions'
   'apply-patch-directory'
   'apply-patch-filename'
   'edit-tool'
@@ -101,6 +102,9 @@ MARKERS_COMMON=(
   'apply-patch-tool'
   'diff-changes'
   'tool-part-wrapper'
+  'collapsible-trigger'
+  'AssistantPart'
+  '"data-timeline-row"'
   '"data-timeline-part-id"'
   'inlineCodeKind'
   'data-component=markdown'
@@ -165,6 +169,13 @@ MARKERS_COMMON=(
 
 # 1.18-only. Absent on CLI 2.x (composer-editor, toast-v2 / opencode-v2-icon, window tabs).
 MARKERS_V1=(
+  'message-part-directory'
+  'message-part-title-filename'
+  'message-part-actions'
+  'edit-trigger'
+  'write-trigger'
+  'DiffSummary'
+  'session-turn-diffs-group'
   'session-turn-diff-trigger'
   'session-turn-diff-directory'
   'session-turn-diff-filename'
@@ -188,8 +199,9 @@ MARKERS_V2=(
   'mod+n'
   'composer-editor'
   'session-composer-dock'
-  '"data-timeline-row"'
   '"data-timeline-part-ids"'
+  'collapsed-tool-group'
+  'context-tool-group-trigger'
   'session-preparing'
   'user-message'
   'new-session-wordmark'
@@ -241,10 +253,11 @@ try {
     MARKERS_V2+=('tips.queue' 'shownAt' 'dismissedAt')
   fi
   if [ "$LEVEL" -ge 301 ]; then
-    MARKERS_V2+=('collapsed-tool-group' 'session-turn-diffs')
+    MARKERS_V2+=('session-turn-diffs' 'TurnDiff')
   fi
   if [ "$LEVEL" -ge 404 ]; then
     MARKERS_V2+=('file-tree-container' 'data-item-path' 'data-item-type'
+      'data-script-change' 'file-counts-filename' 'file-counts-directory'
       'artifact-toolbar' 'artifact-filename' 'artifact-filename-directory' 'artifact-filename-name')
   fi
   if [ "$LEVEL" -ge 500 ]; then

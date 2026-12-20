@@ -162,12 +162,15 @@ internal class OpenCodePanelInjections(
         InjectedFeature(
             enabledInSettings = { OpenCodeSettingsState.getInstance().openFileLinksInIde },
             buildScript = {
-                frontend.buildFileLinkHandlerScript(
-                    openCodeServerDirectory(),
-                    enabled = true,
-                    openFileCallback =
-                        query(OpenCodeUiSetting.FILE_LINK_NAVIGATION).inject("payload"),
-                )
+                val version = serverVersion
+                OpenCodeBrowserSnippets.frontend(version)
+                    .buildFileLinkHandlerScript(
+                        openCodeServerDirectory(),
+                        enabled = true,
+                        openFileCallback =
+                            query(OpenCodeUiSetting.FILE_LINK_NAVIGATION).inject("payload"),
+                        version = version,
+                    )
             },
         )
     val externalLinkFeature =

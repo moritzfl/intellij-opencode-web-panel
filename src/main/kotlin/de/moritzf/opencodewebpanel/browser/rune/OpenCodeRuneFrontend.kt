@@ -19,6 +19,7 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
         projectBasePath: String?,
         enabled: Boolean,
         openFileCallback: String?,
+        version: String?,
     ): String? {
         if (!enabled || projectBasePath.isNullOrBlank() || openFileCallback == null) return null
         return OpenCodeRuneLinkScripts.buildFileLinkHandlerScript(openFileCallback)

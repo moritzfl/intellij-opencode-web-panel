@@ -16,6 +16,7 @@ internal interface OpenCodeFrontend {
         projectBasePath: String?,
         enabled: Boolean,
         openFileCallback: String? = null,
+        version: String? = null,
     ): String?
 
     fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String?
@@ -23,8 +24,8 @@ internal interface OpenCodeFrontend {
     fun buildCodeNavigationScript(enabled: Boolean, openCodeCallback: String?): String?
 
     /**
-     * The callback receives a `diffTarget` object. Tool rows identify the part and path; Rune binds
-     * each part to its assistant message. The user message identifies the turn snapshot.
+     * The callback receives a `diffTarget` object. Tool rows bind each part to its assistant
+     * message. The user message identifies the turn snapshot.
      */
     fun buildDiffNavigationScript(
         enabled: Boolean,

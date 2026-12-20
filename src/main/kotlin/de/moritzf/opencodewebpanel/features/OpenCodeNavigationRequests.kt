@@ -1,9 +1,12 @@
 package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
+import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.OpenCodeToolSelection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.concurrent.atomic.AtomicLong
 
@@ -52,6 +55,27 @@ internal class OpenCodeNavigationRequests(
             )
                 return null
             return listOf(directory)
+        }
+
+        /** Diff rows and their source buttons must read the same ordered assistant-owned calls. */
+        fun toolChanges(
+            directory: String,
+            tool: OpenCodeToolSelection,
+        ): List<OpenCodeToolPartChange>? {
+            if (connection == null || sessionID == null || !isCurrent()) return null
+            val result =
+                OpenCodeServerProtocol.fetchToolPartChanges(
+                    connection.url,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+                    directory,
+                    sessionID,
+                    tool.messageByPart.keys.toList(),
+                    wireProtocol = connection.wireProtocol,
+                    messageByPart = tool.messageByPart,
+                    scriptFiles = tool.scriptFiles,
+                )
+            if (!isCurrent()) return null
+            return (result as? OpenCodeProtocolResult.Success)?.value
         }
     }
 

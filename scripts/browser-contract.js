@@ -887,49 +887,75 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         }));
         await grouped.goto(`${origin}/server/${serverKey}/session/${id}`);
         await grouped.locator('main [contenteditable=true]').waitFor();
-        await grouped.evaluate(() => { window.__diffCalls = []; });
+        await grouped.evaluate(() => {
+          window.__diffCalls = [];
+          window.__fileCalls = [];
+          window.__historyReads = 0;
+          const fetch = window.fetch;
+          window.fetch = function(url, init) {
+            if (init?.redirect === 'error' && String(url).includes('/message?')) window.__historyReads++;
+            return fetch.apply(this, arguments);
+          };
+        });
         await grouped.evaluate(snippets.diffs);
         const expectedIDs = partIDs.join(',');
         const group = grouped.locator('[data-component="collapsed-tool-group"]').first();
+        const trigger = group.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]');
+        const count = () => grouped.evaluate(() => [window.__diffCalls.length, window.__fileCalls.length, window.__historyReads]);
+        const delivered = async (before, channel = 'diff') => {
+          const index = channel === 'diff' ? 0 : 1;
+          await grouped.waitForFunction(([index, previous]) =>
+            [window.__diffCalls, window.__fileCalls][index].length > previous, [index, before[index]], { timeout: 8000 });
+          const after = await count();
+          assert(after[index] === before[index] + 1 && after[1 - index] === before[1 - index],
+            `Duplicate Solid ${channel} delivery: ${before} → ${after}`);
+          const call = await grouped.evaluate(i => [window.__diffCalls, window.__fileCalls][i].at(-1), index);
+          if (call.partID) assert(call.partID === expectedIDs &&
+            partIDs.every(id => call.messageByPart?.[id] === `msg_contract_group_assistant_${suffix}`),
+          `Missing grouped assistant owner: ${JSON.stringify(call)}`);
+          return call;
+        };
+        const activate = async (target, channel) => {
+          const before = await count();
+          await target.click();
+          return delivered(before, channel);
+        };
         await group.waitFor();
         assert(await grouped.locator('[data-timeline-part-ids]').first().getAttribute('data-timeline-part-ids') === expectedIDs,
           'Grouped timeline did not expose its ordered part IDs');
-        await group.click();
-        let call = await grouped.evaluate(() => window.__diffCalls.at(-1));
-        assert(call?.messageID === userID && call?.filePath === '' && call?.partID === expectedIDs,
+        let call = await activate(trigger);
+        assert(call?.messageID === userID && call?.filePath === '' && call?.partID === expectedIDs &&
+          call.frontend === 'solid-summary' && await trigger.getAttribute('aria-expanded') === 'false',
           `Collapsed group lost its diff target: ${JSON.stringify(call)}`);
         const beforeNativeExpansion = await grouped.evaluate(() => window.__diffCalls.length);
-        await group.click({ modifiers: ['Alt'] });
+        await trigger.click({ modifiers: ['Alt'] });
         assert(await grouped.evaluate(() => window.__diffCalls.length) === beforeNativeExpansion,
           'Modified group expansion opened an IDE diff');
         const rows = group.locator('[data-slot="apply-patch-trigger-content"]');
         await rows.first().waitFor();
-        await rows.filter({ hasText: 'Main.kt' }).click();
-        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
-        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === expectedIDs,
+        call = await activate(rows.filter({ hasText: 'Main.kt' }));
+        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === expectedIDs &&
+          call.frontend === 'solid',
           `Grouped edit row lost its path or IDs: ${JSON.stringify(call)}`);
-        await rows.filter({ hasText: 'README.md' }).click();
-        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
+        call = await activate(rows.filter({ hasText: 'README.md' }));
         assert(call?.filePath === 'README.md' && call?.partID === expectedIDs,
           `Grouped write row lost its path or IDs: ${JSON.stringify(call)}`);
         const turnRow = grouped.locator('[data-slot="session-turn-diffs"] [data-slot="apply-patch-trigger-content"]')
           .filter({ hasText: 'Main.kt' }).first();
         await turnRow.waitFor();
-        await turnRow.click();
-        call = await grouped.evaluate(() => window.__diffCalls.at(-1));
-        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === '',
+        call = await activate(turnRow);
+        assert(call?.messageID === userID && call?.filePath === 'src/Main.kt' && call?.partID === '' &&
+          call.frontend === 'solid-turn' && !call.messageByPart,
           `Turn diff incorrectly used a tool part: ${JSON.stringify(call)}`);
         const modifiedDiffCount = await grouped.evaluate(() => window.__diffCalls.length);
         await turnRow.click({ modifiers: ['Alt'] });
         await grouped.waitForTimeout(250);
         assert(await grouped.evaluate(() => window.__diffCalls.length) === modifiedDiffCount,
           'Modified grouped diff click opened an IDE diff instead of native behavior');
-        await grouped.evaluate(() => { window.__fileCalls = []; });
         await grouped.evaluate(snippets.files);
         const icon = group.locator('[data-slot="opencode-intellij-open-file"]').first();
         await icon.waitFor();
-        await icon.click();
-        const fileCall = await grouped.evaluate(() => window.__fileCalls.at(-1));
+        const fileCall = await activate(icon, 'file');
         assert(fileCall?.href === 'src/Main.kt' && fileCall?.partID === expectedIDs,
           `Grouped open-file icon lost its path or IDs: ${JSON.stringify(fileCall)}`);
 
@@ -954,7 +980,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         await assertNativeTransition(rows.filter({ hasText: 'Main.kt' }).first(), null, 'Alt');
         await assertNativeTransition(rows.filter({ hasText: 'README.md' }).first(), 'Alt', null);
 
-        const cancellation = await group.evaluate(element => {
+        const beforeCancel = await count();
+        const cancellation = await trigger.evaluate(element => {
           const rect = element.getBoundingClientRect();
           const init = {
             bubbles: true, cancelable: true, composed: true,
@@ -967,14 +994,19 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           element.dispatchEvent(new PointerEvent('pointercancel', { ...init, buttons: 0 }));
           const afterCancel = window.__diffCalls.length;
           element.dispatchEvent(new MouseEvent('click', { ...init, detail: 0, buttons: 0 }));
-          return { before, afterDown, afterCancel, afterClick: window.__diffCalls.length };
+          return { before, afterDown, afterCancel };
         });
+        const keyboardCall = await delivered(beforeCancel);
         assert(cancellation.afterDown === cancellation.before &&
           cancellation.afterCancel === cancellation.before &&
-          cancellation.afterClick === cancellation.before + 1,
+          keyboardCall.frontend === 'solid-summary',
           `Solid canceled pointer contaminated keyboard activation: ${JSON.stringify(cancellation)}`);
 
-        const canceledPhysical = await group.evaluate(element => {
+        // Keep declined clicks from closing the native disclosure during these synthetic
+        // gestures. Even an attempted history read would indicate incorrect ownership.
+        const beforeDeclined = await count();
+        const canceledPhysical = await trigger.evaluate(element => {
+          element.addEventListener('click', event => event.stopImmediatePropagation(), true);
           const rect = element.getBoundingClientRect();
           const init = {
             bubbles: true, cancelable: true, composed: true, detail: 1,
@@ -989,7 +1021,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         });
         assert(canceledPhysical === 0, 'Solid canceled physical click opened an IDE diff');
 
-        const modifiedKeyboard = await group.evaluate(element => {
+        const modifiedKeyboard = await trigger.evaluate(element => {
           const rect = element.getBoundingClientRect();
           const init = {
             bubbles: true, cancelable: true, composed: true,
@@ -1022,11 +1054,11 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           return window.__diffCalls.length - before;
         });
         assert(changedTarget === 0, `Solid changed physical target opened an IDE diff: ${changedTarget}`);
+        assert(String(await count()) === String(beforeDeclined), 'Solid requested a diff for a declined click');
 
-        for (const [target, channel] of [[group, 'diff'], [icon, 'file']]) {
+        for (const [target, channel] of [[trigger, 'diff'], [icon, 'file']]) {
           for (const moved of [false, true]) {
-            const counts = () => grouped.evaluate(() => [window.__diffCalls.length, window.__fileCalls.length]);
-            const before = await counts();
+            const before = await count();
             const press = { pointerId: 782, pointerType: 'mouse', isPrimary: true, button: 0 };
             await target.dispatchEvent('pointerdown', { ...press, buttons: 1 });
             if (moved) {
@@ -1039,16 +1071,14 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
             }
             await target.dispatchEvent('pointerup', { ...press, buttons: 0 });
             await target.dispatchEvent('click', { ...press, detail: 1, buttons: 0 });
-            const after = await counts();
-            assert(after[0] - before[0] === Number(!moved && channel === 'diff') &&
-              after[1] - before[1] === Number(!moved && channel === 'file'),
-              `Solid ${channel} press (session moved: ${moved}): ${before} → ${after}`);
+            if (moved) assert(String(await count()) === String(before), `Solid ${channel} press survived a session move`);
+            else await delivered(before, channel);
           }
         }
 
-        const nonPrimary = await group.evaluate(element => {
+        const nonPrimary = await trigger.evaluate(element => {
           const rect = element.getBoundingClientRect();
-          const before = window.__diffCalls.length;
+          const before = window.__historyReads;
           for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
             const init = {
               bubbles: true, cancelable: true, composed: true, button: 2, buttons: 2,
@@ -1058,7 +1088,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
             element.dispatchEvent(type.startsWith('pointer')
               ? new PointerEvent(type, init) : new MouseEvent(type, init));
           }
-          return window.__diffCalls.length - before;
+          return window.__historyReads - before;
         });
         assert(nonPrimary === 0, 'Solid non-primary click opened an IDE diff');
 
@@ -1144,8 +1174,11 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     if (await group.count()) await group.click({ modifiers: ['Alt'] });
     const icon = page.locator('[data-slot="opencode-intellij-open-file"]').first();
     await icon.click();
+    await page.waitForFunction(() => window.__fileCalls.length, null, { timeout: 8000 });
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt' &&
-      window.__fileCalls.at(-1)?.partID === 'call-contract-edit'), 'Dynamically rendered tool icon lost its file/part');
+      window.__fileCalls.at(-1)?.partID === 'call-contract-edit' &&
+      window.__fileCalls.at(-1)?.messageByPart?.['call-contract-edit'] === 'msg_contract_assistant'),
+    'Dynamically rendered tool icon lost its file, part or assistant');
     await page.evaluate(() => { window.__fileCalls = []; });
     // Exercise real file-tree rows and Markdown rendered from a real workspace file.
     // CLI 2.2.5 moved the review panel into the side-pane tab bar: the toggle opens the pane and

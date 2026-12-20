@@ -71,6 +71,14 @@ class OpenCodeInjectedScriptSyntaxTest {
                         "/tmp/$hostile",
                         enabled = true,
                         openFileCallback = callback,
+                        version = "2.5.1",
+                    ),
+                "classicFileLink" to
+                    OpenCodeSolidFrontend.buildFileLinkHandlerScript(
+                        "/tmp/$hostile",
+                        enabled = true,
+                        openFileCallback = callback,
+                        version = "1.18.0",
                     ),
                 "externalLink" to
                     OpenCodeSolidFrontend.buildExternalLinkHandlerScript(

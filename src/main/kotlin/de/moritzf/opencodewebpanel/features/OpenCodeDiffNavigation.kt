@@ -17,10 +17,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
-import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.OpenCodeToolSelection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.parseJsonObject
@@ -55,7 +55,7 @@ internal class OpenCodeDiffNavigation(
             // A move between that read and the IDE callback invalidates the whole target.
             if (!target.matchesLocation(sessionID, directory)) return@executeOnPooledThread
             val diffs =
-                loadDiffs(connection, directory, sessionID, target)
+                loadDiffs(request, directory, target)
                     ?: run {
                         ApplicationManager.getApplication().invokeLater {
                             if (request.isCurrent()) notifyDiffLoadFailed()
@@ -102,12 +102,12 @@ internal class OpenCodeDiffNavigation(
     }
 
     private fun loadDiffs(
-        connection: OpenCodeServerConnection,
+        request: OpenCodeNavigationRequests.Request,
         directory: String,
-        sessionID: String?,
         target: Target,
     ): List<OpenCodeSnapshotFileDiff>? {
-        val (messageID, filePath, partID, vcsMode) = target
+        val (messageID, filePath, tool, vcsMode) = target
+        val connection = request.connection ?: return null
         val serverUrl = connection.url
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
         if (vcsMode != null) {
@@ -127,7 +127,7 @@ internal class OpenCodeDiffNavigation(
                 directory = directory,
             )
         }
-        if (sessionID == null) return emptyList()
+        val sessionID = request.sessionID ?: return null
         fun snapshot(): List<OpenCodeSnapshotFileDiff>? {
             val result =
                 OpenCodeServerProtocol.fetchSessionDiffResult(
@@ -140,21 +140,10 @@ internal class OpenCodeDiffNavigation(
                 )
             return (result as? OpenCodeProtocolResult.Success)?.value
         }
-        if (partID == null) {
+        if (tool == null) {
             return selectDiffs(snapshot() ?: return null, filePath, directory = directory)
         }
-        val parts =
-            OpenCodeServerProtocol.fetchToolPartChanges(
-                serverUrl,
-                auth,
-                directory,
-                sessionID,
-                partIds(partID),
-                wireProtocol = connection.wireProtocol,
-                messageByPart = target.messageByPart,
-                scriptFiles = target.scriptFiles,
-            )
-        val changes = (parts as? OpenCodeProtocolResult.Success)?.value ?: return null
+        val changes = request.toolChanges(directory, tool) ?: return null
         // A missing user ID must never make an older write borrow the latest turn's snapshot.
         return resolveToolDiffs(changes, filePath, directory) {
             if (messageID == null) emptyList() else snapshot()
@@ -164,10 +153,8 @@ internal class OpenCodeDiffNavigation(
     internal data class Target(
         val messageID: String?,
         val filePath: String?,
-        val partID: String?,
+        val tool: OpenCodeToolSelection?,
         val vcsMode: String?,
-        val messageByPart: Map<String, String>,
-        val scriptFiles: Map<String, List<String>>,
         val reviewLocation: OpenCodeServerProtocol.NavigationRoute?,
     ) {
         fun matchesLocation(sessionID: String?, directory: String): Boolean =
@@ -191,14 +178,6 @@ internal class OpenCodeDiffNavigation(
             if (mode !in setOf("", "working", "branch")) return null
             if (mode.isNotEmpty() && (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()))
                 return null
-            val ids = partIds(part)
-            if (part.isNotEmpty()) {
-                if (
-                    ids.distinct().joinToString(",") != part ||
-                        ids.any { id -> id.any { it.isISOControl() || it.isWhitespace() } }
-                )
-                    return null
-            }
             if (message.isEmpty() && file.isEmpty() && part.isEmpty()) return null
             if ('\u0000' in file) return null
             val reviewLocation =
@@ -216,10 +195,15 @@ internal class OpenCodeDiffNavigation(
                     if (data.has("reviewLocation")) return null
                     null
                 }
+            val classic = !OpenCodeApiContract.usesCliHttpApi(wireProtocol)
+            if (classic && !frontend.startsWith("solid")) return null
             when (frontend) {
+                "solid-summary",
                 "rune-summary" ->
                     if (message.isEmpty() || file.isNotEmpty() || part.isEmpty()) return null
+                "solid",
                 "rune" -> if (message.isEmpty() || file.isEmpty() || part.isEmpty()) return null
+                "solid-turn" -> if (message.isEmpty() || part.isNotEmpty()) return null
                 "rune-turn" ->
                     if (message.isEmpty() || file.isEmpty() || part.isNotEmpty()) return null
                 "rune-review",
@@ -227,56 +211,53 @@ internal class OpenCodeDiffNavigation(
                     if (file.isEmpty() || part.isNotEmpty()) return null
                     // CLI 2.x resolves Last turn without `from`; 1.x requires the visible
                     // user's ID. A VCS comparison never accepts a message ID.
-                    val classic = !OpenCodeApiContract.usesCliHttpApi(wireProtocol)
-                    if (classic && frontend != "solid-review") return null
                     if (message.isNotEmpty() != (classic && mode.isEmpty())) return null
                 }
-                "" -> if (mode.isNotEmpty()) return null // Solid timeline
                 else -> return null
             }
-            val owners =
-                if (frontend == "rune-summary" || frontend == "rune") {
-                    val messages = data.objectMember("messageByPart") ?: return null
-                    if (messages.size() != ids.size) return null
-                    ids.associateWith { id ->
-                        messages.stringMember(id)?.takeIf(OpenCodeApiContract::isMessageId)
-                            ?: return null
-                    }
+            val tool =
+                if (part.isNotEmpty()) {
+                    OpenCodeToolSelection.parse(data, part) ?: return null
                 } else {
-                    if (data.has("messageByPart")) return null
-                    emptyMap()
+                    if (data.has("messageByPart") || data.has("scriptFiles")) return null
+                    null
                 }
-            val scripts = mutableMapOf<String, List<String>>()
-            if (data.has("scriptFiles")) {
-                val files = data.objectMember("scriptFiles") ?: return null
-                if (files.size() == 0) return null
-                for ((id, paths) in files.entrySet()) {
-                    if (id !in owners || !paths.isJsonArray || paths.asJsonArray.isEmpty)
-                        return null
-                    scripts[id] =
-                        paths.asJsonArray.map { path ->
-                            if (!path.isJsonPrimitive || !path.asJsonPrimitive.isString) return null
-                            path.asString.takeIf { it.isNotEmpty() && '\u0000' !in it }
-                                ?: return null
-                        }
-                }
-            }
-            // Only a merged script card can have multiple calls behind an individual file.
-            if (frontend == "rune" && ids.size > 1 && scripts.keys != owners.keys) return null
+            val owners = tool?.messageByPart.orEmpty()
+            val scripts = tool?.scriptFiles.orEmpty()
+            if (
+                classic &&
+                    (scripts.isNotEmpty() || owners.keys.any { !OpenCodeApiContract.isPartId(it) })
+            )
+                return null
+            // Rune merges scripts per path; Solid can also combine several ordinary edits.
+            if (frontend == "rune" && owners.size > 1 && scripts.keys != owners.keys) return null
             return Target(
                 message.ifEmpty { null },
                 file.ifEmpty { null },
-                part.ifEmpty { null },
+                tool,
                 mode.ifEmpty { null },
-                owners,
-                scripts,
                 reviewLocation,
             )
         }
 
-        /** Singular and comma-joined timeline part IDs share the existing payload field. */
-        internal fun partIds(value: String?): List<String> =
-            value.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        /** A source icon may open a verified write even when it has no inline patch. */
+        internal fun selectToolSource(
+            changes: List<OpenCodeToolPartChange>,
+            path: String,
+            directory: String,
+            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+        ): List<OpenCodeSnapshotFileDiff>? {
+            val files = changes.flatMap { it.diffs }
+            val paths = files.mapNotNull { it.file } + changes.mapNotNull { it.fileHint }
+            val selected =
+                if (path in paths) path
+                else
+                    paths
+                        .distinct()
+                        .filter { pathsEqual(it, path, directory, caseSensitive) }
+                        .singleOrNull() ?: return null
+            return files.filter { it.file == selected }
+        }
 
         /** Keep tool order. Only a recorded path can claim a patch from its turn snapshot. */
         internal fun resolveToolDiffs(

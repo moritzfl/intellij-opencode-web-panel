@@ -25,7 +25,6 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
-import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
@@ -44,8 +43,9 @@ internal class OpenCodeIdeNavigation(
     fun openFileLinkInIde(payload: OpenCodeServerProtocol.OpenFileLinkPayload) {
         val request = requests.begin() ?: return
         val targetHref = payload.href
-        val partID = payload.partID
+        val tool = payload.tool
         val directoryLink = targetHref.endsWith('/')
+        if (tool != null && (!request.sessionScoped || directoryLink)) return
         val allowDirectory = directoryLink || payload.markdown
         // Resolution hits the filesystem and may fall back to a bounded project search, so it
         // must not run on the browser callback thread. Neither caller uses the result.
@@ -100,24 +100,21 @@ internal class OpenCodeIdeNavigation(
                 }
                 return@executeOnPooledThread
             }
-            val hintedLine = target.line
-            ApplicationManager.getApplication().invokeLater {
-                if (!request.isCurrent()) return@invokeLater
-                navigateToEditor(virtualFile, hintedLine, target.column, target.endLine)
-            }
-            if (hintedLine != null || partID.isNullOrBlank()) return@executeOnPooledThread
-            val directory =
-                if (request.sessionScoped) baseCandidates.single()
-                else request.routeDirectory ?: serverDirectory()
+            // Validate the assistant and destination before focusing the editor. A second
+            // navigation after an asynchronous lookup could steal focus or move a new caret.
             val line =
-                runCatching {
-                    firstChangeLineFromPart(partID, targetHref, request, directory)
-                }
-                    .onFailure { error ->
-                        if (error is ProcessCanceledException) throw error
-                        thisLogger().debug("Could not resolve a diff line for part $partID", error)
+                if (tool == null) target.line
+                else {
+                    val directory = baseCandidates.single()
+                    val changes =
+                        request.toolChanges(directory, tool) ?: return@executeOnPooledThread
+                    val source =
+                        OpenCodeDiffNavigation.selectToolSource(changes, targetHref, directory)
+                            ?: return@executeOnPooledThread
+                    source.firstNotNullOfOrNull {
+                        OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch)
                     }
-                    .getOrNull() ?: return@executeOnPooledThread
+                }
             ApplicationManager.getApplication().invokeLater {
                 if (!request.isCurrent()) return@invokeLater
                 navigateToEditor(virtualFile, line, target.column, target.endLine)
@@ -268,34 +265,6 @@ internal class OpenCodeIdeNavigation(
                     )
             }
         }
-    }
-
-    private fun firstChangeLineFromPart(
-        partID: String?,
-        fileHint: String?,
-        request: OpenCodeNavigationRequests.Request,
-        directory: String?,
-    ): Int? {
-        if (partID.isNullOrBlank()) return null
-        val connection = request.connection ?: return null
-        val sessionID = request.sessionID ?: return null
-        val directory = directory ?: return null
-        val partIDs = OpenCodeDiffNavigation.partIds(partID)
-        if (partIDs.isEmpty()) return null
-        val result =
-            OpenCodeServerProtocol.fetchToolPartChanges(
-                connection.url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
-                directory,
-                sessionID,
-                partIDs,
-                wireProtocol = connection.wireProtocol,
-            )
-        if (!request.isCurrent()) return null
-        val changes = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
-        val diffs =
-            OpenCodeDiffNavigation.resolveToolDiffs(changes, fileHint, directory) ?: return null
-        return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }
     }
 
     private fun revealDirectory(

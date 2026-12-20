@@ -21,6 +21,24 @@ export function classicReviewFixture(directory, version) {
       parts: [{ sessionID, messageID: assistant, id: `prt_reply_${turn}`, type: 'text',
         text: `Edit ${turn}: see \`src/Main.kt\`:L1 and [README](README.md).` }],
     });
+    if (turn !== 1) continue;
+    // Classic edit/write titles can show a leading slash for workspace files.
+    // apply_patch exposes its relative path and a separate absolute filePath.
+    const calls = ['edit', 'write', 'apply_patch'].map((tool, i) => {
+      const path = ['src/Main.kt', 'README.md', 'x\u202especial.md'][i];
+      const filePath = `${directory}/${path}`;
+      const patch = `--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`;
+      const metadata = tool === 'apply_patch'
+        ? { files: [{ filePath, relativePath: path, type: 'update', diff: patch, additions: 1, deletions: 1 }] }
+        : { diff: patch, filediff: { file: filePath, patch, before: 'old', after: 'new', additions: 1, deletions: 1 },
+          filepath: filePath };
+      return {
+        sessionID, messageID: assistant, id: `prt_tool_${i}`, type: 'tool', callID: `call_${i}`, tool,
+        state: { status: 'completed', input: { filePath, oldString: 'old', newString: 'new', content: 'new' },
+          metadata, output: 'Updated.', title: path, time: { start: time, end: time + 1 } },
+      };
+    });
+    messages.at(-1).parts.unshift(...calls);
   }
   return {
     info: { id: sessionID, slug: 'review-fixture', title: 'Review fixture', directory, version,

@@ -87,7 +87,10 @@ class OpenCodeDiffNavigationTest {
         assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "other")))
         val tool =
             """{"messageID":"msg_turn","filePath":"src/Main.kt","partID":"call-1","vcsMode":"","frontend":"rune","messageByPart":{"call-1":"msg_answer"}}"""
-        assertEquals("call-1", OpenCodeDiffNavigation.parseTarget(tool)?.partID)
+        assertEquals(
+            "call-1",
+            OpenCodeDiffNavigation.parseTarget(tool)?.tool?.messageByPart?.keys?.single(),
+        )
         assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("msg_answer", "msg_../file")))
         assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("messageByPart", "other")))
         for (invalid in
@@ -97,13 +100,47 @@ class OpenCodeDiffNavigationTest {
     }
 
     @Test
+    fun solidTimelineRequiresAnAssistantForEveryChangeButNoneForTheTurn() {
+        val row =
+            """{"messageID":"msg_turn","filePath":"A.kt","partID":"edit,write","vcsMode":"","frontend":"solid",
+            "messageByPart":{"write":"msg_b","edit":"msg_a"}}"""
+        val summary = row.replace("A.kt", "").replace("solid", "solid-summary")
+        for (payload in listOf(row, summary)) {
+            val target = checkNotNull(OpenCodeDiffNavigation.parseTarget(payload))
+            assertEquals(listOf("edit", "write"), target.tool?.messageByPart?.keys?.toList())
+            assertNull(
+                OpenCodeDiffNavigation.parseTarget(payload.replace("messageByPart", "other")),
+            )
+            assertNull(OpenCodeDiffNavigation.parseTarget(payload.replace("msg_turn", "")))
+            assertNull(
+                OpenCodeDiffNavigation.parseTarget(payload.replace("edit,write", "edit,edit")),
+            )
+            assertNull(OpenCodeDiffNavigation.parseTarget(payload.replace("solid", "")))
+            assertNull(OpenCodeDiffNavigation.parseTarget(payload, OpenCodeWireProtocol.V1_18))
+            val classic = payload.replace("edit", "prt_edit").replace("write", "prt_write")
+            assertEquals(
+                listOf("prt_edit", "prt_write"),
+                OpenCodeDiffNavigation.parseTarget(classic, OpenCodeWireProtocol.V1_18)
+                    ?.tool
+                    ?.messageByPart
+                    ?.keys
+                    ?.toList(),
+            )
+        }
+        val turn =
+            """{"messageID":"msg_turn","filePath":"A.kt","partID":"","vcsMode":"","frontend":"solid-turn"}"""
+        assertEquals("msg_turn", OpenCodeDiffNavigation.parseTarget(turn)?.messageID)
+        assertNull(OpenCodeDiffNavigation.parseTarget(turn.replace("msg_turn", "")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(row.replace("solid", "solid-turn")))
+    }
+
+    @Test
     fun runeTimelineDisclosuresAndChangedFilesUseDifferentOwners() {
         val group =
             """{"messageID":"msg_turn","filePath":"","partID":"call-1,call-2","vcsMode":"","frontend":"rune-summary","messageByPart":{"call-1":"msg_a","call-2":"msg_b"}}"""
-        assertEquals("call-1,call-2", OpenCodeDiffNavigation.parseTarget(group)?.partID)
         assertEquals(
             mapOf("call-1" to "msg_a", "call-2" to "msg_b"),
-            OpenCodeDiffNavigation.parseTarget(group)?.messageByPart,
+            OpenCodeDiffNavigation.parseTarget(group)?.tool?.messageByPart,
         )
         assertNull(
             OpenCodeDiffNavigation.parseTarget(group.replace(""""call-2":""", """"other":""")),
@@ -128,7 +165,10 @@ class OpenCodeDiffNavigationTest {
                 "messageByPart":{"call_1":"msg_a","call_2":"msg_b"},
                 "scriptFiles":{"call_1":["src/A.kt","file\n100%20 #?:.md"],"call_2":["src/A.kt"]}}"""
         val target = checkNotNull(OpenCodeDiffNavigation.parseTarget(payload))
-        assertEquals(listOf("src/A.kt", "file\n100%20 #?:.md"), target.scriptFiles["call_1"])
+        assertEquals(
+            listOf("src/A.kt", "file\n100%20 #?:.md"),
+            target.tool?.scriptFiles?.get("call_1"),
+        )
         for (invalid in listOf("null", "[]", "[1]", """[""]""", """["\u0000"]""")) {
             assertNull(
                 OpenCodeDiffNavigation.parseTarget(payload.replace("""["src/A.kt"]""", invalid)),
@@ -281,12 +321,38 @@ class OpenCodeDiffNavigationTest {
     }
 
     @Test
-    fun groupedPartIdsPreserveOrderAndIgnoreBlankEntries() {
-        assertEquals(
-            listOf("call-edit-0", "call-write-1", "call-patch-2"),
-            OpenCodeDiffNavigation.partIds(" call-edit-0, ,call-write-1,call-patch-2 "),
+    fun sourceNeedsTheExactToolPathEvenWhenTheEditorNeedsNoLineHint() {
+        val patch = diff("/workspace/src/A.kt")
+        val recorded = diff("no patch.kt").copy(patch = null)
+        val changes =
+            listOf(
+                OpenCodeToolPartChange(listOf(patch)),
+                OpenCodeToolPartChange(listOf(recorded), recordedScript = true),
+                OpenCodeToolPartChange(emptyList(), "/workspace/src/B.kt"),
+            )
+        fun source(path: String) =
+            OpenCodeDiffNavigation.selectToolSource(changes, path, "/workspace", true)
+        assertEquals(listOf(patch), source("src/A.kt"))
+        assertEquals(listOf(recorded), source("no patch.kt"))
+        assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), source("src/B.kt"))
+        assertNull(source("src/a.kt"))
+        assertNull(source("B.kt"))
+        assertNull(source("other/no patch.kt"))
+        assertNull(source("stale.kt"))
+        assertNull(
+            OpenCodeDiffNavigation.selectToolSource(
+                changes + OpenCodeToolPartChange(listOf(diff("./src/A.kt"))),
+                "src/A.kt",
+                "/workspace",
+                true,
+            ),
         )
-        assertEquals(emptyList<String>(), OpenCodeDiffNavigation.partIds(null))
+        val aliases = changes + OpenCodeToolPartChange(emptyList(), "./src/A.kt")
+        assertNull(OpenCodeDiffNavigation.selectToolSource(aliases, "src/A.kt", "/workspace", true))
+        assertEquals(
+            emptyList<OpenCodeSnapshotFileDiff>(),
+            OpenCodeDiffNavigation.selectToolSource(aliases, "./src/A.kt", "/workspace", true),
+        )
     }
 
     @Test

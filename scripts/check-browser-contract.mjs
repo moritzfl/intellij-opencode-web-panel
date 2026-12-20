@@ -206,8 +206,10 @@ try {
     // Solid displays these characters literally and also uses direction controls as
     // decoration on certain tool paths. Only the latter should be removed.
     await writeFile(path.join(workspace, 'x\u202especial.md'), 'Changed\n');
-    if (legacy) snippets.diffs = snippets.classicDiffs;
-    else if (version[1] === 0 && version[2] < 22) snippets.diffs = snippets.layoutDiffs;
+    if (legacy) {
+      snippets.diffs = snippets.classicDiffs;
+      snippets.files = snippets.classicFiles;
+    } else if (version[1] === 0 && version[2] < 22) snippets.diffs = snippets.layoutDiffs;
     else if (version[1] < 2) snippets.diffs = snippets.extensionDiffs;
   }
   if (identity && !rune && (version[1] > 2 || (version[1] === 2 && version[2] >= 5))) {
@@ -267,7 +269,7 @@ try {
     }
   }
   const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
-  if (identity && !rune) suites.push('solid-review');
+  if (identity && !rune) suites.push('solid-review', 'solid-timeline');
   if (!rune) suites.push('solid-compact', 'solid-gestures');
   const helpers = [];
   if (navigationWorkspace) {
