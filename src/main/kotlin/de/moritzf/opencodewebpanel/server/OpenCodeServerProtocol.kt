@@ -423,32 +423,15 @@ internal object OpenCodeServerProtocol {
         )
             return null
         val parsed = parseFileLink(cleanedHref, environment) ?: return null
-        val aliased =
-            parsed.copy(paths = aliasedFileLinkSpellings(parsed, guestToHostPrefixes, home))
-        val bases = buildList {
-            for (base in basePaths) {
-                if (base.isNotBlank()) add(applyGuestToHostPrefixes(base, guestToHostPrefixes))
-            }
-            if (includeMountRoots) {
-                for ((_, host) in guestToHostPrefixes) if (host.isNotBlank()) add(host)
-            }
-        }
-            .distinct()
-        if (bases.isEmpty()) return null
-        val hit =
-            candidateFileLinkPaths(aliased, bases).firstOrNull {
-                Files.isRegularFile(it.second) || (allowDirectory && Files.isDirectory(it.second))
-            }
-                ?: (if (guessIncomplete && !cleanedHref.endsWith('/'))
-                    bestGuessFileLinkPath(aliased, bases, caseSensitive)
-                else null)
-                ?: return null
-        val (spelling, path) = hit
-        return FileLinkTarget(
-            path,
-            spelling.line?.coerceAtLeast(0),
-            spelling.column?.coerceAtLeast(0),
-            spelling.endLine?.coerceAtLeast(0),
+        return resolveFilePaths(
+            parsed,
+            basePaths,
+            guestToHostPrefixes,
+            home,
+            allowDirectory,
+            includeMountRoots,
+            guessIncomplete,
+            caseSensitive,
         )
     }
 
@@ -462,29 +445,79 @@ internal object OpenCodeServerProtocol {
         home: String? = null,
         allowDirectory: Boolean = false,
     ): FileLinkTarget? {
-        val literalPath = path?.takeIf { it.isNotEmpty() } ?: return null
-        val parsed =
-            ParsedFileLink(
-                fileLinkPathAliases(literalPath, guestToHostPrefixes, home, includeBlank = true)
-                    .mapNotNull { spellingOf(it, null, null) }
-                    .distinctBy { it.text },
-                fallbackToProjectFileName = false,
-            )
-        if (parsed.paths.isEmpty()) return null
-        val bases =
-            basePaths
-                .filter { it.isNotEmpty() }
-                .map { applyGuestToHostPrefixes(it, guestToHostPrefixes) }
-                .ifEmpty { guestToHostPrefixes.map { it.second } }
-                .distinct()
+        val literal =
+            path?.takeIf { it.isNotEmpty() }?.let { spellingOf(it, null, null) } ?: return null
+        return resolveFilePaths(
+            ParsedFileLink(listOf(literal), fallbackToProjectFileName = false),
+            basePaths,
+            guestToHostPrefixes,
+            home,
+            allowDirectory,
+            includeMountRoots = basePaths.none { it.isNotEmpty() },
+            guessIncomplete = false,
+        )
+    }
+
+    private fun resolveFilePaths(
+        parsed: ParsedFileLink,
+        basePaths: List<String>,
+        guestToHostPrefixes: List<Pair<String, String>>,
+        home: String?,
+        allowDirectory: Boolean,
+        includeMountRoots: Boolean,
+        guessIncomplete: Boolean,
+        caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+    ): FileLinkTarget? {
+        // Inspect the decoded path before Path.normalize() discards a trailing slash.
+        val directoryOnly = parsed.paths.first().text.endsWith('/')
+        fun accepts(path: Path) =
+            (!directoryOnly && Files.isRegularFile(path)) ||
+                (allowDirectory && Files.isDirectory(path))
+        val hidden = OpenCodeHostPaths.shadowedRoots(guestToHostPrefixes)
+        // An explicitly mounted path has exactly one host destination per spelling. A miss there
+        // must not fall through to a shadowed file, sandbox: basename or suffix search.
+        val mounted =
+            parsed.paths.mapNotNull { spelling ->
+                OpenCodeHostPaths.explicitMountPath(
+                        spelling.text,
+                        basePaths.firstOrNull(),
+                        guestToHostPrefixes,
+                        home,
+                    )
+                    ?.let { spelling to it }
+            }
+        if (mounted.isNotEmpty()) {
+            for ((spelling, host) in mounted) {
+                val path = runCatching { Path.of(host) }.getOrNull() ?: continue
+                if (
+                    accepts(path) &&
+                        !OpenCodeHostPaths.isShadowed(path, hidden, explicitMount = true)
+                )
+                    return spelling.target(path)
+            }
+            return null
+        }
+        val aliased =
+            parsed.copy(paths = aliasedFileLinkSpellings(parsed, guestToHostPrefixes, home))
+        val bases = buildList {
+            for (base in basePaths) {
+                if (base.isNotBlank()) add(applyGuestToHostPrefixes(base, guestToHostPrefixes))
+            }
+            if (includeMountRoots) {
+                for ((_, host) in guestToHostPrefixes) if (host.isNotBlank()) add(host)
+            }
+        }
+            .distinct()
         if (bases.isEmpty()) return null
-        val directoryOnly = literalPath.endsWith('/')
         val hit =
-            candidateFileLinkPaths(parsed, bases).firstOrNull {
-                (!directoryOnly && Files.isRegularFile(it.second)) ||
-                    (allowDirectory && Files.isDirectory(it.second))
-            } ?: return null
-        return FileLinkTarget(hit.second, null, null)
+            candidateFileLinkPaths(aliased, bases).firstOrNull { (_, path) ->
+                accepts(path) && !OpenCodeHostPaths.isShadowed(path, hidden)
+            }
+                ?: (if (guessIncomplete && !directoryOnly)
+                    bestGuessFileLinkPath(aliased, bases, caseSensitive, hidden)
+                else null)
+                ?: return null
+        return hit.first.target(hit.second)
     }
 
     fun isOpenCodeSessionRouteHref(href: String?): Boolean {
@@ -1087,19 +1120,7 @@ internal object OpenCodeServerProtocol {
     internal fun applyGuestToHostPrefixes(
         path: String,
         prefixes: List<Pair<String, String>>,
-    ): String {
-        if (prefixes.isEmpty()) return path
-        val posix = path.replace('\\', '/')
-        for ((guest, host) in
-            prefixes.sortedByDescending { it.first.replace('\\', '/').trimEnd('/').length }) {
-            val prefix = guest.replace('\\', '/').trimEnd('/')
-            val mapped = host.replace('\\', '/').trimEnd('/')
-            if (prefix.isEmpty() || mapped.isEmpty()) continue
-            if (posix == prefix) return mapped
-            if (posix.startsWith("$prefix/")) return mapped + posix.substring(prefix.length)
-        }
-        return path
-    }
+    ): String = OpenCodeHostPaths.translateGuestPath(path, prefixes) ?: path
 
     internal fun fileLinkPathAliases(
         path: String,
@@ -1139,9 +1160,10 @@ internal object OpenCodeServerProtocol {
     ): List<PathSpelling> {
         return parsed.paths
             .flatMap { spelling ->
-                fileLinkPathAliases(spelling.text, guestToHostPrefixes, home).mapNotNull { alias ->
-                    spellingOf(alias, spelling.line, spelling.column, spelling.endLine)
-                }
+                fileLinkPathAliases(spelling.text, guestToHostPrefixes, home, includeBlank = true)
+                    .mapNotNull { alias ->
+                        spellingOf(alias, spelling.line, spelling.column, spelling.endLine)
+                    }
             }
             .distinctBy { it.text }
     }
@@ -1344,6 +1366,7 @@ internal object OpenCodeServerProtocol {
         parsed: ParsedFileLink,
         basePaths: List<String>,
         caseSensitive: Boolean,
+        hidden: List<Path>,
     ): Pair<PathSpelling, Path>? {
         val references = parsed.paths.filter { it.path.nameCount > 0 }
         if (references.isEmpty()) return null
@@ -1363,7 +1386,9 @@ internal object OpenCodeServerProtocol {
                     val hit =
                         runCatching { Path.of(base).resolve(suffix).normalize() }
                             .getOrNull()
-                            ?.takeIf { Files.isRegularFile(it) } ?: continue
+                            ?.takeIf {
+                                Files.isRegularFile(it) && !OpenCodeHostPaths.isShadowed(it, hidden)
+                            } ?: continue
                     candidates += Candidate(spelling, hit, suffix.nameCount, hit.nameCount)
                 }
             }
@@ -1371,7 +1396,7 @@ internal object OpenCodeServerProtocol {
         // 2. The reference may be missing leading segments: search every base and rank globally.
         for (spelling in references) {
             for (base in basePaths) {
-                for (match in searchBySuffix(base, spelling.path, caseSensitive)) {
+                for (match in searchBySuffix(base, spelling.path, caseSensitive, hidden)) {
                     candidates += Candidate(spelling, match.path, match.score, match.depth)
                 }
             }
@@ -1422,9 +1447,12 @@ internal object OpenCodeServerProtocol {
         base: String,
         reference: Path,
         caseSensitive: Boolean,
+        hidden: List<Path>,
     ): List<SuffixMatch> {
         val root =
-            runCatching { Path.of(base) }.getOrNull()?.takeIf { Files.isDirectory(it) }
+            runCatching { Path.of(base) }
+                .getOrNull()
+                ?.takeIf { Files.isDirectory(it) && !OpenCodeHostPaths.isShadowed(it, hidden) }
                 ?: return emptyList()
         val segments = (0 until reference.nameCount).map { reference.getName(it).toString() }
         val fileName = segments.lastOrNull()?.takeIf { it.isNotBlank() } ?: return emptyList()
@@ -1439,15 +1467,27 @@ internal object OpenCodeServerProtocol {
             entries.use { directoryEntries ->
                 for (entry in directoryEntries) {
                     if (++visited > SEARCH_MAX_VISITED_ENTRIES) return matches
+                    if (entry in hidden) continue
                     val name = entry.fileName?.toString() ?: continue
                     if (Files.isDirectory(entry)) {
                         val prunedName = if (caseSensitive) name else name.lowercase(Locale.ROOT)
                         if (name.startsWith('.') || prunedName in SEARCH_PRUNED_DIRECTORIES)
                             continue
+                        if (
+                            hidden.isNotEmpty() &&
+                                Files.isSymbolicLink(entry) &&
+                                OpenCodeHostPaths.isShadowed(entry, hidden)
+                        )
+                            continue
                         stack.addLast(entry to depth + 1)
                         continue
                     }
-                    if (!fileNameMatches(name, fileName, caseSensitive)) continue
+                    if (
+                        !fileNameMatches(name, fileName, caseSensitive) ||
+                            !Files.isRegularFile(entry) ||
+                            OpenCodeHostPaths.isShadowed(entry, hidden)
+                    )
+                        continue
                     matches +=
                         SuffixMatch(
                             entry,
@@ -1574,7 +1614,15 @@ internal object OpenCodeServerProtocol {
         val line: Int?,
         val column: Int?,
         val endLine: Int? = null,
-    )
+    ) {
+        fun target(resolved: Path) =
+            FileLinkTarget(
+                resolved,
+                line?.coerceAtLeast(0),
+                column?.coerceAtLeast(0),
+                endLine?.coerceAtLeast(0),
+            )
+    }
 
     private data class ParsedFileLink(
         /** Path spellings to probe, most specific first (see [decodeFileLinkPaths]). */

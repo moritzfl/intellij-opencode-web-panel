@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -121,7 +122,7 @@ class OpenCodeForeignSessionWarningTest {
         )
         assertEquals(
             "C:/Users/me/proj/pkg",
-            OpenCodeForeignSessionPolicy.translateGuestPath("/c/Users/me/proj/pkg", prefixes),
+            OpenCodeHostPaths.translateGuestPath("/c/Users/me/proj/pkg", prefixes),
         )
         assertTrue(
             OpenCodeForeignSessionPolicy.isForeign(

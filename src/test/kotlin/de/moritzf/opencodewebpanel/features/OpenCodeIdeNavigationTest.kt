@@ -9,6 +9,7 @@ import com.intellij.psi.PsiManager
 import com.intellij.testFramework.HeavyPlatformTestCase
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.ProjectViewTestUtil
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 
 class OpenCodeIdeNavigationTest : HeavyPlatformTestCase() {
     fun testIndexFallbackIsScopedToTheVerifiedLocationInsideTheProject() {
@@ -22,6 +23,27 @@ class OpenCodeIdeNavigationTest : HeavyPlatformTestCase() {
         assertFalse(scope.contains(other))
         assertFalse(codeReferenceScope(project, content.path + "/missing").contains(other))
         assertTrue(codeReferenceScope(project, null).contains(other))
+    }
+
+    fun testIndexFallbackSkipsHostFilesHiddenByGuestMounts() {
+        val content = createTestProjectStructure()
+        val plain = createChildData(content, "Plain.kt")
+        val maskedFile = createChildData(content, "Masked.kt")
+        val maskedChild = createChildData(createChildDirectory(content, "docs"), "Doc.kt")
+        val hidden =
+            OpenCodeHostPaths.shadowedRoots(
+                listOf(
+                    "/workspace" to content.path,
+                    "/workspace/docs" to "/outside/docs",
+                    "/workspace/Masked.kt" to "/outside/Other.kt",
+                ),
+            )
+        for (location in listOf(content.path, null)) {
+            val scope = codeReferenceScope(project, location, hidden)
+            assertTrue(scope.contains(plain))
+            assertFalse(scope.contains(maskedFile))
+            assertFalse(scope.contains(maskedChild))
+        }
     }
 
     fun testDirectoryRevealInitializesAndSelectsProjectView() {

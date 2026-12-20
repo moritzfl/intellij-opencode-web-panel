@@ -148,6 +148,8 @@ internal class OpenCodeIdeNavigation(
             val bases =
                 request.resolveBases(projectBasePath, project.basePath)
                     ?: return@executeOnPooledThread
+            val prefixes = guestToHostPrefixes()
+            val home = pathHome()
             val recordMiss =
                 navigationMissRecorder(
                     OpenCodeNavigationMissKind.CODE_REFERENCE,
@@ -160,13 +162,14 @@ internal class OpenCodeIdeNavigation(
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                         text,
                         bases,
-                        guestToHostPrefixes = guestToHostPrefixes(),
-                        home = pathHome(),
+                        guestToHostPrefixes = prefixes,
+                        home = home,
                         allowDirectory = true,
                     )
                 else null
             val directVirtualFile =
-                if (literal == null) resolveCodeReferencePath(parsed, bases, request.sessionScoped)
+                if (literal == null)
+                    resolveCodeReferencePath(parsed, bases, request.sessionScoped, prefixes, home)
                 else LocalFileSystem.getInstance().refreshAndFindFileByNioFile(literal.path)
             if (!request.isCurrent()) return@executeOnPooledThread
             if (directVirtualFile != null) {
@@ -186,19 +189,35 @@ internal class OpenCodeIdeNavigation(
                 }
                 return@executeOnPooledThread
             }
+            // A missing file on an explicit mount cannot be substituted by a same-named IDE file.
+            if (
+                OpenCodeHostPaths.explicitMountPath(
+                    parsed.path,
+                    bases.firstOrNull(),
+                    prefixes,
+                    home,
+                ) != null
+            ) {
+                if (request.isCurrent()) recordMiss?.invoke()
+                return@executeOnPooledThread
+            }
+            val hidden = OpenCodeHostPaths.shadowedRoots(prefixes)
             val location =
                 if (request.sessionScoped)
-                    OpenCodeServerProtocol.applyGuestToHostPrefixes(
-                        bases.single(),
-                        guestToHostPrefixes(),
-                    )
+                    OpenCodeServerProtocol.applyGuestToHostPrefixes(bases.single(), prefixes)
                 else null
             ReadAction.nonBlocking<Pair<VirtualFile, Int?>?> {
                     val virtualFile =
                         resolveCodeReferenceFileName(
                             parsed,
-                            codeReferenceScope(project, location),
+                            codeReferenceScope(project, location, hidden),
                         ) ?: return@nonBlocking null
+                    if (
+                        hidden.isNotEmpty() &&
+                            (!virtualFile.isInLocalFileSystem ||
+                                OpenCodeHostPaths.isShadowed(virtualFile.toNioPath(), hidden))
+                    )
+                        return@nonBlocking null
                     virtualFile to (parsed.line ?: memberLine(virtualFile, parsed.memberName))
                 }
                 .finishOnUiThread(ModalityState.defaultModalityState()) { target ->
@@ -335,17 +354,17 @@ internal class OpenCodeIdeNavigation(
         parsed: OpenCodeServerProtocol.ParsedCodeReference,
         bases: List<String>,
         sessionScoped: Boolean,
+        prefixes: List<Pair<String, String>>,
+        home: String?,
     ): VirtualFile? {
         if (parsed.qualifiedName != null) return null
-        if (bases.isEmpty()) {
+        if (bases.isEmpty() && prefixes.isEmpty()) {
             val absolute =
                 runCatching { Path.of(parsed.path) }.getOrNull()?.takeIf { it.isAbsolute }
                     ?: return null
             if (!Files.isRegularFile(absolute)) return null
             return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(absolute)
         }
-        val prefixes = guestToHostPrefixes()
-        val home = pathHome()
         // A path-style inline reference can point to an existing directory without a final slash.
         // Only a direct hit may reveal a directory. Never use filename search for that decision.
         val exact =
@@ -359,6 +378,7 @@ internal class OpenCodeIdeNavigation(
         if (exact != null)
             return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(exact.path)
         if (!parsed.hasPath && parsed.extension == null) return null
+        // The resolver already tries both slash spellings and performs a bounded tree search.
         val target =
             OpenCodeServerProtocol.resolveFileLinkWithBases(
                 parsed.path,
@@ -366,15 +386,7 @@ internal class OpenCodeIdeNavigation(
                 guestToHostPrefixes = prefixes,
                 home = home,
                 includeMountRoots = !sessionScoped,
-            )
-                ?: OpenCodeServerProtocol.resolveFileLinkWithBases(
-                    parsed.path.replace('\\', '/'),
-                    bases,
-                    guestToHostPrefixes = prefixes,
-                    home = home,
-                    includeMountRoots = !sessionScoped,
-                )
-                ?: return null
+            ) ?: return null
         return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.path)
     }
 
@@ -428,14 +440,29 @@ internal class OpenCodeIdeNavigation(
 }
 
 /** A project can index sibling worktrees or several content roots with identical class names. */
-internal fun codeReferenceScope(project: Project, location: String?): GlobalSearchScope {
-    val projectScope = GlobalSearchScope.projectScope(project)
-    if (location == null) return projectScope
-    val path = runCatching { Path.of(location) }.getOrNull() ?: return GlobalSearchScope.EMPTY_SCOPE
-    val root =
-        LocalFileSystem.getInstance().findFileByNioFile(path)?.takeIf { it.isDirectory }
-            ?: return GlobalSearchScope.EMPTY_SCOPE
-    return projectScope.intersectWith(GlobalSearchScopesCore.directoryScope(project, root, true))
+internal fun codeReferenceScope(
+    project: Project,
+    location: String?,
+    hidden: List<Path> = emptyList(),
+): GlobalSearchScope {
+    var scope = GlobalSearchScope.projectScope(project)
+    val files = LocalFileSystem.getInstance()
+    if (location != null) {
+        val path =
+            runCatching { Path.of(location) }.getOrNull() ?: return GlobalSearchScope.EMPTY_SCOPE
+        val root =
+            files.findFileByNioFile(path)?.takeIf { it.isDirectory }
+                ?: return GlobalSearchScope.EMPTY_SCOPE
+        scope = scope.intersectWith(GlobalSearchScopesCore.directoryScope(project, root, true))
+    }
+    for (path in hidden) {
+        val root = files.findFileByNioFile(path) ?: continue
+        val masked =
+            if (root.isDirectory) GlobalSearchScopesCore.directoryScope(project, root, true)
+            else GlobalSearchScope.fileScope(project, root)
+        scope = scope.intersectWith(GlobalSearchScope.notScope(masked))
+    }
+    return scope
 }
 
 internal fun revealDirectoryInProjectView(

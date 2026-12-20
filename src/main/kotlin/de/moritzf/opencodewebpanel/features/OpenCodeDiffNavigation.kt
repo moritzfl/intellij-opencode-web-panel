@@ -62,15 +62,27 @@ internal class OpenCodeDiffNavigation(
                         return@executeOnPooledThread
                     }
             if (!request.isCurrent()) return@executeOnPooledThread
+            // All sources in one diff chain must use the same snapshot of the sandbox mounts.
+            val prefixes =
+                OpenCodeHostPaths.guestToHostPrefixes(
+                    serverManager.backendId,
+                    projectDirectory(),
+                    OpenCodeProjectSettingsState.getInstance(project)
+                        .effectiveProjectDirectory(project.basePath),
+                )
             val requests = diffs.mapNotNull { diff ->
-                createOpenCodeDiffRequest(project, diff, resolveHighlightFile(diff.file, directory))
+                createOpenCodeDiffRequest(
+                    project,
+                    diff,
+                    resolveHighlightFile(diff.file, directory, prefixes),
+                )
             }
             // Git status lists untracked files, but `git diff` omits them. Open the workspace
             // file instead of reporting that a visible Git change has no diff. A returned patch
             // that cannot be reconstructed is still a diff failure, not an untracked file.
             val untrackedFile =
                 workspaceFileFallback(target.vcsMode, target.filePath, diffs)
-                    ?.let { resolveHighlightFile(it, directory) }
+                    ?.let { resolveHighlightFile(it, directory, prefixes) }
                     ?.takeIf { it.isValid && !it.isDirectory }
             ApplicationManager.getApplication().invokeLater {
                 if (!request.isCurrent()) return@invokeLater
@@ -333,18 +345,16 @@ internal class OpenCodeDiffNavigation(
         }
     }
 
-    private fun resolveHighlightFile(filePath: String?, directory: String): VirtualFile? {
+    private fun resolveHighlightFile(
+        filePath: String?,
+        directory: String,
+        prefixes: List<Pair<String, String>>,
+    ): VirtualFile? {
         val target =
             OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                 filePath,
                 listOf(directory),
-                guestToHostPrefixes =
-                    OpenCodeHostPaths.guestToHostPrefixes(
-                        serverManager.backendId,
-                        projectDirectory(),
-                        OpenCodeProjectSettingsState.getInstance(project)
-                            .effectiveProjectDirectory(project.basePath),
-                    ),
+                guestToHostPrefixes = prefixes,
                 home = OpenCodeHostPaths.pathHome(serverManager.backendId),
             ) ?: return null
         return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.path)

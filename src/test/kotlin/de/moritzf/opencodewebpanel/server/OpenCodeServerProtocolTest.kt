@@ -2243,6 +2243,162 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun explicitGuestMountWinsEvenWhenTheGuestPathExistsOnTheHost() {
+        val project = tempDir("opencode-mount-project")
+        val shadow = Files.createDirectory(project.resolve("docs"))
+        val mounted = tempDir("opencode-mount-target")
+        val expected = Files.writeString(mounted.resolve("guide.md"), "visible in guest")
+        Files.writeString(shadow.resolve("guide.md"), "hidden by mount")
+        Files.writeString(project.resolve("guide.md"), "unrelated search hit")
+        val guest = SbxCli.guestBindPath(project.toString())
+        val prefixes =
+            SbxCli.guestToHostPathMappings(
+                project.toString(),
+                listOf(SbxExtraMount(mounted.toString(), "$guest/docs")),
+            )
+        val bases = listOf(guest)
+        fun literal(path: String) =
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                    path,
+                    bases,
+                    prefixes,
+                    home = guest,
+                    allowDirectory = true,
+                )
+                ?.path
+        fun href(path: String) =
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                path,
+                bases,
+                guestToHostPrefixes = prefixes,
+                home = guest,
+                includeMountRoots = false,
+            )
+        val paths =
+            listOf(
+                "$guest/docs/guide.md",
+                "~/docs/guide.md",
+                "/docs/guide.md",
+                "docs/guide.md",
+                "./docs/guide.md",
+                "src/../docs/guide.md",
+            )
+        for (path in paths) {
+            assertEquals(path, expected, literal(path))
+            assertEquals(path, expected, href(path)?.path)
+            assertEquals(path, expected, href("$path:42")?.path)
+            assertEquals(path, 41, href("$path:42")?.line)
+        }
+        assertEquals(mounted, literal("$guest/docs/"))
+        assertEquals(mounted, literal("docs/"))
+        assertNull(literal("docs/guide.md/"))
+        assertNull(href("docs/guide.md/"))
+        assertNull(href("docs/guide.md/#L7"))
+        assertNull(href("docs/guide.md%2F"))
+        assertEquals(expected, href("sandbox:$guest/docs/guide.md")?.path)
+        assertEquals(expected, href("docs%2Fguide.md#L7")?.path)
+        assertEquals(6, href("docs%2Fguide.md#L7")?.line)
+        Files.delete(expected)
+        for (path in paths) {
+            assertNull(path, literal(path))
+            assertNull(path, href(path))
+            assertNull(path, href("$path:42"))
+        }
+        assertNull(href("sandbox:$guest/docs/guide.md"))
+        assertNull(href("docs%2Fguide.md#L7"))
+    }
+
+    @Test
+    fun leavingANestedGuestMountResolvesAgainstTheGuestParent() {
+        val project = tempDir("opencode-mount-parent")
+        val extra = tempDir("opencode-extra-parent")
+        val mounted = Files.createDirectory(extra.resolve("docs"))
+        val expected = Files.writeString(project.resolve("Main.kt"), "guest parent")
+        Files.writeString(extra.resolve("Main.kt"), "host parent")
+        val guest = SbxCli.guestBindPath(project.toString())
+        val prefixes =
+            SbxCli.guestToHostPathMappings(
+                project.toString(),
+                listOf(SbxExtraMount(mounted.toString(), "$guest/docs")),
+            )
+        val bases = listOf("$guest/docs")
+        for (path in listOf("../Main.kt", "$guest/docs/../Main.kt")) {
+            assertEquals(
+                path,
+                expected,
+                OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(path, bases, prefixes)?.path,
+            )
+        }
+        Files.delete(expected)
+        for (path in listOf("../Main.kt", "$guest/docs/../Main.kt")) {
+            assertNull(
+                path,
+                OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    path,
+                    bases,
+                    guestToHostPrefixes = prefixes,
+                    includeMountRoots = false,
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun incompleteReferencesIgnoreFilesHiddenByNestedGuestMounts() {
+        val project = tempDir("opencode-mount-parent")
+        val shadow = Files.createDirectory(project.resolve("src"))
+        val mounted = tempDir("opencode-mount-overlay")
+        Files.writeString(shadow.resolve("Hidden.kt"), "hidden")
+        val visible =
+            Files.writeString(
+                Files.createDirectory(project.resolve("test")).resolve("Visible.kt"),
+                "visible",
+            )
+        val prefixes =
+            listOf("/workspace" to project.toString(), "/workspace/src" to mounted.toString())
+        fun resolve(path: String) =
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    path,
+                    listOf("/workspace"),
+                    guestToHostPrefixes = prefixes,
+                    includeMountRoots = false,
+                )
+                ?.path
+        assertEquals(visible, resolve("Visible.kt"))
+        assertNull(resolve("Hidden.kt"))
+        assertNull(resolve("module/src/Hidden.kt"))
+        assertNull(resolve("/src/Hidden.kt"))
+        assertNull(resolve("src/Hidden.kt"))
+        val visibleInMount = Files.writeString(mounted.resolve("Visible.kt"), "mounted")
+        assertEquals(visibleInMount, resolve("/src/Visible.kt"))
+        assertEquals(visibleInMount, resolve("src/Visible.kt"))
+        if (runCatching { Files.createSymbolicLink(project.resolve("linked"), shadow) }.isSuccess) {
+            assertNull(resolve("Hidden.kt"))
+            assertNull(resolve("linked/Hidden.kt"))
+            assertNull(resolve("/workspace/linked/Hidden.kt"))
+        }
+    }
+
+    @Test
+    fun windowsGuestMountMatchesDriveSpellingsWithoutFoldingUnixPaths() {
+        val mounts =
+            listOf("/c/Users/Me" to "C:/Users/Me", "/usr/data" to "/host", "/a/xyz" to "/other")
+        assertEquals(
+            "C:/Users/Me/MyFile.md",
+            OpenCodeServerProtocol.applyGuestToHostPrefixes("/C/users/me/MyFile.md", mounts),
+        )
+        assertEquals(
+            "/usr/Data/MyFile.md",
+            OpenCodeServerProtocol.applyGuestToHostPrefixes("/usr/Data/MyFile.md", mounts),
+        )
+        assertEquals("/a/XYZ", OpenCodeServerProtocol.applyGuestToHostPrefixes("/a/XYZ", mounts))
+        assertEquals(
+            "C:/Users/Me/MyFile.md",
+            OpenCodeHostPaths.explicitMountPath("C:\\USERS\\me\\MyFile.md", null, mounts, null),
+        )
+    }
+
+    @Test
     fun verifiedSessionLinksResolveOnlyWithinTheSelectedMount() {
         val first = tempDir("opencode-first-mount")
         val second = tempDir("opencode-second-mount")

@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.features
 
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.util.SystemInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
@@ -110,7 +111,7 @@ internal class OpenCodeDisplayedSession(
                 // The SPA can select a generated ID before session.create has committed it.
                 val incomplete =
                     info?.directory.isNullOrBlank() ||
-                        (server.projectID != null && info?.projectID.isNullOrBlank())
+                        (server.projectID != null && info.projectID.isNullOrBlank())
                 if (incomplete && attempt < RETRY_DELAYS.size) {
                     retry(RETRY_DELAYS[attempt]) { resolve(server, sessionID, token, attempt + 1) }
                     return@deliver
@@ -199,7 +200,7 @@ internal object OpenCodeForeignSessionPolicy {
         val session = sessionDirectory?.takeIf { it.isNotBlank() } ?: return false
         val workspace = workspaceDirectory?.takeIf { it.isNotBlank() } ?: return false
         // An extra mount can shadow a path that also exists on the host. Translate first.
-        val mapped = translateGuestPath(session, guestToHostPrefixes)
+        val mapped = OpenCodeHostPaths.translateGuestPath(session, guestToHostPrefixes)
         if (mapped == null && sandboxGuestPath != null && sameFolder(session, sandboxGuestPath))
             return false
         val translated = mapped ?: session
@@ -222,22 +223,6 @@ internal object OpenCodeForeignSessionPolicy {
             "$workspaceName ($workspaceDirectory). The agent runs in that directory."
     }
 
-    internal fun translateGuestPath(path: String, prefixes: List<Pair<String, String>>): String? {
-        val posix = path.replace('\\', '/').trimEnd('/')
-        if (posix.isEmpty()) return null
-        val match =
-            prefixes
-                .filter { (guest, _) ->
-                    val prefix = guest.replace('\\', '/').trimEnd('/')
-                    prefix.isNotEmpty() && pathHasPrefix(posix, prefix)
-                }
-                .maxByOrNull { it.first.trimEnd('/', '\\').length } ?: return null
-        val guest = match.first.replace('\\', '/').trimEnd('/')
-        val host = match.second.replace('\\', '/').trimEnd('/')
-        val suffix = if (posix.length == guest.length) "" else posix.substring(guest.length)
-        return host + suffix
-    }
-
     internal fun sameFolder(first: String, second: String): Boolean {
         // Resolve current links/junctions on the worker, including Windows paths (the general
         // protocol key folds their case lexically). A symlink can be retargeted between visits.
@@ -255,18 +240,5 @@ internal object OpenCodeForeignSessionPolicy {
             if (Files.isDirectory(dotGit) || Files.isRegularFile(dotGit)) return directory
             directory = directory.parent ?: return null
         }
-    }
-
-    private fun pathHasPrefix(path: String, prefix: String): Boolean {
-        val ignoreCase = isWindowsGuestPrefix(prefix) || isWindowsHostPrefix(prefix)
-        return path.equals(prefix, ignoreCase) || path.startsWith("$prefix/", ignoreCase)
-    }
-
-    private fun isWindowsGuestPrefix(prefix: String): Boolean {
-        return prefix.length >= 3 && prefix[0] == '/' && prefix[1].isLetter() && prefix[2] == '/'
-    }
-
-    private fun isWindowsHostPrefix(prefix: String): Boolean {
-        return prefix.length >= 3 && prefix[0].isLetter() && prefix[1] == ':' && prefix[2] == '/'
     }
 }
