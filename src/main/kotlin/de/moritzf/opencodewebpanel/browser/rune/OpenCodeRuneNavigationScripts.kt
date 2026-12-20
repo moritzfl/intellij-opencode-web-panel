@@ -14,7 +14,9 @@ internal object OpenCodeRuneNavigationScripts {
               if (window.__opencodeIntellijRuneDiffNavInstalled) return;
               $$LINK_INTENT_JS
               $$RUNE_ROW_PATH_JS
-              const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+              $${OpenCodeRuneMirror.geometry}
+              $${OpenCodeRuneMirror.focus}
+              const clean = cleanRuneText;
               const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
               // Plain primary clicks own IDE diffs. Alt/Ctrl/Cmd stays with OpenCode.
               const isDiffGesture = (event) => !hasNativeModifier(event) &&
@@ -24,51 +26,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const ids = new URLSearchParams(location.search).getAll('session');
                 return ids.length === 1 && /^ses_[\w-]+$/.test(ids[0]) ? ids[0] : '';
               };
-              const pointInRect = (rect, event) => rect.width > 0 && rect.height > 0 &&
-                event.clientX >= rect.left && event.clientX <= rect.right &&
-                event.clientY >= rect.top && event.clientY <= rect.bottom;
-              const targetElement = (target) => {
-                const node = target?.startContainer || target;
-                return node?.nodeType === 1 ? node : node?.parentElement || null;
-              };
-              const styleOf = (element) => {
-                try { return window.getComputedStyle(element); } catch (_) { return null; }
-              };
-              const visibleRects = (target) => {
-                const element = targetElement(target);
-                if (!element) return [];
-                const style = styleOf(element);
-                if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return [];
-                let rects;
-                try {
-                  rects = target.getClientRects ? Array.from(target.getClientRects()) :
-                    (target.getBoundingClientRect ? [target.getBoundingClientRect()] : []);
-                } catch (_) { return []; }
-                const clips = [];
-                for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
-                  const parentStyle = styleOf(ancestor);
-                  if (ancestor.inert || ancestor.getAttribute('aria-hidden') === 'true' ||
-                      ancestor.getAttribute('aria-disabled') === 'true' || parentStyle?.opacity === '0' ||
-                      parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
-                      parentStyle?.visibility === 'collapse') return [];
-                  if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
-                    [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
-                  if (ancestor.getBoundingClientRect) clips.push(ancestor.getBoundingClientRect());
-                }
-                return rects.map(rect => clips.reduce((current, clip) => ({
-                  left: Math.max(current.left, clip.left), top: Math.max(current.top, clip.top),
-                  right: Math.min(current.right, clip.right), bottom: Math.min(current.bottom, clip.bottom),
-                  width: Math.min(current.right, clip.right) - Math.max(current.left, clip.left),
-                  height: Math.min(current.bottom, clip.bottom) - Math.max(current.top, clip.top),
-                }), rect)).filter(rect => rect.width > 0 && rect.height > 0);
-              };
-              const contains = (target, event) => {
-                if (target?.nodeType === 1 || target?.startContainer) {
-                  return pointInRect(target.getBoundingClientRect(), event) &&
-                    visibleRects(target).some(rect => pointInRect(rect, event));
-                }
-                return pointInRect(target, event);
-              };
+              const contains = runePointInTarget;
               const rows = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-expanded]'));
               const actions = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-haspopup="menu"]'));
               const centerY = (rect) => rect.top + rect.height / 2;
@@ -155,10 +113,7 @@ internal object OpenCodeRuneNavigationScripts {
                 // Rune activates native controls on pointerdown. If another visible mirror button
                 // shares this point, the diff target is ambiguous: leave the complete gesture to
                 // OpenCode instead of stealing a switcher, menu, or neighboring action.
-                const conflict = [...document.querySelectorAll('[data-rune-a11y] button')].some(button =>
-                  button !== node && !node.contains(button) && !button.contains(node) &&
-                  contains(button, event));
-                return conflict ? null : hit;
+                return runeCovered(node, event) ? null : hit;
               };
               const hitTest = (event) => {
                 const review = reviewHit(event);
@@ -184,17 +139,20 @@ internal object OpenCodeRuneNavigationScripts {
                 ...document.querySelectorAll('#review-tree-rows button[role="treeitem"], #review-filter-rows button[role="option"]'),
               ])];
               const keyboardButtonFor = (candidate) => {
-                const direct = candidate.closest?.('button[aria-expanded], button[role="treeitem"], button[role="option"]');
+                const direct = candidate.closest?.('[data-rune-a11y] button');
                 if (direct) return direct;
-                if (candidate.matches?.('input, textarea, [role="combobox"], [role="textbox"]')) return null;
+                const role = candidate.getAttribute('role');
+                if (!['button', 'treeitem', 'option'].includes(role)) return null;
                 const proxyRect = candidate.getBoundingClientRect?.();
                 if (!proxyRect || proxyRect.width <= 0 || proxyRect.height <= 0) return null;
                 const name = clean(candidate.getAttribute('aria-label') || candidate.textContent);
                 const description = clean(candidate.getAttribute('aria-description'));
                 let matches = keyboardButtons().filter(button => {
-                  if (!button.isConnected || visibleRects(button).length === 0) return false;
-                  if (candidate.getAttribute('role') === 'option' &&
+                  if ((button.getAttribute('role') || 'button') !== role ||
+                      !button.isConnected || runeVisibleRects(button).length === 0) return false;
+                  if (role === 'option' &&
                       (!button.closest('#review-filter-rows') ||
+                        candidate.getAttribute('aria-selected') !== 'true' ||
                         button.getAttribute('aria-selected') !== 'true')) return false;
                   const buttonName = clean(button.getAttribute('aria-label') || button.textContent);
                   const buttonDescription = clean(button.getAttribute('aria-description'));
@@ -208,87 +166,24 @@ internal object OpenCodeRuneNavigationScripts {
                   clientY: proxyRect.top + proxyRect.height / 2,
                 };
                 const geometric = matches.filter(button => contains(button, point));
-                if (candidate.getAttribute('role') === 'option' && !geometric.length) return null;
+                if (role === 'option' && !geometric.length) return null;
                 if (geometric.length > 0) matches = geometric;
-                return matches.length === 1 ? matches[0] : null;
-              };
-              const runeDiffFocusState = window.__opencodeIntellijRuneFocusState ||= {
-                proxy: null, route: '', installed: false, observer: null,
-              };
-              const rememberRuneDiffFocusProxy = () => {
-                const active = document.activeElement;
-                const id = active?.getAttribute?.('aria-activedescendant') || '';
-                if (!id) return;
-                const proxy = document.getElementById(id);
-                if (proxy) {
-                  runeDiffFocusState.proxy = proxy;
-                  runeDiffFocusState.route = location.href;
-                }
-              };
-              if (!runeDiffFocusState.installed) {
-                runeDiffFocusState.installed = true;
-                window.addEventListener('focusin', rememberRuneDiffFocusProxy, true);
-                window.addEventListener('keydown', rememberRuneDiffFocusProxy, true);
-                runeDiffFocusState.observer = new MutationObserver((mutations) => {
-                  rememberRuneDiffFocusProxy();
-                  const active = document.activeElement;
-                  if (active?.getAttribute?.('aria-activedescendant')) return;
-                  // Rune can clear the attribute before Enter. Recover the previous value only
-                  // from mutations of the currently focused element, never from another control.
-                  for (const mutation of mutations) {
-                    if (mutation.target !== active) continue;
-                    const proxy = document.getElementById(mutation.oldValue || '');
-                    if (proxy?.isConnected) {
-                      runeDiffFocusState.proxy = proxy;
-                      runeDiffFocusState.route = location.href;
-                    }
-                  }
-                });
-                runeDiffFocusState.observer.observe(document.documentElement || document, {
-                  subtree: true, attributes: true, attributeOldValue: true,
-                  attributeFilter: ['aria-activedescendant'],
-                });
-              }
-              const runeDiffFocusedProxy = (event) => {
-                const active = document.activeElement;
-                const id = active?.getAttribute?.('aria-activedescendant') ||
-                  event.target?.getAttribute?.('aria-activedescendant') || '';
-                if (id) {
-                  const proxy = document.getElementById(id);
-                  if (proxy) {
-                    runeDiffFocusState.proxy = proxy;
-                    runeDiffFocusState.route = location.href;
-                  }
-                  return proxy;
-                }
-                const canvas = document.querySelector('canvas[data-rune-canvas]');
-                const focusOwned = active === canvas || event.target === canvas ||
-                  active?.hasAttribute?.('aria-activedescendant') ||
-                  event.target?.hasAttribute?.('aria-activedescendant');
-                return focusOwned && runeDiffFocusState.route === location.href &&
-                  runeDiffFocusState.proxy?.isConnected ? runeDiffFocusState.proxy : null;
+                return (name || description) && matches.length === 1 ? matches[0] : null;
               };
               const keyboardDiffHit = (event) => {
-                const direct = targetElement(event.target);
-                const active = targetElement(document.activeElement);
-                const canvas = document.querySelector('canvas[data-rune-canvas]');
-                const proxy = runeDiffFocusedProxy(event);
-                for (const candidate of [direct, active, proxy]) {
-                  // Canvas and its active element locate the proxy; they are not destination evidence.
-                  if (!candidate || (candidate === canvas && candidate !== proxy)) continue;
-                  const button = keyboardButtonFor(candidate);
-                  if (!button?.isConnected ||
-                      button.closest('#files-tree-rows, a[href], code, input, textarea, select')) continue;
-                  const rect = button.getBoundingClientRect();
-                  if (rect.width <= 0 || rect.height <= 0) continue;
-                  const hit = hitTest({
-                    clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
-                  });
-                  // The structural hit test must resolve the same real node and owner, never a
-                  // neighboring row or a destination guessed from proxy text.
-                  if (hit?.node === button) return hit;
-                }
-                return null;
+                const target = runeTargetElement(event.target);
+                // A direct activation must never inherit an unrelated canvas focus proxy.
+                const candidate = target?.matches('canvas[data-rune-canvas], [aria-activedescendant]')
+                  ? runeFocusedProxy(event) : target?.closest('[data-rune-a11y] button');
+                const button = candidate && keyboardButtonFor(candidate);
+                if (!button?.isConnected ||
+                    button.closest('#files-tree-rows, a[href], code, input, textarea, select')) return null;
+                const rect = button.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return null;
+                const hit = hitTest({
+                  clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+                });
+                return hit?.node === button ? hit : null;
               };
               const messageCache = new Map();
               const messagesFor = (session) => {
@@ -497,8 +392,9 @@ internal object OpenCodeRuneNavigationScripts {
                 };
                 const deliverDiff = (hit, current, route) => {
                   const session = sessionFromLocation();
+                  const intent = linkIntent.generation;
                   const finish = (messageID, filePath, partID, frontend, mode = '') => {
-                    if (current !== activation || route !== location.href) return;
+                    if (current !== activation || intent !== linkIntent.generation || route !== location.href) return;
                     const vcsMode = mode;
                     try {
                       $${openDiffCallback};
@@ -592,7 +488,8 @@ internal object OpenCodeRuneNavigationScripts {
                   pendingDiff = null;
                   pendingKeyboardDiff = null;
                   heldEnterDiff = null;
-                  if (event.defaultPrevented || hasNativeModifier(event) || event.isPrimary === false ||
+                  if (event.defaultPrevented || event.isComposing || event.repeat ||
+                      hasNativeModifier(event) || event.isPrimary === false ||
                       (typeof event.button === 'number' && event.button !== 0)) return;
                   const hit = keyboardDiffHit(event);
                   if (!hit) return;
@@ -600,7 +497,7 @@ internal object OpenCodeRuneNavigationScripts {
                   // repeat cancels this pending hit instead of producing IDE and native duplicates.
                   event.preventDefault();
                   event.stopImmediatePropagation();
-                  heldEnterDiff = { current, route: location.href, hit, modified: false };
+                  heldEnterDiff = { current, route: location.href, hit, intent: linkIntent.generation, modified: false };
                   pendingKeyboardDiff = { current, route: location.href };
                 }, true);
                 window.addEventListener('keyup', (event) => {
@@ -620,12 +517,15 @@ internal object OpenCodeRuneNavigationScripts {
                       if (pendingKeyboardDiff === pending) pendingKeyboardDiff = null;
                     }, 0);
                   }
-                  if (held && !held.modified) {
+                  if (held && !held.modified && !event.defaultPrevented && !event.isComposing &&
+                      held.intent === linkIntent.generation && held.route === location.href &&
+                      sameDiffHit(held.hit, keyboardDiffHit(event))) {
                     deliverDiff(held.hit, held.current, held.route);
                   }
                 }, true);
                 window.addEventListener('click', (event) => {
-                  if (event.detail === 0 && event.pointerId == null && heldEnterDiff) {
+                  const keyboardClick = event.detail === 0 && !event.pointerType;
+                  if (keyboardClick && heldEnterDiff) {
                     if (hasNativeModifier(event) ||
                         (typeof event.button === 'number' && event.button !== 0)) {
                       heldEnterDiff.modified = true;
@@ -634,14 +534,14 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                     if (heldEnterDiff.modified) return;
                   }
-                  if (event.detail !== 0 || event.pointerId != null) {
+                  if (!keyboardClick) {
                     pendingKeyboardDiff = null;
                     heldEnterDiff = null;
                   }
                   // Detail-zero activation is delivered only from a fresh structural keyboard hit.
                   // A matching pointer's latched modifier still wins; cancellation does not block
                   // an independent unmodified keyboard gesture.
-                  if (event.detail === 0 && event.pointerId == null) {
+                  if (keyboardClick) {
                     if (pendingKeyboardDiff) {
                       const pending = pendingKeyboardDiff;
                       if (hasNativeModifier(event) ||

@@ -1,0 +1,105 @@
+package de.moritzf.opencodewebpanel.browser.rune
+
+import org.intellij.lang.annotations.Language
+
+/** Canvas coordinates and focus evidence shared by the Rune navigation handlers. */
+internal object OpenCodeRuneMirror {
+    @Language("JavaScript")
+    val geometry =
+        """
+        const cleanRuneText = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+        const runePointInRect = (rect, event) => rect.width > 0 && rect.height > 0 &&
+          event.clientX >= rect.left && event.clientX <= rect.right &&
+          event.clientY >= rect.top && event.clientY <= rect.bottom;
+        const runeTargetElement = (target) => {
+          const node = target?.startContainer || target;
+          return node?.nodeType === 1 ? node : node?.parentElement || null;
+        };
+        const runeStyle = (element) => {
+          try { return window.getComputedStyle(element); } catch (_) { return null; }
+        };
+        const runeClipRect = (rect, clip) => {
+          const left = Math.max(rect.left, clip.left);
+          const top = Math.max(rect.top, clip.top);
+          const right = Math.min(rect.right, clip.right);
+          const bottom = Math.min(rect.bottom, clip.bottom);
+          return { left, top, right, bottom, width: right - left, height: bottom - top };
+        };
+        // Bounding boxes can cover gaps between wrapped lines and clipped-out text.
+        const runeVisibleRects = (target) => {
+          const element = runeTargetElement(target);
+          if (!element) return [];
+          let rects;
+          try {
+            rects = target.getClientRects ? Array.from(target.getClientRects()) :
+              (target.getBoundingClientRect ? [target.getBoundingClientRect()] : []);
+          } catch (_) { return []; }
+          const clips = [];
+          for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+            const style = runeStyle(ancestor);
+            if (ancestor.inert || ancestor.getAttribute('aria-hidden') === 'true' ||
+                ancestor.getAttribute('aria-disabled') === 'true' || style?.opacity === '0' ||
+                style?.display === 'none' || style?.visibility === 'hidden' ||
+                style?.visibility === 'collapse') return [];
+            if (!style || !/(?:auto|scroll|hidden|clip|overlay)/.test(
+              [style.overflow, style.overflowX, style.overflowY].join(' '))) continue;
+            if (ancestor.getBoundingClientRect) clips.push(ancestor.getBoundingClientRect());
+          }
+          return rects.map(rect => clips.reduce(runeClipRect, rect))
+            .filter(rect => rect.width > 0 && rect.height > 0);
+        };
+        const runePointInTarget = (target, event) =>
+          runePointInRect(target.getBoundingClientRect(), event) &&
+          runeVisibleRects(target).some(rect => runePointInRect(rect, event));
+        const runeCovered = (node, event) => [...document.querySelectorAll('[data-rune-a11y] button')]
+          .some(other => other !== node && !node.contains(other) && !other.contains(node) &&
+            runePointInTarget(other, event));
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    val focus =
+        """
+        // Rune can remove aria-activedescendant during Enter. Keep the last connected proxy
+        // briefly, and only for that same focused control on that same page.
+        const runeFocusState = window.__opencodeIntellijRuneFocusState ||= {};
+        const clearRuneFocus = () => { runeFocusState.last = null; };
+        const rememberRuneFocus = (owner, id) => {
+          const proxy = document.getElementById(id);
+          runeFocusState.last = proxy && { proxy, owner, route: location.href, at: performance.now() };
+          return proxy;
+        };
+        if (!runeFocusState.observer) {
+          for (const type of ['focusin', 'pointerdown', 'pagehide', 'popstate']) {
+            window.addEventListener(type, clearRuneFocus, true);
+          }
+          window.addEventListener('blur', clearRuneFocus);
+          window.addEventListener('keydown', event => {
+            if (event.key !== 'Enter') clearRuneFocus();
+          }, true);
+          runeFocusState.observer = new MutationObserver(mutations => {
+            const active = document.activeElement;
+            const change = mutations.findLast(mutation => mutation.target === active);
+            if (!change) return;
+            const id = active.getAttribute('aria-activedescendant') || change.oldValue;
+            if (id) rememberRuneFocus(active, id);
+            else clearRuneFocus();
+          });
+          runeFocusState.observer.observe(document.documentElement || document, {
+            subtree: true, attributes: true, attributeOldValue: true,
+            attributeFilter: ['aria-activedescendant'],
+          });
+        }
+        const runeFocusedProxy = (event) => {
+          const active = document.activeElement;
+          const id = active?.getAttribute?.('aria-activedescendant');
+          if (id) return rememberRuneFocus(active, id);
+          const direct = event.target?.getAttribute?.('aria-activedescendant');
+          if (direct) return rememberRuneFocus(event.target, direct);
+          const last = runeFocusState.last;
+          return last && last.owner === active && last.route === location.href &&
+            last.proxy.isConnected && performance.now() - last.at < 1000 ? last.proxy : null;
+        };
+        """
+            .trimIndent()
+}

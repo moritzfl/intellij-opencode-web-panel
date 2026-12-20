@@ -534,7 +534,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       .filter({ hasText: /^Edited Main\.kt, Main\.kt$/ });
     const setExpanded = async (handle, expanded) => {
       if ((await handle.getAttribute('aria-expanded') === 'true') !== expanded) {
-        await handle.evaluate(element => element.click());
+        await handle.click({ force: true, modifiers: ['Alt'] });
+        await turnPage.waitForFunction(({ node, expanded }) =>
+          node.getAttribute('aria-expanded') === String(expanded),
+        { node: await handle.elementHandle(), expanded }, { timeout: 5000 });
       }
     };
     await turnPage.evaluate(() => { window.__diffCalls = []; });
@@ -812,6 +815,33 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           keyboardActivation.call?.filePath === 'README.md' &&
           keyboardActivation.call?.frontend === 'rune-review',
           `${platform} Rune Review canvas-proxy Enter did not deliver exactly one IDE diff: ${JSON.stringify(keyboardActivation)}`);
+
+        const changedDuringEnter = await keyboardReviewRow.evaluate(element => {
+          const before = window.__diffCalls.length;
+          const enter = type => element.dispatchEvent(new KeyboardEvent(type, {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          const click = () => element.dispatchEvent(new PointerEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, pointerId: -1,
+          }));
+          enter('keydown');
+          const nativeClick = click();
+          const during = window.__diffCalls.length;
+          const key = element._a11yPath;
+          element._a11yPath = key.replace(/rt:[^/]+$/, 'rt:other.md');
+          enter('keyup');
+          element._a11yPath = key;
+          click();
+          const stale = window.__diffCalls.length;
+          enter('keydown');
+          enter('keyup');
+          click();
+          return { before, nativeClick, during, stale, after: window.__diffCalls.length };
+        });
+        assert(!changedDuringEnter.nativeClick && changedDuringEnter.during === changedDuringEnter.before &&
+          changedDuringEnter.stale === changedDuringEnter.before &&
+          changedDuringEnter.after === changedDuringEnter.before + 1,
+        `${platform} stale Rune Enter or Chromium duplicate was delivered: ${JSON.stringify(changedDuringEnter)}`);
 
         const heldEnter = await keyboardReviewRow.evaluate(element => {
           const before = window.__diffCalls.length;

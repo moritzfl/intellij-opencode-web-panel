@@ -10,60 +10,7 @@ internal object OpenCodeRuneLinkScripts {
     @Language("JavaScript")
     private val KIT =
         """
-        const cleanRuneText = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
-        const runePointInRect = (rect, event) => rect.width > 0 && rect.height > 0 &&
-          event.clientX >= rect.left && event.clientX <= rect.right &&
-          event.clientY >= rect.top && event.clientY <= rect.bottom;
-        const runeTargetElement = (target) => {
-          const node = target?.startContainer || target;
-          return node?.nodeType === 1 ? node : node?.parentElement || null;
-        };
-        const runeStyle = (element) => {
-          try {
-            if (window.getComputedStyle) return window.getComputedStyle(element);
-            if (globalThis.getComputedStyle) return globalThis.getComputedStyle(element);
-          } catch (_) {}
-          return null;
-        };
-        const runeClipRect = (rect, clip) => {
-          const left = Math.max(rect.left, clip.left);
-          const top = Math.max(rect.top, clip.top);
-          const right = Math.min(rect.right, clip.right);
-          const bottom = Math.min(rect.bottom, clip.bottom);
-          return { left, top, right, bottom, width: right - left, height: bottom - top };
-        };
-        // Range and inline-element bounding boxes cover gaps and clipped-out text. Use each
-        // visible client rect and intersect it with every clipping ancestor instead.
-        const runeVisibleRects = (target) => {
-          const element = runeTargetElement(target);
-          if (!element) return [];
-          const style = runeStyle(element);
-          if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) {
-            return [];
-          }
-          let rects;
-          try {
-            rects = target.getClientRects ? Array.from(target.getClientRects()) :
-              (target.getBoundingClientRect ? [target.getBoundingClientRect()] : []);
-          } catch (_) {
-            return [];
-          }
-          const clips = [];
-          for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
-            const parentStyle = runeStyle(ancestor);
-            if (ancestor.inert || ancestor.getAttribute('aria-hidden') === 'true' ||
-                ancestor.getAttribute('aria-disabled') === 'true' || parentStyle?.opacity === '0' ||
-                parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
-                parentStyle?.visibility === 'collapse') return [];
-            if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
-              [parentStyle.overflow, parentStyle.overflowX, parentStyle.overflowY].join(' '))) continue;
-            if (ancestor.getBoundingClientRect) clips.push(ancestor.getBoundingClientRect());
-          }
-          return rects.map(rect => clips.reduce(runeClipRect, rect))
-            .filter(rect => rect.width > 0 && rect.height > 0);
-        };
-        const runePointInTarget = (target, event) =>
-          runeVisibleRects(target).some(rect => runePointInRect(rect, event));
+        ${OpenCodeRuneMirror.geometry}
         $RUNE_ROW_PATH_JS
         const runeFileRowSelector = '#files-tree-rows button[role="treeitem"], ' +
           '#review-tree-rows button[role="treeitem"][aria-expanded], ' +
@@ -89,9 +36,7 @@ internal object OpenCodeRuneLinkScripts {
             runePointInRect(row.getBoundingClientRect(), event) && runePointInTarget(row, event));
           if (matches.length !== 1) return null;
           const row = matches[0];
-          const covered = [...document.querySelectorAll('[data-rune-a11y] button')].some(other =>
-            other !== row && !row.contains(other) && !other.contains(row) && runePointInTarget(other, event));
-          return covered ? null : row;
+          return runeCovered(row, event) ? null : row;
         };
         const runeAnchorAt = (event) => {
           const row = runeFileTreeRowAt(event);
@@ -299,63 +244,7 @@ internal object OpenCodeRuneLinkScripts {
             rememberRuneAnchors();
           }, 0);
         };
-        const runeFocusState = window.__opencodeIntellijRuneFocusState ||= {
-          proxy: null, route: '', installed: false, observer: null,
-        };
-        const rememberRuneFocusProxy = () => {
-          const active = document.activeElement;
-          const id = active?.getAttribute?.('aria-activedescendant') || '';
-          if (!id) return;
-          const proxy = document.getElementById(id);
-          if (proxy) {
-            runeFocusState.proxy = proxy;
-            runeFocusState.route = location.href;
-          }
-        };
-        if (!runeFocusState.installed) {
-          runeFocusState.installed = true;
-          window.addEventListener('focusin', rememberRuneFocusProxy, true);
-          // Rune can clear the attribute during native Enter before later capture listeners run.
-          // Tab/keydown and mutation delivery retain the last live proxy for that event sequence.
-          window.addEventListener('keydown', rememberRuneFocusProxy, true);
-          runeFocusState.observer = new MutationObserver((mutations) => {
-            rememberRuneFocusProxy();
-            const active = document.activeElement;
-            if (active?.getAttribute?.('aria-activedescendant')) return;
-            // Recover a cleared active descendant only from the currently focused element.
-            for (const mutation of mutations) {
-              if (mutation.target !== active) continue;
-              const proxy = document.getElementById(mutation.oldValue || '');
-              if (proxy?.isConnected) {
-                runeFocusState.proxy = proxy;
-                runeFocusState.route = location.href;
-              }
-            }
-          });
-          runeFocusState.observer.observe(document.documentElement || document, {
-            subtree: true, attributes: true, attributeOldValue: true,
-            attributeFilter: ['aria-activedescendant'],
-          });
-        }
-        const runeFocusedProxy = (event) => {
-          const activeElement = document.activeElement;
-          const id = activeElement?.getAttribute?.('aria-activedescendant') ||
-            event.target?.getAttribute?.('aria-activedescendant') || '';
-          if (id) {
-            const proxy = document.getElementById(id);
-            if (proxy) {
-              runeFocusState.proxy = proxy;
-              runeFocusState.route = location.href;
-            }
-            return proxy;
-          }
-          const canvas = document.querySelector('canvas[data-rune-canvas]');
-          const focusOwned = activeElement === canvas || event.target === canvas ||
-            activeElement?.hasAttribute?.('aria-activedescendant') ||
-            event.target?.hasAttribute?.('aria-activedescendant');
-          return focusOwned && runeFocusState.route === location.href &&
-            runeFocusState.proxy?.isConnected ? runeFocusState.proxy : null;
-        };
+        ${OpenCodeRuneMirror.focus}
         const runeFocusedFileTreeRow = (event) => {
           const proxy = runeFocusedProxy(event);
           if (!proxy) {
