@@ -94,10 +94,10 @@ async (page, { origin, workspace, authorization, snippets }) => {
         const current = [key, x, y, r.width, r.height, row.getAttribute('aria-expanded')].join('|');
         const previous = window.__timelinePoint;
         if (previous?.key !== current || previous.node !== row) {
-          window.__timelinePoint = { key: current, node: row, time: performance.now() };
+          window.__timelinePoint = { key: current, node: row, time: performance.now(), frames: 1 };
           return false;
         }
-        if (performance.now() - previous.time < 80) return false;
+        if (++previous.frames < 4 || performance.now() - previous.time < 80) return false;
         delete window.__timelinePoint;
         return { x, y, expanded: row.getAttribute('aria-expanded') };
       }, key, { timeout: 6000 });
@@ -134,16 +134,42 @@ async (page, { origin, workspace, authorization, snippets }) => {
       assert((await point(key)).expanded === expanded, 'IDE navigation also toggled the disclosure');
       await check();
     };
-    const toggle = async (key, modifier = 'Alt') => {
+    const toggle = async (key, modifier = 'Alt', following = '') => {
+      // When the next click is below this group, wait for the fold to move its neighbour.
+      // aria-expanded can change several frames before Rune commits the new row positions.
+      if (following) await tab.waitForFunction(({ key, following }) => {
+        const rows = [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')];
+        const top = suffix => rows.find(b => b._a11yPath?.endsWith(suffix))?.getBoundingClientRect().top;
+        const gap = top(following) - top(key);
+        if (!(gap > 0)) return false;
+        window.__timelineFold = { gap };
+        return true;
+      }, { key, following }, { timeout: 6000 });
       const before = await click(key, modifier);
-      await tab.waitForFunction(({ key, before }) => [...document.querySelectorAll('button[aria-expanded]')]
-        .some(b => b._a11yPath?.endsWith(key) && b.getAttribute('aria-expanded') !== before),
-      { key, before }, { timeout: 6000 });
+      await tab.waitForFunction(({ key, before, following }) => {
+        const rows = [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')];
+        const trigger = rows.find(b => b._a11yPath?.endsWith(key));
+        if (!trigger || trigger.getAttribute('aria-expanded') === before) return false;
+        if (!following) return true;
+        const next = rows.find(b => b._a11yPath?.endsWith(following));
+        const fold = window.__timelineFold;
+        const gap = next?.getBoundingClientRect().top - trigger.getBoundingClientRect().top;
+        if (!(gap > fold.gap)) return false;
+        if (gap !== fold.current) {
+          fold.current = gap;
+          fold.changed = performance.now();
+          return false;
+        }
+        // 2.6.0 exposes intermediate positions even while drawing a single new row.
+        if (performance.now() - fold.changed < 250) return false;
+        delete window.__timelineFold;
+        return true;
+      }, { key, before, following }, { timeout: 6000 });
       await check();
     };
     const id = await load('mixed', mixed);
-    await toggle(group('call_explore'), '');
-    await toggle(group('call_failed'), '');
+    await toggle(group('call_explore'), '', group('call_failed'));
+    await toggle(group('call_failed'), '', group('call_read'));
     await diff(group('call_read'), 'start', '', 'call_old,call_new');
     await toggle(group('call_read'));
     await diff(row('call_old'), 'start', main, 'call_old');
