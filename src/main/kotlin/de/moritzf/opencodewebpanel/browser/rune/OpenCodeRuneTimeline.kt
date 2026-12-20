@@ -47,19 +47,7 @@ internal object OpenCodeRuneTimeline {
           return { ...base, kind: 'file', group: grouped?.[1] || prefix, stack, run,
             block: script?.[1], patch: script?.[2], head, path: label };
         };
-        const timelineSettings = () => {
-          const read = key => {
-            const value = JSON.parse(localStorage.getItem(key));
-            return typeof value === 'string' ? JSON.parse(value) : value;
-          };
-          const rune = read('opencode.global.dat:rune.settings');
-          if (rune && Object.hasOwn(rune, 'showAgentPicker')) return rune;
-          const key = 'opencode.global.dat:settings.v3';
-          const v3 = read(localStorage.getItem(key) === null ? 'settings.v3' : key);
-          // Only timelineDetail moved to V3; newCodeModeTimeline stays in the Rune document.
-          return { timelineDetail: v3?.general?.timelineDetail ?? rune?.timelineDetail,
-            newCodeModeTimeline: rune?.newCodeModeTimeline };
-        };
+        ${OpenCodeRuneStorage.settingsReader}
         ${OpenCodeRuneToolSteps.script}
         // Rune always places answers separately. Provider phases take priority; unlabeled
         // prose before the last tool is commentary. A settled run must keep a final answer
@@ -246,7 +234,7 @@ internal object OpenCodeRuneTimeline {
           const history = [];
           const cursors = new Set();
           const messages = new Set();
-          const settings = timelineSettings();
+          const settings = readRuneSettings();
           let directory, full;
           const sessionDirectory = async () => {
             if (directory) return directory;

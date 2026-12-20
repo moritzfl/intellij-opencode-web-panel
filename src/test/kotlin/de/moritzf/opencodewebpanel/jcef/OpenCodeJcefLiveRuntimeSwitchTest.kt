@@ -33,6 +33,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
@@ -1373,7 +1374,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             ),
             browser.cefBrowser,
         )
-        val seed = OpenCodeBrowserSnippets.buildOpenProjectScript(workspace, origin)!!
+        val seed = OpenCodeSolidFrontend.storage.buildOpenProjectScript(workspace, origin)!!
         val loaded = CountDownLatch(1)
         browser.jbCefClient.addLoadHandler(
             object : CefLoadHandlerAdapter() {

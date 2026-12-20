@@ -62,7 +62,7 @@ class OpenCodeInjectedScriptSyntaxTest {
             )
         return listOf(
                 "openProject" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "/tmp/$hostile",
                         "http://127.0.0.1:60482/",
                     ),
@@ -78,7 +78,7 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openExternalCallback = callback,
                     ),
                 "restoreStorage" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(
+                    OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         """{"settings.v3":"{\\"x\\":1}"}""",
                     ),
                 "syncStorage" to

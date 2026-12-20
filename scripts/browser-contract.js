@@ -380,7 +380,13 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     if (Number(version[2]) > 0 || Number(version[3]) >= 28) {
       const toggle = snippets.sharedAutoAcceptDispatch.replaceAll('FIXTURE_URL', page.url());
       const projectKey = `local\0${session.projectID}`;
+      // A previous Rune version may have left its own settings on the same origin.
+      await page.evaluate(key => localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({
+        permissions: { autoApprove: false, autoApproveProjects: { [key]: true } },
+      })), projectKey);
       await page.evaluate(`window.__states = []; ${snippets.autoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID)}`);
+      assert(await page.evaluate(() => window.__states.at(-1)) === '0',
+        'Solid Auto-Accept read the Rune settings generation');
       await page.evaluate(snippets.sharedAutoAcceptDispatch); // stale URL: must not dispatch
       await page.evaluate(toggle);
       await page.waitForFunction(key => {
@@ -392,6 +398,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         const permissions = JSON.parse(localStorage.getItem('settings.v3'))?.permissions;
         return !permissions?.autoApproveProjects?.[key] && window.__states.at(-1) === '0';
       }, projectKey, { timeout: 5000 });
+      await page.evaluate(() => localStorage.removeItem('opencode.global.dat:settings.v3'));
     }
     const native = await widths();
     const nativeText = (await text.boundingBox()).width;

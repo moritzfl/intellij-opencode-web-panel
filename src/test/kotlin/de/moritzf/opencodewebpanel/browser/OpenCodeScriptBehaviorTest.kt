@@ -1,8 +1,9 @@
 package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.Gson
-import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.io.File
 import java.nio.file.Files
@@ -20,12 +21,12 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "seed" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "C:/Work/Repo",
                         "http://127.0.0.1:4096",
                     ),
                 "seedProjectIds" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "C:/Work/Repo",
                         "http://127.0.0.1:4096",
                         selectLegacyProject = false,
@@ -77,7 +78,7 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "restore" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(
+                    OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         """{"settings.v3":"old","opencode-theme-id":"dark","opencode.global.dat:server":"foreign","opencode.window.browser.dat:tabs":"foreign"}""",
                     ),
                 "sync" to
@@ -118,7 +119,7 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "restoreBoth" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson()
                             .toJson(
                                 mapOf(
@@ -126,15 +127,13 @@ class OpenCodeScriptBehaviorTest {
                                     "opencode.global.dat:settings.v3" to namespaced,
                                 ),
                             ),
-                        rune = true,
                     ),
                 "restoreBare" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson().toJson(mapOf("settings.v3" to bare)),
-                        rune = true,
                     ),
                 "restoreSolidBoth" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson()
                             .toJson(
                                 mapOf(
@@ -142,7 +141,6 @@ class OpenCodeScriptBehaviorTest {
                                     "opencode.global.dat:settings.v3" to namespaced,
                                 ),
                             ),
-                        rune = false,
                     ),
             ),
             """
@@ -198,19 +196,16 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "restoreSplit" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson().toJson(mapOf(namespacedKey to v3, runeKey to rune)),
-                        rune = true,
                     ),
                 "restorePreSplit" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson().toJson(mapOf(namespacedKey to v3, runeKey to preSplit)),
-                        rune = true,
                     ),
                 "restoreMalformed" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                         Gson().toJson(mapOf(namespacedKey to v3, runeKey to "{")),
-                        rune = true,
                     ),
             ),
             """
@@ -391,12 +386,12 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "state" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                    OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state)",
                         projectID = "proj_1",
                     )!!,
                 "other" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                    OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state); window.otherReports++",
                         projectID = "proj_2",
                     )!!,
@@ -452,7 +447,8 @@ class OpenCodeScriptBehaviorTest {
             assert.equal(window.otherReports, 2, 'The previous project still reported a change');
             """,
         )
-        assertNull(OpenCodeBrowserSnippets.buildAutoAcceptStateScript(null))
+        assertNull(OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(null))
+        assertNull(OpenCodeRuneFrontend.storage.buildAutoAcceptStateScript(null))
     }
 
     @Test
@@ -460,7 +456,7 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "state" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                    OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state)",
                         projectID = "proj_1",
                     )!!,
@@ -473,16 +469,19 @@ class OpenCodeScriptBehaviorTest {
             localStorage.setItem(namespacedKey, settings(true));
             localStorage.setItem(runeKey, '{');
             eval(scripts.state);
+            assert.equal(window.states.at(-1), '0', 'Solid read a namespaced value without bare settings');
+            localStorage.setItem('settings.v3', settings(true));
             assert.equal(window.states.at(-1), '1');
             const reports = window.states.length;
             localStorage.setItem(runeKey, JSON.stringify({
               showAgentPicker: true, permissions: { autoApprove: false },
             }));
+            localStorage.setItem(namespacedKey, settings(false));
             assert.equal(window.states.length, reports, 'Solid observed a Rune-only write');
             assert.equal(window.states.at(-1), '1', 'Rune overrode authoritative Solid V3 state');
-            localStorage.setItem(namespacedKey, settings(false));
+            localStorage.setItem('settings.v3', settings(false));
             assert.equal(window.states.at(-1), '0');
-            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: {
+            localStorage.setItem('settings.v3', JSON.stringify({ permissions: {
               autoApprove: false, projects: { 'local\u0000proj_1': true },
             } }));
             assert.equal(window.states.at(-1), '0', 'Solid used Rune projects as a fallback');
@@ -491,20 +490,18 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
-    fun autoAcceptRuneMergesSplitPermissionFields() {
+    fun autoAcceptRuneOverlaysTheEntireProjectMapAndGlobalDefaultIndependently() {
         runJavaScript(
             mapOf(
                 "first" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state)",
                         projectID = "proj_1",
-                        rune = true,
                     )!!,
                 "second" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state); window.secondReports++",
                         projectID = "proj_2",
-                        rune = true,
                     )!!,
             ),
             """
@@ -520,7 +517,17 @@ class OpenCodeScriptBehaviorTest {
               autoApproveProjects: { 'local\u0000proj_2': false },
             } }));
             eval(scripts.first);
-            assert.equal(window.states.at(-1), '1', 'Partial V3 permissions erased Rune projects');
+            assert.equal(window.states.at(-1), '0', 'A stale project override survived a new V3 map');
+            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: { autoApproveProjects: {} } }));
+            assert.equal(window.states.at(-1), '0', 'An empty project map restored a removed override');
+            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: {
+              autoApprove: false, autoApproveProjects: null,
+            } }));
+            assert.equal(window.states.at(-1), '1', 'Null V3 field erased the flat project map');
+            localStorage.setItem(namespacedKey, JSON.stringify({ permissions: {
+              autoApprove: true, autoApproveProjects: { 'local\u0000proj_2': false },
+            } }));
+            assert.equal(window.states.at(-1), '1', 'Global default did not apply');
             eval(scripts.second);
             assert.equal(window.states.at(-1), '0', 'V3 project override did not win by field');
             assert.equal(window.secondReports, 1);
@@ -533,10 +540,9 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "state" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildAutoAcceptStateScript(
                         "window.states.push(state)",
                         projectID = "proj_1",
-                        rune = true,
                     )!!,
             ),
             """
@@ -706,17 +712,17 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "guard" to
-                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                    OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(
                         backendId = "native:project",
                         canonicalDirectory = "/work/project",
                     ),
                 "otherBackend" to
-                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                    OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(
                         backendId = "sbx:project",
                         canonicalDirectory = "/work/project",
                     ),
                 "otherDirectory" to
-                    OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(
+                    OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(
                         backendId = "sbx:project",
                         canonicalDirectory = "/work/other",
                     ),
@@ -787,10 +793,68 @@ class OpenCodeScriptBehaviorTest {
             """,
         )
         assertNull(
-            OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(null, "/work/project"),
+            OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(null, "/work/project"),
         )
         assertNull(
-            OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript("native:project", null),
+            OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript("native:project", null),
+        )
+    }
+
+    @Test
+    fun projectSeedIsBoundToTheBrowserOriginAndClearsAllSettingsWhenTheOwnerChanges() {
+        val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "fixture",
+                "2.6.4",
+                OpenCodeWireProtocol.V2_CLI,
+                1L,
+                0L,
+                browserUrl = "http://ocwp-fixture.localhost:4096",
+            )
+        fun seed(version: String, directory: String) =
+            OpenCodeBrowserSnippets.frontend(version)
+                .storage
+                .buildProjectSeed(connection.copy(version = version), "service:fixture", directory)
+        runJavaScript(
+            mapOf(
+                "rune" to seed("v2.6.4", "/work/project"),
+                "solid" to seed("2.5.1", "/work/project"),
+                "other" to seed("2.5.1", "/work/other"),
+                "backslash" to seed("2.6.0", "/work\\other"),
+            ),
+            """
+            const keys = ['settings.v3', 'opencode.global.dat:settings.v3', 'opencode.global.dat:rune.settings'];
+            const marker = 'opencode-intellij-project';
+            const owner = 'opencode-intellij-permission-owner';
+            const saved = JSON.stringify({ general: { locale: 'de' }, permissions: { autoApprove: true } });
+            eval(scripts.rune);
+            eval(scripts.solid);
+            assert.equal(localStorage.length, 0, 'Seed ran on the physical service origin');
+            window.location.origin = 'http://ocwp-fixture.localhost:4096';
+            localStorage.setItem(marker, '/work/old');
+            eval(scripts.rune);
+            assert.equal(localStorage.getItem(marker), '/work/old');
+            assert.equal(JSON.parse(localStorage.getItem(owner)).directory, '/work/project');
+            for (const key of keys) localStorage.setItem(key, saved);
+            eval(scripts.solid);
+            assert.equal(localStorage.getItem(marker), '/work/project');
+            for (const key of keys) assert.equal(localStorage.getItem(key), saved, key);
+            eval(scripts.other);
+            for (const key of keys) {
+              assert.deepEqual(JSON.parse(localStorage.getItem(key)), { general: { locale: 'de' } }, key);
+              localStorage.setItem(key, saved);
+            }
+            eval(scripts.backslash);
+            for (const key of keys) assert.equal(JSON.parse(localStorage.getItem(key)).permissions, undefined, key);
+            """,
+        )
+        assertNull(
+            OpenCodeRuneFrontend.storage.buildProjectSeed(
+                connection.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN),
+                "service:fixture",
+                "/work/project",
+            ),
         )
     }
 
@@ -807,23 +871,23 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "restore" to
-                    OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(snapshot),
+                    OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(snapshot),
                 "sync" to
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
                         "reports.push(JSON.parse(payload))",
                     ),
                 "seed" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "/work/project",
                         backendId = "native:project",
                     ),
                 "otherBackend" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "/work/project",
                         backendId = "sbx:project",
                     ),
                 "otherDirectory" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "/work/other",
                         backendId = "sbx:project",
                     ),

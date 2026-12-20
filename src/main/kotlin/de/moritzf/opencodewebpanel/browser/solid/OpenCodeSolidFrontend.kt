@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 /** Solid spans both the original 1.x API and the CLI 2.x API. */
 internal object OpenCodeSolidFrontend : OpenCodeFrontend {
     override val layout = OpenCodeSolidLayoutScripts
+    override val storage = OpenCodeSolidStorage
 
     override fun buildResponseModelLabelScript(enabled: Boolean): String? =
         OpenCodeSolidLayoutScripts.buildResponseModelLabelScript(enabled)

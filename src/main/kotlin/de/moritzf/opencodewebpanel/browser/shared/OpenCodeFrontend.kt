@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 /** Page-local behavior. A missing builder result means there is nothing to inject or schedule. */
 internal interface OpenCodeFrontend {
     val layout: OpenCodeLayoutScripts?
+    val storage: OpenCodeStorageScripts
 
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 

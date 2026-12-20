@@ -249,23 +249,26 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     @Volatile private var runeSettingsOpenedRevision = -1L
     private val runeFrontendLock = Any()
     @Volatile private var runeFrontendBackendId: String? = null
-    @Volatile private var runeFrontendIdentity: Boolean? = null
+    @Volatile private var lastFrontendVersion: String? = null
 
     /** Last known frontend identity; null means unknown, never automatically Solid. */
-    private fun runeFrontend(): Boolean? =
+    private fun knownFrontendVersion(): String? =
         synchronized(runeFrontendLock) {
             val backendId = serverManager.backendId
             if (runeFrontendBackendId != backendId) {
                 runeFrontendBackendId = backendId
-                runeFrontendIdentity = null
+                lastFrontendVersion = null
             }
             val connection = serverManager.getConnection()
             val version = connection?.version ?: serverManager.getServerVersion()
             if (version != null) {
-                runeFrontendIdentity = OpenCodeServerProtocol.isRuneWebUi(version)
+                lastFrontendVersion = version
             }
-            runeFrontendIdentity
+            lastFrontendVersion
         }
+
+    private fun runeFrontend(): Boolean? =
+        knownFrontendVersion()?.let(OpenCodeServerProtocol::isRuneWebUi)
 
     private fun noteRuneSettingsRoute(url: String?, revision: Long) {
         // Same monitor as PageLifecycle's revision mutations: a load cannot clear a newer latch.
@@ -2597,19 +2600,21 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     private fun refreshNativeAutoAcceptState() {
-        if (serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI) return
-        val serverUrl = serverManager.getBrowserUrl() ?: return
+        val connection = serverManager.getConnection() ?: return
+        if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) return
         val revision = ++nativeAutoAcceptRevision
-        val frontend = runeFrontend() ?: return
+        val version = connection.version ?: knownFrontendVersion() ?: return
         val script =
-            OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
-                autoAcceptStateQuery.inject("'$revision:' + state"),
-                projectID = nativeAutoAcceptSession?.info?.projectID,
-                rune = frontend,
-            ) ?: return
+            OpenCodeBrowserSnippets.frontend(version)
+                .storage
+                .buildAutoAcceptStateScript(
+                    autoAcceptStateQuery.inject("'$revision:' + state"),
+                    projectID = nativeAutoAcceptSession?.info?.projectID,
+                ) ?: return
+        if (!connection.sameProcess(serverManager.getConnection())) return
         browser.cefBrowser.executeJavaScript(
             script,
-            OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
+            OpenCodeServerProtocol.buildServerRootUrl(connection.browserUrl),
             0,
         )
     }

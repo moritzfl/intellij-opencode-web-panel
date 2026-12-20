@@ -21,10 +21,9 @@ internal class OpenCodeLocalStorageBridge(
         val snapshot =
             OpenCodeSettingsState.getInstance().localStorageSnapshot(serverManager.backendId)
         val script =
-            OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScriptAtFrontend(
-                snapshot,
-                rune = OpenCodeServerProtocol.isRuneWebUi(connection.version),
-            ) ?: return
+            OpenCodeBrowserSnippets.frontend(connection.version)
+                .storage
+                .buildRestoreOpenCodeLocalStorageScript(snapshot) ?: return
         if (!connection.sameProcess(serverManager.getConnection())) return
         browser.cefBrowser.executeJavaScript(
             script,

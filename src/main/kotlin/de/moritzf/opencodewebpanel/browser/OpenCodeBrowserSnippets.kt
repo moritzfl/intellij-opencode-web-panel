@@ -34,41 +34,6 @@ internal object OpenCodeBrowserSnippets {
         OpenCodeAppearanceScripts.awtCursorTypeForCss(cssCursor)
 
     /**
-     * Seeds the opencode SPA's project state for [projectBasePath].
-     *
-     * Seed before the SPA reads localStorage. CLI 2.2+ migrates the projects entry into its own
-     * used-project list and ignores the old directory-based `lastProject`.
-     *
-     * Auto-port loopback origins are reused across IDE projects. OpenCode 2 persists session tabs
-     * by origin (`opencode.window.browser.dat:tabs`), so a previous occupant's `ses_` ids reopen as
-     * "This session cannot be found". Drop stale tabs when the origin's directory changes. Pass
-     * [backendId] for CLI 2.x to also isolate native auto-accept choices across origin
-     * reassignments.
-     */
-    fun buildOpenProjectScript(
-        projectBasePath: String?,
-        serverUrl: String? = null,
-        selectLegacyProject: Boolean = true,
-        backendId: String? = null,
-        sharedProjectID: String? = null,
-        sharedProjectRoot: String? = null,
-    ): String? =
-        OpenCodeStorageScripts.buildOpenProjectScript(
-            projectBasePath,
-            serverUrl,
-            selectLegacyProject,
-            backendId,
-            sharedProjectID,
-            sharedProjectRoot,
-        )
-
-    fun buildRunePermissionOwnerGuardScript(
-        backendId: String?,
-        canonicalDirectory: String?,
-    ): String? =
-        OpenCodeStorageScripts.buildRunePermissionOwnerGuardScript(backendId, canonicalDirectory)
-
-    /**
      * User-invoked escape hatch (not an injection feature): wipes the page's localStorage and
      * sessionStorage so a bad persisted value — a corrupt seeded project state or a mirrored
      * snapshot that keeps getting restored — can be cleared without digging into the JCEF profile.
@@ -77,29 +42,8 @@ internal object OpenCodeBrowserSnippets {
     fun buildClearOpenCodeWebStateScript(): String =
         OpenCodeStorageScripts.buildClearOpenCodeWebStateScript()
 
-    fun buildRestoreOpenCodeLocalStorageScript(snapshot: String?): String? =
-        OpenCodeStorageScripts.buildRestoreOpenCodeLocalStorageScript(snapshot)
-
-    fun buildRestoreOpenCodeLocalStorageScriptAtFrontend(
-        snapshot: String?,
-        rune: Boolean,
-    ): String? =
-        OpenCodeStorageScripts.buildRestoreOpenCodeLocalStorageScriptAtFrontend(snapshot, rune)
-
     fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? =
         OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(openStorageCallback)
-
-    /** Reports OpenCode 2's native auto-accept state using the original Solid/V3 reader. */
-    fun buildAutoAcceptStateScript(stateCallback: String?, projectID: String? = null): String? =
-        OpenCodeStorageScripts.buildAutoAcceptStateScript(stateCallback, projectID)
-
-    /** Reports Auto-Accept using the selected frontend's authoritative settings documents. */
-    fun buildAutoAcceptStateScriptAtFrontend(
-        stateCallback: String?,
-        projectID: String? = null,
-        rune: Boolean = false,
-    ): String? =
-        OpenCodeStorageScripts.buildAutoAcceptStateScriptAtFrontend(stateCallback, projectID, rune)
 
     /** Dispatches a remapped IntelliJ action through OpenCode's current page-local command map. */
     fun buildShortcutDispatchScript(

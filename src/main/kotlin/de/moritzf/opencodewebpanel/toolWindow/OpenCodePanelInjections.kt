@@ -1,7 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.ui.jcef.JBCefBrowser
-import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptScheduler
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
@@ -67,28 +66,9 @@ internal class OpenCodePanelInjections(
         val directory = openCodeServerDirectory()?.takeIf { it.isNotBlank() } ?: return null
         val connection =
             serverManager.getConnection()?.takeIf { it.browserUrl == serverUrl } ?: return null
-        if (OpenCodeServerProtocol.isRuneWebUi(connection.version)) {
-            if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) return null
-            return OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
-                serverManager.backendId,
-                directory,
-            )
-        }
-        val usesProjectIds =
-            connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
-                OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
-                    it >= PROJECT_ID_STORAGE_VERSION
-                } == true
-        return OpenCodeBrowserSnippets.buildOpenProjectScript(
-            directory,
-            serverUrl,
-            selectLegacyProject = !usesProjectIds,
-            backendId =
-                if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) serverManager.backendId
-                else null,
-            sharedProjectID = connection.projectID,
-            sharedProjectRoot = connection.projectRoot,
-        )
+        return OpenCodeBrowserSnippets.frontend(connection.version)
+            .storage
+            .buildProjectSeed(connection, serverManager.backendId, directory)
     }
 
     val compactLayoutFeature =
@@ -381,8 +361,4 @@ internal class OpenCodePanelInjections(
 
     private fun isBrowserOnOpenCodeServerPage(serverUrl: String): Boolean =
         OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, browser.cefBrowser.url)
-
-    companion object {
-        private val PROJECT_ID_STORAGE_VERSION = requireNotNull(SemVer.parseFromText("2.2.0"))
-    }
 }

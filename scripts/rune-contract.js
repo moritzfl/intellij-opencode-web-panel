@@ -2715,6 +2715,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       const value = JSON.stringify({ permissions: { autoApprove: true }, general: { locale: 'en' } });
       localStorage.setItem(key, value);
       localStorage.setItem(bareKey, value);
+      localStorage.setItem('opencode.global.dat:rune.settings', value);
       localStorage.setItem('opencode-intellij-permission-owner',
         JSON.stringify({ backend: 'native:browser-contract', directory }));
       localStorage.removeItem('opencode-intellij-project');
@@ -2736,10 +2737,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       return {
         namespaced: read('opencode.global.dat:settings.v3'),
         bare: read('settings.v3'),
+        rune: read('opencode.global.dat:rune.settings'),
         owner: JSON.parse(localStorage.getItem('opencode-intellij-permission-owner') || '{}'),
       };
     });
     assert(changedOwner.namespaced.permissions === undefined && changedOwner.bare.permissions === undefined &&
+      changedOwner.rune.permissions === undefined &&
       changedOwner.namespaced.general?.locale === 'en' && changedOwner.owner.backend === 'native:other-contract',
       `Rune owner change retained permissions or lost unrelated settings: ${JSON.stringify(changedOwner)}`);
     await ownerContext.close();
@@ -3630,28 +3633,39 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     };
     await runBootRecoverySuite();
     step = 'auto-accept';
-    const auto = await context.newPage();
-    await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
-    await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-    await auto.evaluate(projectID => {
-      const key = 'opencode.global.dat:settings.v3';
-      let settings = {};
-      try { settings = JSON.parse(localStorage.getItem(key) || '{}'); } catch (_) {}
-      settings.permissions = { autoApprove: false, autoApproveProjects: {} };
-      localStorage.setItem(key, JSON.stringify(settings));
-    }, session.projectID);
-    await auto.reload();
-    await auto.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-    await auto.evaluate(() => { window.__states = []; });
-    await auto.evaluate(snippets.runeAutoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
-    await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 5000 });
-    await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
-    await auto.waitForFunction(() => window.__states.at(-1) === '1', null, { timeout: 8000 })
-      .catch(() => { throw new Error('Rune Auto-Accept did not toggle on'); });
-    await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
-    await auto.waitForFunction(() => window.__states.at(-1) === '0', null, { timeout: 8000 })
-      .catch(() => { throw new Error('Rune Auto-Accept did not toggle off'); });
-    await auto.close();
+    const autoContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
+    });
+    try {
+      const auto = await autoContext.newPage();
+      const projectKey = `local\0${session.projectID}`;
+      await auto.addInitScript(key => {
+        // The entire V3 project map supersedes the older map, including a removed override.
+        localStorage.setItem('opencode.global.dat:rune.settings', JSON.stringify({
+          permissions: { autoApprove: false, projects: { [key]: true } },
+        }));
+        localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({
+          permissions: { autoApprove: false, autoApproveProjects: {} },
+        }));
+        window.__states = [];
+      }, projectKey);
+      await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
+      await auto.locator(`section[id="scroll-${id}"]`).waitFor({ timeout: 30000 });
+      await auto.evaluate(snippets.runeAutoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
+      assert(await auto.evaluate(() => window.__states.at(-1)) === '0',
+        'Rune Auto-Accept restored an obsolete project override');
+      for (const enabled of [true, false]) {
+        await auto.evaluate(snippets.runeCommands.ToggleAutoAcceptPermissions);
+        await auto.waitForFunction(({ key, enabled }) => {
+          const permissions = JSON.parse(localStorage.getItem('opencode.global.dat:settings.v3'))?.permissions;
+          return !!permissions?.autoApproveProjects?.[key] === enabled && !permissions?.autoApprove &&
+            window.__states.at(-1) === (enabled ? '1' : '0');
+        }, { key: projectKey, enabled }, { timeout: 8000 })
+          .catch(() => { throw new Error(`Rune Auto-Accept did not toggle to ${enabled}`); });
+      }
+    } finally {
+      await autoContext.close();
+    }
     step = 'file-browser';
     const fileContext = await page.context().browser().newContext({
       extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',

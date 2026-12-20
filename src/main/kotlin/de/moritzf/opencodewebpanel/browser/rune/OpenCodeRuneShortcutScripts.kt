@@ -32,31 +32,10 @@ internal object OpenCodeRuneShortcutScripts {
                 'session.copyID': 'copy-session', 'session.export': 'export',
                 'session.undo': 'undo', 'session.redo': 'redo', 'session.fork': 'fork',
               };
-              // Rune migrates the bare key only when the namespaced key is absent. Once it
-              // exists, even an empty or malformed namespaced value is authoritative.
-              const namespacedKey = 'opencode.global.dat:settings.v3';
-              const runeKey = 'opencode.global.dat:rune.settings';
-              const readJson = (key) => {
-                const raw = localStorage.getItem(key);
-                if (raw === null) return undefined;
-                try {
-                  const parsed = JSON.parse(raw);
-                  return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
-                } catch (_) { return undefined; }
-              };
-              const objectValue = (value) => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-              const rune = objectValue(readJson(runeKey));
-              const v3 = objectValue(localStorage.getItem(namespacedKey) === null
-                ? readJson('settings.v3') : readJson(namespacedKey));
-              const beforeSplit = Object.prototype.hasOwnProperty.call(rune, 'showAgentPicker');
-              // Upstream uses the complete flat pre-split document when showAgentPicker is
-              // present. After the split, shared V3 fields overlay Rune's own fields.
-              const settings = beforeSplit ? rune : Object.assign({}, rune, v3);
-              if (!beforeSplit && v3.keybinds == null && rune.keybinds != null) {
-                settings.keybinds = rune.keybinds;
-              }
-              const keybinds = settings && settings.keybinds && typeof settings.keybinds === 'object' &&
-                !Array.isArray(settings.keybinds) ? settings.keybinds : {};
+              $${OpenCodeRuneStorage.settingsReader}
+              const { keybinds: overrides } = readRuneSettings();
+              const keybinds = overrides && typeof overrides === 'object' && !Array.isArray(overrides)
+                ? overrides : {};
               const readOverride = (id) => {
                 if (!id) return { present: false };
                 for (const candidate of [id, renames[id]]) {

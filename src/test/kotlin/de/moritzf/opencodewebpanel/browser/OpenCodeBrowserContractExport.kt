@@ -29,9 +29,9 @@ object OpenCodeBrowserContractExport {
         }
         val snippets =
             mapOf(
-                "seed" to OpenCodeBrowserSnippets.buildOpenProjectScript(directory, origin),
+                "seed" to OpenCodeSolidFrontend.storage.buildOpenProjectScript(directory, origin),
                 "sharedSeed" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "$directory/nested",
                         origin,
                         selectLegacyProject = false,
@@ -40,7 +40,7 @@ object OpenCodeBrowserContractExport {
                         sharedProjectRoot = directory,
                     ),
                 "sharedLegacySeed" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         "$directory/nested",
                         origin,
                         backendId = "service:contract",
@@ -48,21 +48,23 @@ object OpenCodeBrowserContractExport {
                         sharedProjectRoot = directory,
                     ),
                 "seedProjectIds" to
-                    OpenCodeBrowserSnippets.buildOpenProjectScript(
+                    OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                         directory,
                         origin,
                         selectLegacyProject = false,
                         backendId = "native:browser-contract",
                     ),
                 "runePermissionOwnerGuard" to
-                    OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
+                    OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(
                         "native:browser-contract",
                         directory,
+                        origin,
                     ),
                 "runePermissionOwnerGuardOther" to
-                    OpenCodeBrowserSnippets.buildRunePermissionOwnerGuardScript(
+                    OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(
                         "native:other-contract",
                         directory,
+                        origin,
                     ),
                 "syncStorage" to
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
@@ -258,15 +260,14 @@ object OpenCodeBrowserContractExport {
                 "sharedAutoAcceptDispatch" to
                     dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "FIXTURE_URL"),
                 "autoAcceptState" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScript(
+                    OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
                     ),
                 "runeAutoAcceptState" to
-                    OpenCodeBrowserSnippets.buildAutoAcceptStateScriptAtFrontend(
+                    OpenCodeRuneFrontend.storage.buildAutoAcceptStateScript(
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
-                        rune = true,
                     ),
                 "commands" to
                     OpenCodeBrowserCommand.entries.associate { command ->

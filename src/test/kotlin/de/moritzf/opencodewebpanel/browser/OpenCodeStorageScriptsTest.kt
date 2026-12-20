@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -10,7 +11,7 @@ class OpenCodeStorageScriptsTest {
     @Test
     fun buildOpenProjectScriptSeedsProjectState() {
         val script =
-            OpenCodeBrowserSnippets.buildOpenProjectScript(
+            OpenCodeSolidFrontend.storage.buildOpenProjectScript(
                 "/tmp/my 'project'",
                 "http://127.0.0.1:60482/",
             )!!
@@ -23,20 +24,20 @@ class OpenCodeStorageScriptsTest {
 
     @Test
     fun buildOpenProjectScriptIsMissingWithoutProjectPath() {
-        assertNull(OpenCodeBrowserSnippets.buildOpenProjectScript(null))
-        assertNull(OpenCodeBrowserSnippets.buildOpenProjectScript(""))
+        assertNull(OpenCodeSolidFrontend.storage.buildOpenProjectScript(null))
+        assertNull(OpenCodeSolidFrontend.storage.buildOpenProjectScript(""))
     }
 
     @Test
     fun buildRestoreOpenCodeLocalStorageScriptIsMissingWithoutSnapshot() {
-        assertNull(OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(null))
-        assertNull(OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript("{}"))
+        assertNull(OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(null))
+        assertNull(OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript("{}"))
     }
 
     @Test
     fun buildRestoreOpenCodeLocalStorageScriptRestoresOpenCodeKeysOnlyWhenMissing() {
         val script =
-            OpenCodeBrowserSnippets.buildRestoreOpenCodeLocalStorageScript(
+            OpenCodeSolidFrontend.storage.buildRestoreOpenCodeLocalStorageScript(
                 "{\"opencode.global.dat:language\":\"{\\\"locale\\\":\\\"de\\\"}\"}",
             )!!
 
