@@ -20,13 +20,9 @@ internal object OpenCodeRuneNavigationScripts {
               const isDiffGesture = (event) => !hasNativeModifier(event) &&
                 (event.type === 'click' || event.isPrimary !== false) &&
                 (typeof event.button !== 'number' || event.button === 0);
-              const reviewModes = new Map();
-              const reviewMode = (session) => reviewModes.get(session) || 'working';
               const sessionFromLocation = () => {
-                const query = new URLSearchParams(location.search).get('session') || '';
-                if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
-                const scroller = document.querySelector('section[id^="scroll-ses_"]');
-                return scroller ? scroller.id.slice('scroll-'.length) : '';
+                const ids = new URLSearchParams(location.search).getAll('session');
+                return ids.length === 1 && /^ses_[\w-]+$/.test(ids[0]) ? ids[0] : '';
               };
               const pointInRect = (rect, event) => rect.width > 0 && rect.height > 0 &&
                 event.clientX >= rect.left && event.clientX <= rect.right &&
@@ -52,6 +48,7 @@ internal object OpenCodeRuneNavigationScripts {
                 for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
                   const parentStyle = styleOf(ancestor);
                   if (ancestor.inert || ancestor.getAttribute('aria-hidden') === 'true' ||
+                      ancestor.getAttribute('aria-disabled') === 'true' || parentStyle?.opacity === '0' ||
                       parentStyle?.display === 'none' || parentStyle?.visibility === 'hidden' ||
                       parentStyle?.visibility === 'collapse') return [];
                   if (!parentStyle || !/(?:auto|scroll|hidden|clip|overlay)/.test(
@@ -67,7 +64,8 @@ internal object OpenCodeRuneNavigationScripts {
               };
               const contains = (target, event) => {
                 if (target?.nodeType === 1 || target?.startContainer) {
-                  return visibleRects(target).some(rect => pointInRect(rect, event));
+                  return pointInRect(target.getBoundingClientRect(), event) &&
+                    visibleRects(target).some(rect => pointInRect(rect, event));
                 }
                 return pointInRect(target, event);
               };
@@ -107,89 +105,7 @@ internal object OpenCodeRuneNavigationScripts {
                 const owner = controlled ? document.getElementById(controlled) : null;
                 return !!owner && [...owner.querySelectorAll('button[aria-expanded]')].some(pathFor);
               };
-              const treePath = (items, index) => {
-                // A keyed row carries its full path, even with repeated basenames. Only older,
-                // unkeyed mirrors need reconstruction from the mounted hierarchy.
-                if (items[index]?._a11yPath) return runeRowPath(items[index], 'rt');
-                const parts = [];
-                let needed = Number(items[index]?.getAttribute('aria-level') || 1);
-                let cursor = index;
-                while (needed >= 1) {
-                  let found = -1;
-                  for (let i = cursor; i >= 0; i--) {
-                    if (Number(items[i].getAttribute('aria-level') || 1) === needed) {
-                      found = i;
-                      break;
-                    }
-                  }
-                  // Virtualization can mount a leaf without its ancestors. Never reconstruct a
-                  // path from whichever rows happen to be visible.
-                  if (found < 0) return '';
-                  const item = items[found];
-                  const position = Number(item.getAttribute('aria-posinset') || 0);
-                  const size = Number(item.getAttribute('aria-setsize') || 0);
-                  if (position < 1 || (size > 0 && position > size)) return '';
-                  parts[needed - 1] = clean(item.textContent);
-                  cursor = found - 1;
-                  needed--;
-                }
-                return parts.filter(Boolean).join('/');
-              };
-              const completeTree = (items) => {
-                if (!items.length) return false;
-                // Rune's tree positions are flattened row indexes, not per-level sibling indexes.
-                const size = Number(items[0].getAttribute('aria-setsize') || 0);
-                return size > 0 && items.length === size && items.every((item, index) =>
-                  Number(item.getAttribute('aria-posinset') || 0) === index + 1 &&
-                  Number(item.getAttribute('aria-setsize') || 0) === size &&
-                  !!treePath(items, index));
-              };
-              const selectedTreePath = () => {
-                const tree = document.querySelector('#review-tree-rows');
-                if (!tree) return '';
-                const items = [...tree.querySelectorAll('button[role="treeitem"]')];
-                const selectedRows = items.filter(item => item.getAttribute('aria-selected') === 'true');
-                if (selectedRows.length > 1) return '';
-                const selected = items.indexOf(selectedRows[0]);
-                if (selected >= 0) {
-                  // Directories own expansion, including dotted and nested directories.
-                  return items[selected].hasAttribute('aria-expanded') ? '' : treePath(items, selected);
-                }
-                if (!completeTree(items)) return '';
-                const files = items.map((item, index) => ({ item, index }))
-                  .filter(({ item }) => !item.hasAttribute('aria-expanded'));
-                return files.length === 1 ? treePath(items, files[0].index) : '';
-              };
-              const reviewHit = (event) => {
-                const session = sessionFromLocation();
-                for (const row of document.querySelectorAll('#review-filter-rows button[role="option"]')) {
-                  if (!contains(row, event)) continue;
-                  const path = runeRowPath(row, 'rf');
-                  return path ? { kind: 'review', path, mode: reviewMode(session), node: row } : null;
-                }
-                const tree = document.querySelector('#review-tree-rows');
-                if (tree) {
-                  const items = [...tree.querySelectorAll('button[role="treeitem"]')];
-                  const index = items.findIndex(item => contains(item, event));
-                  if (index >= 0) {
-                    const target = items[index];
-                    // Both files and directories have levels; only directories have expanded.
-                    if (!target.hasAttribute('aria-expanded')) {
-                      const path = treePath(items, index);
-                      if (path) return { kind: 'review', path, mode: reviewMode(session), node: target };
-                    }
-                  }
-                }
-                // The first expanded button can be Add tab, the panel toggle, or a folder.
-                // The selected tree row identifies the file only for a single diff header.
-                const headers = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
-                  .filter(button => button._a11yPath?.endsWith('/inner/file-header'));
-                if (headers.length === 1 && contains(headers[0], event)) {
-                  const path = selectedTreePath();
-                  if (path) return { kind: 'review', path, mode: reviewMode(session), node: headers[0] };
-                }
-                return null;
-              };
+              $${OpenCodeRuneReview.script}
               const summaryOwners = new WeakMap();
               const summaryIdentity = (button) => {
                 const cached = summaryOwners.get(button);
@@ -553,126 +469,12 @@ internal object OpenCodeRuneNavigationScripts {
                 if (!canvas) return false;
                 window.__opencodeIntellijRuneDiffNavInstalled = true;
                 let activation = 0;
-                let scopeAnchor = null;
-                let scopeRoute = location.href;
-                const resetScopeRoute = () => {
-                  if (scopeRoute === location.href) return;
-                  scopeRoute = location.href;
-                  scopeAnchor = null;
-                };
-                const scopeButtonAt = (event) => {
-                  const panel = document.querySelector('#side-panel');
-                  if (!panel) return null;
-                  const identified = [...panel.querySelectorAll('button')].find(button =>
-                    /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || '') &&
-                    contains(button, event));
-                  if (identified) return identified;
-                  const panelRect = panel.getBoundingClientRect();
-                  return [...panel.querySelectorAll('button')].find(button => {
-                    if (!contains(button, event) || button.hasAttribute('aria-expanded')) {
-                      return false;
-                    }
-                    const rect = button.getBoundingClientRect();
-                    // The scope selector is in the Review toolbar above the filter and tree.
-                    return rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
-                  }) || null;
-                };
-                const scopeMode = (count, index) => {
-                  // Rune exposes Git/Turn, or Git/Branch/Turn when a non-default branch exists.
-                  // These are structural positions, never translated menu labels.
-                  if (count === 2) return index === 0 ? 'working' : index === 1 ? 'turn' : '';
-                  if (count === 3) return ['working', 'branch', 'turn'][index] || '';
-                  return '';
-                };
-                const scopeMenu = () => document.querySelector('#popup-menu[role="menu"]');
-                const scopeItems = (menu) => [...(menu?.querySelectorAll('[role="menuitem"]') || [])];
-                const menuBelongsToScope = (menu, anchor) => {
-                  if (!menu || !anchor?.button?.isConnected) return false;
-                  const button = anchor.button.getBoundingClientRect();
-                  const popup = menu.getBoundingClientRect();
-                  // Rune anchors this menu directly below its trigger. This relation, rather
-                  // than a translated label or item count alone, rejects unrelated popups.
-                  return Math.abs(popup.left - button.left) <= 6 &&
-                    popup.top >= button.bottom - 2 && popup.top - button.bottom <= 16;
-                };
-                const selectScope = (item, menu) => {
-                  if (!scopeAnchor || !menuBelongsToScope(menu, scopeAnchor)) return false;
-                  const items = scopeItems(menu);
-                  const mode = scopeMode(items.length, items.indexOf(item));
-                  if (!mode) return false;
-                  reviewModes.set(scopeAnchor.session, mode);
-                  scopeAnchor = null;
-                  return true;
-                };
-                const focusedElement = (event) => {
-                  const active = document.activeElement;
-                  const id = active?.getAttribute?.('aria-activedescendant') ||
-                    event.target?.getAttribute?.('aria-activedescendant');
-                  return id ? document.getElementById(id) :
-                    (event.target?.nodeType === 1 ? event.target : null);
-                };
-                const sameGeometry = (first, second) => {
-                  if (!first || !second) return false;
-                  const a = first.getBoundingClientRect();
-                  const b = second.getBoundingClientRect();
-                  return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
-                    Math.abs(a.left - b.left) <= 2 && Math.abs(a.top - b.top) <= 2 &&
-                    Math.abs(a.width - b.width) <= 2 && Math.abs(a.height - b.height) <= 2;
-                };
-                const focusedScopeButton = (event) => {
-                  const focused = focusedElement(event);
-                  const panel = document.querySelector('#side-panel');
-                  if (!focused || !panel) return null;
-                  const identified = [...panel.querySelectorAll('button')].find(button =>
-                    /\/(?:review-mode-btn|narrow-review-scope)$/.test(button._a11yPath || '') &&
-                    sameGeometry(button, focused));
-                  if (identified) return identified;
-                  const panelRect = panel.getBoundingClientRect();
-                  return [...panel.querySelectorAll('button')].find(button => {
-                    const rect = button.getBoundingClientRect();
-                    return !button.hasAttribute('aria-expanded') && sameGeometry(button, focused) &&
-                      rect.top >= panelRect.top && rect.bottom <= panelRect.top + 100;
-                  }) || null;
-                };
-                const focusedScopeItem = (event) => {
-                  const focused = focusedElement(event);
-                  const menu = scopeMenu();
-                  return scopeItems(menu).find(item => sameGeometry(item, focused)) || null;
-                };
-                const noteScopeKeyboard = (event) => {
-                  resetScopeRoute();
-                  rememberSummaryOwners();
-                  if (event.key === 'Escape') {
-                    scopeAnchor = null;
-                    return;
-                  }
-                  if (event.defaultPrevented || (event.key !== 'Enter' && event.key !== ' ')) return;
-                  const item = focusedScopeItem(event);
-                  if (item) {
-                    selectScope(item, scopeMenu());
-                    return;
-                  }
-                  const button = focusedScopeButton(event);
-                  if (button) scopeAnchor = { button, session: sessionFromLocation() };
-                };
-                window.addEventListener('keydown', noteScopeKeyboard, true);
-                window.addEventListener('click', (event) => {
-                  rememberSummaryOwners();
-                  if (event.detail !== 0) return;
-                  resetScopeRoute();
-                  const item = focusedScopeItem(event);
-                  if (item) {
-                    selectScope(item, scopeMenu());
-                    return;
-                  }
-                  const button = focusedScopeButton(event) || scopeButtonAt(event);
-                  if (button) scopeAnchor = { button, session: sessionFromLocation() };
-                }, true);
+                installReviewScope();
                 let pendingDiff = null;
                 let pendingKeyboardDiff = null;
                 let heldEnterDiff = null;
                 const sameDiffHit = (first, second) => !!first && !!second &&
-                  first.kind === second.kind && first.path === second.path &&
+                  first.kind === second.kind && first.path === second.path && first.key === second.key &&
                   first.mode === second.mode && first.node === second.node &&
                   JSON.stringify(first.owner || null) === JSON.stringify(second.owner || null);
                 const pendingMatches = (event) => {
@@ -707,15 +509,9 @@ internal object OpenCodeRuneNavigationScripts {
                     }
                   };
                   if (hit.kind === 'review') {
-                    if (hit.mode === 'turn') {
-                      if (!session) return;
-                      messagesFor(session).then(({ messages }) => {
-                        const latest = turnsFor(messages).at(-1);
-                        if (latest) finish(latest.userID, hit.path, '', 'rune-review', '');
-                      }).catch(() => {});
-                    } else {
-                      finish('', hit.path, '', 'rune-review', hit.mode);
-                    }
+                    // Rune's Last turn uses the session diff without `from`, even when the
+                    // latest user message steered a turn already in progress.
+                    finish('', hit.path, '', 'rune-review', hit.mode === 'turn' ? '' : hit.mode);
                     return;
                   }
                   if (!session) return;
@@ -737,15 +533,7 @@ internal object OpenCodeRuneNavigationScripts {
                   pendingDiff = null;
                   pendingKeyboardDiff = null;
                   heldEnterDiff = null;
-                  resetScopeRoute();
                   rememberSummaryOwners();
-                  const menu = scopeMenu();
-                  const items = scopeItems(menu);
-                  const scopeIndex = items.findIndex(item => contains(item, event));
-                  if (scopeIndex >= 0 && selectScope(items[scopeIndex], menu)) return;
-                  const button = scopeButtonAt(event);
-                  scopeAnchor = button ? { button, session: sessionFromLocation() } : null;
-                  if (scopeAnchor) return;
                   if (event.defaultPrevented || !isDiffGesture(event)) return;
                   const hit = hitTest(event);
                   if (!hit) return;

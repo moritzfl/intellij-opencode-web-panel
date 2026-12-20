@@ -68,21 +68,25 @@ internal object OpenCodeRuneLinkScripts {
         const runeFileRowSelector = '#files-tree-rows button[role="treeitem"], ' +
           '#review-tree-rows button[role="treeitem"][aria-expanded], ' +
           '#files-filter-rows button[role="option"], #switcher-scroll button[role="option"]';
-        const runeFileTreeRow = (target) =>
-          runeTargetElement(target)?.closest?.(runeFileRowSelector) || null;
+        const runeFileTreeRow = (target) => {
+          const button = runeTargetElement(target)?.closest?.('button');
+          return button && (button.matches(runeFileRowSelector) || runeNarrowPath(button, 's')) ? button : null;
+        };
+        const runeFileRows = () => [...document.querySelectorAll('[data-rune-a11y] button')]
+          .filter(button => button.matches(runeFileRowSelector) || runeNarrowPath(button, 's'));
         const runeFileTreePathFromRow = (row) => {
           if (!row) return '';
           if (row.closest('#switcher-scroll')) return runeRowPath(row, 'sw-file');
           if (row.closest('#files-filter-rows')) return runeRowPath(row, 'ff');
           if (row.closest('#review-tree-rows')) return runeRowPath(row, 'rt');
-          return runeRowPath(row, 'ft');
+          return runeRowPath(row, 'ft') || runeNarrowPath(row, 's');
         };
         const runeFileTreePath = (target) => runeFileTreePathFromRow(runeFileTreeRow(target));
         const runeFileTreeRowAt = (event) => {
           const direct = runeFileTreeRow(event.target);
           if (direct) return direct;
-          const matches = Array.from(document.querySelectorAll(runeFileRowSelector))
-            .filter(row => runePointInTarget(row, event));
+          const matches = runeFileRows().filter(row =>
+            runePointInRect(row.getBoundingClientRect(), event) && runePointInTarget(row, event));
           if (matches.length !== 1) return null;
           const row = matches[0];
           const covered = [...document.querySelectorAll('[data-rune-a11y] button')].some(other =>
@@ -354,19 +358,35 @@ internal object OpenCodeRuneLinkScripts {
         };
         const runeFocusedFileTreeRow = (event) => {
           const proxy = runeFocusedProxy(event);
-          if (!proxy) return null;
+          if (!proxy) {
+            // Rune 2.6.0 exposes no active descendant in the switcher. Require its legacy
+            // file key, exactly one selected option and the focused text caret in the dialog.
+            const input = document.activeElement;
+            const dialog = document.querySelector('#switcher[role="dialog"]');
+            if (!dialog || event.target !== input || !input?.matches('textarea') ||
+                input.hasAttribute('aria-activedescendant')) return null;
+            const caret = input.getBoundingClientRect();
+            if (!caret.width || !caret.height || !runePointInTarget(dialog, {
+              clientX: caret.left + caret.width / 2, clientY: caret.top + caret.height / 2,
+            })) return null;
+            const selected = document.querySelectorAll('#switcher-scroll button[role="option"][aria-selected="true"]');
+            const row = selected[0];
+            return selected.length === 1 && /\/(?:#!)?palette-row-file:/.test(row._a11yPath || '') &&
+              runeFileTreePathFromRow(row) && runeVisibleRects(row).length ? row : null;
+          }
           const direct = runeFileTreeRow(proxy);
           if (direct) return runeFileTreePathFromRow(direct) ? direct : null;
           const role = proxy.getAttribute?.('role');
           const proxyPath = runeFileTreePathFromRow(proxy);
-          if (role !== 'option' && role !== 'treeitem' && !proxyPath) return null;
+          if (role !== 'option' && role !== 'treeitem' && role !== 'button' && !proxyPath) return null;
           const name = cleanRuneText(proxy.getAttribute('aria-label') || proxy.textContent);
           const description = cleanRuneText(proxy.getAttribute('aria-description'));
-          let candidates = [...document.querySelectorAll(runeFileRowSelector)]
+          let candidates = runeFileRows()
             .filter(row => {
               const path = runeFileTreePathFromRow(row);
               if (!row.isConnected || !path || (proxyPath && path !== proxyPath) ||
-                  (role && row.getAttribute('role') !== role) || !runeVisibleRects(row).length) return false;
+                  (role && (row.getAttribute('role') || 'button') !== role) || !runeVisibleRects(row).length) return false;
+              if (role === 'button' && (!runeNarrowPath(row, 's') || !name || !runeSameGeometry(row, proxy))) return false;
               // Switcher commands and file results share role=option. Only the selected, aligned
               // result under the actual active descendant can take Enter away from the input.
               if (role === 'option' && (!name || row.getAttribute('aria-selected') !== 'true' ||
@@ -586,9 +606,19 @@ internal object OpenCodeRuneLinkScripts {
                   ((gesture.owners[channel] && runeFileTreeRow(gesture.anchor)) ||
                     (gesture.markdown && markdown.claim(gesture, event)))) {
                 // Rune can open a file or toggle a directory from pointerup before the click.
-                // Suppress that native action only for unmodified IDE-owned rows; modified rows
-                // keep OpenCode's native behavior and send no IDE callback.
                 event.stopImmediatePropagation();
+                // Normally Chromium releases capture after pointerup and Rune clears the
+                // unfinished press. Dragging can release it earlier (buttons still down).
+                // Finish that press now, or Rune can open this file on the *next* click.
+                const canvas = event.target;
+                if (canvas.matches?.('canvas[data-rune-canvas]') &&
+                    (event.pointerType === 'mouse' || event.pointerType === 'pen') &&
+                    !canvas.hasPointerCapture(event.pointerId)) {
+                  canvas.dispatchEvent(new PointerEvent('lostpointercapture', {
+                    pointerId: event.pointerId, pointerType: event.pointerType, isPrimary: true,
+                    clientX: event.clientX, clientY: event.clientY, button: -1,
+                  }));
+                }
               }
             }, true);
             window.addEventListener('pointercancel', (event) => {
