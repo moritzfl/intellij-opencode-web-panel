@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.Gson
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.io.File
 import java.nio.file.Files

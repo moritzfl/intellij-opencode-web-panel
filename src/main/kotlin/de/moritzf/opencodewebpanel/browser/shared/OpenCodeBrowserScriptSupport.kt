@@ -1,4 +1,4 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.shared
 
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
@@ -16,40 +16,10 @@ internal object OpenCodeBrowserScriptSupport {
     /** Page-side heartbeat cadence; the JVM watchdog treats several missed beats as a stall. */
     const val RENDERER_HEARTBEAT_INTERVAL_MILLIS = 5_000
 
-    /** OpenCode session-tab popover (`titlebar-tab-popover` `OPEN_DELAY`). */
-    const val OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS = 2_000
-
-    /** Panel hover delay for that popover and the injected project-row path preview. */
-    const val PATH_HOVER_PREVIEW_DELAY_MILLIS = 250
-
     /**
      * Floor that keeps a misconfigured timeout from reconnect-looping through normal heartbeats.
      */
     const val MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS = 15_000
-
-    /**
-     * Decodes a base64url route segment back to the project directory. Shared by the builders
-     * below.
-     */
-    @Language("JavaScript")
-    val DECODE_ROUTE_DIRECTORY_JS =
-        """
-        const decodeRouteDirectory = (value) => {
-          try {
-            const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-            const padded = base64 + '='.repeat((4 - base64.length % 4) % 4);
-            const binary = atob(padded);
-            const bytes = new Uint8Array(binary.length);
-            for (let index = 0; index < binary.length; index += 1) {
-              bytes[index] = binary.charCodeAt(index);
-            }
-            return new TextDecoder().decode(bytes);
-          } catch (_) {
-            return '';
-          }
-        };
-        """
-            .trimIndent()
 
     /**
      * Diff capture can stop propagation before the file listener sees a newer gesture. Register
@@ -108,37 +78,6 @@ internal object OpenCodeBrowserScriptSupport {
         """
             .trimIndent()
 
-    /** Rune keys are literal except for the escaped `#!` segment used for paths containing `/`. */
-    @Language("JavaScript")
-    val RUNE_ROW_PATH_JS =
-        """
-        const runeRelativePath = (path) =>
-          path.includes('\0') || path.split('/').some(part => !part || part === '.' || part === '..') ? '' : path;
-        const runeRowPath = (row, kind) => {
-          const match = /(?:^|\/)(#!)?(ft|ff|sw-file|palette-row-file|rt|rf):([^/]+)$/.exec(row?._a11yPath || '');
-          if (!match || (match[2] === 'palette-row-file' ? 'sw-file' : match[2]) !== kind) return '';
-          try {
-            const path = match[1] ? decodeURIComponent(match[3]) : match[3];
-            return runeRelativePath(path);
-          } catch (_) {
-            return '';
-          }
-        };
-        // The narrow Changes list uses its own reversible escaping. Decode in one pass so
-        // a literal "~1", percent escape, or colon cannot turn into a different filename.
-        const runeNarrowPath = (row, kind) => {
-          const key = row?._a11yPath || '';
-          const match = /\/narrow-review-scroll-(ses_[\w-]+)\/narrow-review-list\/nr:([hs]):([^/:]+):[mt](\/open-file)?$/.exec(key);
-          if (!match || match[2] !== kind || !!match[4] !== (kind === 's') ||
-              /~(?![012])/.test(match[3])) return '';
-          const sessions = new URLSearchParams(location.search).getAll('session');
-          if (sessions.length !== 1 || sessions[0] !== match[1]) return '';
-          const path = runeRelativePath(match[3].replace(/~([012])/g, (_, i) => '~/:'.charAt(Number(i))));
-          return kind === 'h' && row.textContent !== path ? '' : path;
-        };
-        """
-            .trimIndent()
-
     /** Initial scan once; MutationObservers pass only added subtrees thereafter. */
     @Language("JavaScript")
     val VISIT_MATCHING_ELEMENTS_JS =
@@ -148,44 +87,6 @@ internal object OpenCodeBrowserScriptSupport {
           if (root.nodeType === 1 && root.matches(selector)) visit(root);
           root.querySelectorAll(selector).forEach(visit);
         };
-        """
-            .trimIndent()
-
-    /**
-     * Hovered interactive elements get the pointer cursor; the cursor mirror reads computed styles,
-     * so the embedded panel cursor follows automatically. Callers wire their own mouseover listener
-     * that calls `markHovered(elementOrNull)`.
-     */
-    @Language("JavaScript")
-    val POINTER_CURSOR_KIT_JS =
-        """
-        const POINTER_ATTR = 'data-opencode-intellij-pointer';
-        const POINTER_STYLE_ID = 'opencode-intellij-pointer-cursor';
-        const POINTER_CSS = '[' + POINTER_ATTR + '], [' + POINTER_ATTR + '] * { cursor: pointer !important; }';
-        const ensurePointerCursorStyle = () => {
-          const parent = document.head || document.documentElement;
-          if (!parent) return;
-          let style = document.getElementById(POINTER_STYLE_ID);
-          if (!style) {
-            style = document.createElement('style');
-            style.id = POINTER_STYLE_ID;
-          }
-          if (style.textContent !== POINTER_CSS) style.textContent = POINTER_CSS;
-          if (!style.isConnected) parent.appendChild(style);
-        };
-        let hoveredElement = null;
-        const markHovered = (element) => {
-          if (element === hoveredElement) return;
-          if (hoveredElement) hoveredElement.removeAttribute(POINTER_ATTR);
-          hoveredElement = element;
-          if (hoveredElement) {
-            ensurePointerCursorStyle();
-            hoveredElement.setAttribute(POINTER_ATTR, '');
-          }
-        };
-        document.addEventListener('mouseout', (event) => {
-          if (!event.relatedTarget) markHovered(null);
-        }, true);
         """
             .trimIndent()
 

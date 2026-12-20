@@ -1,9 +1,9 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.shared
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.EVENT_STREAM_STALL_TIMEOUT_MILLIS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.RENDERER_HEARTBEAT_INTERVAL_MILLIS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.EVENT_STREAM_STALL_TIMEOUT_MILLIS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.RENDERER_HEARTBEAT_INTERVAL_MILLIS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.intellij.lang.annotations.Language
 

@@ -1,6 +1,6 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.rune
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.ENCODE_SERVER_KEY_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.ENCODE_SERVER_KEY_JS
 import org.intellij.lang.annotations.Language
 
 /** Review scope and file identity for the wide preview, filtered tree and narrow Changes list. */

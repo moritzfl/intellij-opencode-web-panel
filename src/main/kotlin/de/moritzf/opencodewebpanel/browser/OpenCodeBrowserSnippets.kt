@@ -1,5 +1,17 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneLinkScripts
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneNavigationScripts
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneOverlays
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneShortcutScripts
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeAppearanceScripts
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeClipboardScripts
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeRecoveryScripts
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeNavigationScripts
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodePathHoverScripts
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 
@@ -8,7 +20,7 @@ internal object OpenCodeBrowserSnippets {
     const val EVENT_STREAM_STALL_TIMEOUT_MILLIS =
         OpenCodeBrowserScriptSupport.EVENT_STREAM_STALL_TIMEOUT_MILLIS
     const val PATH_HOVER_PREVIEW_DELAY_MILLIS =
-        OpenCodeBrowserScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
+        OpenCodeSolidScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
     const val MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS =
         OpenCodeBrowserScriptSupport.MIN_EVENT_STREAM_STALL_TIMEOUT_MILLIS
 

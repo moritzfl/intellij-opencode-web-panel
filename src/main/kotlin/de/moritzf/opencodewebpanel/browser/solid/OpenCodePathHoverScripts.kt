@@ -1,8 +1,8 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.solid
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.DECODE_ROUTE_DIRECTORY_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.DECODE_ROUTE_DIRECTORY_JS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodePathHoverScripts {

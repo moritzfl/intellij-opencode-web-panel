@@ -1,11 +1,11 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.solid
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.DECODE_ROUTE_DIRECTORY_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.POINTER_CURSOR_KIT_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.DECODE_ROUTE_DIRECTORY_JS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.POINTER_CURSOR_KIT_JS
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 

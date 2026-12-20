@@ -1,7 +1,7 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.rune
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.RUNE_ROW_PATH_JS
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneRows.RUNE_ROW_PATH_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
 import org.intellij.lang.annotations.Language
 
 /** Diff/edit hit-testing for OpenCode 2.6's canvas UI and its semantic accessibility mirror. */

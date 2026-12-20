@@ -68,6 +68,30 @@ class OpenCodeArchitectureTest {
     }
 
     @Test
+    fun browserImplementationsOnlyShareCodeThroughTheSharedPackage() {
+        val browser = "${javaClass.packageName}.browser"
+        val shared = "$browser.shared.."
+        val rune = "$browser.rune.."
+        val solid = "$browser.solid.."
+        for (frontend in listOf(solid, rune)) {
+            noClasses()
+                .that()
+                .resideOutsideOfPackages(browser, frontend)
+                .should()
+                .dependOnClassesThat()
+                .resideInAPackage(frontend)
+                .check(classes)
+        }
+        noClasses()
+            .that()
+            .resideInAnyPackage(shared, rune, solid)
+            .should()
+            .dependOnClassesThat()
+            .resideInAPackage(browser)
+            .check(classes)
+    }
+
+    @Test
     fun protocolImplementationsAndModelsDoNotDependOnTheirFacade() {
         noClasses()
             .that()

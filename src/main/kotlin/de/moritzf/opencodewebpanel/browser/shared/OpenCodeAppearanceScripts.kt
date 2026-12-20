@@ -1,4 +1,4 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.shared
 
 import org.intellij.lang.annotations.Language
 

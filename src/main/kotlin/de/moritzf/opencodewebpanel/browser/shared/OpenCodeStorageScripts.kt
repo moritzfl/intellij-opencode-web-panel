@@ -1,7 +1,7 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.shared
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.PERSISTED_STORAGE_KEY_FILTER_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.PERSISTED_STORAGE_KEY_FILTER_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 

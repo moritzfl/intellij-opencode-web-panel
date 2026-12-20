@@ -1,6 +1,6 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.rune
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import org.intellij.lang.annotations.Language
 
 /** Keyboard dispatch for OpenCode 2.6 Rune's persisted keymap. */

@@ -1,8 +1,8 @@
-package de.moritzf.opencodewebpanel.browser
+package de.moritzf.opencodewebpanel.browser.rune
 
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.RUNE_ROW_PATH_JS
-import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneRows.RUNE_ROW_PATH_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
 import org.intellij.lang.annotations.Language
 
 /** Link hit-testing for Rune's canvas UI using its semantic accessibility anchors. */
