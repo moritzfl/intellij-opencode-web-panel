@@ -8,6 +8,7 @@ internal interface OpenCodeFrontend {
     val storage: OpenCodeStorageScripts
     val shortcuts: OpenCodeShortcutScripts
     val clipboard: OpenCodeClipboardScripts
+    val chunkRecovery: OpenCodeChunkRecovery
 
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 

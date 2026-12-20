@@ -106,7 +106,12 @@ object OpenCodeBrowserContractExport {
                         openDiffCallback = "window.__diffCalls.push(diffTarget)",
                     ),
                 "chunks" to
-                    OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+                    OpenCodeSolidFrontend.chunkRecovery.buildScript(
+                        enabled = true,
+                        fatalCallback = "window.__chunkCalls.push(message)",
+                    ),
+                "runeChunks" to
+                    OpenCodeRuneFrontend.chunkRecovery.buildScript(
                         enabled = true,
                         fatalCallback = "window.__chunkCalls.push(message)",
                     ),

@@ -138,7 +138,7 @@ internal class OpenCodePanelInjections(
             buildScript = {
                 // Signal-only callback: the message it carries is diagnostic, the JVM side just
                 // marks that this document raised a chunk failure and decides on reload.
-                OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+                frontend.chunkRecovery.buildScript(
                     enabled = true,
                     fatalCallback = query(OpenCodeUiSetting.CHUNK_LOAD_RECOVERY).inject("message"),
                 )

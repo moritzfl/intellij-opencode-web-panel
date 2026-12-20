@@ -8,6 +8,7 @@ internal object OpenCodeSolidFrontend : OpenCodeFrontend {
     override val storage = OpenCodeSolidStorage
     override val shortcuts = OpenCodeSolidShortcutScripts
     override val clipboard = OpenCodeSolidClipboard
+    override val chunkRecovery = OpenCodeSolidChunkRecovery
 
     override fun buildResponseModelLabelScript(enabled: Boolean): String? =
         OpenCodeSolidLayoutScripts.buildResponseModelLabelScript(enabled)

@@ -4,7 +4,6 @@ import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
-import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -117,7 +116,12 @@ class OpenCodeInjectedScriptSyntaxTest {
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(enabled = true),
                 "forceReconnect" to OpenCodeBrowserSnippets.buildForceEventReconnectScript(),
                 "chunkLoad" to
-                    OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+                    OpenCodeSolidFrontend.chunkRecovery.buildScript(
+                        enabled = true,
+                        fatalCallback = callback,
+                    ),
+                "runeChunkLoad" to
+                    OpenCodeRuneFrontend.chunkRecovery.buildScript(
                         enabled = true,
                         fatalCallback = callback,
                     ),
@@ -205,21 +209,5 @@ class OpenCodeInjectedScriptSyntaxTest {
             .map { (name, script) ->
                 name to requireNotNull(script) { "Enabled injection missing: $name" }
             }
-    }
-
-    private fun nodeExecutable(): String? {
-        val names =
-            if (System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
-                listOf("node.exe", "node")
-            } else {
-                listOf("node")
-            }
-        return System.getenv("PATH")
-            .orEmpty()
-            .split(File.pathSeparator)
-            .asSequence()
-            .flatMap { dir -> names.asSequence().map { File(dir, it) } }
-            .firstOrNull { it.isFile && it.canExecute() }
-            ?.absolutePath
     }
 }

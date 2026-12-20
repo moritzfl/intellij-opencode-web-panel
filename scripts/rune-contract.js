@@ -2661,7 +2661,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await rune.evaluate(() => { window.__cursors = []; window.__heartbeats = []; window.__chunkCalls = []; });
     await rune.evaluate(snippets.cursor);
     await rune.evaluate(snippets.heartbeat);
-    await rune.evaluate(snippets.chunks);
+    await rune.evaluate(snippets.runeChunks);
     await rune.locator('#composer').waitFor({ timeout: 15000 });
     const cursorPoint = await rune.evaluate(() => {
       const rect = document.querySelector('#composer').getBoundingClientRect();
@@ -3622,16 +3622,15 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     step = 'boot-recovery';
     const runBootRecoverySuite = async () => {
-      for (const asset of ['app.js', 'app_bg.wasm', ...(splitBoot ? ['chunk-loader.js'] : [])]) {
+      for (const asset of ['boot.js', 'app.js', 'app_bg.wasm', ...(splitBoot ? ['chunk-loader.js'] : [])]) {
         const bootContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         });
         const boot = await bootContext.newPage();
         try {
           await bootContext.addInitScript(() => { window.__chunkCalls = []; });
-          await bootContext.addInitScript({ content: snippets.chunks });
-          const assetPattern = asset === 'app.js' ? /\/app\.js(?:$|\?)/ :
-            asset === 'app_bg.wasm' ? /\/app_bg\.wasm(?:$|\?)/ : /\/chunk-loader\.js(?:$|\?)/;
+          await bootContext.addInitScript({ content: snippets.runeChunks });
+          const assetPattern = url => url.pathname.endsWith('/' + asset);
           let aborted = 0;
           await boot.route(assetPattern, route => { aborted++; return route.abort('failed'); });
           await boot.goto(origin).catch(() => {});
@@ -3654,7 +3653,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       const negative = await negativeContext.newPage();
       try {
         await negativeContext.addInitScript(() => { window.__chunkCalls = []; });
-        await negativeContext.addInitScript({ content: snippets.chunks });
+        await negativeContext.addInitScript({ content: snippets.runeChunks });
         await negative.goto(origin);
         await negative.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
         await negative.evaluate(() => {
@@ -3664,10 +3663,19 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
             window.dispatchEvent(event);
           }
           window.dispatchEvent(new ErrorEvent('error', { message: 'Failed to fetch' }));
+          const details = document.createElement('textarea');
+          details.readOnly = true;
+          details.value = 'Failed to fetch dynamically imported module: /assets/example.js';
+          document.body.append(details);
+          const status = document.createElement('div');
+          status.id = 'status';
+          status.dataset.kind = 'error';
+          status.textContent = 'Failed to fetch /app.js';
+          document.body.append(status);
         });
         await negative.waitForTimeout(400);
         assert(await negative.evaluate(() => window.__chunkCalls.length) === 0,
-          'Bare non-boot fetch/Wasm errors triggered Rune recovery');
+          'A healthy Rune page reported application text or an unrelated fetch as a failed asset');
       } finally {
         await negativeContext.close();
       }

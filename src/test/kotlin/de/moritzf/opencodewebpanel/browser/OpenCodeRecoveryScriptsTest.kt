@@ -1,15 +1,12 @@
 package de.moritzf.opencodewebpanel.browser
 
-import com.google.gson.Gson
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
-import java.io.File
-import java.nio.file.Files
-import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /**
@@ -133,24 +130,20 @@ class OpenCodeRecoveryScriptsTest {
 
     @Test
     fun buildChunkLoadRecoveryScriptIsMissingWhenDisabled() {
-        assertNull(
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
-                enabled = false,
-                fatalCallback = "report();",
-            ),
-        )
+        for (frontend in listOf(OpenCodeSolidFrontend, OpenCodeRuneFrontend)) {
+            assertNull(
+                frontend.chunkRecovery.buildScript(enabled = false, fatalCallback = "report();"),
+            )
+        }
     }
 
     @Test
     fun buildChunkLoadRecoveryScriptIsMissingWithoutACallbackChannel() {
         // The JCEF callback channel can fail to be created (out-of-process CEF on Windows);
         // the feature then injects nothing instead of shipping a broken reporter into the page.
-        assertNull(
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
-                enabled = true,
-                fatalCallback = null,
-            ),
-        )
+        for (frontend in listOf(OpenCodeSolidFrontend, OpenCodeRuneFrontend)) {
+            assertNull(frontend.chunkRecovery.buildScript(enabled = true, fatalCallback = null))
+        }
     }
 
     @Test
@@ -195,7 +188,7 @@ class OpenCodeRecoveryScriptsTest {
     @Test
     fun buildChunkLoadRecoveryScriptIsIdempotent() {
         val script =
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+            OpenCodeSolidFrontend.chunkRecovery.buildScript(
                 enabled = true,
                 fatalCallback = "report();",
             )!!
@@ -206,7 +199,7 @@ class OpenCodeRecoveryScriptsTest {
     @Test
     fun buildChunkLoadRecoveryScriptCoversScriptSrcAndImportFailures() {
         val script =
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+            OpenCodeSolidFrontend.chunkRecovery.buildScript(
                 enabled = true,
                 fatalCallback = "report();",
             )!!
@@ -229,13 +222,15 @@ class OpenCodeRecoveryScriptsTest {
         assertFalse(script.contains("requestAnimationFrame"))
         assertTrue(script.contains("assets"))
         assertTrue(script.contains("_?assets"))
+        assertFalse(script.contains("data-rune-canvas"))
+        assertFalse(script.contains("chunk-loader"))
         assertFalse(script.contains("location.reload"))
     }
 
     @Test
     fun buildChunkLoadRecoveryScriptSignalsAtMostOncePerPage() {
         val script =
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+            OpenCodeSolidFrontend.chunkRecovery.buildScript(
                 enabled = true,
                 fatalCallback = "report();",
             )!!
@@ -268,22 +263,11 @@ class OpenCodeRecoveryScriptsTest {
             mutate(status);
             assert.equal(reports.length, 0, 'non-boot asset triggered Rune recovery');
 
-            status.textContent = 'Failed to fetch https://example.com/app.js';
-            window.__runeWasm = {};
-            mutate(status);
-            assert.equal(reports.length, 0, 'application error after boot triggered Rune recovery');
-            delete window.__runeWasm;
-
-            canvas = {};
-            status.textContent = 'Failed to fetch';
-            mutate(status);
-            assert.equal(reports.length, 0, 'bare application fetch error triggered Rune recovery');
-            canvas = null;
-
             bootMarker = null;
             status.textContent = 'Failed to fetch';
             mutate(status);
             assert.equal(reports.length, 0, 'bare fetch error without Rune boot provenance triggered recovery');
+            status.textContent = '';
             bootMarker = {};
 
             const editable = makeElement('TEXTAREA');
@@ -300,10 +284,7 @@ class OpenCodeRecoveryScriptsTest {
 
             status.textContent = 'Failed to fetch https://example.com/app_bg.wasm';
             mutate(status);
-            window.dispatchEvent({
-              type: 'unhandledrejection',
-              reason: new Error('Failed to fetch https://example.com/chunk-loader.js'),
-            });
+            rejectAsset('chunk-loader.js');
             assert.equal(reports.length, 1, 'Rune recovery notified more than once');
             assert.equal(observers[0].disconnected, true);
             """,
@@ -319,11 +300,6 @@ class OpenCodeRecoveryScriptsTest {
             status.textContent = 'Failed to fetch';
             elements.push(status);
 
-            window.__runeWasm = {};
-            mutate(status);
-            assert.equal(reports.length, 0, 'bare application fetch error triggered recovery');
-            delete window.__runeWasm;
-
             // boot.js fetch(app_bg.wasm) can expose only this bare Chromium message.
             mutate(status);
             assert.equal(reports.length, 1, 'bare boot Wasm fetch error was not reported');
@@ -333,9 +309,32 @@ class OpenCodeRecoveryScriptsTest {
     }
 
     @Test
+    fun runeLeavesTheBootDocumentOnceAndStillHandlesLazyAssets() {
+        for (ready in listOf("window.__runeWasm = {};", "canvas = {};")) {
+            runChunkRecoveryJavaScript(
+                """
+                const status = makeElement('DIV', 'status');
+                status.setAttribute('data-kind', 'error');
+                status.textContent = 'Failed to fetch https://example.com/app.js';
+                elements.push(status);
+                $ready
+                mutate(status);
+                assert.equal(observers[0].disconnected, true, 'boot observer survived boot');
+                assert.equal(reports.length, 0, 'application status triggered recovery');
+                status.textContent = 'Failed to fetch';
+                mutate(status);
+                assert.equal(reports.length, 0, 'bare application error triggered recovery');
+                rejectAsset('snippets/panel/inline.js');
+                assert.deepEqual(reports, ['Failed to fetch https://example.com/snippets/panel/inline.js']);
+                """,
+            )
+        }
+    }
+
+    @Test
     fun buildChunkLoadRecoveryScriptAdaptsRuneBootStatusWithNarrowBootEvidence() {
         val script =
-            OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+            OpenCodeRuneFrontend.chunkRecovery.buildScript(
                 enabled = true,
                 fatalCallback = "report();",
             )!!
@@ -347,23 +346,12 @@ class OpenCodeRecoveryScriptsTest {
         assertTrue(script.contains("boot\\.js"))
         assertTrue(script.contains("chunk-loader\\.js"))
         assertTrue(script.contains("isRuneBootAssetUrl(text) &&"))
-        assertTrue(script.contains("!window.__runeWasm"))
+        assertTrue(script.contains("window.__runeWasm"))
         assertTrue(script.contains("canvas[data-rune-canvas]"))
-        assertTrue(script.contains("attributeFilter: ['readonly', 'disabled', 'data-kind']"))
-        assertTrue(
-            script.contains(
-                "visitMatchingElements(node, runeBootStatusSelector, scanRuneBootStatus)",
-            ),
-        )
-        assertTrue(
-            script.contains(
-                "visitMatchingElements(document, runeBootStatusSelector, scanRuneBootStatus)",
-            ),
-        )
+        assertTrue(script.contains("attributeFilter: ['data-kind', 'data-rune-canvas']"))
         assertTrue(script.contains("const bareBootFailure"))
-        // The adapter adds a status observer; it does not replace Solid's read-only-field path.
-        assertTrue(script.contains("const scanErrorField"))
-        assertTrue(script.contains("isReadOnlyField"))
+        assertFalse(script.contains("scanErrorField"))
+        assertFalse(script.contains("isReadOnlyField"))
         assertFalse(script.contains("location.reload"))
     }
 
@@ -380,123 +368,47 @@ class OpenCodeRecoveryScriptsTest {
     private fun runChunkRecoveryJavaScript(scenario: String) {
         val script =
             requireNotNull(
-                OpenCodeBrowserSnippets.buildChunkLoadRecoveryScript(
+                OpenCodeRuneFrontend.chunkRecovery.buildScript(
                     enabled = true,
                     fatalCallback = "reports.push(message)",
                 ),
             )
-        val scripts = mapOf("chunks" to script)
-        val node =
-            System.getenv("PATH")
-                .orEmpty()
-                .split(File.pathSeparator)
-                .flatMap { dir -> listOf(File(dir, "node"), File(dir, "node.exe")) }
-                .firstOrNull { it.isFile && it.canExecute() }
-        assumeTrue("node is not on PATH", node != null)
-        val directory = Files.createTempDirectory("opencode-recovery-js-")
-        try {
-            val source = directory.resolve("scenario.cjs")
-            Files.writeString(
-                source,
-                "const scripts = ${Gson().toJson(scripts)};\n" +
-                    """
-                    const assert = require('node:assert/strict');
-                    const reports = [];
-                    class Target {
-                      constructor() { this.listeners = new Map(); }
-                      addEventListener(type, callback) {
-                        const callbacks = this.listeners.get(type) || [];
-                        callbacks.push(callback);
-                        this.listeners.set(type, callbacks);
-                      }
-                      dispatchEvent(event) {
-                        for (const callback of this.listeners.get(event.type) || []) callback(event);
-                      }
-                    }
-                    global.window = new Target();
-                    global.document = new Target();
-                    window.location = { origin: 'http://127.0.0.1:4096' };
-                    document.nodeType = 9;
-                    document.documentElement = null;
-                    document.hidden = false;
-                    document.visibilityState = 'visible';
-                    const elements = [];
-                    const observers = [];
-                    const timers = [];
-                    let bootMarker = {};
-                    let canvas = null;
-                    const matchesSelector = (element, selector) => {
-                      if (selector === 'div#status[data-kind="error"]') {
-                        return element.tagName === 'DIV' && element.id === 'status' &&
-                          element.getAttribute('data-kind') === 'error';
-                      }
-                      if (selector === 'textarea, input, [data-slot="input-input"]') {
-                        return element.tagName === 'TEXTAREA' || element.tagName === 'INPUT' ||
-                          element.getAttribute('data-slot') === 'input-input';
-                      }
-                      return false;
-                    };
-                    const makeElement = (tagName, id = '') => {
-                      const attributes = new Map();
-                      return {
-                        nodeType: 1, tagName, id, isConnected: true, textContent: '', parentElement: null,
-                        setAttribute(name, value) { attributes.set(name, String(value)); },
-                        getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
-                        hasAttribute(name) { return attributes.has(name); },
-                        matches(selector) { return matchesSelector(this, selector); },
-                        closest(selector) { return this.matches(selector) ? this : null; },
-                        querySelectorAll() { return []; },
-                      };
-                    };
-                    document.querySelector = selector => {
-                      if (selector === 'script#page[type="application/json"]') return bootMarker;
-                      if (selector === 'canvas[data-rune-canvas]') return canvas;
-                      return elements.find(element => matchesSelector(element, selector)) || null;
-                    };
-                    document.querySelectorAll = selector =>
-                      elements.filter(element => matchesSelector(element, selector));
-                    global.MutationObserver = class {
-                      constructor(callback) {
-                        this.callback = callback;
-                        this.disconnected = false;
-                        observers.push(this);
-                      }
-                      observe() {}
-                      disconnect() { this.disconnected = true; }
-                    };
-                    global.setTimeout = callback => { timers.push(callback); return timers.length; };
-                    global.clearTimeout = () => {};
-                    window.setTimeout = global.setTimeout;
-                    window.clearTimeout = global.clearTimeout;
-                    const flushTimers = () => {
-                      const pending = timers.splice(0);
-                      pending.forEach(callback => callback());
-                    };
-                    const mutate = (target, addedNodes = []) =>
-                      observers[0].callback([{ target, addedNodes }]);
-                    eval(scripts.chunks);
-                    """
-                        .trimIndent() +
-                    "\n" +
-                    scenario.trimIndent(),
-            )
-            val output = directory.resolve("output.txt").toFile()
-            val process =
-                ProcessBuilder(node!!.absolutePath, source.toString())
-                    .redirectErrorStream(true)
-                    .redirectOutput(output)
-                    .start()
-            try {
-                assertTrue("JavaScript timed out", process.waitFor(15, TimeUnit.SECONDS))
-                assertEquals(output.readText(), 0, process.exitValue())
-            } finally {
-                if (process.isAlive) {
-                    process.destroyForcibly()
-                    process.waitFor(5, TimeUnit.SECONDS)
-                }
-            }
-        } finally {
-            directory.toFile().deleteRecursively()
-        }
+        runJavaScript(
+            mapOf("chunks" to script),
+            """
+            const reports = [], elements = [], observers = [];
+            let bootMarker = {}, canvas = null;
+            const makeElement = (tagName, id = '') => ({
+              tagName, id, textContent: '',
+              setAttribute(name, value) { this[name] = value; },
+            });
+            document.querySelector = selector => {
+              if (selector === 'script#page[type="application/json"]') return bootMarker;
+              if (selector === 'canvas[data-rune-canvas]') return canvas;
+              if (selector === 'div#status[data-kind="error"]') return elements.find(el =>
+                el.tagName === 'DIV' && el.id === 'status' && el['data-kind'] === 'error');
+              return null;
+            };
+            global.MutationObserver = class {
+              constructor(callback) { this.callback = callback; observers.push(this); }
+              observe() {}
+              disconnect() { this.disconnected = true; }
+            };
+            const mutate = (target, addedNodes = []) => {
+              for (const observer of observers) {
+                if (!observer.disconnected) observer.callback([{ target, addedNodes }]);
+              }
+            };
+            const rejectAsset = path => {
+              const event = new Event('unhandledrejection');
+              event.reason = new Error('Failed to fetch https://example.com/' + path);
+              window.dispatchEvent(event);
+            };
+            eval(scripts.chunks);
+            eval(scripts.chunks);
+            assert.equal(observers.length, 1);
+            """
+                .trimIndent() + "\n" + scenario.trimIndent(),
+        )
     }
 }
