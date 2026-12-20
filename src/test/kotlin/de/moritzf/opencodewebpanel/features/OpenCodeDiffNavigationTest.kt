@@ -494,4 +494,81 @@ class OpenCodeDiffNavigationTest {
             OpenCodeDiffNavigation.resolveToolDiffs(tool, b.file, "/workspace") { listOf(b) },
         )
     }
+
+    @Test
+    fun toolDiffFailureDistinguishesSnapshotFailureFromAmbiguousAliases() {
+        val write = OpenCodeToolPartChange(emptyList(), fileHint = "src/A.kt")
+        var ambiguous = false
+        assertNull(
+            OpenCodeDiffNavigation.resolveToolDiffs(
+                listOf(write),
+                "src/A.kt",
+                "/workspace",
+                onAmbiguous = { ambiguous = true },
+            ) {
+                null
+            },
+        )
+        assertEquals(false, ambiguous)
+
+        val aliases =
+            OpenCodeToolPartChange(
+                listOf(diff("/workspace/src/A.kt"), diff("./src/A.kt")),
+            )
+        assertNull(
+            OpenCodeDiffNavigation.resolveToolDiffs(
+                listOf(aliases),
+                "src/A.kt",
+                "/workspace",
+                onAmbiguous = { ambiguous = true },
+            ),
+        )
+        assertEquals(true, ambiguous)
+    }
+
+    @Test
+    fun diffFailureFallbackKeepsTheVerifiedFileAndApproximateLine() {
+        val target =
+            OpenCodeDiffNavigation.Target(
+                messageID = "msg_turn",
+                filePath = "docs/validation-limitations.md",
+                tool = null,
+                vcsMode = null,
+                reviewLocation = null,
+            )
+        val patch =
+            diff("docs/validation-limitations.md").copy(patch = "@@ -10,1 +10,1 @@\n-old\n+new\n")
+        val planned = OpenCodeDiffNavigation.planFileFallback(target, listOf(patch), "/workspace")
+        assertEquals("docs/validation-limitations.md", planned?.filePath)
+        assertEquals(9, planned?.line)
+
+        val unloaded = OpenCodeDiffNavigation.planFileFallback(target, null, "/workspace")
+        assertEquals("docs/validation-limitations.md", unloaded?.filePath)
+        assertNull(unloaded?.line)
+        val absent =
+            OpenCodeDiffNavigation.planFileFallback(
+                target,
+                listOf(diff("docs/other.md")),
+                "/workspace",
+            )
+        assertEquals("docs/validation-limitations.md", absent?.filePath)
+        assertNull(absent?.line)
+        assertNull(
+            OpenCodeDiffNavigation.planFileFallback(
+                target,
+                listOf(
+                    diff("/workspace/docs/validation-limitations.md"),
+                    diff("./docs/validation-limitations.md"),
+                ),
+                "/workspace",
+            ),
+        )
+        assertNull(
+            OpenCodeDiffNavigation.planFileFallback(
+                target.copy(filePath = null),
+                null,
+                "/workspace",
+            ),
+        )
+    }
 }

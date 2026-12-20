@@ -21,6 +21,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
 import de.moritzf.opencodewebpanel.server.OpenCodeToolSelection
+import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.parseJsonObject
@@ -54,15 +55,6 @@ internal class OpenCodeDiffNavigation(
             // The browser used this exact Location to read the session's persisted Review mode.
             // A move between that read and the IDE callback invalidates the whole target.
             if (!target.matchesLocation(sessionID, directory)) return@executeOnPooledThread
-            val diffs =
-                loadDiffs(request, directory, target)
-                    ?: run {
-                        ApplicationManager.getApplication().invokeLater {
-                            if (request.isCurrent()) notifyDiffLoadFailed()
-                        }
-                        return@executeOnPooledThread
-                    }
-            if (!request.isCurrent()) return@executeOnPooledThread
             // All sources in one diff chain must use the same snapshot of the sandbox mounts.
             val prefixes =
                 OpenCodeHostPaths.guestToHostPrefixes(
@@ -71,6 +63,20 @@ internal class OpenCodeDiffNavigation(
                     OpenCodeProjectSettingsState.getInstance(project)
                         .effectiveProjectDirectory(project.basePath),
                 )
+            val loaded = loadDiffs(request, directory, target)
+            if (loaded.diffs == null) {
+                val fallback =
+                    if (loaded.allowFileFallback)
+                        verifiedFileFallback(directory, target, null, prefixes)
+                    else null
+                ApplicationManager.getApplication().invokeLater {
+                    if (!request.isCurrent()) return@invokeLater
+                    if (fallback != null) navigateToFallback(fallback) else notifyDiffLoadFailed()
+                }
+                return@executeOnPooledThread
+            }
+            val diffs = loaded.diffs
+            if (!request.isCurrent()) return@executeOnPooledThread
             val requests = diffs.mapNotNull { diff ->
                 createOpenCodeDiffRequest(
                     project,
@@ -85,6 +91,10 @@ internal class OpenCodeDiffNavigation(
                 workspaceFileFallback(target.vcsMode, target.filePath, diffs)
                     ?.let { resolveHighlightFile(it, directory, prefixes) }
                     ?.takeIf { it.isValid && !it.isDirectory }
+            val fallback =
+                if (requests.isEmpty() && untrackedFile == null)
+                    verifiedFileFallback(directory, target, diffs, prefixes)
+                else null
             ApplicationManager.getApplication().invokeLater {
                 if (!request.isCurrent()) return@invokeLater
                 when {
@@ -95,23 +105,54 @@ internal class OpenCodeDiffNavigation(
                             untrackedFile,
                             OpenFileDescriptor(project, untrackedFile),
                         )
+                    fallback != null -> navigateToFallback(fallback)
                     else -> notifyNoDiff()
                 }
             }
         }
     }
 
+    private data class DiffLoadResult(
+        val diffs: List<OpenCodeSnapshotFileDiff>?,
+        val allowFileFallback: Boolean,
+    )
+
+    private data class FileFallback(val file: VirtualFile, val line: Int?)
+
+    /** Open only the clicked, independently resolved file; never guess a destination or turn. */
+    private fun verifiedFileFallback(
+        directory: String,
+        target: Target,
+        diffs: List<OpenCodeSnapshotFileDiff>?,
+        prefixes: List<Pair<String, String>>,
+    ): FileFallback? {
+        val planned = planFileFallback(target, diffs, directory) ?: return null
+        val file =
+            resolveHighlightFile(planned.filePath, directory, prefixes)?.takeIf {
+                it.isValid && !it.isDirectory
+            } ?: return null
+        return FileFallback(file, planned.line)
+    }
+
+    private fun navigateToFallback(fallback: FileFallback) {
+        OpenCodeEditorNavigation.navigateInTextEditor(
+            project,
+            fallback.file,
+            OpenFileDescriptor(project, fallback.file, fallback.line ?: 0, -1),
+        )
+    }
+
     private fun loadDiffs(
         request: OpenCodeNavigationRequests.Request,
         directory: String,
         target: Target,
-    ): List<OpenCodeSnapshotFileDiff>? {
+    ): DiffLoadResult {
         val (messageID, filePath, tool, vcsMode) = target
-        val connection = request.connection ?: return null
+        val connection = request.connection ?: return DiffLoadResult(null, false)
         val serverUrl = connection.url
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
         if (vcsMode != null) {
-            if (filePath == null) return emptyList()
+            if (filePath == null) return DiffLoadResult(emptyList(), false)
             val result =
                 OpenCodeServerProtocol.fetchVcsDiffResult(
                     serverUrl,
@@ -120,15 +161,17 @@ internal class OpenCodeDiffNavigation(
                     vcsMode,
                     wireProtocol = connection.wireProtocol,
                 )
-            if (result is OpenCodeProtocolResult.Failure) return null
-            return selectDiffs(
-                (result as OpenCodeProtocolResult.Success).value,
-                filePath,
-                directory = directory,
-            )
+            if (result is OpenCodeProtocolResult.Failure) return DiffLoadResult(null, true)
+            val selected =
+                selectDiffs(
+                    (result as OpenCodeProtocolResult.Success).value,
+                    filePath,
+                    directory = directory,
+                )
+            return DiffLoadResult(selected, selected != null)
         }
-        val sessionID = request.sessionID ?: return null
-        fun snapshot(): List<OpenCodeSnapshotFileDiff>? {
+        val sessionID = request.sessionID ?: return DiffLoadResult(null, false)
+        fun snapshot(): DiffLoadResult {
             val result =
                 OpenCodeServerProtocol.fetchSessionDiffResult(
                     serverUrl,
@@ -138,16 +181,28 @@ internal class OpenCodeDiffNavigation(
                     messageID,
                     wireProtocol = connection.wireProtocol,
                 )
-            return (result as? OpenCodeProtocolResult.Success)?.value
+            return if (result is OpenCodeProtocolResult.Success) DiffLoadResult(result.value, true)
+            else DiffLoadResult(null, true)
         }
         if (tool == null) {
-            return selectDiffs(snapshot() ?: return null, filePath, directory = directory)
+            val snapshot = snapshot()
+            if (snapshot.diffs == null) return snapshot
+            val selected = selectDiffs(snapshot.diffs, filePath, directory = directory)
+            return DiffLoadResult(selected, selected != null)
         }
-        val changes = request.toolChanges(directory, tool) ?: return null
+        val changes = request.toolChanges(directory, tool) ?: return DiffLoadResult(null, true)
         // A missing user ID must never make an older write borrow the latest turn's snapshot.
-        return resolveToolDiffs(changes, filePath, directory) {
-            if (messageID == null) emptyList() else snapshot()
-        }
+        var ambiguous = false
+        val resolved =
+            resolveToolDiffs(
+                changes,
+                filePath,
+                directory,
+                onAmbiguous = { ambiguous = true },
+            ) {
+                if (messageID == null) emptyList() else snapshot().diffs
+            }
+        return DiffLoadResult(resolved, !ambiguous)
     }
 
     internal data class Target(
@@ -240,6 +295,27 @@ internal class OpenCodeDiffNavigation(
             )
         }
 
+        internal data class FileFallbackTarget(val filePath: String, val line: Int?)
+
+        /** Plan a file-only fallback without resolving or guessing a destination. */
+        internal fun planFileFallback(
+            target: Target,
+            diffs: List<OpenCodeSnapshotFileDiff>?,
+            directory: String,
+        ): FileFallbackTarget? {
+            val path = target.filePath ?: return null
+            val line =
+                if (diffs == null) {
+                    null
+                } else {
+                    val selected = selectDiffs(diffs, path, directory = directory) ?: return null
+                    selected.firstNotNullOfOrNull {
+                        OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch)
+                    }
+                }
+            return FileFallbackTarget(path, line)
+        }
+
         /** A source icon may open a verified write even when it has no inline patch. */
         internal fun selectToolSource(
             changes: List<OpenCodeToolPartChange>,
@@ -265,6 +341,7 @@ internal class OpenCodeDiffNavigation(
             filePath: String?,
             directory: String,
             caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+            onAmbiguous: () -> Unit = {},
             loadSnapshot: () -> List<OpenCodeSnapshotFileDiff>? = { emptyList() },
         ): List<OpenCodeSnapshotFileDiff>? {
             val snapshot by lazy(LazyThreadSafetyMode.NONE, loadSnapshot)
@@ -273,7 +350,12 @@ internal class OpenCodeDiffNavigation(
                 if (filePath != null && !pathsEqual(hint, filePath, directory, caseSensitive))
                     return true
                 val files = snapshot ?: return false
-                diffs.addAll(selectDiffs(files, hint, caseSensitive, directory) ?: return false)
+                val selected = selectDiffs(files, hint, caseSensitive, directory)
+                if (selected == null) {
+                    onAmbiguous()
+                    return false
+                }
+                diffs.addAll(selected)
                 return true
             }
             for (change in changes) {
@@ -287,7 +369,9 @@ internal class OpenCodeDiffNavigation(
                     } else diffs.add(diff)
                 }
             }
-            return selectDiffs(diffs.distinct(), filePath, caseSensitive, directory)
+            val selected = selectDiffs(diffs.distinct(), filePath, caseSensitive, directory)
+            if (selected == null) onAmbiguous()
+            return selected
         }
 
         /** Working-tree clicks whose file Git status lists but `git diff` omits. */
