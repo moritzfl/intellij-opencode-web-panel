@@ -40,7 +40,7 @@ See the [user guide](docs/user-guide.md) for runtime choices, detailed settings,
 
 ## Everyday use
 
-- **Open things in the IDE:** file links, code references, and diffs can open in the editor; external web links open in your system browser.
+- **Navigate in the IDE:** click a file or code reference to open the editor, a change to open the diff viewer, or a folder to reveal it in Project View. Hold **Alt**, **Ctrl** or **Cmd** while clicking to use OpenCode’s own preview or folder expansion. Web links open in your system browser.
 - **Add context to chat:** drag or paste files into chat as `@relative/path` references, or use the editor and project-view context menus to add files or a selection.
 - **Move the live panel:** choose **Move to Editor** or **Move to Tool Window**. The current session, draft, and browser state stay intact.
 - **Respond from the IDE:** OpenCode notifications can appear as IDE notifications, including Allow/Deny actions for permission requests. The tool-window icon shows agent activity.
@@ -50,7 +50,7 @@ See the [user guide](docs/user-guide.md) for runtime choices, detailed settings,
 ## Quick troubleshooting
 
 - **OpenCode does not start:** check the error card and **View Log**, then verify the executable under **OpenCode Web Panel Settings**. Choose **Custom path** if auto-detection selected the wrong installation.
-- **The panel is stuck or blank:** try **Reload OpenCode Page**, then **Reconnect** for Shared Service or **Restart OpenCode Server** for Dedicated Server or Docker Sandbox.
+- **The panel is stuck or blank:** if it says **Reconnecting to OpenCode…**, give Shared Service a moment to recover with your draft intact. Otherwise try **Reload OpenCode Page**, then **Reconnect** for Shared Service or **Restart OpenCode Server** for Dedicated Server or Docker Sandbox.
 - **Something changed after an OpenCode update:** disable the affected option on the **Panel** tab, reload, and report the issue with your OpenCode and plugin versions.
 
 The [user guide](docs/user-guide.md#troubleshooting) covers shared-service connections, sandbox conflicts, proxies, and error reporting.

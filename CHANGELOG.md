@@ -23,10 +23,14 @@
   with native duration/TPS values, clicked-turn boundaries, duplicate-label handling, and locale
   catalogs. Model and variant come only from the answering message, never an earlier step.
 - Rune navigation keeps changes tied to the clicked turn, preserves literal filenames and avoids
-  duplicate opens. Typing Enter in the composer no longer triggers unrelated links.
+  duplicate opens. Typing Enter in the composer no longer triggers unrelated links. Rune 2.6.6's
+  non-`section` scroll containers remain supported without weakening session ownership checks.
 - Source navigation and the empty-diff workspace-file fallback reselect the text editor after a
   preview provider and preserve diff highlight metadata, including Jump to Source from conversation
-  diffs.
+  diffs. Tool diff reads now reject stale or malformed assistant records instead of opening a
+  partial or wrong-file diff, while retaining classic 1.x patchless-response compatibility. If a
+  diff cannot be loaded or rendered, the verified file opens at its first changed line when known,
+  or at the file start; ambiguous destinations still fail closed.
 - Async chat delivery is pinned to its originating page, file-only paste retains native fallback,
   split and double-encoded settings restore without leaking permissions, and Rune boot failures
   can trigger chunk recovery.

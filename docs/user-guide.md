@@ -45,6 +45,25 @@ With **Shared Service**, the IDE enables **Auto-Accept for OpenCode Project** on
 
 On OpenCode 1.x the toggle applies to the open conversation and its subagents until the panel is closed or replaced.
 
+### Opening files, folders and changes
+
+With the default **Panel → Navigation and Input** settings, a single click uses the destination below:
+
+| Click | Destination |
+| --- | --- |
+| A local link, file row or code reference | Editor, at the referenced line or range when available |
+| A directory | Project View, with the directory selected. The folder stays collapsed in OpenCode if it was collapsed before the click. |
+| An edit, a group of edits or a Review change | IDE diff viewer. Use **Jump to Source** (<kbd>F4</kbd> in the default keymap) to open the file. |
+| A web link | System browser |
+
+If OpenCode cannot supply or render a diff, the panel opens the verified file instead, at the first changed line when a matching patch provides one, or at the file start otherwise. Ambiguous or stale destinations are still rejected rather than guessed.
+
+Hold **Alt**, **Ctrl** or **Cmd** while clicking to use OpenCode’s own controls, including file previews and folder expansion. Middle-clicks and right-clicks also go to OpenCode. Chromium’s built-in context menu is hidden. OpenCode can still show its own menus. Use the IDE’s Paste shortcut in chat and **Open Browser DevTools** in the gear menu for browser diagnostics.
+
+On OpenCode 2.6 and later (Rune), **Enter** on a focused file, folder or change follows the same rule. Modified Enter stays in OpenCode. Pressing Enter in the composer keeps its usual chat behavior.
+
+On OpenCode 2, relative paths follow the conversation’s current working directory, including after a session moves or a tab reopens. If the panel can’t verify the destination, it won’t open a similarly named file in a different project. An untracked file with no working-tree diff opens in the editor.
+
 ### OpenCode 2 navigation shortcuts
 
 OpenCode 2 commands are also available as IDE actions on the panel, each remappable under **Keymap → OpenCode**. They only fire while the panel has focus, so they leave the same chords alone in editors and other tool windows.
@@ -64,7 +83,7 @@ You can assign shortcuts to these additional OpenCode 2 actions under **Settings
 - **Commands and projects:** Command Palette, Choose MCP Servers, Select Project.
 - **New sessions:** Select Worktree, Cycle New Session Location, Choose Branch. Available choices depend on the project and the selected location.
 
-These actions use the commands available in the running OpenCode 2 web app and are disabled on OpenCode 1.x.
+These actions use the commands available in the running OpenCode 2 web app and are disabled on OpenCode 1.x. On Rune, IDE shortcuts that send OpenCode commands pause after you open OpenCode’s own Settings. Close Settings and choose **Reload OpenCode Page** to use the current key bindings. Location shortcuts require a new conversation with the Git location controls visible.
 
 ### OpenCode in the editor
 
@@ -104,8 +123,7 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 Most of these options change OpenCode's page in the panel. If one clashes with an OpenCode update, turn it off: the page reloads without it. **Restore panel defaults** resets just this tab.
 
 - **Appearance**: zoom; use the full available width for chat, composer, and Home in OpenCode 2, or keep the compact (mobile) layout at any width in OpenCode 1. OpenCode 2 keeps its responsive tabs, sidebar, and review panel; turn the option off to restore OpenCode's own content width. Other options show agent and model on narrow responses, hide OpenCode's floating website button, hide promotional tips for Browse, Voice, and other tools (on by default, preserves saved tip history and normal notifications), show path previews faster, match OpenCode's color scheme to the IDE theme, and show the page's mouse cursors.
-- **Navigation and Input**: open file links in the IDE, optionally also file, class, and code references in chat; open diffs in the IDE with a plain click, including grouped edit/write/patch rows in classic and New Solid timelines; open web links in the system browser; drop and paste files into chat, using `@relative/path` for project files. **Alt/Ctrl/Cmd+Click keeps OpenCode's native behavior** for links, code references, diffs, and Review. On Rune, canvas-focused **Enter** activates the same structural diff and Review targets; modified Enter stays native.
-- **Rune file browser**: open **Open File**, then plain-click a file to open it in the IDE, or plain-click a directory to activate Project View and reveal the folder without expanding it in OpenCode. Canvas-focused **Enter** on an addressable row follows the same file or Project View behavior. **Alt/Ctrl/Cmd+Click keeps OpenCode's native file preview and directory expansion.** Rows without a structural path stay native rather than guessing a destination.
+- **Navigation and Input**: choose [where clicks open files, folders and changes](#opening-files-folders-and-changes). Code references require file link navigation. You can also open web links in your system browser and drop or paste files into chat. Project files become `@relative/path` references.
 - **Notifications and Status**: show OpenCode notifications in the IDE, optionally with Allow and Deny buttons on permission requests; show agent status on the tool-window icon; hide prompts to switch to another session or project; warn when a conversation belongs to another folder or workspace (off by default).
   The optional warning adds a red border to the panel, including when a conversation moves while open. It compares the conversation's directory with the configured OpenCode working directory. Folders in the same Git worktree count as one workspace; linked worktrees are separate. Outside Git, the folders must match.
 - **Recovery**: continue interrupted conversations after a restart (Dedicated Server and Docker Sandbox); reconnect after sleep or a network change (OpenCode 1.x); reload the page when part of it fails to load; reload the panel when the embedded browser stops responding.
