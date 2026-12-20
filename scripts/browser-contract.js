@@ -834,6 +834,29 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         });
         assert(changedTarget === 0, `Solid changed physical target opened an IDE diff: ${changedTarget}`);
 
+        for (const [target, channel] of [[group, 'diff'], [icon, 'file']]) {
+          for (const moved of [false, true]) {
+            const counts = () => grouped.evaluate(() => [window.__diffCalls.length, window.__fileCalls.length]);
+            const before = await counts();
+            const press = { pointerId: 782, pointerType: 'mouse', isPrimary: true, button: 0 };
+            await target.dispatchEvent('pointerdown', { ...press, buttons: 1 });
+            if (moved) {
+              await grouped.evaluate(snippets.invalidateNavigation);
+              // Keep a declined group click from unmounting the icon under test.
+              await target.evaluate(node => node.addEventListener('click', event => {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }, { capture: true, once: true }));
+            }
+            await target.dispatchEvent('pointerup', { ...press, buttons: 0 });
+            await target.dispatchEvent('click', { ...press, detail: 1, buttons: 0 });
+            const after = await counts();
+            assert(after[0] - before[0] === Number(!moved && channel === 'diff') &&
+              after[1] - before[1] === Number(!moved && channel === 'file'),
+              `Solid ${channel} press (session moved: ${moved}): ${before} → ${after}`);
+          }
+        }
+
         const nonPrimary = await group.evaluate(element => {
           const rect = element.getBoundingClientRect();
           const before = window.__diffCalls.length;

@@ -105,6 +105,8 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openDiffCallback = "window.__diffCalls.push(diffTarget)",
                     ),
+                "invalidateNavigation" to
+                    OpenCodeBrowserSnippets.buildInvalidateNavigationScript(true),
                 "chunks" to
                     OpenCodeSolidFrontend.chunkRecovery.buildScript(
                         enabled = true,

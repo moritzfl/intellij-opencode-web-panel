@@ -139,7 +139,10 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
         expected.files.length + expected.code.length + expected.external.length, { timeout: 8000 }).catch(() => verify(value));
       await verify(value);
     };
-    const change = await point('Open this example', 'CHANGELOG.md');
+    // The first file check can finish after the paragraph appears. Rune updates
+    // the cursor on pointer movement, so wait for the painted link before hovering.
+    const changePoint = async () => (await paintedLinks(tab, 'Open this example', 1))[0];
+    const change = await changePoint();
     await pointer(change);
     await click(change, 'code', 'CHANGELOG.md');
     await click(change, 'code', 'CHANGELOG.md');
@@ -208,6 +211,12 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     await verify('cancelled press');
     await tab.mouse.move(...change);
     await tab.mouse.down();
+    await tab.evaluate(snippets.invalidateNavigation);
+    await tab.mouse.up();
+    await tab.waitForTimeout(250);
+    await verify('session moved during inline press');
+    await tab.mouse.move(...change);
+    await tab.mouse.down();
     await tab.mouse.move(change[0] + 30, change[1], { steps: 4 });
     await tab.mouse.up();
     await tab.waitForTimeout(250);
@@ -219,7 +228,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     const readFile = name => tab.waitForRequest(request =>
       request.url().split('?')[0] === origin + '/api/fs/read/' + name, { timeout: 10000 });
     const nativeRead = readFile('CHANGELOG.md');
-    await pointer(await point('Open this example', 'CHANGELOG.md'));
+    await pointer(await changePoint());
     await tab.keyboard.down('Alt');
     await tab.mouse.down();
     await tab.keyboard.up('Alt');
@@ -235,7 +244,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     await tab.waitForFunction(() => window.__fileCalls.length === 1);
     assert((await snapshot()).files[0].href === 'Makefile', 'File link required code navigation');
     const before = lookups.length;
-    const inline = await point('The first', 'README.md');
+    const [inline] = await paintedLinks(tab, 'The first', 2);
     await pointer(inline);
     const readme = readFile('README.md');
     await tab.mouse.click(...inline);

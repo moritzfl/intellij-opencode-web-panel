@@ -518,12 +518,25 @@ class OpenCodeRuneSettingsLiveTest {
                     }
                     .toString(),
             )
+            // Rune can restore the session under a stale draft directory. Both roots have
+            // addressable names, so resolving against the query would open a real wrong file.
+            val routeDirectory =
+                if (shared) {
+                    Files.createDirectory(root.resolve("previous")).also { previous ->
+                        Files.createDirectories(previous.resolve("src"))
+                        Files.createDirectories(previous.resolve("toolkit"))
+                        for (name in
+                            listOf("CHANGELOG.md", "Makefile", "src/Main.kt", specialName)) {
+                            Files.writeString(previous.resolve(name), "different workspace\n")
+                        }
+                    }
+                } else workspace
             val sessionUrl =
                 OpenCodeServerProtocol.buildServerSessionUrl(
                     connection.browserUrl,
                     diffSessionID,
                     connection.version,
-                    workspace.toString(),
+                    routeDirectory.toString(),
                 )
             fun loadSessionUrl() =
                 OpenCodeJcefTestHelper.loadSession(browser, connection.browserUrl, sessionUrl)

@@ -20,10 +20,11 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     });
     assert(response.ok(), `Session fixture: ${response.status()}`);
     const { id } = (await response.json()).data;
-    const url = `${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`;
-    const load = async (width, diffs = true) => {
+    const sessionUrl = `${origin}/?session=${encodeURIComponent(id)}`;
+    const url = `${sessionUrl}&directory=${encodeURIComponent(workspace)}`;
+    const load = async (width, diffs = true, route = url) => {
       await tab.setViewportSize({ width, height: 980 });
-      await tab.goto(url);
+      await tab.goto(route);
       await tab.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
       await tab.evaluate(async () => {
         await document.fonts.ready;
@@ -47,6 +48,9 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     const click = async (suffix, modifiers = []) =>
       (await button(suffix)).click({ force: true, modifiers });
     const check = async (files, diffs = []) => {
+      if (diffs.length) {
+        await tab.waitForFunction(count => window.__diffCalls.length >= count, diffs.length, { timeout: 6000 });
+      }
       await tab.waitForTimeout(200);
       const actual = await tab.evaluate(() => ({
         files: window.__fileCalls, diffs: window.__diffCalls,
@@ -56,7 +60,8 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
         JSON.stringify(actual.files.map(f => f.href)) === JSON.stringify(files) &&
         actual.files.every(f => f.directory === workspace && f.literal && !f.markdown && !f.partID) &&
         JSON.stringify(actual.diffs.map(d => [d.filePath, d.vcsMode])) === JSON.stringify(diffs) &&
-        actual.diffs.every(d => d.frontend === 'rune-review' && !d.messageID && !d.partID),
+        actual.diffs.every(d => d.frontend === 'rune-review' && !d.messageID && !d.partID &&
+          d.reviewLocation?.sessionID === id && d.reviewLocation?.directory === workspace),
       `Unexpected delivery: ${JSON.stringify({ actual, reads, files, diffs })}`);
     };
     const nested = 'src/nested/CHANGELOG.md';
@@ -69,6 +74,14 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     await load(1400);
     await openSwitcher('CHANGELOG.md');
     await click(switcherRow);
+    await check([nested]);
+    // A move may invalidate a gesture even when the file row survives unchanged.
+    const pendingFile = await button(switcherRow);
+    const box = await pendingFile.boundingBox();
+    await tab.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await tab.mouse.down();
+    await tab.evaluate(snippets.invalidateNavigation);
+    await tab.mouse.up();
     await check([nested]);
     await load(1400);
     await openSwitcher(nested);
@@ -112,8 +125,8 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     await click('/#!rf:src%2Fnested%2FCHANGELOG.md');
     await check(['src/'], [[nested, 'working'], [nested, 'working']]);
 
-    const changes = async diffs => {
-      await load(530, diffs);
+    const changes = async (diffs, route) => {
+      await load(530, diffs, route);
       await tab.evaluate(snippets.runeCommands.ToggleReviewPanel);
       const changes = await button('/narrow-view-review:changes');
       if (await changes.getAttribute('aria-selected') !== 'true') await changes.click({ force: true });
@@ -154,10 +167,123 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     await click(`/nr:h:${turn}:m`);
     assert(requests.length && requests.every(url => !/[?&]from(?:=|&|$)/.test(url)), 'Unexpected Last turn request');
     await check([file], [...expected, [turn, '']]);
+
+    // Both session-only URLs and stale draft directories restore Review from the
+    // session's actual Location. Use Rune's own write and its real restored Changes row.
+    const other = workspace + '/src';
+    const [actualKey, otherKey] = await tab.evaluate(({ dirs, id }) => dirs.map(directory => {
+      const bytes = new TextEncoder().encode(directory);
+      const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `plugin.review:session@local\0${encoded}/${id}`;
+    }), { dirs: [workspace, other], id });
+    await tab.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.mode === 'turn',
+      actualKey, { timeout: 12000 });
+    await tab.evaluate(key => localStorage.setItem(key, JSON.stringify({ mode: 'git' })), otherKey);
+    const turnRow = `/nr:h:${turn}:m`;
+    for (const route of [sessionUrl, `${sessionUrl}&directory=${encodeURIComponent(other)}`]) {
+      await changes(true, route);
+      const row = await button(turnRow);
+      const initial = await row.getAttribute('aria-expanded');
+      await row.click({ force: true });
+      await check([], [[turn, '']]);
+      assert(await row.getAttribute('aria-expanded') === initial, 'Restored Review toggled natively');
+    }
+
+    // The JVM invalidates cached Location evidence on moves and event-stream reconnects.
+    // A reply arriving after invalidation, Escape or an address change must not deliver.
+    const lookup = `${origin}/api/session/${id}`;
+    const restoredUrl = tab.url();
+    for (const invalid of [restoredUrl + '&session=' + id, restoredUrl + '&directory=%2Fother',
+        restoredUrl + '&location%5Bdirectory%5D=%2Fother', `/new-session?session=${id}`]) {
+      const row = await button(turnRow);
+      const claimed = await row.evaluate((row, invalid) => {
+        const original = location.href;
+        try {
+          history.replaceState(null, '', invalid);
+          const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+          // Keep the real row mounted even when the adapter declines the malformed route.
+          row.addEventListener('keydown', event => event.stopPropagation(), { once: true });
+          return !row.dispatchEvent(event);
+        } finally { history.replaceState(null, '', original); }
+      }, invalid);
+      assert(!claimed, `Ambiguous route claimed Enter: ${invalid}`);
+    }
+    const restored = [[turn, '']];
+    for (const kind of ['pointer', 'Enter']) {
+      const row = await button(turnRow);
+      const initial = await row.getAttribute('aria-expanded');
+      if (kind === 'pointer') {
+        const bounds = await row.boundingBox();
+        await tab.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        await tab.mouse.down();
+        await tab.evaluate(snippets.invalidateNavigation);
+        await tab.mouse.up();
+      } else {
+        await row.dispatchEvent('keydown', { key: 'Enter' });
+        await tab.evaluate(snippets.invalidateNavigation);
+        await row.dispatchEvent('keyup', { key: 'Enter' });
+      }
+      await check([], restored);
+      assert(await row.getAttribute('aria-expanded') === initial, `${kind} invalidation toggled Review`);
+    }
+    for (const change of ['session moved', 'Escape', 'new route', 'wrong session', 'missing Location', 'Enter']) {
+      await tab.evaluate(snippets.invalidateNavigation);
+      let release;
+      const hold = new Promise(resolve => { release = resolve; });
+      await tab.route(lookup, async route => {
+        await hold;
+        if (change === 'wrong session' || change === 'missing Location') {
+          const data = change === 'wrong session'
+            ? { id: 'ses_other', location: { directory: workspace } }
+            : { id, directory: workspace };
+          return route.fulfill({ json: { data } });
+        }
+        await route.continue();
+      }, { times: 1 });
+      const row = await button(turnRow);
+      step = 'Review lookup: ' + change;
+      const initial = await row.getAttribute('aria-expanded');
+      try {
+        await Promise.all([tab.waitForRequest(lookup, { timeout: 5000 }), row.click({ force: true })]);
+        if (change === 'session moved') await tab.evaluate(snippets.invalidateNavigation);
+        if (change === 'Escape') await tab.keyboard.press('Escape');
+        if (change === 'new route') await tab.evaluate(() => history.replaceState(null, '', '?session=ses_other'));
+        if (change === 'Enter') await row.dispatchEvent('keydown', { key: 'Enter' });
+        const response = tab.waitForResponse(lookup, { timeout: 5000 });
+        release();
+        await (await response).finished();
+        await check([], restored);
+        if (change === 'Enter') {
+          // This press began while the previous lookup was pending. Only the newer
+          // activation may deliver, including when the Location arrived before keyup.
+          await row.dispatchEvent('keyup', { key: 'Enter' });
+          restored.push([turn, '']);
+          await check([], restored);
+        }
+        assert(await row.getAttribute('aria-expanded') === initial, `${change}: native expansion`);
+      } finally {
+        release();
+        if (change === 'new route') await tab.evaluate(url => history.replaceState(null, '', url), restoredUrl);
+      }
+    }
+    // A verified row must handle new gestures immediately, without a duplicate click.
+    await click(turnRow);
+    restored.push([turn, '']);
+    await check([], restored);
+    const keyboard = await (await button(turnRow)).evaluate(row => {
+      const before = window.__diffCalls.length;
+      for (const type of ['keydown', 'keyup']) {
+        row.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', bubbles: true, cancelable: true }));
+      }
+      row.click();
+      return window.__diffCalls.length - before;
+    });
+    assert(keyboard === 1, 'Restored Enter was deferred or duplicated');
+    restored.push([turn, '']);
     await click('/narrow-review-scope');
     await click('/popup-item-git');
     await click('/nr:h:src~1Main.kt:m');
-    await check([file], [...expected, [turn, ''], ['src/Main.kt', 'working']]);
+    await check([], [...restored, ['src/Main.kt', 'working']]);
 
     // Drop persisted expansion and scope state. A previous native selection can finish
     // restoring after the mirror first appears, moving the row beneath a forced click.

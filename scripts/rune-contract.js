@@ -3393,6 +3393,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       }
       await nativeBranch;
       await reviewRow.click({ force: true });
+      await review.waitForFunction(() => window.__diffCalls.length === 1, null, { timeout: 5000 });
       call = await review.evaluate(() => window.__diffCalls.at(-1));
       assert(call?.vcsMode === 'branch' && call?.filePath === 'README.md',
         `Rune branch scope lost on reload: ${JSON.stringify(call)}`);
