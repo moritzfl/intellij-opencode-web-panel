@@ -1183,21 +1183,25 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     override fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean {
         if (isContentDisposed()) return false
         if (!OpenCodeSettingsState.getInstance().enableChatFileDrop) return false
-        val serverUrl = serverManager.getBrowserUrl() ?: return false
-        if (!isBrowserOnOpenCodeServerPage(serverUrl)) return false
+        val connection = serverManager.getConnection() ?: return false
+        val serverUrl = connection.browserUrl
         val pageUrl = browser.cefBrowser.url ?: return false
+        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
         // Null when the page-to-JVM channel could not be created (see OpenCodeJsQuery): the text
         // batch is still dispatched, the page just cannot acknowledge it.
         val resultCallback = chatInputResultQuery.inject("batchId + '\\n' + (accepted ? '1' : '0')")
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScriptAtPage(
-                emptyList(),
-                textPlain = listOf(delivery.batch.text),
-                enabled = true,
-                batchId = delivery.attemptID,
-                resultCallback = resultCallback,
-                requiredPageUrl = pageUrl,
-            ) ?: return false
+            OpenCodeBrowserSnippets.frontend(connection.version)
+                .clipboard
+                .buildDispatchDroppedFilesScript(
+                    emptyList(),
+                    textPlain = listOf(delivery.batch.text),
+                    enabled = true,
+                    batchId = delivery.attemptID,
+                    resultCallback = resultCallback,
+                    requiredPageUrl = pageUrl,
+                ) ?: return false
+        if (connection != serverManager.getConnection() || !stillOnSamePage(pageUrl)) return false
         browser.cefBrowser.executeJavaScript(
             script,
             OpenCodeServerProtocol.buildServerRootUrl(serverUrl),

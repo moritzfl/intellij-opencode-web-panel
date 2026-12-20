@@ -2148,7 +2148,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           }));
           await composer.goto(`${origin}/?session=${encodeURIComponent(sessionID)}&directory=${encodeURIComponent(workspace)}`);
           await composer.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-          const field = composer.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first();
+          const field = composer.locator('textarea[enterkeyhint="send"]:not([inert])');
           await field.waitFor({ timeout: 15000 });
           await composer.evaluate(() => {
             window.__composerKeyLog = [];
@@ -2310,17 +2310,58 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     assert(await rune.evaluate(() => window.__codeCalls.length) === codeCalls,
       'Rune prose triggered code navigation');
     step = 'input';
+    const clipboard = snippets.runeClipboard;
+    // The composer and file picker share both a URL and a textarea. A delayed IDE read
+    // may complete only while that same logical field owns the proxy.
+    const inputContext = await page.context().browser().newContext({
+      extraHTTPHeaders: { Authorization: authorization }, locale: 'de-DE', serviceWorkers: 'block',
+      viewport: { width: 1200, height: 900 },
+    });
+    try {
+      const input = await inputContext.newPage();
+      await input.goto(rune.url());
+      await input.waitForFunction(() => document.activeElement?.matches('textarea[enterkeyhint="send"]:not([inert])'));
+      await input.keyboard.type('Test');
+      await input.evaluate(() => {
+        window.__prompt = document.activeElement;
+        window.__route = location.href;
+        window.__pastes = 0;
+        window.addEventListener('paste', () => window.__pastes++, true);
+      });
+      await input.evaluate(clipboard.capturePaste);
+      await input.evaluate(snippets.runeCommands.OpenFile);
+      await input.waitForFunction(() => document.activeElement === window.__prompt &&
+        !window.__prompt.enterKeyHint && document.querySelector('#switcher[role="dialog"]'), null, { timeout: 5000 });
+      await input.evaluate(clipboard.paste);
+      await input.evaluate(clipboard.chat);
+      assert(await input.evaluate(() => window.__pasteResult === 'stale' && window.__dropResult === false &&
+        !window.__prompt.value && !window.__pastes && window.__route === location.href),
+      'Delayed composer paste or IDE text landed in the Rune switcher');
+      await input.evaluate(clipboard.capturePaste);
+      await input.evaluate(clipboard.paste);
+      assert(await input.evaluate(() => window.__pasteResult === 'accepted' && window.__prompt.value === 'NEW'),
+        'An intentional paste into the Rune switcher was lost');
+      await input.keyboard.press('Escape');
+      await input.locator('#switcher[role="dialog"]').waitFor({ state: 'detached' });
+      await input.mouse.click(...await visibleTextPoint(input, 'Rune complete', 'Rune'.length));
+      // 2.6.0 restores the prompt mirror a frame after releasing the textarea.
+      await input.waitForFunction(() => document.activeElement?.matches('canvas[data-rune-canvas]') &&
+        window.__prompt.inert && [...document.querySelectorAll('#composer #editor-scroll [role]')]
+          .some(el => el._a11yPath?.endsWith('/prompt-clip/prompt')), null, { timeout: 5000 });
+      await input.evaluate(clipboard.chat);
+      await input.waitForFunction(() => window.__dropResult === true && document.activeElement === window.__prompt &&
+        window.__prompt.value === 'Testfrom IDE', null, { timeout: 5000 });
+    } finally { await inputContext.close(); }
     await rune.locator('#composer').waitFor({ timeout: 15000 });
     const composerPoint = await rune.evaluate(() => {
       const rect = document.querySelector('#composer').getBoundingClientRect();
       return [rect.left + rect.width / 2, rect.top + 20];
     });
     await rune.mouse.click(...composerPoint);
-    await rune.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first().focus();
-    await rune.waitForFunction(() => document.activeElement?.matches('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]'),
+    await rune.waitForFunction(() => document.activeElement?.matches('textarea[enterkeyhint="send"]:not([inert])'),
       null, { timeout: 5000 });
-    await rune.evaluate(snippets.capturePaste);
-    await rune.evaluate(snippets.paste);
+    await rune.evaluate(clipboard.capturePaste);
+    await rune.evaluate(clipboard.paste);
     assert(await rune.evaluate(() => window.__pasteResult) === 'accepted',
       'Rune plain-text paste was not accepted');
     assert(await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
@@ -2340,8 +2381,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         field.removeEventListener('paste', window.__rejectFilePaste, true);
       };
     });
-    await rune.evaluate(snippets.capturePaste);
-    await rune.evaluate(snippets.mixedPaste);
+    await rune.evaluate(clipboard.capturePaste);
+    await rune.evaluate(clipboard.mixedPaste);
     assert(await rune.evaluate(() => window.__pasteResult) === 'rejected',
       'Rune mixed reference/rejected-file paste reported acceptance or native fallback');
     await rune.evaluate(() => window.__cleanupMixedPaste());
@@ -2353,8 +2394,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       window.__cleanupFileOnlyPaste = () =>
         field.removeEventListener('paste', window.__rejectFileOnlyPaste, true);
     });
-    await rune.evaluate(snippets.capturePaste);
-    await rune.evaluate(snippets.filePaste);
+    await rune.evaluate(clipboard.capturePaste);
+    await rune.evaluate(clipboard.filePaste);
     assert(await rune.evaluate(() => window.__pasteResult) === 'native',
       'Rune unhandled file-only paste did not retain native fallback');
     await rune.evaluate(() => window.__cleanupFileOnlyPaste());
@@ -2373,19 +2414,19 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         field.removeEventListener('paste', window.__stopTextPaste, true);
       };
     });
-    await rune.evaluate(snippets.capturePaste);
-    await rune.evaluate(snippets.referenceTextPaste);
+    await rune.evaluate(clipboard.capturePaste);
+    await rune.evaluate(clipboard.referenceTextPaste);
     assert(await rune.evaluate(() => window.__pasteResult) === 'accepted' &&
       await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
       'Rune successful text fallback after an accepted reference reported rejection');
     await rune.evaluate(() => window.__cleanupTextFallback());
     await rune.evaluate(() => { window.__dropResult = null; });
-    await rune.evaluate(snippets.drop);
+    await rune.evaluate(clipboard.drop);
     assert(await rune.evaluate(() => window.__dropResult) === true,
       'Rune file/reference drop was not acknowledged');
     const capturedRoute = rune.url();
     const staleRoute = `${origin}/?session=ses_stale`;
-    const guardedDrop = snippets.guardedDrop.split('FIXTURE_URL').join(capturedRoute);
+    const guardedDrop = clipboard.guardedDrop.split('FIXTURE_URL').join(capturedRoute);
     await rune.evaluate(() => {
       window.__dropResult = null;
       window.__guardedDropEvents = 0;
@@ -2401,9 +2442,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await rune.evaluate(route => history.replaceState(history.state, '', route), capturedRoute);
     assert(staleDrop.result === false && staleDrop.events === 0,
       `Rune stale drop crossed its captured route: ${JSON.stringify(staleDrop)}`);
-    await rune.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first().focus();
-    const guardedCapture = snippets.guardedCapturePaste.split('FIXTURE_URL').join(capturedRoute);
-    const guardedPaste = snippets.guardedPaste.split('FIXTURE_URL').join(capturedRoute);
+    await rune.locator('textarea[enterkeyhint="send"]:not([inert])').focus();
+    const guardedCapture = clipboard.guardedCapturePaste.split('FIXTURE_URL').join(capturedRoute);
+    const guardedPaste = clipboard.guardedPaste.split('FIXTURE_URL').join(capturedRoute);
     await rune.evaluate(() => {
       window.__pasteResult = null;
       window.__guardedPasteEvents = 0;
@@ -2465,7 +2506,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         return [rect.left + rect.width / 2, rect.top + 20];
       });
       await busyPage.mouse.click(...busyComposerPoint);
-      await busyPage.locator('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]').first().focus();
+      await busyPage.locator('textarea[enterkeyhint="send"]:not([inert])').focus();
       await busyPage.evaluate(() => {
         window.__busyKeys = [];
         document.addEventListener('keydown', event => window.__busyKeys.push({

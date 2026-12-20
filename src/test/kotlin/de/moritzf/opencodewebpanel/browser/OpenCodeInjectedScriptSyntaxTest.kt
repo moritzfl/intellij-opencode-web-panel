@@ -85,9 +85,15 @@ class OpenCodeInjectedScriptSyntaxTest {
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(callback),
                 "clearStorage" to OpenCodeBrowserSnippets.buildClearOpenCodeWebStateScript(),
                 "drop" to
-                    OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+                    OpenCodeSolidFrontend.clipboard.buildDispatchDroppedFilesScript(
                         listOf(dropped),
                         textPlain = listOf("file:$hostile", "line\n$hostile"),
+                    ),
+                "runeDrop" to
+                    OpenCodeRuneFrontend.clipboard.buildDispatchDroppedFilesScript(
+                        listOf(dropped),
+                        textPlain = listOf("file:$hostile", "line\n$hostile"),
+                        requiredPageUrl = hostile,
                     ),
                 "compact" to
                     OpenCodeSolidFrontend.layout.buildCompactLayoutScript(
@@ -131,12 +137,21 @@ class OpenCodeInjectedScriptSyntaxTest {
                         cursorCallback = callback,
                     ),
                 "pasteCapture" to
-                    OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(
+                    OpenCodeSolidFrontend.clipboard.buildCaptureClipboardPasteScript(
                         hostile,
                         enabled = true,
                     ),
                 "paste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
+                    OpenCodeSolidFrontend.clipboard.buildClipboardPasteScript(
+                        listOf(dropped),
+                        hostile,
+                        listOf("file:$hostile"),
+                        hostile,
+                        callback,
+                        enabled = true,
+                    ),
+                "runePaste" to
+                    OpenCodeRuneFrontend.clipboard.buildClipboardPasteScript(
                         listOf(dropped),
                         hostile,
                         listOf("file:$hostile"),

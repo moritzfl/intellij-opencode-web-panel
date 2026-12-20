@@ -3,7 +3,6 @@ package de.moritzf.opencodewebpanel.browser
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeAppearanceScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport
-import de.moritzf.opencodewebpanel.browser.shared.OpenCodeClipboardScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeRecoveryScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
@@ -142,43 +141,6 @@ internal object OpenCodeBrowserSnippets {
     fun buildCursorMirrorScript(enabled: Boolean, cursorCallback: String?): String? =
         OpenCodeAppearanceScripts.buildCursorMirrorScript(enabled, cursorCallback)
 
-    fun buildDispatchDroppedFilesScript(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        textPlain: List<String> = emptyList(),
-        enabled: Boolean = true,
-        batchId: String? = null,
-        resultCallback: String? = null,
-        focusPrompt: Boolean = false,
-    ): String? =
-        OpenCodeClipboardScripts.buildDispatchDroppedFilesScript(
-            files,
-            textPlain,
-            enabled,
-            batchId,
-            resultCallback,
-            focusPrompt,
-        )
-
-    /** Route-pinned variant used when asynchronous delivery must not follow SPA navigation. */
-    fun buildDispatchDroppedFilesScriptAtPage(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        textPlain: List<String> = emptyList(),
-        enabled: Boolean = true,
-        batchId: String? = null,
-        resultCallback: String? = null,
-        focusPrompt: Boolean = false,
-        requiredPageUrl: String,
-    ): String? =
-        OpenCodeClipboardScripts.buildDispatchDroppedFilesScriptAtPage(
-            files,
-            textPlain,
-            enabled,
-            batchId,
-            resultCallback,
-            focusPrompt,
-            requiredPageUrl,
-        )
-
     /**
      * Renderer liveness heartbeat for the JVM-side
      * [de.moritzf.opencodewebpanel.toolWindow.OpenCodeRendererWatchdog]. A dead renderer never
@@ -189,65 +151,4 @@ internal object OpenCodeBrowserSnippets {
      */
     fun buildRendererHeartbeatScript(enabled: Boolean, heartbeatCallback: String?): String? =
         OpenCodeRecoveryScripts.buildRendererHeartbeatScript(enabled, heartbeatCallback)
-
-    /** Capture the destination before background image/file preparation, without changing focus. */
-    fun buildCaptureClipboardPasteScript(batchId: String, enabled: Boolean): String? =
-        OpenCodeClipboardScripts.buildCaptureClipboardPasteScript(batchId, enabled)
-
-    fun buildCaptureClipboardPasteScriptAtPage(
-        batchId: String,
-        enabled: Boolean,
-        requiredPageUrl: String,
-    ): String? =
-        OpenCodeClipboardScripts.buildCaptureClipboardPasteScriptAtPage(
-            batchId,
-            enabled,
-            requiredPageUrl,
-        )
-
-    /**
-     * Deliver one IDE clipboard snapshot to its original focused field. A synthetic paste has no
-     * browser default insertion, so ordinary inputs use insertText (preserving native undo) when
-     * the page does not handle it. Only an explicit `native` result may request a native fallback;
-     * stale/partially accepted pastes must never be replayed into a different field or duplicated.
-     */
-    fun buildClipboardPasteScript(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        text: String?,
-        fileReferences: List<String>,
-        batchId: String,
-        resultCallback: String?,
-        enabled: Boolean,
-        nativeFallback: Boolean = false,
-    ): String? =
-        OpenCodeClipboardScripts.buildClipboardPasteScript(
-            files,
-            text,
-            fileReferences,
-            batchId,
-            resultCallback,
-            enabled,
-            nativeFallback,
-        )
-
-    fun buildClipboardPasteScriptAtPage(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        text: String?,
-        fileReferences: List<String>,
-        batchId: String,
-        resultCallback: String?,
-        enabled: Boolean,
-        nativeFallback: Boolean = false,
-        requiredPageUrl: String,
-    ): String? =
-        OpenCodeClipboardScripts.buildClipboardPasteScriptAtPage(
-            files,
-            text,
-            fileReferences,
-            batchId,
-            resultCallback,
-            enabled,
-            nativeFallback,
-            requiredPageUrl,
-        )
 }

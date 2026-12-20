@@ -459,6 +459,8 @@ internal class OpenCodeFileDropHandler(
         val connection = serverManager.getConnection() ?: return false
         val serverUrl = connection.browserUrl
         val initialPageUrl = browser.cefBrowser.url ?: return false
+        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, initialPageUrl)) return false
+        val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
         val documentRevision = browserDocumentRevision()
         val batchID = "${if (clipboardPaste) "paste" else "drop"}-${nextDropID.incrementAndGet()}"
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
@@ -495,7 +497,7 @@ internal class OpenCodeFileDropHandler(
             pendingPastes[batchID] = PendingPaste(contextIsCurrent, timeout)
             pasteAlarm.addRequest(timeout, 30_000)
             browser.cefBrowser.executeJavaScript(
-                OpenCodeBrowserSnippets.buildCaptureClipboardPasteScriptAtPage(
+                clipboard.buildCaptureClipboardPasteScript(
                     batchID,
                     enabled = true,
                     requiredPageUrl = initialPageUrl,
@@ -598,7 +600,7 @@ internal class OpenCodeFileDropHandler(
                 if (contextIsCurrent()) {
                     val script =
                         if (clipboardPaste)
-                            OpenCodeBrowserSnippets.buildClipboardPasteScriptAtPage(
+                            clipboard.buildClipboardPasteScript(
                                 files = payloads,
                                 text = data.text,
                                 fileReferences = payloadTextDrops,
@@ -609,7 +611,7 @@ internal class OpenCodeFileDropHandler(
                                 requiredPageUrl = initialPageUrl,
                             )
                         else
-                            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScriptAtPage(
+                            clipboard.buildDispatchDroppedFilesScript(
                                 payloads,
                                 textPlain = payloadTextDrops,
                                 enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,

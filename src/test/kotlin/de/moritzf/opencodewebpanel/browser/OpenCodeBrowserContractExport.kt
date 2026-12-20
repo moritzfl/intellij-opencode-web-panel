@@ -63,109 +63,8 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
                         "window.__storageReports.push(JSON.parse(payload))",
                     ),
-                "drop" to
-                    OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
-                        listOf(
-                            OpenCodeServerProtocol.DroppedFilePayload(
-                                name = "hello.txt",
-                                mime = "text/plain",
-                                lastModified = 123,
-                                base64 = "aGVsbG8=",
-                            ),
-                        ),
-                        textPlain = listOf("file:src/Main.kt"),
-                        batchId = "drop-contract",
-                        resultCallback = "window.__dropResult = accepted",
-                    ),
-                "capturePaste" to
-                    OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript(
-                        "paste-contract",
-                        enabled = true,
-                    ),
-                "guardedCapturePaste" to
-                    OpenCodeBrowserSnippets.buildCaptureClipboardPasteScriptAtPage(
-                        "paste-contract",
-                        enabled = true,
-                        requiredPageUrl = "FIXTURE_URL",
-                    ),
-                "guardedDrop" to
-                    OpenCodeBrowserSnippets.buildDispatchDroppedFilesScriptAtPage(
-                        emptyList(),
-                        textPlain = listOf("file:src/Main.kt"),
-                        batchId = "drop-contract",
-                        resultCallback = "window.__dropResult = accepted",
-                        requiredPageUrl = "FIXTURE_URL",
-                    ),
-                "paste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
-                        emptyList(),
-                        "NEW",
-                        emptyList(),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                    ),
-                "mixedPaste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
-                        listOf(
-                            OpenCodeServerProtocol.DroppedFilePayload(
-                                name = "hello.txt",
-                                mime = "text/plain",
-                                lastModified = 123,
-                                base64 = "aGVsbG8=",
-                            ),
-                        ),
-                        null,
-                        listOf("file:src/Main.kt"),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                    ),
-                "filePaste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
-                        listOf(
-                            OpenCodeServerProtocol.DroppedFilePayload(
-                                name = "hello.txt",
-                                mime = "text/plain",
-                                lastModified = 123,
-                                base64 = "aGVsbG8=",
-                            ),
-                        ),
-                        null,
-                        emptyList(),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                    ),
-                "referenceTextPaste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
-                        emptyList(),
-                        "NEW",
-                        listOf("file:src/Main.kt"),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                    ),
-                "guardedPaste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScriptAtPage(
-                        emptyList(),
-                        "NEW",
-                        emptyList(),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                        requiredPageUrl = "FIXTURE_URL",
-                    ),
-                "nativePaste" to
-                    OpenCodeBrowserSnippets.buildClipboardPasteScript(
-                        emptyList(),
-                        null,
-                        emptyList(),
-                        "paste-contract",
-                        "window.__pasteResult = result",
-                        enabled = true,
-                        nativeFallback = true,
-                    ),
+                "solidClipboard" to clipboard(OpenCodeSolidFrontend),
+                "runeClipboard" to clipboard(OpenCodeRuneFrontend),
                 "files" to
                     OpenCodeSolidFrontend.buildFileLinkHandlerScript(
                         directory,
@@ -271,5 +170,59 @@ object OpenCodeBrowserContractExport {
         val target = Path.of(output)
         Files.createDirectories(target.parent)
         Files.writeString(target, GsonBuilder().serializeNulls().create().toJson(snippets))
+    }
+
+    private fun clipboard(frontend: OpenCodeFrontend): Map<String, String?> {
+        val clipboard = frontend.clipboard
+        val files =
+            listOf(
+                OpenCodeServerProtocol.DroppedFilePayload(
+                    "hello.txt",
+                    "text/plain",
+                    123,
+                    "aGVsbG8=",
+                ),
+            )
+        val references = listOf("file:src/Main.kt")
+        val id = "paste-contract"
+        fun paste(
+            text: String? = null,
+            file: Boolean = false,
+            reference: Boolean = false,
+            native: Boolean = false,
+            url: String? = null,
+        ) =
+            clipboard.buildClipboardPasteScript(
+                if (file) files else emptyList(),
+                text,
+                if (reference) references else emptyList(),
+                id,
+                "window.__pasteResult = result",
+                enabled = true,
+                nativeFallback = native,
+                requiredPageUrl = url,
+            )
+        fun drop(text: List<String>, file: Boolean = false, url: String? = null) =
+            clipboard.buildDispatchDroppedFilesScript(
+                if (file) files else emptyList(),
+                textPlain = text,
+                batchId = "drop-contract",
+                resultCallback = "window.__dropResult = accepted",
+                requiredPageUrl = url,
+            )
+        return mapOf(
+            "capturePaste" to clipboard.buildCaptureClipboardPasteScript(id, enabled = true),
+            "guardedCapturePaste" to
+                clipboard.buildCaptureClipboardPasteScript(id, true, "FIXTURE_URL"),
+            "paste" to paste("NEW"),
+            "mixedPaste" to paste(file = true, reference = true),
+            "filePaste" to paste(file = true),
+            "referenceTextPaste" to paste("NEW", reference = true),
+            "guardedPaste" to paste("NEW", url = "FIXTURE_URL"),
+            "nativePaste" to paste(native = true),
+            "chat" to drop(listOf("from IDE")),
+            "drop" to drop(references, file = true),
+            "guardedDrop" to drop(references, url = "FIXTURE_URL"),
+        )
     }
 }

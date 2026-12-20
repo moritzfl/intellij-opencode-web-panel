@@ -750,9 +750,10 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         OpenCodeJcefTestHelper.awaitCondition("clipboard script composer") {
             evaluate(browser, "!!document.querySelector('main [contenteditable=true]')") == "true"
         }
-        val capture = OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript("clipboard", true)!!
+        val capture =
+            OpenCodeSolidFrontend.clipboard.buildCaptureClipboardPasteScript("clipboard", true)!!
         val dispatch =
-            OpenCodeBrowserSnippets.buildClipboardPasteScript(
+            OpenCodeSolidFrontend.clipboard.buildClipboardPasteScript(
                 emptyList(),
                 "must not reach the composer",
                 emptyList(),
@@ -890,7 +891,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             delivery: OpenCodeChatInputService.Delivery,
                         ): Boolean {
                             val script =
-                                OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+                                OpenCodeSolidFrontend.clipboard.buildDispatchDroppedFilesScript(
                                     emptyList(),
                                     textPlain = listOf(delivery.batch.text),
                                     enabled = true,

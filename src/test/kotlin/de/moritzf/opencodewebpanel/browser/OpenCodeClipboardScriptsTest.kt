@@ -1,5 +1,8 @@
 package de.moritzf.opencodewebpanel.browser
 
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -8,10 +11,24 @@ import org.junit.Test
 
 /** Builder safeguards and external contracts; DOM behavior lives in scripts/browser-contract.js. */
 class OpenCodeClipboardScriptsTest {
+    private val clipboard = OpenCodeSolidFrontend.clipboard
+
+    @Test
+    fun composersUseOnlyTheirOwnClientAndDoNotDependOnTranslatedLabels() {
+        fun script(frontend: OpenCodeFrontend) =
+            frontend.clipboard.buildDispatchDroppedFilesScript(emptyList(), listOf("example"))!!
+        val rune = script(OpenCodeRuneFrontend)
+        val solid = script(OpenCodeSolidFrontend)
+        assertTrue(rune.contains("canvas[data-rune-canvas]"))
+        assertFalse(rune.contains("composer-editor"))
+        assertFalse(rune.contains("textarea[aria-label="))
+        assertFalse(solid.contains("data-rune"))
+    }
+
     @Test
     fun buildDispatchDroppedFilesScriptCreatesBrowserDropEvent() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 listOf(
                     OpenCodeServerProtocol.DroppedFilePayload(
                         name = "hello 'world'.txt",
@@ -39,7 +56,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptFocusesPromptOnlyWhenRequested() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = listOf("file:src/main/App.kt"),
                 enabled = true,
@@ -54,7 +71,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptEscapesUnsafeCharactersInFileNames() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 listOf(
                     OpenCodeServerProtocol.DroppedFilePayload(
                         name = "a<b\u2028c\u2029d\u0000e",
@@ -74,7 +91,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptCanForwardTextPlainDropData() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = listOf("file:src/main/App.kt"),
                 enabled = true,
@@ -87,7 +104,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptDispatchesTextPlainDropsSeparately() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = listOf("file:CHANGELOG.md", "file:gradle.properties"),
                 enabled = true,
@@ -108,7 +125,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptPastesGenericTextAndReportsAcceptance() {
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = listOf("selected code"),
                 batchId = "chat-1",
@@ -135,7 +152,7 @@ class OpenCodeClipboardScriptsTest {
                 .trimMargin()
 
         val script =
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = listOf(selection),
             )!!
@@ -146,9 +163,9 @@ class OpenCodeClipboardScriptsTest {
 
     @Test
     fun buildDispatchDroppedFilesScriptIsMissingWithoutFiles() {
-        assertNull(OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(emptyList()))
+        assertNull(clipboard.buildDispatchDroppedFilesScript(emptyList()))
         assertNull(
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 emptyList(),
                 textPlain = emptyList(),
                 enabled = true,
@@ -159,7 +176,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun buildDispatchDroppedFilesScriptIsMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildDispatchDroppedFilesScript(
+            clipboard.buildDispatchDroppedFilesScript(
                 listOf(
                     OpenCodeServerProtocol.DroppedFilePayload(
                         name = "hello.txt",
@@ -176,10 +193,10 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun clipboardScriptsAreMissingWhenDisabled() {
         assertNull(
-            OpenCodeBrowserSnippets.buildCaptureClipboardPasteScript("paste-1", enabled = false),
+            clipboard.buildCaptureClipboardPasteScript("paste-1", enabled = false),
         )
         assertNull(
-            OpenCodeBrowserSnippets.buildClipboardPasteScript(
+            clipboard.buildClipboardPasteScript(
                 emptyList(),
                 "text",
                 emptyList(),
@@ -193,7 +210,7 @@ class OpenCodeClipboardScriptsTest {
     @Test
     fun clipboardBridgeRequiresResultChannelForNativeFallback() {
         assertNull(
-            OpenCodeBrowserSnippets.buildClipboardPasteScript(
+            clipboard.buildClipboardPasteScript(
                 emptyList(),
                 "text",
                 emptyList(),

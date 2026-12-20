@@ -442,18 +442,22 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const range = document.createRange(); range.setStart(input.firstChild, 7); range.setEnd(input.firstChild, 10);
     getSelection().removeAllRanges(); getSelection().addRange(range);
   });
-  await page.evaluate(snippets.capturePaste);
-  await page.evaluate(snippets.paste);
+  const clipboard = snippets.solidClipboard;
+  await page.evaluate(clipboard.capturePaste);
+  await page.evaluate(clipboard.paste);
   assert(await page.evaluate(() => window.__pasteResult) === 'accepted', 'Clipboard paste was not acknowledged');
   assert((await composer.textContent()).replace(/\u200b/g, '') === 'before NEW after', 'Clipboard paste lost its selection');
-  await page.evaluate(snippets.capturePaste);
+  await page.evaluate(clipboard.capturePaste);
   await composer.evaluate(input => input.blur());
-  await page.evaluate(snippets.nativePaste);
+  await page.evaluate(clipboard.nativePaste);
   assert(await page.evaluate(() => window.__pasteResult) === 'stale', 'Unavailable clipboard replayed into a changed destination');
   await composer.focus();
-  await page.evaluate(snippets.capturePaste);
-  await page.evaluate(snippets.nativePaste);
+  await page.evaluate(clipboard.capturePaste);
+  await page.evaluate(clipboard.nativePaste);
   assert(await page.evaluate(() => window.__pasteResult) === 'native', 'Unavailable clipboard did not request native fallback');
+  await page.evaluate(clipboard.chat);
+  assert(await page.evaluate(() => window.__dropResult) === true &&
+    (await composer.textContent()).includes('from IDE'), 'IDE text did not reach the Solid composer');
   if (v2) {
     if (version && (Number(version[1]) > 2 || Number(version[2]) >= 3)) {
       // Exercise the actual promo queue on the real page. Accelerate only its two-minute startup
@@ -573,8 +577,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const search = home.locator('input[aria-controls="home-session-search-results"]');
     await search.fill('before OLD after');
     await search.evaluate(input => input.setSelectionRange(7, 10));
-    await home.evaluate(snippets.capturePaste);
-    await home.evaluate(snippets.paste);
+    await home.evaluate(clipboard.capturePaste);
+    await home.evaluate(clipboard.paste);
     assert(await search.inputValue() === 'before NEW after', 'Plain input swallowed synthetic paste');
     await home.evaluate(() => document.execCommand('undo'));
     assert(await search.inputValue() === 'before OLD after', 'Plain input paste lost native undo');

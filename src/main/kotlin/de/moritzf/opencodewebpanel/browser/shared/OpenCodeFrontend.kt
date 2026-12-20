@@ -7,6 +7,7 @@ internal interface OpenCodeFrontend {
     val layout: OpenCodeLayoutScripts?
     val storage: OpenCodeStorageScripts
     val shortcuts: OpenCodeShortcutScripts
+    val clipboard: OpenCodeClipboardScripts
 
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 

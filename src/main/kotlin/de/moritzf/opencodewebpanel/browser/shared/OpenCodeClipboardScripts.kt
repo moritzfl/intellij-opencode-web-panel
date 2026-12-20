@@ -4,26 +4,43 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.e
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
-internal object OpenCodeClipboardScripts {
-    fun buildDispatchDroppedFilesScript(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        textPlain: List<String> = emptyList(),
-        enabled: Boolean = true,
-        batchId: String? = null,
-        resultCallback: String? = null,
-        focusPrompt: Boolean = false,
-    ): String? =
-        buildDispatchDroppedFilesScriptAtPage(
-            files,
-            textPlain,
-            enabled,
-            batchId,
-            resultCallback,
-            focusPrompt,
-            requiredPageUrl = null,
-        )
+/**
+ * Batch delivery, route checks and acknowledgement are shared. Each frontend resolves the paste
+ * field, the node receiving drops and the on-screen drop area. Only IDE-initiated text can request
+ * activation. Clipboard paste always stays with the captured field.
+ */
+internal abstract class OpenCodeClipboardScripts {
+    @get:Language("JavaScript") protected abstract val composerTarget: String
 
-    fun buildDispatchDroppedFilesScriptAtPage(
+    // A frontend may reuse one DOM node for different logical inputs. Compare its semantics
+    // without depending on any particular translated label or retaining the field's contents.
+    @Language("JavaScript")
+    private val pasteIdentity =
+        """
+        const pasteIdentity = target => target && JSON.stringify([
+          target.type, target.isContentEditable, target.inert, target.readOnly, target.disabled,
+          target.enterKeyHint, target.getAttribute('role'), target.getAttribute('aria-label'),
+        ]);
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    private val dropEvent =
+        """
+        const sendDrop = ({ dropTarget, area }, transfer, current) => {
+          const rect = area.getBoundingClientRect();
+          const options = { bubbles: true, cancelable: true, dataTransfer: transfer,
+            clientX: rect.left + rect.width / 2, clientY: rect.top + Math.min(20, rect.height / 2) };
+          dropTarget.dispatchEvent(new DragEvent('dragover', options));
+          if (!current()) return false;
+          const event = new DragEvent('drop', options);
+          dropTarget.dispatchEvent(event);
+          return event.defaultPrevented;
+        };
+        """
+            .trimIndent()
+
+    fun buildDispatchDroppedFilesScript(
         files: List<OpenCodeServerProtocol.DroppedFilePayload>,
         textPlain: List<String> = emptyList(),
         enabled: Boolean = true,
@@ -41,12 +58,13 @@ internal object OpenCodeClipboardScripts {
                     "{ name: '${escapeJavaScript(file.name)}', mime: '${escapeJavaScript(file.mime)}', lastModified: ${file.lastModified}, base64: '${escapeJavaScript(file.base64)}' }"
                 entry
             }
+        fun isReference(text: String) =
+            text.startsWith("file:") && !text.contains('\n') && !text.contains('\r')
+        val needsPasteTarget = textEntries.any { !isReference(it) }
         val textDrops =
             textEntries.joinToString("\n") { text ->
-                val isStandaloneFileReference =
-                    text.startsWith("file:") && !text.contains('\n') && !text.contains('\r')
                 val drop =
-                    if (isStandaloneFileReference) {
+                    if (isReference(text)) {
                         "results.push(dispatchDrop((transfer) => transfer.setData('text/plain', '${escapeJavaScript(text)}')));"
                     } else {
                         "results.push(dispatchPaste('${escapeJavaScript(text)}'));"
@@ -115,25 +133,19 @@ internal object OpenCodeClipboardScripts {
                 report(false);
                 return;
               }
-              const solidTarget = Array.from(document.querySelectorAll(
-                '[data-component="prompt-input"][contenteditable="true"], [data-component="composer-editor"][contenteditable="true"], [data-slot="composer-editor"][contenteditable="true"]',
-              ))
-                .find((element) => {
-                  const style = window.getComputedStyle(element);
-                  return element.isConnected && style.display !== 'none' && style.visibility !== 'hidden';
-                });
-              const runePrompt = document.querySelector('textarea[aria-label="Prompt"], textarea[aria-label="Text input"]');
-              const runeCanvas = document.querySelector('canvas[data-rune-canvas]');
-              const target = solidTarget || runePrompt || runeCanvas;
-              const dropTarget = runeCanvas || target;
-              if (!target || !dropTarget) {
+              $composerTarget
+              $dropEvent
+              const route = location.href;
+              const destination = resolveComposer($needsPasteTarget);
+              if (!destination || ($needsPasteTarget && !destination.target)) {
                 report(false);
                 return;
               }
-              const dropPoint = () => {
-                const composer = document.querySelector('#composer');
-                const rect = (composer || dropTarget).getBoundingClientRect();
-                return { clientX: rect.left + rect.width / 2, clientY: rect.top + Math.min(20, rect.height / 2) };
+              const { target, dropTarget, area } = destination;
+              const current = () => {
+                if (route !== location.href) return false;
+                const now = resolveComposer();
+                return now?.dropTarget === dropTarget && now.area === area && (!target || now.target === target);
               };
               const decode = (base64) => {
                 const binary = atob(base64);
@@ -144,18 +156,13 @@ internal object OpenCodeClipboardScripts {
                 return bytes;
               };
               const dispatchDrop = (fill) => {
+                if (!current()) return false;
                 const transfer = new DataTransfer();
                 fill(transfer);
-                const options = { bubbles: true, cancelable: true, dataTransfer: transfer, ...dropPoint() };
-                dropTarget.dispatchEvent(new DragEvent('dragover', options));
-                const event = new DragEvent('drop', options);
-                dropTarget.dispatchEvent(event);
-                if (focusPrompt) {
-                  requestAnimationFrame(() => { if (document.contains(target)) target.focus(); });
-                }
-                return event.defaultPrevented;
+                return sendDrop(destination, transfer, current);
               };
               const dispatchPaste = (text) => {
+                if (!current()) return false;
                 const transfer = new DataTransfer();
                 transfer.setData('text/plain', text);
                 const event = new ClipboardEvent('paste', {
@@ -164,25 +171,22 @@ internal object OpenCodeClipboardScripts {
                   clipboardData: transfer,
                 });
                 target.dispatchEvent(event);
-                if (focusPrompt) {
-                  requestAnimationFrame(() => { if (document.contains(target)) target.focus(); });
-                }
                 return event.defaultPrevented;
               };
               const results = [];
               $textDrops
               $fileDrop
               const accepted = results.length > 0 && results.every(Boolean);
+              if (focusPrompt) {
+                requestAnimationFrame(() => { if (target && current()) target.focus(); });
+              }
               report(accepted);
             })();
         """
         return script.trimIndent()
     }
 
-    fun buildCaptureClipboardPasteScript(batchId: String, enabled: Boolean): String? =
-        buildCaptureClipboardPasteScriptAtPage(batchId, enabled, requiredPageUrl = null)
-
-    fun buildCaptureClipboardPasteScriptAtPage(
+    fun buildCaptureClipboardPasteScript(
         batchId: String,
         enabled: Boolean,
         requiredPageUrl: String? = null,
@@ -197,9 +201,11 @@ internal object OpenCodeClipboardScripts {
             """
             (() => {
               $routeGuard
+              $pasteIdentity
               const id = '${escapeJavaScript(batchId)}';
               const targets = window.__opencodeIntellijPasteTargets ||= new Map();
-              targets.set(id, { target: document.activeElement, href: location.href });
+              const target = document.activeElement;
+              targets.set(id, { target, identity: pasteIdentity(target), href: location.href });
               // A navigation, rejected file, or stopped renderer may never deliver the completion.
               window.setTimeout(() => targets.delete(id), 30000);
             })();
@@ -207,27 +213,8 @@ internal object OpenCodeClipboardScripts {
         return script.trimIndent()
     }
 
+    /** Only `native` can be replayed. A partial batch or changed input is terminal. */
     fun buildClipboardPasteScript(
-        files: List<OpenCodeServerProtocol.DroppedFilePayload>,
-        text: String?,
-        fileReferences: List<String>,
-        batchId: String,
-        resultCallback: String?,
-        enabled: Boolean,
-        nativeFallback: Boolean = false,
-    ): String? =
-        buildClipboardPasteScriptAtPage(
-            files,
-            text,
-            fileReferences,
-            batchId,
-            resultCallback,
-            enabled,
-            nativeFallback,
-            requiredPageUrl = null,
-        )
-
-    fun buildClipboardPasteScriptAtPage(
         files: List<OpenCodeServerProtocol.DroppedFilePayload>,
         text: String?,
         fileReferences: List<String>,
@@ -260,8 +247,11 @@ internal object OpenCodeClipboardScripts {
               const captured = targets?.get(batchId);
               targets?.delete(batchId);
               $routeGuard
+              $pasteIdentity
               const target = captured?.target;
-              if (!target?.isConnected || captured.href !== location.href || document.activeElement !== target) {
+              const current = () => target?.isConnected && captured.href === location.href &&
+                document.activeElement === target && captured.identity === pasteIdentity(target);
+              if (!current()) {
                 report('stale');
                 return;
               }
@@ -269,9 +259,10 @@ internal object OpenCodeClipboardScripts {
                 report('native');
                 return;
               }
-              const composer = target.matches(
-                '[data-component="prompt-input"][contenteditable="true"], [data-component="composer-editor"][contenteditable="true"], [data-slot="composer-editor"][contenteditable="true"], textarea[aria-label="Prompt"], textarea[aria-label="Text input"]'
-              );
+              $composerTarget
+              $dropEvent
+              const destination = resolveComposer();
+              const composer = target === destination?.target;
               const editable = target.isContentEditable ||
                 ((target instanceof HTMLTextAreaElement ||
                   (target instanceof HTMLInputElement && /^(text|search|url|tel|email|password)$/.test(target.type))) &&
@@ -291,24 +282,25 @@ internal object OpenCodeClipboardScripts {
               }
               let handled = false;
               let rejected = false;
-              const dropTarget = document.querySelector('canvas[data-rune-canvas]') || target;
-              const dropPoint = () => {
-                const composer = document.querySelector('#composer');
-                const rect = (composer || dropTarget).getBoundingClientRect();
-                return { clientX: rect.left + rect.width / 2, clientY: rect.top + Math.min(20, rect.height / 2) };
+              const sameDestination = () => {
+                if (!current()) return false;
+                if (!composer) return true;
+                const now = resolveComposer();
+                return now?.target === target && now.dropTarget === destination.dropTarget && now.area === destination.area;
               };
               try {
                 for (const reference of references) {
+                  if (!sameDestination()) { report(handled ? 'rejected' : 'stale'); return; }
                   const transfer = new DataTransfer();
                   transfer.setData('text/plain', reference);
-                  const options = { bubbles: true, cancelable: true, dataTransfer: transfer, ...dropPoint() };
-                  dropTarget.dispatchEvent(new DragEvent('dragover', options));
-                  const event = new DragEvent('drop', options);
-                  dropTarget.dispatchEvent(event);
-                  if (!event.defaultPrevented) { report(handled ? 'rejected' : 'native'); return; }
+                  if (!sendDrop(destination, transfer, sameDestination)) {
+                    report(handled ? 'rejected' : sameDestination() ? 'native' : 'stale');
+                    return;
+                  }
                   handled = true;
                 }
                 if (entries.length || text !== null) {
+                  if (!sameDestination()) { report(handled ? 'rejected' : 'stale'); return; }
                   const transfer = new DataTransfer();
                   for (const entry of entries) {
                     const bytes = Uint8Array.from(atob(entry.base64), c => c.charCodeAt(0));
@@ -319,8 +311,9 @@ internal object OpenCodeClipboardScripts {
                   target.dispatchEvent(event);
                   if (event.defaultPrevented) handled = true;
                   else {
+                    if (!sameDestination()) { report(handled ? 'rejected' : 'stale'); return; }
                     let textAccepted = false;
-                    if (!entries.length && text !== null && document.activeElement === target) {
+                    if (!entries.length && text !== null) {
                       textAccepted = document.execCommand('insertText', false, text);
                       handled = textAccepted || handled;
                     }
