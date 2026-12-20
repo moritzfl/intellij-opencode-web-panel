@@ -6,6 +6,8 @@ import com.google.gson.JsonParser
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_REQUEST_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_PERMISSION_LIST_PATH
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.MESSAGE_PAGE_LIMIT
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.MESSAGE_PAGE_MAX
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.PERMISSION_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.QUESTION_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.buildServerRootUrl
@@ -54,10 +56,6 @@ internal object OpenCodeSessionApi {
             }
         return httpPostJson(url, basicAuthHeader, body, connectTimeoutMillis, readTimeoutMillis)
     }
-
-    private const val MESSAGE_PAGE_MAX = 40
-
-    private const val MESSAGE_PAGE_LIMIT = 50
 
     private data class SessionPage(
         val sessions: List<OpenCodeSessionSummary>,

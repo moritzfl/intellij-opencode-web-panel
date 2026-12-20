@@ -1,5 +1,5 @@
-// Real Rune projection and canvas input. Only the snapshot response is simulated: an imported
-// transcript carries the files a turn changed but has no Git snapshot objects on the test server.
+// Real Rune projection and canvas input. Supply missing Git snapshots for imported turns and
+// exercise both values of the Location's Code Mode flag without changing server configuration.
 async (page, { origin, workspace, authorization, snippets }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -55,16 +55,16 @@ async (page, { origin, workspace, authorization, snippets }) => {
         ])),
       idle(15),
     ];
-    const load = async (suffix, messages, settings = {}, diffs = true) => {
+    const load = async (suffix, messages, settings = {}, diffs = true, general = settings) => {
       step = 'load ' + suffix;
       const id = session.id + suffix;
       for (const msg of messages) msg.id += '_' + suffix;
       await post('/api/experimental/session/import', { location, info: { ...session, id }, messages });
-      await tab.addInitScript(({ settings, id }) => {
+      await tab.addInitScript(({ settings, general, id }) => {
         if (new URLSearchParams(location.search).get('session') !== id) return;
-        localStorage.setItem('opencode.global.dat:rune.settings', JSON.stringify({ showAgentPicker: true, ...settings }));
-        localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({ general: settings }));
-      }, { settings, id });
+        localStorage.setItem('opencode.global.dat:rune.settings', JSON.stringify(settings));
+        localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({ general }));
+      }, { settings, general, id });
       await tab.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
       await tab.locator('section[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 15000 });
       await tab.evaluate(() => {
@@ -179,6 +179,80 @@ async (page, { origin, workspace, authorization, snippets }) => {
     ], { timelineDetail: { edit: { placement: 'separate' } } });
     await diff(row('call_before'), 'before', main, 'call_before');
     await diff(row('call_after'), 'after', main, 'call_after');
+
+    expected = [];
+    const padding = Array.from({ length: 206 }, (_, i) => ({ ...reply(i + 1), content: [] }));
+    await load('paged', [user('original', 0), ...padding, user('later', 208),
+      reply(209, tool('call_paged', 'edit', main)), idle(211)]);
+    await diff(group('call_paged'), 'original', '', 'call_paged');
+
+    expected = [];
+    const placement = { timelineDetail: { tools: { placement: 'hidden' }, commentary: { placement: 'grouped' } } };
+    const last = reply(5, { type: 'text', text: 'Final answer.' }, tool('call_last', 'edit', main));
+    last.content.pop();
+    await load('placement', [
+      user('notes', 0), reply(1, tool('call_hidden', 'read', main), { type: 'text', text: 'Notes.' },
+        tool('call_notes', 'edit', main), { type: 'text', text: 'Additional work.' },
+        tool('call_more', 'edit', 'README.md')), idle(3),
+      user('final', 4), last, idle(7),
+    ], { showAgentPicker: true, ...placement }, true, { timelineDetail: {} });
+    await diff(group('msg_assistant1_placement-t0'), 'notes', '', 'call_notes,call_more');
+    await diff(group('call_last'), 'final', '', 'call_last');
+
+    const flags = '**/api/experimental/flag*';
+    let full = true;
+    await tab.route(flags, async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.data.full_codemode = full;
+      await route.fulfill({ response, json });
+    });
+    const execute = (tools = []) => {
+      const call = tool('call_script', 'execute', main, [change(literal)]);
+      call.state.input = { code: '/* fixture */' };
+      call.state.metadata.toolCalls = tools.map(name => ({
+        tool: name, status: 'completed', input: { path: main },
+        ...(name === 'edit' && { metadata: { files: [change(main)] } }),
+      }));
+      return call;
+    };
+    const scripts = tools => [
+      user('script', 0), reply(1, execute(tools), tool('call_direct', 'edit', 'CHANGELOG.md')), idle(3),
+    ];
+    expected = [];
+    await load('scripts', scripts([]));
+    // The feature flag arrives after the transcript. Mounting the second script file proves
+    // the UI has applied it before we exercise the shared stack.
+    await toggle(group('call_script'));
+    await diff(row('msg_assistant1_scripts-call_script-file-1'), 'script', literal, 'call_script');
+    await diff(row('call_direct'), 'script', 'CHANGELOG.md', 'call_direct');
+    await diff(group('call_script'), 'script', '', 'call_script,call_direct');
+    expected = [];
+    await load('inner', scripts(['edit']));
+    const projected = group('msg_assistant1_inner-call_script-f0');
+    await diff(projected, 'script', '', 'call_script,call_direct');
+    await toggle(projected);
+    await diff(row('msg_assistant1_inner-call_script-file-0'), 'script', main, 'call_script');
+    await diff(row('call_direct'), 'script', 'CHANGELOG.md', 'call_direct');
+    expected = [];
+    await load('unflattened', scripts(['read', 'edit']), { newCodeModeTimeline: false }, true,
+      { newCodeModeTimeline: true });
+    await toggle(group('call_script'));
+    await diff(row('msg_assistant1_unflattened-call_script-file-1'), 'script', literal, 'call_script');
+    await diff(group('call_script'), 'script', '', 'call_script,call_direct');
+    expected = [];
+    await load('cards', scripts(['read', 'edit']), { timelineDetail: { edit: { placement: 'separate' } } });
+    await diff(row('msg_assistant1_cards-call_script-file-1'), 'script', literal, 'call_script');
+    await diff(row('call_direct'), 'script', 'CHANGELOG.md', 'call_direct');
+    await toggle(group('call_script:call:0'), '');
+    full = false;
+    expected = [];
+    await load('flattened', scripts(['read', 'read', 'edit']));
+    await diff(group('call_script:call:0'), 'script', '', 'call_script,call_direct');
+    await toggle(group('call_script:call:0'));
+    await diff(row('call_script:call:1'), 'script', main, 'call_script');
+    await diff(row('call_direct'), 'script', 'CHANGELOG.md', 'call_direct');
+    await tab.unroute(flags);
 
     expected = [];
     const changed = ['src/Makefile', main, 'README.md', 'from-turn.md', 'five.md', literal];

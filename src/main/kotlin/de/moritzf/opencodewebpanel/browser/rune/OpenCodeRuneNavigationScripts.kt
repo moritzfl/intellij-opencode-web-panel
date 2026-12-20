@@ -110,8 +110,8 @@ internal object OpenCodeRuneNavigationScripts {
                   const session = sessionFromLocation();
                   if (!session) return;
                   resolveTimeline(session, hit, current).catch(() => null).then(target => {
-                    if (!current() || !hit.node.isConnected || !sameHit(hit, hitTest(point))) return;
-                    if (target) {
+                    if (!target || !current() || !hit.node.isConnected || !sameHit(hit, hitTest(point))) return;
+                    if (!target.native) {
                       finish(target.messageID, hit.path || '', target.partID, target.frontend);
                     } else if (hit.kind === 'summary') {
                       // Rune gives explorations and edits identical disclosure keys. A group

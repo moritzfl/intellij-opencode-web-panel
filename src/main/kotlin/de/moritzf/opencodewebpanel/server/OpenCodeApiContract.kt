@@ -51,6 +51,8 @@ internal object OpenCodeApiContract {
     const val CLI_PERMISSION_LIST_PATH = "/api/permission/request"
     const val CLI_FORM_LIST_PATH = "/api/form"
     const val CLI_FORM_REQUEST_LIST_PATH = "/api/form/request"
+    const val MESSAGE_PAGE_LIMIT = 50
+    const val MESSAGE_PAGE_MAX = 40
 
     private val formListRouteVersion = requireNotNull(SemVer.parseFromText("2.0.4"))
 

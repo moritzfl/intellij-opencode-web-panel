@@ -53,6 +53,9 @@ PY
 )"
   curl -fsu "$AUTH" "$BASE_URL$FORM_PATH?$LOCATION" -o "$WORKDIR/form.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
+  if node -e 'process.exit(/^v?2\.(\d+)\./i.exec(require(process.argv[1]).version)?.[1] >= 6 ? 0 : 1)' "$WORKDIR/status.json"; then
+    curl -fsu "$AUTH" "$BASE_URL/api/experimental/flag?$LOCATION" -o "$WORKDIR/flags.json"
+  fi
   node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
 import { readFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
@@ -80,6 +83,7 @@ const operations = [
   ['/api/session/{sessionID}/message', 'get'],
   ['/api/session/{sessionID}/message/{messageID}', 'get'],
   ['/api/model', 'get'],
+  ...(rune ? [['/api/experimental/flag', 'get', 'experimental.flag.get']] : []),
   ['/api/session/{sessionID}/diff', 'get'],
   ['/api/vcs/diff', 'get'],
   ['/api/session/{sessionID}/prompt', 'post'],
@@ -132,6 +136,12 @@ if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
+if (rune) {
+  const flags = load('flags');
+  if (flags.location?.directory !== directory || typeof flags.data?.full_codemode !== 'boolean') {
+    failures.push('/api/experimental/flag changed Location or full_codemode shape');
+  }
+}
 const project = load('location')?.project;
 if (shared && (!project?.id || typeof project.canonical !== 'string')) {
   failures.push('/api/location did not identify its project and canonical checkout');
@@ -154,7 +164,7 @@ if (failures.length) {
   for (const failure of failures) console.error(`FAIL: ${failure}`);
   process.exit(1);
 }
-console.log(`OK: CLI 2.x ${operations.length} operations, 6 live response roots; OpenCode ${status.version}`);
+console.log(`OK: CLI 2.x ${operations.length} operations, ${rune ? 7 : 6} live response roots; OpenCode ${status.version}`);
 JS
   exit 0
 fi
