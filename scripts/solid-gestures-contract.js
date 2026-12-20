@@ -3,6 +3,7 @@
 async (first, { origin, workspace, authorization, serverKey, snippets, version, classicSessionID }) => {
   const context = await first.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
+    viewport: { width: 1540, height: 920 },
   });
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
@@ -102,5 +103,56 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version, 
     assert(await page.evaluate(() => window.__fileCalls.every(call => call.href === 'README.md' && call.markdown) &&
       window.__codeCalls.every(ref => ref === 'src/Main.kt:L1') && !window.__diffCalls.length),
     'Solid gesture changed its original destination');
+
+    const sidebar = page.locator('[data-slot="session-review-v2-sidebar"]:visible');
+    const changes = sidebar.locator('[data-component="select-v2"]');
+    const review = page.locator('[role="tabpanel"]:visible button:has(use[href="#opencode-v2-icon-review"])');
+    if (!await changes.count() && !await review.count()) {
+      await page.locator(classicSessionID ? 'button[aria-controls="review-panel"]:visible' :
+        '[data-slot="session-review-toggle"]:visible').first().click();
+    }
+    await changes.or(review).first().waitFor();
+    if (!await changes.count()) await review.first().click();
+    const file = 'x\u202especial.md';
+    const special = sidebar.locator(`[data-item-path="${file}"], [data-slot="file-tree-v2-row"][data-path="${file}"]`);
+    await special.click({ modifiers: ['Alt'] });
+    const name = page.locator('[data-slot="session-review-v2-file-name"]:visible').filter({ hasText: 'special.md' });
+    await name.waitFor();
+    assert(await name.textContent() === file, 'Native Review changed the literal title');
+    // A selected row can change a frame before the preview. Neither handler may
+    // reinterpret a conflicting title, an unmounted selection or two selected rows.
+    const native = await special.evaluate(row => {
+      const title = document.querySelector('[data-slot="session-review-v2-file-name"]');
+      const root = row.getRootNode();
+      const pierre = row.hasAttribute('data-item-path');
+      const other = root.querySelector(pierre ? '[data-item-path="README.md"]' :
+        '[data-slot="file-tree-v2-row"][data-path="README.md"]');
+      const key = pierre ? 'aria-selected' : 'data-selected';
+      const select = (el, active) => {
+        if (pierre) el.setAttribute(key, String(active));
+        else el.toggleAttribute(key, active);
+      };
+      let native = 0;
+      const count = event => { native++; event.preventDefault(); event.stopImmediatePropagation(); };
+      title.addEventListener('click', count, true);
+      const text = title.firstChild, label = text.data;
+      text.data = 'README.md';
+      title.click();
+      text.data = label;
+      select(row, false);
+      title.click();
+      select(row, true);
+      select(other, true);
+      title.click();
+      select(other, false);
+      title.removeEventListener('click', count, true);
+      return native;
+    });
+    assert(native === 3, 'Solid claimed a conflicting wide preview');
+    await name.click();
+    await page.waitForFunction(() => window.__diffCalls.length > 0);
+    assert(await page.evaluate(file => window.__diffCalls.length === 1 && window.__fileCalls.length === 2 &&
+      window.__diffCalls[0].filePath === file && window.__diffCalls[0].vcsMode === 'working', file),
+    'Review preview lost a literal direction mark or delivered duplicate navigation');
   } finally { await context.close(); }
 }

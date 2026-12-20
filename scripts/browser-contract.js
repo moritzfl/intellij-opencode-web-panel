@@ -1297,9 +1297,17 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         window.__diffCalls.length === before, before) &&
         !await markdownLink('src/Main.kt').count(),
       'Pierre files also opened a native preview or lost the full literal path');
+      await file.click({ modifiers: ['Alt'] });
+      const title = page.locator('[data-slot="artifact-filename"][title="src/Main.kt"]:visible');
+      await title.waitFor();
+      await title.click();
+      assert(await page.evaluate(before => window.__fileCalls.length === 4 &&
+        window.__fileCalls.at(-1)?.href === 'src/Main.kt' && window.__fileCalls.at(-1)?.literal &&
+        window.__diffCalls.length === before, before), 'Files preview did not open only its literal editor path');
+      await title.click({ modifiers: ['Alt'] });
       await readme.click({ modifiers: ['Alt'] });
       await markdownLink('src/Main.kt').waitFor();
-      assert(await page.evaluate(() => window.__fileCalls.length === 3), 'Modified Pierre preview was intercepted');
+      assert(await page.evaluate(() => window.__fileCalls.length === 4), 'Modified Pierre preview was intercepted');
     } else {
       const folder = page.locator('[data-slot="file-tree-v2-row"][data-path="src"]');
       await folder.click();

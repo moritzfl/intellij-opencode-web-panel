@@ -151,6 +151,7 @@ try {
     : '{}');
   await writeFile(path.join(workspace, 'README.md'), '# Browser contract\n\nOriginal.\n');
   await writeFile(path.join(workspace, 'nested/README.md'), '# Nested note\n');
+  await writeFile(path.join(workspace, 'x\u202especial.md'), 'Original\n');
   await writeFile(path.join(workspace, 'src/Main.kt'), 'fun main() = Unit\n');
   await run('git', ['init', '-q', '-b', 'main'], { cwd: workspace });
   await run('git', ['add', '.'], { cwd: workspace });
@@ -202,6 +203,9 @@ try {
   if (!version) throw new Error('OpenCode version missing from JSON identity');
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
   if (!rune) {
+    // Solid displays these characters literally and also uses direction controls as
+    // decoration on certain tool paths. Only the latter should be removed.
+    await writeFile(path.join(workspace, 'x\u202especial.md'), 'Changed\n');
     if (legacy) snippets.diffs = snippets.classicDiffs;
     else if (version[1] === 0 && version[2] < 22) snippets.diffs = snippets.layoutDiffs;
     else if (version[1] < 2) snippets.diffs = snippets.extensionDiffs;

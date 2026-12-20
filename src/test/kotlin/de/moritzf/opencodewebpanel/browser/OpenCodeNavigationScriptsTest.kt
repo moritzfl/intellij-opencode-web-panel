@@ -36,8 +36,9 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeSolidFrontend.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
 
-        // Files previews expose their path as separate title spans.
-        assertTrue(script.contains("reviewV2FileLink(target)"))
+        // Preview titles must agree with the selected file on both native trees.
+        assertTrue(script.contains("previewFile(target)"))
+        assertTrue(script.contains("artifact-filename"))
         assertTrue(script.contains("session-review-v2-file-title"))
         assertTrue(script.contains("session-review-v2-file-name"))
         assertTrue(script.contains("session-review-v2-file-path"))

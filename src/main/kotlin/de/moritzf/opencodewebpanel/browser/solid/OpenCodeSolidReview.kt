@@ -13,7 +13,7 @@ internal object OpenCodeSolidReview {
     private val extensionStore = requireNotNull(SemVer.parseFromText("2.0.22"))
     private val pluginStore = requireNotNull(SemVer.parseFromText("2.2.0"))
 
-    /** Both the compact accordion and the original Review panel expose a literal row key. */
+    /** Shared by the source and diff handlers so a stale preview can never switch destinations. */
     @Language("JavaScript")
     const val REVIEW_ROW_JS =
         """
@@ -27,6 +27,39 @@ internal object OpenCodeSolidReview {
           if (!trigger?.querySelector('[data-slot="session-review-trigger-content"]') ||
               trigger.getAttribute('data-key') !== path) return null;
           return { panel, path, trigger };
+        };
+        // The wide preview and tree are siblings. Cross-check the displayed title against
+        // the one selected file in this panel, including Pierre's open shadow tree.
+        const previewFile = start => {
+          const element = start?.closest?.('[data-slot="session-review-v2-file-title"], [data-slot="artifact-filename"]');
+          const preview = element?.closest('[data-slot="session-review-v2-preview"]');
+          const sidebar = preview?.closest('[data-component="session-review-v2"]')
+            ?.querySelector('[data-slot="session-review-v2-sidebar"]');
+          if (!sidebar) return null;
+          const selected = [...sidebar.querySelectorAll('[data-slot="file-tree-v2-row"][data-selected][data-path]')];
+          for (const host of sidebar.querySelectorAll('file-tree-container')) {
+            if (host.shadowRoot) selected.push(...host.shadowRoot.querySelectorAll(
+              'button[role="treeitem"][aria-selected="true"][data-item-path]'));
+          }
+          const row = selected[0];
+          if (selected.length !== 1 || row.hasAttribute('aria-expanded') ||
+              (row.hasAttribute('data-item-path') && row.getAttribute('data-item-type') !== 'file')) return null;
+          const href = row.getAttribute('data-path') ?? row.getAttribute('data-item-path');
+          if (!href || href.endsWith('/') || href.includes('\0')) return null;
+          const review = !!sidebar.querySelector('[data-component="select-v2"]');
+          if (element.matches('[data-slot="artifact-filename"]')) {
+            if (review || !element.closest('[data-slot="artifact-toolbar"]') ||
+                element.getAttribute('title') !== href) return null;
+            const name = element.querySelector('[data-slot="artifact-filename-name"]')?.textContent;
+            const dir = element.querySelector('[data-slot="artifact-filename-directory"]')?.textContent || '';
+            if (!name || dir + name !== href) return null;
+          } else {
+            if (!element.closest('[data-slot="session-review-v2-file-header"]')) return null;
+            const name = element.querySelector('[data-slot="session-review-v2-file-name"]')?.textContent;
+            const dir = element.querySelector('[data-slot="session-review-v2-file-path"]')?.textContent || '';
+            if (!name || dir + name !== href) return null;
+          }
+          return { element, row, href, sidebar, review, literal: true };
         };
         """
 

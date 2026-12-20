@@ -117,6 +117,7 @@ MARKERS_COMMON=(
   'session-review-v2-file-name'
   'session-review-v2-file-path'
   'session-review-v2-sidebar'
+  'session-review-v2-preview'
   'session-review-v2-sidebar-header'
   'session-review-v2-file-header'
   'file-tree-v2-row'
@@ -242,9 +243,13 @@ try {
   if [ "$LEVEL" -ge 301 ]; then
     MARKERS_V2+=('collapsed-tool-group' 'session-turn-diffs')
   fi
+  if [ "$LEVEL" -ge 404 ]; then
+    MARKERS_V2+=('file-tree-container' 'data-item-path' 'data-item-type'
+      'artifact-toolbar' 'artifact-filename' 'artifact-filename-directory' 'artifact-filename-name')
+  fi
   if [ "$LEVEL" -ge 500 ]; then
     MARKERS_V2+=(
-      'file-tree-container' 'data-item-path' 'data-item-type' 'search-list-results' 'search-list-row'
+      'search-list-results' 'search-list-row'
       'command.palette' 'mod+k' 'mod+shift+p' 'input.focus' 'ctrl+l'
       'session.search' 'mod+f' 'prompt.mode.toggle' 'mod+shift+x' 'mcp.toggle' 'mod+;'
       'message.previous' 'mod+alt+[' 'message.next' 'mod+alt+]'
