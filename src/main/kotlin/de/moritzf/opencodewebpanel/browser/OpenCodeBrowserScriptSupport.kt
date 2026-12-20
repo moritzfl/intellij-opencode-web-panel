@@ -51,6 +51,28 @@ internal object OpenCodeBrowserScriptSupport {
         """
             .trimIndent()
 
+    /**
+     * Diff capture can stop propagation before the file listener sees a newer gesture. Register
+     * once, ahead of either handler, so pending Markdown reads cannot reopen an older target.
+     */
+    @Language("JavaScript")
+    val LINK_INTENT_JS =
+        """
+        const linkIntent = window.__opencodeIntellijLinkIntent ||= { generation: 0 };
+        if (!linkIntent.installed) {
+          linkIntent.installed = true;
+          const invalidate = () => { linkIntent.generation++; };
+          for (const type of ['pointerdown', 'click', 'popstate', 'hashchange', 'pagehide']) {
+            window.addEventListener(type, invalidate, true);
+          }
+          window.addEventListener('keydown', event => {
+            if (['Tab', 'Enter', ' ', 'Escape'].includes(event.key)) invalidate();
+          }, true);
+          window.addEventListener('blur', invalidate);
+        }
+        """
+            .trimIndent()
+
     /** Initial scan once; MutationObservers pass only added subtrees thereafter. */
     @Language("JavaScript")
     val VISIT_MATCHING_ELEMENTS_JS =

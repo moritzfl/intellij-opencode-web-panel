@@ -173,7 +173,7 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildFileLinkHandlerScript(
                         directory,
                         enabled = true,
-                        openFileCallback = "window.__fileCalls.push({href: rawHref, partID})",
+                        openFileCallback = "window.__fileCalls.push(JSON.parse(payload))",
                     ),
                 "runeFiles" to
                     OpenCodeBrowserSnippets.buildFileLinkHandlerScript(

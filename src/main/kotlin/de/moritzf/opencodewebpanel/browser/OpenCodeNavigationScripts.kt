@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser
 
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.DECODE_ROUTE_DIRECTORY_JS
+import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.POINTER_CURSOR_KIT_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptSupport.escapeJavaScript
@@ -14,6 +15,72 @@ internal object OpenCodeNavigationScripts {
               const locatorAtStart = new RegExp('^[ \\t]*(' + locator + ')', 'i');
               const locatorAtEnd = new RegExp(locator + '$', 'i');
     """
+
+    /** Older trees and filtered results use data-path. Pierre retargets events to its host. */
+    @Language("JavaScript")
+    private const val TREE_ROW_JS =
+        """
+              const treeRow = (event) => {
+                const host = event.target;
+                let row = host?.closest?.('[data-slot="file-tree-v2-row"]');
+                let path = row?.getAttribute('data-path');
+                let directory = row?.hasAttribute('aria-expanded');
+                if (host?.matches?.('file-tree-container')) {
+                  const nodes = event.composedPath();
+                  row = nodes.find(node => node.matches?.('button[role="treeitem"][data-item-path]'));
+                  if (!row || row.getRootNode() !== host.shadowRoot ||
+                      nodes.slice(0, nodes.indexOf(row)).some(node =>
+                        node.matches?.('button, a, input, [role="button"], [contenteditable="true"]'))) return null;
+                  path = row.getAttribute('data-item-path');
+                  const type = row.getAttribute('data-item-type');
+                  if (type !== 'file' && type !== 'folder') return null;
+                  directory = type === 'folder';
+                  if (directory !== row.hasAttribute('aria-expanded')) return null;
+                }
+                if (!row?.isConnected || !path || (!directory && path.endsWith('/')) ||
+                    path.includes('\0')) return null;
+                const sidebar = host.closest('[data-slot="session-review-v2-sidebar"]');
+                if (!sidebar) return null;
+                const review = !!sidebar.querySelector('[data-component="select-v2"]');
+                return { element: row, href: path + (directory && !path.endsWith('/') ? '/' : ''),
+                  directory, sidebar, review, literal: true };
+              };
+        """
+
+    /**
+     * Preserve modifier intent until click without stopping pointer events on prose or controls.
+     */
+    @Language("JavaScript")
+    private const val LOCAL_POINTER_JS =
+        """
+              const trackLocalPointer = (resolve) => {
+                let pointer = null;
+                const modified = event => event.altKey || event.ctrlKey || event.metaKey;
+                const matches = event => pointer && (event.pointerId == null ||
+                  pointer.id == null || pointer.id === event.pointerId);
+                window.addEventListener('pointerdown', event => {
+                  pointer = { id: event.pointerId, route: location.href, target: resolve(event),
+                    native: modified(event) || event.isPrimary === false || event.button !== 0 ||
+                      event.defaultPrevented };
+                }, true);
+                const note = event => {
+                  if (matches(event) && (modified(event) || event.isPrimary === false ||
+                      event.type === 'pointercancel')) pointer.native = true;
+                };
+                window.addEventListener('pointermove', note, true);
+                window.addEventListener('pointerup', note, true);
+                window.addEventListener('pointercancel', note, true);
+                window.addEventListener('blur', () => { if (pointer) pointer.native = true; });
+                return (event, target) => {
+                  if (event.type === 'keydown' || (event.type === 'click' &&
+                      event.detail === 0 && !event.pointerType)) return true;
+                  const accepted = matches(event) && !pointer.native && pointer.route === location.href &&
+                    pointer.target?.element === target.element && pointer.target?.href === target.href;
+                  if (event.type === 'click') pointer = null;
+                  return accepted;
+                };
+              };
+        """
 
     fun buildShortcutDispatchScript(
         newLayoutKeybinds: List<String>,
@@ -232,10 +299,10 @@ internal object OpenCodeNavigationScripts {
               const extractRef = (codeEl) => {
                 if (!codeEl.closest('[data-component="markdown"]')) return '';
                 if (codeEl.closest('pre') || codeEl.closest('a')) return '';
-                const text = (codeEl.textContent || '').trim();
+                const text = codeEl.textContent || '';
                 const kind = codeEl.getAttribute('data-inline-code-kind');
                 if (kind === 'url') return '';
-                if (kind === 'path') {
+                if (kind === 'path' || /^(?:\.{1,2}\/)?(?:[\w.-]+\/)+(?:[A-Z][\w.-]*)?$/.test(text)) {
                   return text.length > 0 && text.length <= 512 ? withAdjacentLocator(text, codeEl) : '';
                 }
                 if (!looksLikeCodeRef(text)) return '';
@@ -312,12 +379,20 @@ internal object OpenCodeNavigationScripts {
                 }
                 return '';
               };
+              $$LOCAL_POINTER_JS
+              const codeTarget = (event) => {
+                const code = event.target?.closest?.('code') || codeBesideLocator(event);
+                const ref = (!inOutput(event.target) && code && extractRef(code)) || fileLocAtEvent(event);
+                return { element: code || event.target, href: ref };
+              };
+              const plainCodePointer = trackLocalPointer(codeTarget);
               document.addEventListener('click', (event) => {
                 if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
                     (typeof event.button === 'number' && event.button !== 0)) return;
-                const code = (event.target && event.target.closest && event.target.closest('code')) || codeBesideLocator(event);
-                const ref = (!inOutput(event.target) && code && extractRef(code)) || fileLocAtEvent(event);
-                if (!ref) return;
+                if (window.getSelection()?.isCollapsed === false) return;
+                const target = codeTarget(event);
+                const ref = target.href;
+                if (!ref || !plainCodePointer(event, target)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 $${openCodeCallback};
@@ -368,7 +443,10 @@ internal object OpenCodeNavigationScripts {
             (() => {
               if (window.__opencodeIntellijFileLinksInstalled) return;
               window.__opencodeIntellijFileLinksInstalled = true;
+              $$LINK_INTENT_JS
               $$SOURCE_LOCATOR_JS
+              $$TREE_ROW_JS
+              $$LOCAL_POINTER_JS
               const directory = '$${directory}';
               const explicitProtocol = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
               const supportedFileProtocol = /^(file|sandbox):/i;
@@ -394,32 +472,12 @@ internal object OpenCodeNavigationScripts {
                 if (!path) return false;
                 if (path === '/' || path === '') return true;
                 if (/^\/server(?:\/|[/?#]|$)/.test(path)) return true;
-                if (/^\/new-session(?:\/|[/?#]|$)/.test(path)) return true;
+                if (/^\/(?:new-session|settings|chat)(?:[/?#]|$)/.test(path)) return true;
                 const match = /^\/([^/?#]+)(?:\/session(?:[/?#]|$)|[/?#]|$)/.exec(path);
                 if (!match) return false;
                 return absoluteFilePath.test(decodeRouteDirectory(match[1]));
               };
-              const looksLikeFilePath = (value) => {
-                if (!value) return false;
-                const text = value.trim();
-                return text.length > 0 && text.length < 512 && !/\s/.test(text) && /[./\\]/.test(text);
-              };
-              const inferredFileLink = (link) => {
-                const row = link.closest ? link.closest('tr') : null;
-                const cell = link.closest ? link.closest('td,th') : null;
-                if (!row || !cell) return '';
-                const cells = Array.from(row.children);
-                const index = cells.indexOf(cell);
-                if (index <= 0) return '';
-                for (const candidate of cells.slice(0, index).reverse()) {
-                  const text = (candidate.textContent || '').trim();
-                  if (looksLikeFilePath(text)) return text;
-                }
-                return '';
-              };
-              let lastOpenedHref = '';
-              let lastOpenedAt = 0;
-              const cleanDisplayedPath = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+              const cleanDisplayedPath = (value) => (value || '').replace(/[\u202A-\u202E]/g, '');
               // Durable slot only — no locale-specific aria/title labels.
               const changedFileButtonSelector = '[data-slot="session-review-view-button"]';
               const changedFileButtonLink = (target) => {
@@ -435,15 +493,15 @@ internal object OpenCodeNavigationScripts {
                 if (!fileName) return '';
                 return directory ? directory.replace(/[\\/]?$/, '/') + fileName : fileName;
               };
-              // The v2 desktop review panel replaces the per-file "open" button with a sidebar
-              // tree and preview. The sidebar rows (button[data-path]) are the SPA's own preview
-              // navigation, so hijacking them would break it; the safe "open in IDE" surface is the
-              // non-interactive preview header file name/path (session-review-v2-file-*).
+              // The Files preview header opens source. Changes belongs to the diff handler,
+              // including when that handler is disabled or rejects a stale click.
               const reviewV2FileButtonSelector = '[data-slot="session-review-v2-file-title"]';
               const reviewV2FileSelector = reviewV2FileButtonSelector + ', [data-slot="session-review-v2-file-name"], [data-slot="session-review-v2-file-path"]';
               const reviewV2FileLink = (target) => {
                 const title = target && target.closest ? target.closest(reviewV2FileSelector) : null;
                 if (!title) return '';
+                if (title.closest('[data-component="session-review-v2"]')?.querySelector(
+                    '[data-slot="session-review-v2-sidebar"] [data-component="select-v2"]')) return '';
                 const header = (title.closest && title.closest('[data-slot="session-review-v2-file-header"]')) || title;
                 const fileName = cleanDisplayedPath(header.querySelector ? header.querySelector('[data-slot="session-review-v2-file-name"]')?.textContent : '');
                 if (!fileName) return '';
@@ -455,21 +513,19 @@ internal object OpenCodeNavigationScripts {
                 const last = (path.split(/[\\/]/).filter(Boolean).pop() || '').replace(locatorAtEnd, '');
                 return /\.[a-zA-Z0-9]{1,8}$/.test(last);
               };
-              const isLocalFileLink = (href) => {
-                if (!href || href.startsWith('#')) return false;
+              const isLocalFileLink = (href, local = false) => {
+                if (!href || /^[#?]/.test(href)) return false;
                 if (isOpenCodeAppRoute(href)) return false;
                 if (/^(\\\\|[A-Za-z]:[\\/])/.test(href)) return true;
-                if (href.startsWith('/') && !href.startsWith('//')) return lastSegmentLooksLikeFile(href);
-                if (explicitProtocol.test(href)) return supportedFileProtocol.test(href);
+                if (href.startsWith('/') && !href.startsWith('//')) return local || lastSegmentLooksLikeFile(href);
+                if (explicitProtocol.test(href)) return supportedFileProtocol.test(href) ||
+                  (local && /^[\w.-]+\.[\w-]+:L?\d+(?::\d+)?(?:#L?\d+)?$/i.test(href));
                 if (href.startsWith('./') || href.startsWith('../')) return true;
                 return !href.startsWith('//') && !href.includes('://');
               };
-              const openFileInIde = (rawHref, partID) => {
-                const now = Date.now();
-                if (rawHref === lastOpenedHref && now - lastOpenedAt < 750) return;
-                lastOpenedHref = rawHref;
-                lastOpenedAt = now;
+              const openFileInIde = (rawHref, partID, literal = false, markdown = false) => {
                 partID = partID || '';
+                const payload = JSON.stringify({ href: rawHref, basePath: directory, partID, literal, markdown });
                 $${openFileAction};
               };
               const toolOpenIconSelector = '[data-slot="opencode-intellij-open-file"]';
@@ -494,47 +550,46 @@ internal object OpenCodeNavigationScripts {
               const toolOpenIconLink = (target) => {
                 const icon = closestElement(target, toolOpenIconSelector);
                 if (!icon) return '';
-                const stored = icon.getAttribute('data-href');
-                if (stored) return stored;
                 const root = closestElement(icon, toolOpenRootSelector);
-                return pathFromToolRoot(root);
+                const href = pathFromToolRoot(root);
+                return href === icon.getAttribute('data-href') &&
+                  partIdOf(root) === icon.getAttribute('data-part-id') ? href : '';
               };
-              const filesBrowserRow = (node) => {
-                const row = closestElement(node, '[data-slot="file-tree-v2-row"]');
-                if (!row) return null;
-                const path = row.getAttribute('data-path') || '';
-                if (!path) return null;
-                const sidebar = row.closest('[data-slot="session-review-v2-sidebar"]');
-                if (!sidebar || sidebar.querySelector('[data-component="select-v2"]')) return null;
-                return row;
+              const filesBrowserRow = (event) => {
+                const tree = treeRow(event);
+                if (tree) return tree.review && !tree.directory ? null : tree;
+                const row = event.target?.closest?.('button[data-slot="search-list-row"][role="option"]');
+                const list = row?.closest('[data-slot="search-list-results"][role="listbox"]');
+                if (!list?.id.endsWith('-list') || !row.querySelector('[data-component="file-icon"]')) return null;
+                // Palette IDs contain the encoded full file key, even for equal basenames.
+                const prefix = list.id.slice(0, -5) + '-file%3A';
+                if (!row.id.startsWith(prefix)) return null;
+                try {
+                  const href = decodeURIComponent(row.id.slice(prefix.length));
+                  return href && !href.endsWith('/') ? { element: row, href, literal: true } : null;
+                } catch (_) { return null; }
               };
-              const resolveFileOpenTarget = (target, changedButtonOnly) => {
+              const resolveFileOpenTarget = (event) => {
+                const target = event.target;
                 const iconHref = toolOpenIconLink(target);
                 if (iconHref) {
                   return { element: closestElement(target, toolOpenIconSelector), href: iconHref };
                 }
-                if (!changedButtonOnly) {
-                  const filesRow = filesBrowserRow(target);
-                  if (filesRow) {
-                    const path = filesRow.getAttribute('data-path') || '';
-                    const directory = filesRow.hasAttribute('aria-expanded');
-                    return { element: filesRow, href: path + (directory && !path.endsWith('/') ? '/' : '') };
-                  }
-                }
+                const filesRow = filesBrowserRow(event);
+                if (filesRow) return filesRow;
                 const changedFileHref = changedFileButtonLink(target);
                 const reviewV2Href = changedFileHref ? '' : reviewV2FileLink(target);
-                if (changedButtonOnly && !changedFileHref && !reviewV2Href) return null;
                 const link = !changedFileHref && !reviewV2Href && target && target.closest ? target.closest('a') : null;
                 // V2's Markdown sanitizer makes local links inert and records their path in
                 // data-local-link. Older pages expose outbound href/target="_blank" links.
                 const localHref = link ? link.getAttribute('data-local-link') : '';
                 if (link && (!link.closest('[data-component="markdown"]') || (!localHref && link.target !== '_blank'))) return null;
-                const rawHref = changedFileHref || reviewV2Href || localHref || (link ? (link.getAttribute('href') || inferredFileLink(link)) : '');
-                if (!isLocalFileLink(rawHref)) return null;
+                const rawHref = changedFileHref || reviewV2Href || localHref || link?.getAttribute('href');
+                if (!rawHref || (link && !isLocalFileLink(rawHref, !!localHref))) return null;
                 const element = changedFileHref
                   ? target.closest(changedFileButtonSelector)
                   : (reviewV2Href ? target.closest(reviewV2FileButtonSelector) : link);
-                return { element: element, href: rawHref };
+                return { element, href: rawHref, literal: !!(changedFileHref || reviewV2Href), markdown: !!link };
               };
               const partIdOf = (node) => {
                 const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
@@ -600,100 +655,110 @@ internal object OpenCodeNavigationScripts {
                 }
               }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
               visitMatchingElements(document, toolOpenRootSelector, queueInsertToolOpenIcons);
-              // CLI 2 can turn :25:6 into #L25 or strip #L25:6 entirely. Only recover
-              // coordinates, never a new destination, from the clicked assistant message.
-              const originalPosition = async (href, label, session, message) => {
+              // Solid decodes the path and can turn :25:6 into #L25 or strip #L25:6 entirely.
+              // Recover escapes and coordinates only when the rendered destination agrees.
+              const originalHref = async (href, label, session, message) => {
                 const response = await fetch('/api/session/' + session + '/message/' + encodeURIComponent(message), {
-                  signal: AbortSignal.timeout(1000), headers: { accept: 'application/json' },
+                  signal: AbortSignal.timeout(4000), headers: { accept: 'application/json' },
                 });
                 if (!response.ok) return href;
                 const json = await response.json();
                 const info = json.data || json;
                 if (info.id !== message || info.type !== 'assistant') return href;
-                const path = href.replace(/#L\d+$/i, '');
-                let position;
+                let original;
                 for (const part of info.content || []) {
                   if (part.type !== 'text') continue;
-                  for (const link of part.text.matchAll(/\[([^\[\]\n]+)\]\(([^()\s]+)\)/g)) {
+                  for (const link of part.text.matchAll(/(?<!!)\[([^\[\]\n]+)\]\(([^()\s]+)\)/g)) {
                     if (link[1] !== label) continue;
                     const target = link[2];
                     const suffix = locatorAtEnd.exec(target)?.[0] || '';
-                    if (decodeURIComponent(target.slice(0, target.length - suffix.length)) !== path) continue;
-                    if (position !== undefined) return href;
-                    position = suffix;
+                    const path = decodeURIComponent(target.slice(0, target.length - suffix.length));
+                    const line = /^[:#]L?(\d+)(?::\d+)?$/i.exec(suffix)?.[1];
+                    if (href !== path + suffix && href !== path && !(line && href === path + '#L' + line)) continue;
+                    if (original !== undefined && original !== target) return href;
+                    original = target;
                   }
                 }
-                if (!position) return href;
-                if (path !== href) {
-                  const column = /^[:#]L?(\d+):(\d+)$/i.exec(position);
-                  if (!column || path + '#L' + column[1] !== href) return href;
-                }
-                return path + position;
+                return original || href;
               };
-              let activation = 0;
-              const handleFileOpenEvent = (event, changedButtonOnly) => {
-                const current = ++activation;
+              const plainFilePointer = trackLocalPointer(resolveFileOpenTarget);
+              const handleFileOpenEvent = (event) => {
                 if (event.defaultPrevented ||
                     (event.type !== 'click' && event.isPrimary === false) ||
                     (typeof event.button === 'number' && event.button !== 0)) return;
                 const modified = event.altKey || event.ctrlKey || event.metaKey;
                 if (modified) return;
-                const icon = closestElement(event.target, toolOpenIconSelector);
                 if (event.type !== 'click' && event.type !== 'keydown') {
                   // Only addressable file-tree rows need pointer isolation. Diff targets are owned
                   // by the diff adapter; selects, prose, links and other controls stay native.
-                  if (!filesBrowserRow(event.target)) return;
+                  const row = filesBrowserRow(event);
+                  if (!row || !plainFilePointer(event, row)) return;
                   event.stopImmediatePropagation();
                   return;
                 }
+                const resolved = event.type === 'keydown' && event.target.matches('input[role="combobox"]')
+                  ? focusedFileOption(event.target) : resolveFileOpenTarget(event);
+                if (!resolved || !plainFilePointer(event, resolved)) return;
+                if (event.repeat) {
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                  return;
+                }
+                const icon = closestElement(event.target, toolOpenIconSelector);
                 if (icon) {
                   event.preventDefault();
                   event.stopPropagation();
                   event.stopImmediatePropagation();
                   const iconHref = toolOpenIconLink(icon);
-                  if (iconHref) openFileInIde(iconHref, icon.getAttribute('data-part-id') || partIdOf(icon));
+                  if (iconHref) openFileInIde(iconHref, icon.getAttribute('data-part-id') || partIdOf(icon), true);
                   return;
                 }
-                const resolved = resolveFileOpenTarget(event.target, changedButtonOnly);
-                if (!resolved) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 const link = resolved.element;
                 if (link?.matches('a[data-local-link]')) {
                   const href = resolved.href;
-                  const adjacent = locatorAtStart.exec(link.nextSibling?.nodeValue || '');
-                  if (adjacent && !locatorAtEnd.test(href)) return openFileInIde(href + adjacent[1]);
-                  const message = /^([^:]+):text:/.exec(partIdOf(link))?.[1];
+                  const adjacent = locatorAtStart.exec(link.nextSibling?.nodeValue || '')?.[1] || '';
+                  const deliver = target => openFileInIde(target + (locatorAtEnd.test(target) ? '' : adjacent), '', false, true);
+                  const part = partIdOf(link);
+                  const message = /^(msg_[\w-]+):text:/.exec(part)?.[1];
                   const session = /\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname)?.[1];
-                  if (message && session && (!locatorAtEnd.test(href) || /#L\d+$/.test(href))) {
-                    const route = location.pathname;
-                    originalPosition(href, link.textContent, session, message).catch(() => href).then(target => {
-                      if (current === activation && link.isConnected && location.pathname === route &&
-                          link.getAttribute('data-local-link') === href) openFileInIde(target);
+                  if (message && session) {
+                    const current = linkIntent.generation;
+                    const route = location.href;
+                    const label = link.textContent;
+                    originalHref(href, label, session, message).catch(() => href).then(target => {
+                      if (current === linkIntent.generation && link.isConnected && location.href === route &&
+                          partIdOf(link) === part && link.textContent === label &&
+                          link.getAttribute('data-local-link') === href &&
+                          (locatorAtStart.exec(link.nextSibling?.nodeValue || '')?.[1] || '') === adjacent) deliver(target);
                     });
                     return;
                   }
+                  return deliver(href);
                 }
-                openFileInIde(resolved.href);
+                openFileInIde(resolved.href, '', resolved.literal, resolved.markdown);
               };
-              window.addEventListener('pointerdown', (event) => handleFileOpenEvent(event, true), true);
-              window.addEventListener('mousedown', (event) => handleFileOpenEvent(event, true), true);
-              window.addEventListener('pointerup', (event) => {
-                if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
-                    event.isPrimary === false ||
-                    (typeof event.button === 'number' && event.button !== 0)) return;
-                if (filesBrowserRow(event.target)) event.stopImmediatePropagation();
-              }, true);
-              window.addEventListener('click', (event) => handleFileOpenEvent(event, false), true);
+              for (const type of ['pointerdown', 'mousedown', 'pointerup', 'click']) {
+                window.addEventListener(type, handleFileOpenEvent, true);
+              }
+              const focusedFileOption = (field) => {
+                const list = document.getElementById(field.getAttribute('aria-controls') || '');
+                const row = document.getElementById(field.getAttribute('aria-activedescendant') || '');
+                if (!list?.contains(row) || !row?.matches('button[role="option"][aria-selected="true"]') ||
+                    !row.getClientRects().length || field !== document.activeElement) return null;
+                return filesBrowserRow({ target: row });
+              };
               window.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter' && closestElement(event.target, 'a[data-local-link]')) {
-                  handleFileOpenEvent(event, false);
+                if (event.key === 'Enter' && !event.isComposing && closestElement(event.target,
+                    'a[data-local-link], input[role="combobox"][aria-activedescendant], ' + toolOpenIconSelector)) {
+                  handleFileOpenEvent(event);
                 }
               }, true);
               $$POINTER_CURSOR_KIT_JS
               document.addEventListener('mouseover', (event) => {
                 const target = event.target && event.target.nodeType === 1 ? event.target : null;
-                const resolved = target ? resolveFileOpenTarget(target, false) : null;
+                const resolved = target ? resolveFileOpenTarget(event) : null;
                 markHovered(resolved ? resolved.element : null);
               }, true);
             })();
@@ -710,7 +775,9 @@ internal object OpenCodeNavigationScripts {
             (() => {
               if (window.__opencodeIntellijDiffNavInstalled) return;
               window.__opencodeIntellijDiffNavInstalled = true;
-              const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
+              $$LINK_INTENT_JS
+              $$TREE_ROW_JS
+              const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '');
               const messageIdOf = (node) => {
                 const el = node && node.closest ? node.closest('[data-message-id]') : null;
                 return el ? (el.getAttribute('data-message-id') || '') : '';
@@ -721,8 +788,8 @@ internal object OpenCodeNavigationScripts {
               };
               const pathFrom = (root, dirSel, nameSel) => {
                 if (!root || !root.querySelector) return '';
-                const dir = clean(root.querySelector(dirSel)?.textContent).replace(/\\/g, '/');
-                const name = clean(root.querySelector(nameSel)?.textContent).replace(/\\/g, '/');
+                const dir = clean(root.querySelector(dirSel)?.textContent);
+                const name = clean(root.querySelector(nameSel)?.textContent);
                 if (!name) return '';
                 return dir ? dir.replace(/[\\/]?$/, '/') + name : name;
               };
@@ -733,16 +800,16 @@ internal object OpenCodeNavigationScripts {
               // Track pointer evidence passively. Physical delivery requires the same live route,
               // node and resolved destination; keyboard activation remains independent.
               let diffPointer = null;
-              const diffEventNode = (event) => event.target?.nodeType === 1
-                ? event.target : event.target?.parentElement || null;
+              const diffEventNode = (event) => treeRow(event)?.element ||
+                (event.target?.nodeType === 1 ? event.target : event.target?.parentElement || null);
               const sameDiffTarget = (first, second) => {
                 if (!!first !== !!second) return false;
                 if (!first) return true;
-                return ['messageID', 'filePath', 'partID', 'vcsMode'].every(key =>
+                return ['messageID', 'filePath', 'partID', 'vcsMode', 'frontend'].every(key =>
                   (first[key] || '') === (second[key] || ''));
               };
               const sameDiffNode = (first, second) => {
-                if (first === second) return !!first;
+                if (first === second) return !!first?.isConnected;
                 return !!first && !!second && first.isConnected && second.isConnected &&
                   (first.contains(second) || second.contains(first));
               };
@@ -750,7 +817,7 @@ internal object OpenCodeNavigationScripts {
                 if (event.type === 'pointerdown') {
                   diffPointer = {
                     pointerId: event.pointerId, route: location.href,
-                    node: diffEventNode(event), target: resolveDiffTarget(event.target),
+                    node: diffEventNode(event), target: resolveDiffTarget(event),
                     modified: hasNativeModifier(event) || event.isPrimary === false ||
                       (typeof event.button === 'number' && event.button !== 0),
                     cancelled: event.defaultPrevented,
@@ -819,16 +886,6 @@ internal object OpenCodeNavigationScripts {
                 if (!sidebar || !sidebar.querySelector('[data-component="select-v2"]')) return null;
                 return sidebar;
               };
-              const filesBrowserRow = (node) => {
-                if (!node || !node.closest) return null;
-                const row = node.closest('[data-slot="file-tree-v2-row"]');
-                if (!row) return null;
-                const path = row.getAttribute('data-path') || '';
-                if (!path) return null;
-                const sidebar = row.closest('[data-slot="session-review-v2-sidebar"]');
-                if (!sidebar || sidebar.querySelector('[data-component="select-v2"]')) return null;
-                return row;
-              };
               const reviewModeOf = (sidebar) => {
                 const trigger = sidebar.querySelector('[data-component="select-v2"]');
                 const key = trigger ? (trigger.getAttribute(REVIEW_MODE_ATTR) || trigger.getAttribute('data-key') || '') : '';
@@ -836,8 +893,6 @@ internal object OpenCodeNavigationScripts {
                 return 'git';
               };
               const reviewFilePath = (start) => {
-                const row = start.closest('[data-slot="file-tree-v2-row"]');
-                if (row) return row.getAttribute('data-path') || '';
                 const header = start.closest('[data-slot="session-review-v2-file-title"], [data-slot="session-review-v2-file-name"], [data-slot="session-review-v2-file-path"]');
                 if (!header) return '';
                 const root = (header.closest && header.closest('[data-slot="session-review-v2-file-header"]')) || header;
@@ -851,21 +906,23 @@ internal object OpenCodeNavigationScripts {
               // there is no GET-by-part, so the JVM pages session.messages to find it.
               // CLI 2.x Changes tab: Git/Branch → /api/vcs/diff; Last turn → session.diff.
               // Files tab file-tree rows are not diffs — file-link opens them.
-              const resolveDiffTarget = (start) => {
+              const resolveDiffTarget = (event) => {
+                const start = event.target;
                 if (!start || !start.closest) return null;
                 // Links and code references have their own default IDE handlers. Plain prose is
                 // not a diff target; only structural edit/review/diff rows reach this adapter.
                 if (start.closest('a[data-local-link], a[href], code')) return null;
                 if (start.closest('[data-slot="opencode-intellij-open-file"]')) return null;
-                if (filesBrowserRow(start)) return null;
-                const changesSidebar = changesSidebarOf(start);
+                const tree = treeRow(event);
+                if (tree && (!tree.review || tree.directory)) return null;
+                const changesSidebar = tree?.sidebar || changesSidebarOf(start);
                 if (changesSidebar) {
-                  const path = reviewFilePath(start);
+                  const path = tree?.href || reviewFilePath(start);
                   if (!path) return null;
                   const mode = reviewModeOf(changesSidebar);
                   if (mode === 'git') return { messageID: '', filePath: path, partID: '', vcsMode: 'working' };
                   if (mode === 'branch') return { messageID: '', filePath: path, partID: '', vcsMode: 'branch' };
-                  return { messageID: '', filePath: path, partID: '', vcsMode: '' };
+                  return { messageID: '', filePath: path, partID: '', vcsMode: '', frontend: 'solid-review' };
                 }
                 const fileItem = start.closest('[data-file]');
                 if (fileItem) return { messageID: messageIdOf(fileItem), filePath: fileItem.getAttribute('data-file') || '', partID: '' };
@@ -887,9 +944,9 @@ internal object OpenCodeNavigationScripts {
               // from emitting an early IDE request, and lets the structural resolver reject stale
               // targets before any native click duplicate is suppressed.
               window.addEventListener('click', (event) => {
-                const keyboardClick = event.detail === 0 && event.pointerId == null;
+                const keyboardClick = event.detail === 0 && !event.pointerType;
                 const pointer = diffPointer;
-                const target = resolveDiffTarget(event.target);
+                const target = resolveDiffTarget(event);
                 if (pointer) {
                   const matching = pointer.route === location.href &&
                     (pointer.pointerId == null || event.pointerId == null ||
@@ -918,7 +975,7 @@ internal object OpenCodeNavigationScripts {
                 const filePath = target.filePath || '';
                 const partID = target.partID || '';
                 const vcsMode = target.vcsMode || '';
-                const frontend = '';
+                const frontend = target.frontend || '';
                 try {
                   $${openDiffCallback};
                 } catch (error) {

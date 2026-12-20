@@ -26,17 +26,17 @@ class OpenCodeNavigationScriptsTest {
         val script =
             OpenCodeBrowserSnippets.buildFileLinkHandlerScript("/tmp/project", enabled = true)!!
 
-        // The redesigned (v2) review panel — shown on desktop —
-        // exposes the changed file only through its preview header spans, so the "open in IDE"
-        // gesture must resolve the path from there.
+        // Files previews expose their path as separate title spans.
         assertTrue(script.contains("reviewV2FileLink(target)"))
         assertTrue(script.contains("session-review-v2-file-title"))
         assertTrue(script.contains("session-review-v2-file-name"))
         assertTrue(script.contains("session-review-v2-file-path"))
         assertTrue(script.contains("session-review-v2-file-header"))
-        // The sidebar tree rows are the SPA's own preview navigation; hijacking them would break
-        // in-app review, so they must never be an intercept target.
-        assertFalse(script.contains("session-review-v2-sidebar-tree"))
+        assertTrue(script.contains("file-tree-container"))
+        assertTrue(script.contains("data-item-path"))
+        assertTrue(script.contains("data-item-type"))
+        assertTrue(script.contains("search-list-results"))
+        assertTrue(script.contains("event.composedPath()"))
     }
 
     @Test
@@ -175,7 +175,7 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
-    fun buildDiffNavigationScriptInstallsAltClickHandlerForDiffTargets() {
+    fun buildDiffNavigationScriptInstallsClickHandlerForDiffTargets() {
         val script =
             OpenCodeBrowserSnippets.buildDiffNavigationScript(
                 enabled = true,
