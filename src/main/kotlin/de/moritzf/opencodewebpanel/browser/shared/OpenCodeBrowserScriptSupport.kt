@@ -70,6 +70,25 @@ internal object OpenCodeBrowserScriptSupport {
         """
             .trimIndent()
 
+    /** Both 2.x renderers number text parts independently of tool and reasoning parts. */
+    @Language("JavaScript")
+    val MARKDOWN_SOURCE_JS =
+        """
+        const readMarkdownSource = async (session, id, type, part, signal) => {
+          const response = await fetch('/api/session/' + session + '/message/' + id, {
+            signal, redirect: 'error', headers: { accept: 'application/json' },
+          });
+          if (!response.ok) return;
+          const json = await response.json();
+          const message = Object.hasOwn(json, 'data') ? json.data : json;
+          if (message?.id !== id || message.type !== type) return;
+          if (type === 'user') return message.text;
+          if (!Array.isArray(message.content)) return;
+          return message.content.filter(item => item?.type === 'text')[part]?.text;
+        };
+        """
+            .trimIndent()
+
     @Language("JavaScript")
     val ENCODE_SERVER_KEY_JS =
         """

@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.browser.solid
 
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.MARKDOWN_SOURCE_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.SOURCE_LOCATOR_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.VISIT_MATCHING_ELEMENTS_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
@@ -563,27 +564,20 @@ internal object OpenCodeNavigationScripts {
               visitMatchingElements(document, toolOpenRootSelector, queueInsertToolOpenIcons);
               // Solid decodes the path and can turn :25:6 into #L25 or strip #L25:6 entirely.
               // Recover escapes and coordinates only when the rendered destination agrees.
-              const originalHref = async (href, label, session, message) => {
-                const response = await fetch('/api/session/' + session + '/message/' + encodeURIComponent(message), {
-                  signal: AbortSignal.timeout(4000), headers: { accept: 'application/json' },
-                });
-                if (!response.ok) return href;
-                const json = await response.json();
-                const info = json.data || json;
-                if (info.id !== message || info.type !== 'assistant') return href;
+              $$MARKDOWN_SOURCE_JS
+              const originalHref = async (href, label, session, message, index) => {
+                const text = await readMarkdownSource(session, message, 'assistant', index, AbortSignal.timeout(4000));
+                if (typeof text !== 'string') return href;
                 let original;
-                for (const part of info.content || []) {
-                  if (part.type !== 'text') continue;
-                  for (const link of part.text.matchAll(/(?<!!)\[([^\[\]\n]+)\]\(([^()\s]+)\)/g)) {
-                    if (link[1] !== label) continue;
-                    const target = link[2];
-                    const suffix = locatorAtEnd.exec(target)?.[0] || '';
-                    const path = decodeURIComponent(target.slice(0, target.length - suffix.length));
-                    const line = /^[:#]L?(\d+)(?::\d+)?$/i.exec(suffix)?.[1];
-                    if (href !== path + suffix && href !== path && !(line && href === path + '#L' + line)) continue;
-                    if (original !== undefined && original !== target) return href;
-                    original = target;
-                  }
+                for (const link of text.matchAll(/(?<!!)\[([^\[\]\n]+)\]\(([^()\s]+)\)/g)) {
+                  if (link[1] !== label) continue;
+                  const target = link[2];
+                  const suffix = locatorAtEnd.exec(target)?.[0] || '';
+                  const path = decodeURIComponent(target.slice(0, target.length - suffix.length));
+                  const line = /^[:#]L?(\d+)(?::\d+)?$/i.exec(suffix)?.[1];
+                  if (href !== path + suffix && href !== path && !(line && href === path + '#L' + line)) continue;
+                  if (original !== undefined && original !== target) return href;
+                  original = target;
                 }
                 return original || href;
               };
@@ -627,13 +621,13 @@ internal object OpenCodeNavigationScripts {
                   const adjacent = locatorAtStart.exec(link.nextSibling?.nodeValue || '')?.[1] || '';
                   const deliver = target => openFileInIde(target + (locatorAtEnd.test(target) ? '' : adjacent), '', false, true);
                   const part = partIdOf(link);
-                  const message = /^(msg_[\w-]+):text:/.exec(part)?.[1];
+                  const owner = /^(msg_[\w-]+):text:(0|[1-9]\d*)$/.exec(part);
                   const session = /\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname)?.[1];
-                  if (message && session) {
+                  if (owner && session) {
                     const current = linkIntent.generation;
                     const route = location.href;
                     const label = link.textContent;
-                    originalHref(href, label, session, message).catch(() => href).then(target => {
+                    originalHref(href, label, session, owner[1], owner[2]).catch(() => href).then(target => {
                       if (current === linkIntent.generation && link.isConnected && location.href === route &&
                           partIdOf(link) === part && link.textContent === label &&
                           link.getAttribute('data-local-link') === href &&

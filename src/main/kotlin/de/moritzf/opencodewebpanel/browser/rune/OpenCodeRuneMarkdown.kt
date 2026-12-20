@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.MARKDOWN_SOURCE_JS
 import org.intellij.lang.annotations.Language
 
 /** Source and hit evidence for prompt and reply text flattened by Rune's accessibility mirror. */
@@ -7,6 +8,7 @@ internal object OpenCodeRuneMarkdown {
     @Language("JavaScript")
     val script =
         $$"""
+        $$MARKDOWN_SOURCE_JS
         const markdownBlock = (node) => {
           const path = node?._a11yPath || '';
           if (path.includes('/card/')) return null;
@@ -320,19 +322,13 @@ internal object OpenCodeRuneMarkdown {
             return;
           }
           const generation = linkIntent.generation;
-          const response = await fetch('/api/session/' + block.session + '/message/' + block.message,
-            { signal: AbortSignal.timeout(5000), redirect: 'error', headers: { accept: 'application/json' } });
-          if (!response.ok) return;
-          const json = await response.json();
-          const message = json.data || json;
-          if (message.id !== block.message || message.type !== block.type) return;
+          const source = await readMarkdownSource(block.session, block.message, block.type, block.part, AbortSignal.timeout(5000));
+          if (typeof source !== 'string') return;
           const state = runeActivationState();
           if (generation !== linkIntent.generation || gesture.id !== state.generation ||
               gesture.route !== location.href || gesture.cancelled || !sameMarkdown(block, event) ||
               (!focused && window.getSelection()?.isCollapsed === false)) return;
           const anchor = focused || block.anchors[block.direct];
-          const source = block.type === 'user' ? message.text :
-            message.content?.filter(part => part.type === 'text')[block.part]?.text;
           const parsed = markdownSpans(source, block, anchor);
           if (!parsed) return;
           const { spans } = parsed;

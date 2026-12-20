@@ -271,6 +271,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         [['Explicit directory', '/src/'], ['implicit directory', 'src'], ['file', '/src/Makefile']], 'file'],
       ['How are the paths spelled?', '[percent](src/100%2520%20%23%3F.md) [colon](line.md%3A42) [spaces](%20note.md%20)',
         [['percent', 'src/100%2520%20%23%3F.md'], ['colon', 'line.md%3A42'], ['spaces', '%20note.md%20']], 'file'],
+      ['Which part?', ['See [source](src/Main.kt:20:3).', 'Check [source](src/Main.kt:20:5).'],
+        [['source', 'src/Main.kt:20:3', 0], ['source', 'src/Main.kt:20:5', 1]], 'file'],
       ['Where are the build files?', 'Open `src/Makefile` and `src/nested/`.',
         [['Makefile', 'src/Makefile'], ['nested', 'src/nested/']]],
     ];
@@ -284,13 +286,15 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         data: { info: { ...session, id, title: question }, messages: [
           { id: `msg_nav_user${i}`, type: 'user', text: question, time: { created: now } },
           { id: `msg_nav_reply${i}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
-            finish: 'stop', time: { created: now + 1, completed: now + 2 }, content: [{ type: 'text', text: answer }] },
+            finish: 'stop', time: { created: now + 1, completed: now + 2 },
+            content: [answer].flat().map(text => ({ type: 'text', text })) },
           { id: `msg_nav_idle${i}`, type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
         ] },
       });
       assert(result.ok(), `Navigation import failed: ${await result.text()}`);
       await page.goto(`${origin}/server/${serverKey}/session/${id}`, { waitUntil: 'domcontentloaded' });
-      const markdown = page.locator('[data-component="text-part"] [data-component="markdown"]').first();
+      const parts = page.locator('[data-component="text-part"] [data-component="markdown"]');
+      const markdown = parts.first();
       await markdown.waitFor();
       await page.evaluate(snippets.files);
       await page.evaluate(snippets.code);
@@ -299,8 +303,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         window.fetch = (url, ...args) => String(url).includes('/message/')
           ? Promise.reject(new Error('offline')) : fetch(url, ...args);
       });
-      for (const [word, expected] of clicks) {
-        const point = await markdown.evaluate((root, word) => {
+      for (const [word, expected, index = 0] of clicks) {
+        const point = await parts.nth(index).evaluate((root, word) => {
           window.__codeCalls = [];
           window.__fileCalls = [];
           const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -347,6 +351,24 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         assert(await page.evaluate(() => window.__fileCalls.length === 1 &&
           window.__fileCalls[0].href === 'docs/My%20Guide.md#L7:4'),
         'An older Markdown source response displaced the newer click');
+        // A malformed envelope must not supply a column stripped by the Solid renderer.
+        await page.evaluate(() => {
+          window.__fileCalls = [];
+          const fetch = window.fetch;
+          window.fetch = (url, init) => {
+            if (!String(url).includes('/message/')) return fetch(url, init);
+            window.__sourceRedirect = init.redirect;
+            return Promise.resolve(Response.json({
+              data: null, id: url.split('/').pop(), type: 'assistant',
+              content: [{ type: 'text', text: '[second fix](docs/My%20Guide.md#L7:999)' }],
+            }));
+          };
+        });
+        await markdown.getByText('second fix').click();
+        await page.waitForFunction(() => window.__fileCalls.length);
+        assert(await page.evaluate(() => window.__sourceRedirect === 'error' &&
+          window.__fileCalls.length === 1 && window.__fileCalls[0].href === 'docs/My Guide.md'),
+        'Solid used a malformed or redirectable source instead of its rendered link');
       }
       if (answer.includes('`src/Makefile`')) {
         // Releasing Alt before pointerup lets the app preview the file. Keep that tab

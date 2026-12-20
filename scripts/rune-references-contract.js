@@ -114,16 +114,19 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, timelin
     const links = await paintedLinks(tab, 'OpenUser', 3);
     await click(links[0], 'README.md');
     await click(links[1], 'Makefile');
-    step = 'wrong prompt owner';
     const promptUrl = origin + `/api/session/${id}/message/msg_ref_user`;
-    await tab.route(promptUrl, route => route.fulfill({
-      json: { data: { id: 'msg_ref_user', type: 'assistant', text: prompt } },
-    }), { times: 1 });
-    const wrongOwner = tab.waitForResponse(promptUrl, { timeout: 8000 });
-    await tab.mouse.click(...links[0]);
-    await (await wrongOwner).finished();
-    await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
-    await check();
+    for (const [reason, json] of [
+      ['wrong prompt owner', { data: { id: 'msg_ref_user', type: 'assistant', text: prompt } }],
+      ['malformed prompt envelope', { data: null, id: 'msg_ref_user', type: 'user', text: prompt }],
+    ]) {
+      step = reason;
+      await tab.route(promptUrl, route => route.fulfill({ json }), { times: 1 });
+      const invalid = tab.waitForResponse(promptUrl, { timeout: 8000 });
+      await tab.mouse.click(...links[0]);
+      await (await invalid).finished();
+      await tab.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+      await check();
+    }
     await click(links[2], './src/Main.kt', 'files');
     await click(await point(bubble, 'src/Main.kt:6'), 'src/Main.kt:6');
     await click(await point(reply, 'README.md'), 'README.md');
