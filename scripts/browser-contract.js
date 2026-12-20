@@ -461,16 +461,23 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         'OpenCode 1 lost forced compact layout');
     } finally { await legacy.close(); }
   }
-  await composer.evaluate(input => {
-    input.focus(); document.execCommand('insertText', false, 'before OLD after');
+  await composer.evaluate(async input => {
+    input.focus();
+    document.execCommand('insertText', false, 'before OLD after');
+    // Let the composer synchronize its initial cursor before making the user's selection.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    if (input.textContent !== 'before OLD after' || document.activeElement !== input)
+      throw new Error(`Composer changed before selection: ${JSON.stringify(input.textContent)}`);
     const range = document.createRange(); range.setStart(input.firstChild, 7); range.setEnd(input.firstChild, 10);
     getSelection().removeAllRanges(); getSelection().addRange(range);
+    if (getSelection().toString() !== 'OLD') throw new Error('Composer selection not established');
   });
   const clipboard = snippets.solidClipboard;
   await page.evaluate(clipboard.capturePaste);
   await page.evaluate(clipboard.paste);
   assert(await page.evaluate(() => window.__pasteResult) === 'accepted', 'Clipboard paste was not acknowledged');
-  assert((await composer.textContent()).replace(/\u200b/g, '') === 'before NEW after', 'Clipboard paste lost its selection');
+  const pasted = (await composer.textContent()).replace(/\u200b/g, '');
+  assert(pasted === 'before NEW after', `Clipboard paste lost its selection: ${JSON.stringify(pasted)}`);
   await page.evaluate(clipboard.capturePaste);
   await composer.evaluate(input => input.blur());
   await page.evaluate(clipboard.nativePaste);
