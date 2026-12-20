@@ -1,6 +1,6 @@
 // Real prompt, reply, shell command and output paragraphs look alike in Rune's mirror.
 // Import a completed turn and expand its disclosures through the canvas.
-async (page, { origin, workspace, authorization, snippets, paintedLinks, timelinePoint }) => {
+async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonPoint }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     viewport: { width: 1300, height: 1400 },
@@ -59,14 +59,14 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, timelin
     await tab.evaluate(() => document.fonts.ready);
     for (const suffix of ['/timeline/c-call_console/#0/trigger', '/line/tool-call_console']) {
       step = 'expand ' + suffix;
-      const { x, y, expanded } = await timelinePoint(tab, suffix);
+      const { x, y, expanded } = await buttonPoint(tab, suffix);
       if (expanded === 'false') await tab.mouse.click(x, y);
       await tab.waitForFunction(suffix =>
         [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded=true]')]
           .some(button => button._a11yPath?.endsWith(suffix)), suffix, { timeout: 10000 });
     }
     // Let the console finish displacing the transcript before measuring the prompt.
-    await timelinePoint(tab, '/line/tool-call_console');
+    await buttonPoint(tab, '/line/tool-call_console');
     const result = '/console/scroll/bash-body/result/text/#0';
     const bubble = '/bubble/text-msg_ref_user';
     const reply = 't-msg_ref_reply-0-markdown/';

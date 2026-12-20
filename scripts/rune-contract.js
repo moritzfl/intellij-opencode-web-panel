@@ -1,4 +1,4 @@
-async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks, timelinePoint, suite }) => {
+async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks, buttonPoint, suite }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
@@ -553,7 +553,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const firstSummary = `/timeline/c-${turnEditA}/#0/trigger`;
     const secondSummary = `/timeline/c-${turnEditOld}/#0/trigger`;
     const clickTurn = async (key, expand = false) => {
-      const { x, y, expanded } = await timelinePoint(turnPage, key);
+      const { x, y, expanded } = await buttonPoint(turnPage, key);
       assert(expanded === 'false', `Unexpected disclosure state for ${key}: ${expanded}`);
       if (expand) await turnPage.keyboard.down('Alt');
       try { await turnPage.mouse.click(x, y); }
@@ -682,110 +682,112 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           `Rune modifier platform emulation failed for ${platform}`);
         await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
         await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-        const modifierSummary = modifierPage.locator('[data-rune-a11y] button[aria-expanded]')
-          .filter({ hasText: 'Edited 3 files' }).first();
-        await modifierSummary.waitFor({ timeout: 30000 });
+        const modifierSummary = `/timeline/c-${modifierEditID}/#0/trigger`;
+        await modifierPage.locator('section[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 30000 });
         await modifierPage.evaluate(() => { window.__diffCalls = []; });
         await modifierPage.evaluate(snippets.runeDiffs);
-        const clickAndRead = async (locator, modifiers, expectedDelta = 1) => {
-          const before = await modifierPage.evaluate(() => window.__diffCalls.length);
-          const targetText = await locator.textContent();
-          await locator.click({ modifiers, force: true });
-          if (expectedDelta > 0) {
+        await modifierPage.evaluate(() => {
+          window.__releases = 0;
+          window.__historyReads = 0;
+          window.addEventListener('pointerup', event => {
+            if (!event.defaultPrevented && event.target.matches('canvas[data-rune-canvas]')) window.__releases++;
+          }, true);
+          const original = window.fetch;
+          window.fetch = function(input, init) {
+            if (init?.redirect === 'error' && /\/message\?limit=50/.test(input.url || input)) window.__historyReads++;
+            return original.apply(this, arguments);
+          };
+        });
+        const point = key => buttonPoint(modifierPage, key);
+        const counts = () => modifierPage.evaluate(() => ({
+          calls: window.__diffCalls.slice(), releases: window.__releases, reads: window.__historyReads,
+        }));
+        const clickAndRead = async (key, down = '', up = down) => {
+          const { x, y, expanded } = await point(key);
+          const initial = await counts();
+          const before = initial.calls.length;
+          const label = `${platform} ${down || 'plain'}→${up || 'plain'} ${key}`;
+          await modifierPage.mouse.move(x, y);
+          if (down) await modifierPage.keyboard.down(down);
+          await modifierPage.mouse.down();
+          if (down !== up) {
+            if (down) await modifierPage.keyboard.up(down);
+            if (up) await modifierPage.keyboard.down(up);
+          }
+          await modifierPage.mouse.up();
+          if (up) await modifierPage.keyboard.up(up);
+          if (!down && !up) {
             try {
               await modifierPage.waitForFunction(count => window.__diffCalls.length >= count,
-                before + expectedDelta, { timeout: 15000 });
+                before + 1, { timeout: 15000 });
             } catch (error) {
               const diagnostic = await modifierPage.evaluate(() => ({
                 calls: window.__diffCalls,
+                releases: window.__releases,
+                reads: window.__historyReads,
                 buttons: [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')]
-                  .map(button => ({ text: button.textContent, expanded: button.getAttribute('aria-expanded') })),
-                text: document.body.innerText.slice(-3000),
+                  .map(button => ({ key: button._a11yPath, y: button.getBoundingClientRect().y,
+                    expanded: button.getAttribute('aria-expanded') })),
                 url: location.href,
               }));
-              throw new Error(`${platform} ${modifiers.join('+')} callback timeout on ${targetText}: ${JSON.stringify({ before, diagnostic })}`, { cause: error });
+              throw new Error(`${label}: callback timeout ${JSON.stringify({ x, y, initial, diagnostic })}`, { cause: error });
             }
-          } else {
-            await modifierPage.waitForTimeout(400);
+          } else if (key === modifierSummary && down === 'Alt' && up === 'Alt') {
+            await modifierPage.waitForFunction(({ key, expanded }) =>
+              [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')]
+                .some(row => row._a11yPath?.endsWith(key) && row.getAttribute('aria-expanded') !== expanded),
+            { key, expanded }, { timeout: 5000 });
           }
-          const calls = await modifierPage.evaluate(() => window.__diffCalls.slice());
-          return { before, calls, call: calls.at(-1), expanded: await locator.getAttribute('aria-expanded') };
+          // A native Control-click can put Rune's context menu in front of the canvas.
+          if (down || up) await modifierPage.keyboard.press('Escape');
+          const after = await point(key);
+          const { releases, reads, calls } = await counts();
+          if (down || up) {
+            assert(releases === initial.releases + 1 && reads === initial.reads && calls.length === before,
+              `${label}: modified gesture did not stay native ${JSON.stringify({ initial, releases, reads, calls })}`);
+          } else {
+            assert(releases === initial.releases && calls.length === before + 1 && after.expanded === expanded,
+              `${label}: expected exactly one IDE delivery and no native release`);
+          }
+          return { call: calls.at(-1), expanded: after.expanded };
         };
         for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
-          const result = await clickAndRead(modifierSummary, [modifier], 0);
-          assert(result.calls.length === result.before,
-            `${platform} ${modifier} opened an IDE diff for a counted disclosure`);
+          await clickAndRead(modifierSummary, modifier);
         }
-        // Control-click is a native context menu on macOS; dismiss it before the plain-click control.
-        await modifierPage.keyboard.press('Escape');
-        const expanded = await modifierSummary.getAttribute('aria-expanded');
-        const counted = await clickAndRead(modifierSummary, []);
-        assert(counted.calls.length === counted.before + 1 && counted.call?.messageID === modifierUserID &&
+        const counted = await clickAndRead(modifierSummary);
+        assert(counted.call?.messageID === modifierUserID &&
           counted.call?.partID === [modifierEditID, modifierWriteID, modifierPatchID].join(',') &&
-          counted.call?.frontend === 'rune-summary' && counted.expanded === expanded,
-        `${platform} counted edit group lost its call IDs or toggled natively: ${JSON.stringify(counted)}`);
-        if (expanded !== 'true') await modifierSummary.click({ force: true, modifiers: ['Alt'] });
-        await modifierPage.waitForFunction(() => ['src/Edit.kt', 'README.md', 'src/Patch.kt'].every(path =>
-          [...document.querySelectorAll('[data-rune-a11y] button')].some(button => button.textContent === path)),
-          null, { timeout: 10000 });
+          counted.call?.frontend === 'rune-summary',
+        `${platform} counted edit group lost its call IDs: ${JSON.stringify(counted)}`);
+        if (counted.expanded !== 'true') await clickAndRead(modifierSummary, 'Alt');
         for (const target of [
           { path: 'src/Edit.kt', partID: modifierEditID },
           { path: 'README.md', partID: modifierWriteID },
           { path: 'src/Patch.kt', partID: modifierPatchID },
         ]) {
-          const row = modifierPage.getByRole('button', { name: target.path, exact: true }).first();
-          await row.waitFor({ timeout: 10000 });
-          const plain = await clickAndRead(row, []);
-          assert(plain.calls.length === plain.before + 1 && plain.call?.messageID === modifierUserID &&
+          const row = `/head/tool-${target.partID}`;
+          const plain = await clickAndRead(row);
+          assert(plain.call?.messageID === modifierUserID &&
             plain.call?.filePath === target.path && plain.call?.partID === target.partID &&
             plain.call?.frontend === 'rune',
             `${platform} plain ${target.path} payload mismatch: ${JSON.stringify(plain)}`);
           assert(plain.expanded === 'false', `${platform} plain IDE click toggled ${target.path}`);
           for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
-            const native = await clickAndRead(row, [modifier], 0);
-            assert(native.calls.length === native.before,
-              `${platform} ${modifier} ${target.path} opened an IDE diff instead of native behavior`);
-            await modifierPage.keyboard.press('Escape');
+            await clickAndRead(row, modifier);
           }
         }
         await openReviewPanel(modifierPage);
-        const reviewRow = modifierPage.locator('#review-tree-rows button[role="treeitem"]')
-          .filter({ hasText: 'README.md' }).first();
-        await reviewRow.waitFor({ timeout: 15000 });
-        const plainReview = await clickAndRead(reviewRow, []);
-        assert(plainReview.calls.length === plainReview.before + 1 &&
-          plainReview.call?.filePath === 'README.md' && plainReview.call?.partID === '' &&
+        const reviewRow = '/review-tree-rows/rt:README.md';
+        const plainReview = await clickAndRead(reviewRow);
+        assert(plainReview.call?.filePath === 'README.md' && plainReview.call?.partID === '' &&
           plainReview.call?.vcsMode === 'working' && plainReview.call?.frontend === 'rune-review',
           `${platform} plain Review payload mismatch: ${JSON.stringify(plainReview)}`);
         for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
-          const nativeReview = await clickAndRead(reviewRow, [modifier], 0);
-          assert(nativeReview.calls.length === nativeReview.before,
-            `${platform} ${modifier} unexpectedly opened a Review diff`);
-          await modifierPage.keyboard.press('Escape');
+          await clickAndRead(reviewRow, modifier);
         }
 
-        const assertNativeDiffTransition = async (locator, downModifier, upModifier) => {
-          const before = await modifierPage.evaluate(() => window.__diffCalls.length);
-          const box = await locator.boundingBox();
-          assert(box, `${platform} Rune diff-transition target has no geometry`);
-          await modifierPage.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-          if (downModifier) await modifierPage.keyboard.down(downModifier);
-          await modifierPage.mouse.down();
-          if (downModifier !== upModifier) {
-            if (downModifier) await modifierPage.keyboard.up(downModifier);
-            if (upModifier) await modifierPage.keyboard.down(upModifier);
-          }
-          await modifierPage.mouse.up();
-          if (upModifier) await modifierPage.keyboard.up(upModifier);
-          await modifierPage.waitForTimeout(400);
-          assert(await modifierPage.evaluate(() => window.__diffCalls.length) === before,
-            `${platform} Rune diff transition ${downModifier || 'plain'}->${upModifier || 'plain'} opened an IDE diff`);
-          await modifierPage.keyboard.press('Escape');
-        };
-        await assertNativeDiffTransition(
-          modifierPage.getByRole('button', { name: 'src/Edit.kt', exact: true }).first(), null, 'Alt');
-        await assertNativeDiffTransition(
-          modifierPage.getByRole('button', { name: 'README.md', exact: true }).first(), 'Alt', null);
+        await clickAndRead(`/head/tool-${modifierEditID}`, '', 'Alt');
+        await clickAndRead(`/head/tool-${modifierWriteID}`, 'Alt', '');
 
         await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
         await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -1147,20 +1149,37 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await linkPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
           const link = linkPage.locator('[data-rune-a11y] a[aria-description="src/Edit.kt"]').first();
           await link.waitFor({ timeout: 30000 });
-          await linkPage.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
+          await linkPage.evaluate(() => {
+            window.__fileCalls = [];
+            window.__diffCalls = [];
+            window.__sourceReads = 0;
+            const original = window.fetch;
+            window.fetch = function(input, init) {
+              if (init?.redirect === 'error' && /\/message\/msg_/.test(input.url || input)) window.__sourceReads++;
+              return original.apply(this, arguments);
+            };
+          });
           await linkPage.evaluate(snippets.runeFiles);
           await linkPage.evaluate(snippets.runeDiffs);
+          await linkPage.evaluate(() => {
+            window.__nativeRelease = false;
+            window.addEventListener('pointerup', event => { window.__nativeRelease = !event.defaultPrevented; }, true);
+          });
           await link.click({ modifiers: modifier ? [modifier] : [], force: true });
-          await linkPage.waitForTimeout(400);
+          if (!modifier) {
+            // Rune hides the URL behind an opaque anchor. Wait for the real message read.
+            await linkPage.waitForFunction(() => window.__fileCalls.length, null, { timeout: 8000 });
+          }
           const outcome = await linkPage.evaluate(() => ({
-            files: window.__fileCalls.length,
-            diffs: window.__diffCalls.length,
+            files: window.__fileCalls.map(call => call.href), diffs: window.__diffCalls.length,
+            reads: window.__sourceReads, native: window.__nativeRelease,
           }));
           if (modifier === null) {
-            assert(outcome.files === 1 && outcome.diffs === 0,
+            assert(outcome.files.length === 1 && outcome.files[0] === 'src/Edit.kt' && !outcome.diffs &&
+              outcome.reads === 1 && !outcome.native,
               `${platform} plain Markdown link did not open the IDE file: ${JSON.stringify(outcome)}`);
           } else {
-            assert(outcome.files === 0 && outcome.diffs === 0,
+            assert(!outcome.files.length && !outcome.diffs && !outcome.reads && outcome.native,
               `${platform} ${modifier} opened a file or diff for a native Markdown link: ${JSON.stringify(outcome)}`);
           }
         }

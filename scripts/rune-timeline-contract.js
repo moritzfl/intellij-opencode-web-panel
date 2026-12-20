@@ -1,6 +1,6 @@
 // Real Rune projection and canvas input. Supply missing Git snapshots for imported turns and
 // exercise both values of the Location's Code Mode flag without changing server configuration.
-async (page, { origin, workspace, authorization, snippets, timelinePoint }) => {
+async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     viewport: { width: 1450, height: 1280 },
@@ -88,7 +88,7 @@ async (page, { origin, workspace, authorization, snippets, timelinePoint }) => {
       current = suffix;
       return id;
     };
-    const point = key => timelinePoint(tab, key);
+    const point = key => buttonPoint(tab, key);
     const click = async (key, modifier = '') => {
       step = (modifier || 'plain') + ' ' + key;
       const { x, y, expanded } = await point(key);
@@ -207,7 +207,9 @@ async (page, { origin, workspace, authorization, snippets, timelinePoint }) => {
     await diff(row('call_after'), 'after', main, 'call_after');
 
     expected = [];
-    const padding = Array.from({ length: 206 }, (_, i) => ({ ...reply(i + 1), content: [] }));
+    // Keep the viewport filled. Empty replies make Rune page back until it reaches the
+    // first prompt, moving the disclosure while the independent IDE lookup is in flight.
+    const padding = Array.from({ length: 206 }, (_, i) => reply(i + 1));
     const paged = await load('paged', [user('original', 0), ...padding, user('later', 208),
       reply(209, tool('call_paged', 'edit', main)), idle(211)]);
     await diff(group('call_paged'), 'original', '', 'call_paged');

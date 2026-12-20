@@ -263,7 +263,7 @@ try {
   if (identity && !rune) suites.push('solid-review');
   const helpers = [];
   if (navigationWorkspace) {
-    for (const [name, file] of [['paintedLinks', 'canvas-links'], ['timelinePoint', 'timeline-point']]) {
+    for (const [name, file] of [['paintedLinks', 'canvas-links'], ['buttonPoint', 'button-point']]) {
       const source = await readFile(path.join(repo, `scripts/rune-${file}.js`), 'utf8');
       helpers.push(`args.${name} = (${source});`);
     }
