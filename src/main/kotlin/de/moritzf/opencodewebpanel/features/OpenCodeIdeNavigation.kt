@@ -135,6 +135,12 @@ internal class OpenCodeIdeNavigation(
 
     fun openCodeReferenceInIde(ref: String?) {
         val text = ref?.takeIf { it.isNotBlank() } ?: return
+        if (text.endsWith('/')) {
+            openFileLinkInIde(
+                OpenCodeServerProtocol.OpenFileLinkPayload(text, serverDirectory(), literal = true),
+            )
+            return
+        }
         val parsed = OpenCodeServerProtocol.parseCodeReference(text) ?: return
         val request = requests.begin() ?: return
         val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(request.pageUrl)
@@ -151,7 +157,7 @@ internal class OpenCodeIdeNavigation(
         // off the browser JS-query callback thread.
         ApplicationManager.getApplication().executeOnPooledThread {
             val literal =
-                if (text != parsed.path)
+                if (text != parsed.path || parsed.qualifiedName != null)
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                         text,
                         bases,

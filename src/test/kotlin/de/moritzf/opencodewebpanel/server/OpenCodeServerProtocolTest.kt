@@ -2024,6 +2024,8 @@ class OpenCodeServerProtocolTest {
         )
         assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/new-session"))
         assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/new-session?draftId=abc"))
+        assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/settings"))
+        assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/chat/123"))
         assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/"))
         assertTrue(OpenCodeServerProtocol.isOpenCodeSessionRouteHref("/server/abc"))
         assertTrue(

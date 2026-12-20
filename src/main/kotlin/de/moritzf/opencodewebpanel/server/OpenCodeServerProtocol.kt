@@ -490,6 +490,8 @@ internal object OpenCodeServerProtocol {
         if (path == "/" || path.isEmpty()) return true
         if (path == "/new-session" || path.startsWith("/new-session/")) return true
         if (path == "/server" || path.startsWith("/server/")) return true
+        if (path == "/settings" || path.startsWith("/settings/")) return true
+        if (path == "/chat" || path.startsWith("/chat/")) return true
         // Legacy directory-encoded project root or session: first segment decodes to an abs path.
         val match = Regex("""^/([^/]+)(?:/session(?:/|$)|$)""").find(path) ?: return false
         val directory = decodeDirectory(match.groupValues[1]) ?: return false
