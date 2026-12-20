@@ -122,6 +122,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
                   patch: '--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-fun main() = Unit\n+fun main() = println("fixture")\n' }] },
               },
             }, { type: 'text', text: 'Fixture complete. See `src/Main.kt`:L1, `Dockerfile` and `example/Tool.java`:99–109.' +
+              '\n\n[Web reference](https://example.invalid/reference)' +
               (legacyMarkdown ? '\n\n[Relative file](src/Main.kt) and [Absolute file](/src/Main.kt)' : '') }],
           },
           { id: 'msg_contract_idle', type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
@@ -909,6 +910,57 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await page.evaluate(snippets.files);
   await page.evaluate(snippets.code);
   await page.evaluate(snippets.chunks);
+
+  // Capture native delivery after the plugin's capture listeners. Never leave the fixture.
+  await page.evaluate(() => {
+    window.__nativeOpens = [];
+    window.__externalCalls = [];
+    window.open = url => window.__nativeOpens.push(url);
+  });
+  await page.evaluate(snippets.external);
+  const webLink = 'https://example.invalid/reference';
+  if (!v2) await page.evaluate(href => {
+    const anchor = document.createElement('a');
+    anchor.href = href;
+    anchor.textContent = 'Web reference';
+    Object.assign(anchor.style, { position: 'fixed', top: '10px', left: '10px', zIndex: '1000' });
+    document.body.append(anchor);
+  }, webLink);
+  const webAnchor = page.locator(`a[href="${webLink}"]`).first();
+  await webAnchor.evaluate(anchor => {
+    // macOS delivers Control-click as contextmenu.
+    for (const type of ['click', 'auxclick', 'contextmenu']) anchor.addEventListener(type, event => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      window.open(anchor.href);
+    }, true);
+  });
+  await webAnchor.click();
+  for (const key of ['Alt', 'Control', 'Meta']) await webAnchor.click({ modifiers: [key] });
+  // Web ownership uses click-time modifiers. A cancelled or secondary press must not
+  // change how a later independent window.open is handled.
+  await webAnchor.hover();
+  await page.keyboard.down('Alt');
+  await page.mouse.down();
+  await page.keyboard.up('Alt');
+  await page.mouse.up();
+  await webAnchor.click({ button: 'middle' });
+  const opens = await webAnchor.evaluate(async anchor => {
+    const independent = async suffix => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      window.open(anchor.href + suffix);
+    };
+    await independent('/after-middle');
+    const press = { bubbles: true, isPrimary: true, pointerId: 951, pointerType: 'mouse', altKey: true };
+    anchor.dispatchEvent(new PointerEvent('pointerdown', press));
+    anchor.dispatchEvent(new PointerEvent('pointercancel', press));
+    await independent('/after-cancel');
+    return [window.__externalCalls, window.__nativeOpens];
+  });
+  assert(JSON.stringify(opens) === JSON.stringify([
+    [webLink, webLink, webLink + '/after-middle', webLink + '/after-cancel'], Array(4).fill(webLink),
+  ]), `Solid external ownership: ${JSON.stringify(opens)}`);
+  if (!v2) await webAnchor.evaluate(anchor => anchor.remove());
 
   if (v2) {
     // Use native chat Markdown, including its path-kind annotation and adjacent line locator.

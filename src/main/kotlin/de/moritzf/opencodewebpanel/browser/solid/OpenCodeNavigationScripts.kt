@@ -111,25 +111,29 @@ internal object OpenCodeNavigationScripts {
               };
               const nativeWindowOpen = window.open;
               window.__opencodeIntellijNativeWindowOpen = nativeWindowOpen;
-              let modifiedClick = false;
-              const noteModifiedClick = (event) => {
-                modifiedClick = event.altKey || event.ctrlKey || event.metaKey ||
-                  (typeof event.button === 'number' && event.button !== 0) ||
-                  (event.type !== 'click' && event.isPrimary === false);
-                if (event.type === 'click') setTimeout(() => { modifiedClick = false; }, 0);
+              // A secondary or cancelled press need never produce a click. Keep window.open
+              // native for that dispatch only, including its bubble listeners and microtasks.
+              const modified = event => event.altKey || event.ctrlKey || event.metaKey ||
+                (typeof event.button === 'number' && event.button !== 0) ||
+                (event.type !== 'click' && event.isPrimary === false);
+              let nativeEvent;
+              const noteDispatch = event => {
+                nativeEvent = modified(event) ? event : null;
+                if (nativeEvent) setTimeout(() => { if (nativeEvent === event) nativeEvent = null; }, 0);
               };
-              document.addEventListener('pointerdown', noteModifiedClick, true);
+              for (const type of ['pointerdown', 'pointerup', 'pointercancel', 'click', 'auxclick', 'contextmenu']) {
+                window.addEventListener(type, noteDispatch, true);
+              }
               window.open = function(url, target, features) {
                 const href = externalHttpUrl(typeof url === 'string' ? url : String(url == null ? '' : url));
-                if (href && !modifiedClick) {
+                if (href && !nativeEvent) {
                   openExternal(href);
                   return null;
                 }
                 return nativeWindowOpen ? nativeWindowOpen.apply(window, arguments) : null;
               };
               document.addEventListener('click', (event) => {
-                noteModifiedClick(event);
-                if (event.defaultPrevented || modifiedClick) return;
+                if (event.defaultPrevented || modified(event)) return;
                 const link = event.target && event.target.closest ? event.target.closest('a') : null;
                 if (!link) return;
                 const href = externalHttpUrl(link.getAttribute('href'), link.href);

@@ -344,7 +344,7 @@ class OpenCodeNavigationScriptsTest {
                 enabled = true,
                 openExternalCallback = "callback(href)",
             )!!
-        assertTrue(external.contains("if (event.defaultPrevented || modifiedClick) return"))
+        assertTrue(external.contains("if (event.defaultPrevented || modified(event)) return"))
         assertTrue(external.contains("event.button !== 0"))
 
         val code =

@@ -86,6 +86,11 @@ object OpenCodeBrowserContractExport {
                                 "window.__fileCalls.push({href: data.href, directory: data.basePath, " +
                                 "partID: data.partID, literal: data.literal, markdown: data.markdown}); })()",
                     ),
+                "external" to
+                    OpenCodeSolidFrontend.buildExternalLinkHandlerScript(
+                        enabled = true,
+                        openExternalCallback = "window.__externalCalls.push(href)",
+                    ),
                 "runeExternal" to
                     OpenCodeRuneFrontend.buildExternalLinkHandlerScript(
                         enabled = true,
