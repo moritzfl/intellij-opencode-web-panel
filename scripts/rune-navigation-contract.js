@@ -1,7 +1,7 @@
-async (page, { origin, workspace, authorization, snippets }) => {
+async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    viewport: { width: 590, height: 1100 },
+    viewport: { width: 590, height: 1800 },
   });
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   const post = async (path, data) => {
@@ -31,6 +31,13 @@ async (page, { origin, workspace, authorization, snippets }) => {
       '- [x] Test `CHANGELOG.md`\n- [ ] Read [instructions](./README.md):2',
       'Plain README.md is prose. Retry this step.',
       '[invalid](opencode-code-path:CHANGELOG.md) and [session](opencode://session/ses_other).',
+      'I checked the new **code formatting settings** and fixed an issue in the `README.md` example before revising `src/Main.kt` and `CHANGELOG.md`.',
+      'The files: `README.md`, `src/Main.kt`, `src/Makefile`, `notes.md`, `src/nested/CHANGELOG.md`, `gradle.properties`, `CHANGELOG.md`.',
+      '- Please read **`CHANGELOG.md`** carefully, then check `Makefile` and `src/Main.kt` for tests in [the instructions](README.md).',
+      '- Read **`CHANGELOG.md`**, `Makefile` and `README.md` in `src/nested/` and `src/Main.kt` at the bottom.',
+      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](./README.md) and [the changelog](./CHANGELOG.md).',
+      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](https://example.com/readme) and [the changelog](./CHANGELOG.md).',
+      'Check `Makefile`, `src/Main.kt`, [file](./README.md) and `gradle.properties` here then [other](./CHANGELOG.md).',
     ].join('\n\n');
     const message = 'msg_nav_assistant';
     await post('/api/experimental/session/import', {
@@ -44,23 +51,30 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const tab = await context.newPage();
     const reads = [];
     const lookups = [];
+    const webRequests = [];
+    await context.route('https://example.com/**', route => {
+      webRequests.push(route.request().url());
+      return route.abort();
+    });
     const endpoint = `/api/session/${id}/message/${message}`;
     tab.on('request', request => {
       const [path, query] = request.url().split('?');
       if (path.startsWith(origin + '/api/fs/read/')) reads.push(path.slice(origin.length));
       if (path === origin + endpoint) lookups.push(query || '');
     });
-    const install = async (code, files = true) => {
+    const install = async (code, files = true, externalFirst = false, external = true) => {
       await tab.goto(url);
       await tab.locator('[data-rune-a11y] p').filter({ hasText: 'Retry this step.' }).first().waitFor();
       await tab.evaluate(() => {
         window.__fileCalls = []; window.__codeCalls = []; window.__diffCalls = []; window.__externalCalls = [];
       });
-      for (const script of [snippets.runeDiffs, files && snippets.runeFiles, snippets.runeExternal, code && snippets.runeCode]) {
+      const links = [files && snippets.runeFiles, external && snippets.runeExternal];
+      if (externalFirst) links.reverse();
+      for (const script of [snippets.runeDiffs, ...links, code && snippets.runeCode]) {
         if (script) await tab.evaluate(script);
       }
       await tab.evaluate(() => document.fonts.ready);
-      reads.length = lookups.length = 0;
+      reads.length = lookups.length = webRequests.length = 0;
     };
     await install(true);
     const snapshot = () => tab.evaluate(() => ({
@@ -106,21 +120,23 @@ async (page, { origin, workspace, authorization, snippets }) => {
       await tab.waitForFunction(() => document.querySelector('canvas[data-rune-canvas]').style.cursor === 'pointer',
         null, { timeout: 8000 });
     };
-    const expected = { files: [], code: [] };
+    const expected = { files: [], code: [], external: [] };
     const verify = async label => {
       const actual = await snapshot();
       assert(JSON.stringify(actual.code) === JSON.stringify(expected.code) &&
         JSON.stringify(actual.files.map(call => call.href)) === JSON.stringify(expected.files) &&
         actual.files.every(call => call.markdown && call.directory === workspace && call.partID === '') &&
-        !actual.diffs.length && !actual.external.length && !reads.length &&
+        JSON.stringify(actual.external) === JSON.stringify(expected.external) &&
+        !actual.diffs.length && !reads.length && !webRequests.length &&
         !actual.tabs.some(text => /^(?:README\.md|CHANGELOG\.md|Main\.kt|Makefile)$/.test(text)),
-      `${label}: ${JSON.stringify({ expected, actual, reads })}`);
+      `${label}: ${JSON.stringify({ expected, actual, reads, webRequests })}`);
     };
     const click = async (position, channel, value) => {
       expected[channel].push(value);
       await tab.mouse.click(...position);
-      await tab.waitForFunction(count => window.__fileCalls.length + window.__codeCalls.length >= count,
-        expected.files.length + expected.code.length, { timeout: 8000 }).catch(() => verify(value));
+      await tab.waitForFunction(count =>
+        window.__fileCalls.length + window.__codeCalls.length + window.__externalCalls.length >= count,
+        expected.files.length + expected.code.length + expected.external.length, { timeout: 8000 }).catch(() => verify(value));
       await verify(value);
     };
     const change = await point('Open this example', 'CHANGELOG.md');
@@ -144,7 +160,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await click(await point('Folder:', 'src/'), 'files', 'src/');
     await click(await point('Format', 'CHANGELOG.md'), 'code', 'CHANGELOG.md');
     await click(await point('Test CHANGELOG.md', 'CHANGELOG.md'), 'code', 'CHANGELOG.md');
-    await click(await point('instructions', 'instructions'), 'files', './README.md:2');
+    await click(await point('Read instructions', 'instructions'), 'files', './README.md:2');
     assert(lookups.length > 0 && lookups.every(query => !query), `Unexpected message query: ${lookups}`);
     for (const label of ['Plain README.md', 'invalid', 'session.']) {
       await tab.mouse.click(...await point(label, label.split(' ').at(-1).replace(/\.$/, '')));
@@ -234,5 +250,161 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const disabled = await snapshot();
     assert(!disabled.files.length && !disabled.code.length && !disabled.external.length && !lookups.length,
       `Disabled file navigation claimed a native link: ${JSON.stringify(disabled)}`);
+
+    // Exercise wrap boundaries where an invisible link covers a different painted file.
+    // Locate actual cursor regions with hover probes. Drive delivery with trusted mouse clicks.
+    const resize = async width => {
+      await tab.setViewportSize({ width, height: 1800 });
+      await tab.waitForFunction(width => {
+        const paragraph = [...document.querySelectorAll('[data-rune-a11y] p')]
+          .find(p => p._a11yPath?.includes('-markdown/') && p.textContent.startsWith('The files:'));
+        return paragraph?.getBoundingClientRect().width === width - 36;
+      }, width);
+    };
+    const fresh = async (externalFirst, code = true, files = true, external = true) => {
+      await install(code, files, externalFirst, external);
+      for (const calls of Object.values(expected)) calls.length = 0;
+    };
+    await fresh(false);
+    await resize(415);
+    const local = await paintedLinks(tab, 'To update', 4);
+    const mixed = await paintedLinks(tab, 'To update', 5, 1);
+    await click(local[1], 'code', 'Makefile');
+    await click(local[2], 'files', './README.md');
+    await click(mixed[1], 'code', 'Makefile');
+    await click(mixed[2], 'external', 'https://example.com/readme');
+    await click(mixed[3], 'files', './CHANGELOG.md');
+    await click(mixed[4], 'files', './CHANGELOG.md');
+    await resize(451);
+    const strong = await paintedLinks(tab, 'I checked', 3);
+    for (const dy of [-9, 9]) await click([strong[1][0], strong[1][1] + dy], 'code', 'src/Main.kt');
+    await click(strong[2], 'code', 'CHANGELOG.md');
+    await resize(480);
+    const list = await paintedLinks(tab, 'Please read', 4);
+    await click(list[1], 'code', 'Makefile');
+    await click(list[2], 'code', 'src/Main.kt');
+    await resize(483);
+    const files = await paintedLinks(tab, 'The files:', 7);
+    await click(files[5], 'code', 'gradle.properties');
+    await click(files[6], 'code', 'CHANGELOG.md');
+    await resize(762);
+    const last = await paintedLinks(tab, 'at the bottom.', 5);
+    await click(last[3], 'files', 'src/nested/');
+    await click(last[4], 'code', 'src/Main.kt');
+    await tab.waitForTimeout(150);
+    await verify('wrap and trailing prose');
+
+    // At 415px the web anchor covers the painted Makefile and the file anchor covers
+    // the painted web link. Early release must preserve local intent and use the actual
+    // web destination at activation. A held or late modifier keeps both paths native.
+    const web = 'https://example.com/readme';
+    const startMixed = async (...options) => {
+      await fresh(...options);
+      await resize(415);
+      return paintedLinks(tab, 'To update', 5, 1);
+    };
+    const activate = async (xy, phase) => {
+      await tab.mouse.move(...xy);
+      if (phase === 'held' || phase === 'early') await tab.keyboard.down('Alt');
+      await tab.mouse.down();
+      if (phase === 'early') await tab.keyboard.up('Alt');
+      if (phase === 'late') await tab.keyboard.down('Alt');
+      await tab.mouse.up();
+      if (phase === 'held' || phase === 'late') await tab.keyboard.up('Alt');
+    };
+    for (const phase of ['early', 'held', 'late']) {
+      const positions = await startMixed(phase === 'late');
+      await activate(positions[2], phase);
+      await tab.waitForTimeout(200);
+      const actual = await snapshot();
+      const routed = phase === 'early' ? actual.external : webRequests;
+      assert(!actual.files.length && !actual.code.length && !reads.length &&
+        JSON.stringify(routed) === JSON.stringify([web]) &&
+        (phase === 'early' ? !webRequests.length : !actual.external.length),
+      `Mixed web ${phase}: ${JSON.stringify({ actual, reads, webRequests })}`);
+    }
+    for (const [label, phase, settings] of [
+      ['early release', 'early', [false]], ['late modifier', 'late', [true]],
+      ['code disabled', '', [false, false]], ['external only', '', [false, false, false]],
+    ]) {
+      const positions = await startMixed(...settings);
+      const read = readFile('Makefile');
+      await activate(positions[1], phase);
+      await read;
+      await tab.waitForTimeout(150);
+      const actual = await snapshot();
+      assert(!actual.files.length && !actual.code.length && !actual.external.length &&
+        !webRequests.length && JSON.stringify(reads) === JSON.stringify(['/api/fs/read/Makefile']) &&
+        (label !== 'external only' || !lookups.length),
+      `Mixed local ${label}: ${JSON.stringify({ actual, reads, webRequests, lookups })}`);
+    }
+    const noCode = await startMixed(false, false);
+    await click(noCode[2], 'external', web);
+    await click(noCode[4], 'files', './CHANGELOG.md');
+    // Hold Rune's own file check until the press. The result changes the link ordinals
+    // and replaces the armed HTML anchors. Chromium may now omit click altogether.
+    const find = url => url.pathname === '/api/fs/find';
+    const paragraph = tab.locator('[data-rune-a11y] p').filter({ hasText: 'To update' }).nth(1);
+    const bounds = await paragraph.boundingBox();
+    for (const [mode, index] of [['local', 1], ['web', 2], ['changed', 1], ['cancel', 2], ['drag', 1]]) {
+      let resume;
+      const paused = new Promise(resolve => { resume = resolve; });
+      await tab.route(find, async route => { await paused; await route.continue(); });
+      try {
+        await fresh(mode === 'web');
+        const [left, top] = noCode[index];
+        const box = await paragraph.boundingBox();
+        const x = left - bounds.x + box.x, y = top - bounds.y + box.y;
+        await tab.mouse.move(x, y);
+        const armed = await paragraph.evaluateHandle(node => node.querySelector('a'));
+        await tab.mouse.down();
+        resume();
+        await tab.waitForFunction(anchor => !anchor.isConnected, armed, { timeout: 8000 });
+        await armed.dispose();
+        if (mode === 'changed') await paragraph.evaluate(node =>
+          node.querySelector('a').setAttribute('href', 'https://example.com/changed'));
+        if (mode === 'cancel') await tab.keyboard.press('Escape');
+        if (mode === 'drag') await tab.mouse.move(x + 24, y, { steps: 4 });
+        await tab.mouse.up();
+        if (mode === 'web' || mode === 'local') {
+          expected[mode === 'web' ? 'external' : 'code'].push(mode === 'web' ? web : 'Makefile');
+          await tab.waitForFunction(() => window.__externalCalls.length + window.__codeCalls.length,
+            null, { timeout: 8000 });
+        }
+        await tab.waitForTimeout(200);
+        await verify(`reindexed ${mode}`);
+      } finally {
+        resume();
+        await tab.unroute(find);
+      }
+    }
+
+    const noExternal = await startMixed(false, true, true, false);
+    await click(noExternal[1], 'code', 'Makefile');
+    await tab.mouse.click(...noExternal[2]);
+    await tab.waitForTimeout(300);
+    assert(!reads.length && !(await snapshot()).external.length &&
+      JSON.stringify(webRequests) === JSON.stringify([web]),
+    `Disabled web navigation: ${JSON.stringify({ reads, webRequests })}`);
+
+    // Enabling file navigation later reverses listener order. Readability changes
+    // tracking, emphasis, code metrics and line height.
+    await tab.evaluate(() => localStorage.setItem('opencode.global.dat:rune.settings',
+      JSON.stringify({ readability: true })));
+    await fresh(true);
+    await resize(415);
+    const readable = await paintedLinks(tab, 'To update', 4, 1);
+    await click(readable[1], 'code', 'Makefile');
+    await click(readable[2], 'external', 'https://example.com/readme');
+    await click(readable[3], 'files', './CHANGELOG.md');
+    await resize(482);
+    const wrapped = await paintedLinks(tab, 'Please read', 4);
+    await click(wrapped[1], 'code', 'Makefile');
+    await click(wrapped[2], 'code', 'src/Main.kt');
+    await resize(582);
+    const end = await paintedLinks(tab, 'here then other', 5);
+    await click(end[4], 'files', './CHANGELOG.md');
+    await tab.waitForTimeout(150);
+    await verify('readable Markdown');
   } finally { await context.close(); }
 }

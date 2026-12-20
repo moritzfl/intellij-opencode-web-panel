@@ -341,6 +341,37 @@ internal object OpenCodeRuneLinkScripts {
           generation: 0, dispatchID: 0, gesture: null, dispatch: null, events: new WeakMap(),
           keyboardReady: false, heldEnter: null,
         };
+        // Rune's proportional accessibility anchor can cover a different canvas link.
+        // Give the canvas the press, like Rune's own link-drag bridge. It captures the
+        // physical pointer, preserving native selection and a modifier added mid-press.
+        const runeCanvasPointer = (state, canvas, type, init) => {
+          const forwarded = new PointerEvent(type, init);
+          state.forwardedPointer = forwarded;
+          try { canvas.dispatchEvent(forwarded); } finally { state.forwardedPointer = null; }
+        };
+        const runeMarkdownPress = (state, event, gesture) => {
+          const anchor = gesture.anchor;
+          const block = gesture.markdown = state.markdown?.at(event, anchor);
+          if (!event.isTrusted || event.pointerType !== 'mouse') return;
+          let canvas = block?.canvas;
+          if (!canvas && state.openExternal && !state.inlineCode) {
+            // External-only navigation still needs Rune to decide whether the painted
+            // destination is a URL or a file. Only Rune's actual window.open is ours.
+            const node = anchor?.closest('p,h1,h2,h3,h4,h5,h6');
+            if (node?._a11yPath?.includes('-markdown/') && node.textContent !== anchor.textContent &&
+                [...node.querySelectorAll('a[href]')].some(state.externalTarget)) {
+              canvas = document.querySelector('canvas[data-rune-canvas]');
+            }
+          }
+          // Rune's input canvas can have opacity zero. Check its bounds directly.
+          if (!canvas || !runePointInRect(canvas.getBoundingClientRect(), event)) return;
+          gesture.canvas = canvas;
+          if (!anchor?.contains(event.target)) return;
+          if (block) block.armed = anchor;
+          event.preventDefault();
+          event.stopPropagation();
+          runeCanvasPointer(state, canvas, 'pointerdown', event);
+        };
         const runeDispatchFor = (state, event, gesture) => {
           const existing = state.events.get(event);
           if (existing) return existing;
@@ -407,6 +438,7 @@ internal object OpenCodeRuneLinkScripts {
         const installRuneActivation = (channel, handler, ownsTarget, onDirectory = null, markdown = null) => {
           installRuneWhenReady(channel, () => {
             const state = runeActivationState();
+            if (markdown) state.markdown = markdown;
             rememberRuneAnchors();
             if (!runeAnchorState.observer) {
               runeAnchorState.observer = new MutationObserver(queueRuneAnchorCache);
@@ -456,6 +488,7 @@ internal object OpenCodeRuneLinkScripts {
             // File and external handlers share one gesture/dispatch record. The first owned
             // outcome wins propagation, so a local-to-external mutation cannot fall between them.
             window.addEventListener('pointerdown', (event) => {
+              if (event === state.forwardedPointer) return;
               state.heldEnter = null;
               let dispatch = state.events.get(event);
               let gesture = dispatch?.gesture;
@@ -463,18 +496,18 @@ internal object OpenCodeRuneLinkScripts {
                 const anchor = runePrimaryEvent(event) ? runeAnchorAt(event) : null;
                 gesture = runeNewGesture(state, event, 'pointer', anchor, true);
                 gesture.cancelled = !runePrimaryEvent(event);
+                if (!gesture.cancelled && !event.defaultPrevented) {
+                  runeMarkdownPress(state, event, gesture);
+                }
                 state.keyboardReady = false;
               }
               dispatch = runeDispatchFor(state, event, gesture);
-              if (markdown && !gesture.cancelled && !event.defaultPrevented) {
-                gesture.markdown = markdown.at(event, gesture.anchor);
-              }
               const targetOwned = gesture.anchor ? ownsTarget(gesture.anchor, event, gesture) : false;
               gesture.owners[channel] = targetOwned;
               const modified = modifiedFor(gesture.anchor, event, gesture);
               runeRecordOutcome(dispatch, gesture, channel,
                 !targetOwned ? 'neutral' : modified ? 'native' : 'pending');
-              if (targetOwned && !modified && !runeFileTreeRow(gesture.anchor) && !gesture.markdown) {
+              if (targetOwned && !modified && !runeFileTreeRow(gesture.anchor) && !gesture.markdown && !gesture.canvas) {
                 // Isolate ordinary plugin-owned links from Rune's canvas re-layout. File-browser
                 // rows are claimed at pointerup/click instead: canceling pointerdown would prevent
                 // a later modified click from returning to native preview or directory expansion.
@@ -484,12 +517,20 @@ internal object OpenCodeRuneLinkScripts {
             }, true);
             window.addEventListener('pointermove', notePointer, true);
             window.addEventListener('pointerup', (event) => {
+              if (event === state.forwardedPointer) return;
               notePointer(event);
               const gesture = state.gesture;
-              if (channel === 'file' && runePrimaryEvent(event) &&
-                  gesture?.kind === 'pointer' && !gesture.modified &&
-                  (gesture.pointerId == null || event.pointerId == null ||
-                    gesture.pointerId === event.pointerId) &&
+              if (!runePrimaryEvent(event) || gesture?.kind !== 'pointer' ||
+                  (gesture.pointerId != null && event.pointerId != null && gesture.pointerId !== event.pointerId)) return;
+              if (gesture.canvas === event.target && (!gesture.markdown || gesture.modified || runeModifiedEvent(event))) {
+                // Rune acts during pointerup. With an early modifier release, local
+                // navigation is still native, but an actual web open uses current modifiers.
+                gesture.nativeCanvas = true;
+                runeRecordOutcome(runeDispatchFor(state, event, gesture), gesture, channel,
+                  runeModifiedEvent(event) ? 'native' : 'neutral');
+                return;
+              }
+              if (channel === 'file' && !gesture.modified &&
                   ((gesture.owners[channel] && runeFileTreeRow(gesture.anchor)) ||
                     (gesture.markdown && markdown.claim(gesture, event)))) {
                 runeSuppressRelease(event);
@@ -633,6 +674,13 @@ internal object OpenCodeRuneLinkScripts {
                   return;
                 }
               }
+              if (!keyboardClick && current.nativeCanvas) {
+                runeRecordOutcome(dispatch, current, channel, 'native');
+                return;
+              }
+              // The file handler owns the source lookup for a claimed Markdown press,
+              // even when external links were enabled first. Never race it to an href.
+              if (!markdown && current.markdown?.claimed && !keyboardClick) return;
               if (markdown && current.markdown && !keyboardClick) {
                 const modified = modifiedFor(current.anchor, event, current);
                 if (modified || (!current.markdown.claimed && !current.markdown.passive)) {
@@ -1065,8 +1113,17 @@ internal object OpenCodeRuneLinkScripts {
                 const target = runeAnchorHref(anchor);
                 return !target.opaque && target.external && /^https?:\/\//i.test(target.raw);
               };
+              const openExternal = href => {
+                try {
+                  $${openExternalCallback};
+                } catch (error) {
+                  window.console?.warn('Failed to forward Rune external link to IntelliJ', error);
+                }
+              };
               installRuneWhenReady('external-open-window', () => {
                 const state = runeActivationState();
+                state.externalTarget = externalTarget;
+                state.openExternal = openExternal;
                 const nativeWindowOpen = window.open;
                 window.open = function(url, target, features) {
                   const raw = typeof url === 'string' ? url : String(url == null ? '' : url);
@@ -1081,14 +1138,7 @@ internal object OpenCodeRuneLinkScripts {
                       if (mode === 'block') return null;
                       // Neutral/no dispatch is an independent scripted open. Ownership ends after
                       // bubble/default action; untagged later async work is not retroactively owned.
-                      const href = destination.href;
-                      try {
-                        $${openExternalCallback};
-                      } catch (error) {
-                        if (window.console && window.console.warn) {
-                          window.console.warn('Failed to forward scripted Rune external link to IntelliJ', error);
-                        }
-                      }
+                      openExternal(destination.href);
                       return null;
                     }
                   } catch (_) {}
@@ -1100,13 +1150,7 @@ internal object OpenCodeRuneLinkScripts {
                 const href = runeAnchorHref(anchor).raw;
                 event.preventDefault();
                 event.stopImmediatePropagation();
-                try {
-                  $${openExternalCallback};
-                } catch (error) {
-                  if (window.console && window.console.warn) {
-                    window.console.warn('Failed to forward Rune external link to IntelliJ', error);
-                  }
-                }
+                openExternal(href);
               }, (anchor) => externalTarget(anchor));
             })();
             """

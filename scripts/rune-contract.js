@@ -1,4 +1,4 @@
-async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets }) => {
+async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
@@ -2206,7 +2206,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt', null, { timeout: 5000 });
     await rune.locator('[data-rune-a11y] a[aria-description="/src/Main.kt"]').first().click({ force: true });
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt', null, { timeout: 5000 });
-    await rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt:2-3"]').first().click({ force: true });
+    // The mirror puts the center of "lines" in the gap after the preceding web link.
+    // Use the fourth painted target, with only file and external navigation enabled.
+    await rune.mouse.click(...(await paintedLinks(rune, 'Rune complete.', 4))[3]);
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt#L2-L3', null, { timeout: 5000 });
     const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
     const diffCalls = await rune.evaluate(() => window.__diffCalls.length);
