@@ -145,8 +145,7 @@ jobs:
             package: opencode-ai@1.18.31
           - version: 1.x
             package: opencode-ai@1
-          # OpenCode 2.6 replaced the Solid DOM with Rune canvas. Keep this lane on the
-          # last Solid release until a separate Rune frontend integration exists.
+          # Keep the last Solid CLI alongside the latest Rune canvas client.
           - version: 2.5.1-solid
             package: '@opencode/cli@2.5.1'
           - version: 2.x-rune
