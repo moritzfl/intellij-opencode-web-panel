@@ -79,20 +79,17 @@ internal object OpenCodeSessionApi {
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
     ): OpenCodeSessionInfo? {
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN || !isSessionId(sessionID)) return null
-        val encodedDirectory = java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         val url =
             if (usesCliHttpApi(wireProtocol)) {
-                buildServerRootUrl(serverUrl) +
-                    "/api/session/" +
-                    sessionID +
-                    "?directory=" +
-                    encodedDirectory
+                // Session-by-ID routes use the session's own Location. The directory filter
+                // belongs to session.list; it cannot scope or verify a session.get response.
+                buildServerRootUrl(serverUrl) + "/api/session/" + sessionID
             } else {
                 buildServerRootUrl(serverUrl) +
                     "/session/" +
                     sessionID +
                     "?directory=" +
-                    encodedDirectory
+                    java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
             }
         val body =
             httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis) ?: return null
@@ -186,19 +183,13 @@ internal object OpenCodeSessionApi {
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
         }
-        val encodedDirectory = java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         val url =
             if (usesCliHttpApi(wireProtocol)) {
                 val fromParam =
                     normalizedMessageID
-                        ?.let { "&from=" + java.net.URLEncoder.encode(it, StandardCharsets.UTF_8) }
+                        ?.let { "?from=" + java.net.URLEncoder.encode(it, StandardCharsets.UTF_8) }
                         .orEmpty()
-                buildServerRootUrl(serverUrl) +
-                    "/api/session/" +
-                    sessionID +
-                    "/diff?directory=" +
-                    encodedDirectory +
-                    fromParam
+                buildServerRootUrl(serverUrl) + "/api/session/$sessionID/diff" + fromParam
             } else {
                 val messageParam =
                     normalizedMessageID
@@ -210,7 +201,7 @@ internal object OpenCodeSessionApi {
                     "/session/" +
                     sessionID +
                     "/diff?directory=" +
-                    encodedDirectory +
+                    java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8) +
                     messageParam
             }
         return when (
@@ -334,8 +325,6 @@ internal object OpenCodeSessionApi {
             )
         }
         val root = buildServerRootUrl(serverUrl)
-        val directoryParam =
-            "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         val found = mutableMapOf<String, OpenCodeToolPartChange>()
         val remaining = requested.toMutableSet()
 
@@ -372,7 +361,7 @@ internal object OpenCodeSessionApi {
                         }
                         .orEmpty()
                 val url =
-                    "$root/api/session/$sessionID/message?$directoryParam&limit=$MESSAGE_PAGE_LIMIT$cursorParam"
+                    "$root/api/session/$sessionID/message?limit=$MESSAGE_PAGE_LIMIT$cursorParam"
                 when (
                     val page =
                         httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
@@ -401,6 +390,8 @@ internal object OpenCodeSessionApi {
             }
             return result()
         }
+        val directoryParam =
+            "directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         var before: String? = null
         repeat(MESSAGE_PAGE_MAX) {
             val beforeParam =
@@ -868,8 +859,8 @@ internal object OpenCodeSessionApi {
         }
         val v2Url =
             "$root/api/session/$sessionID/message?order=desc&limit=1" +
-                "&directory=" +
-                java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+                if (usesCliHttpApi(wireProtocol)) ""
+                else "&directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         return when (
             val v2 = httpGetResult(v2Url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
         ) {

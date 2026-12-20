@@ -3892,7 +3892,7 @@ class OpenCodeServerProtocolTest {
             val changes = (result as OpenCodeProtocolResult.Success).value
             assertEquals(listOf("B.kt", "A.kt"), changes.take(2).map { it.diffs.single().file })
             assertTrue(changes[2].diffs.isEmpty())
-            assertEquals(1, seen.size)
+            assertEquals(listOf("limit=50"), seen)
         } finally {
             server.stop(0)
         }
@@ -4004,6 +4004,45 @@ class OpenCodeServerProtocolTest {
         val diffs = (result as OpenCodeProtocolResult.Success).value
         assertEquals(1, diffs.size)
         assertEquals("src/Foo.kt", diffs[0].file)
+    }
+
+    @Test
+    fun cliSessionIdRoutesUseTheirOwnLocationAndDiffFromMessage() {
+        val protocol = OpenCodeWireProtocol.V2_CLI
+        val (_, info) =
+            withCapturedHttpRequest(responseBody = """{"data":{"id":"ses_1"}}""") { base ->
+                OpenCodeServerProtocol.fetchSessionInfo(
+                    base,
+                    "",
+                    "/project",
+                    "ses_1",
+                    wireProtocol = protocol,
+                )
+            }
+        assertEquals("/api/session/ses_1", info.target)
+        val (_, diff) =
+            withCapturedHttpRequest(responseBody = """{"data":[]}""") { base ->
+                OpenCodeServerProtocol.fetchSessionDiffResult(
+                    base,
+                    "",
+                    "/project",
+                    "ses_1",
+                    "msg_first",
+                    wireProtocol = protocol,
+                )
+            }
+        assertEquals("/api/session/ses_1/diff?from=msg_first", diff.target)
+        val (_, last) =
+            withCapturedHttpRequest(responseBody = """{"data":[]}""") { base ->
+                OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                    base,
+                    "",
+                    "/project",
+                    "ses_1",
+                    wireProtocol = protocol,
+                )
+            }
+        assertEquals("/api/session/ses_1/message?order=desc&limit=1", last.target)
     }
 
     @Test

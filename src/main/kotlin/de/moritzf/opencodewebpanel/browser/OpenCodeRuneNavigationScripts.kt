@@ -378,7 +378,6 @@ internal object OpenCodeRuneNavigationScripts {
                   let cursor = '';
                   for (let page = 0; page < 4; page++) {
                     const params = new URLSearchParams({ limit: '50' });
-                    if (directory) params.set('location[directory]', directory);
                     if (cursor) params.set('cursor', cursor);
                     const response = await fetch('/api/session/' + encodeURIComponent(session) + '/message?' + params, {
                       headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
