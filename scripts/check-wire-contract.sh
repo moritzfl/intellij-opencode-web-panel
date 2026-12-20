@@ -158,7 +158,8 @@ if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsol
   failures.push('/api/location did not return an absolute directory');
 }
 const active = load('active')?.data;
-if (!active || typeof active !== 'object' || Array.isArray(active)) {
+if (!active || typeof active !== 'object' || Array.isArray(active) ||
+    Object.entries(active).some(([id, state]) => !/^ses_[\w-]+$/.test(id) || state?.type !== 'running')) {
   failures.push('/api/session/active envelope changed');
 }
 for (const [name, path] of [
@@ -166,7 +167,10 @@ for (const [name, path] of [
   ['form', formPath],
   ['vcs-diff', '/api/vcs/diff'],
 ]) {
-  if (!Array.isArray(load(name)?.data)) failures.push(`${path} envelope changed`);
+  const body = load(name);
+  if (!Array.isArray(body?.data) || body?.location?.directory !== directory) {
+    failures.push(`${path} Location or data envelope changed`);
+  }
 }
 if (failures.length) {
   for (const failure of failures) console.error(`FAIL: ${failure}`);

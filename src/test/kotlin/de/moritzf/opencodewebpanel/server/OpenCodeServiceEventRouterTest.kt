@@ -73,6 +73,57 @@ class OpenCodeServiceEventRouterTest {
     }
 
     @Test
+    fun malformedMovesAndDeletionsRetireTheCachedOwnerWithoutRoutingToEitherProject() {
+        var current = "/one"
+        val received = mutableListOf<String>()
+        val listener =
+            object : OpenCodeGlobalEventListener {
+                override fun sessionInvalidated(backendId: String, sessionID: String) {
+                    received.add("invalidate:$backendId:$sessionID")
+                }
+
+                override fun eventReceived(event: OpenCodeGlobalEvent) {
+                    received.add("${event.type}:${event.backendId}")
+                }
+            }
+        val router =
+            OpenCodeServiceEventRouter(
+                { mapOf("/one" to "a", "/two" to "b") },
+                { current },
+                { listener },
+            )
+        fun emit(type: String, location: String = "") {
+            OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_1","type":"$type","data":{"sessionID":"ses_1"}$location}""",
+                    null,
+                    router::resolveLocation,
+                ) {
+                    router.sessionInvalidated("service", it)
+                }
+                ?.let(router::eventReceived)
+        }
+        emit("session.execution.started")
+        current = "/two"
+        emit("session.moved", ""","location":null""")
+        emit("session.execution.started")
+        current = "/one"
+        emit("session.deleted", ""","location":{"directory":"."}""")
+        emit("session.execution.succeeded")
+        assertEquals(
+            listOf(
+                "session.status:a",
+                "invalidate:a:ses_1",
+                "invalidate:b:ses_1",
+                "session.status:b",
+                "invalidate:a:ses_1",
+                "invalidate:b:ses_1",
+                "session.status:a",
+            ),
+            received,
+        )
+    }
+
+    @Test
     fun locatedFormCachesItsSessionForLaterUnlocatedEvents() {
         val received = mutableListOf<String>()
         var lookups = 0

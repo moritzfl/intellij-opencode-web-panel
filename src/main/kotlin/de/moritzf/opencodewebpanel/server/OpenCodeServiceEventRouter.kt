@@ -41,7 +41,12 @@ internal class OpenCodeServiceEventRouter(
         return sessions[id] ?: sessionDirectory(id)?.also { sessions[id] = it }
     }
 
+    override fun sessionInvalidated(backendId: String, sessionID: String) {
+        invalidate(sessionID)
+    }
+
     private fun invalidate(id: String) {
+        sessions.remove(id)
         targets().values.forEach { publish().sessionInvalidated(it, id) }
     }
 
@@ -50,7 +55,6 @@ internal class OpenCodeServiceEventRouter(
             when (event.type) {
                 "session.deleted",
                 "session.moved" -> {
-                    sessions.remove(id)
                     // CLI 2.5 sends only data.location (the destination). The old panel can
                     // still be showing the session, even with no binding for the new Location.
                     invalidate(id)

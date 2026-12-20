@@ -2387,7 +2387,8 @@ internal object OpenCodeServerProtocol {
                     readTimeoutMillis,
                     wireProtocol,
                 )
-            isSameFilesystemPath(directory, info?.directory)
+            // An unverified active session could belong here. Keep the prior snapshot.
+            isSameFilesystemPath(directory, info?.directory ?: return null)
         }
     }
 

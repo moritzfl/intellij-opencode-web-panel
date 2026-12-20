@@ -142,14 +142,7 @@ internal object OpenCodeSessionApi {
         responseObject(json)?.let(::parseSessionInfoObject)
 
     fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> {
-        val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return emptyList()
-        val array =
-            when {
-                parsed.isJsonArray -> parsed.asJsonArray
-                parsed.isJsonObject ->
-                    parsed.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-                else -> null
-            } ?: return emptyList()
+        val array = responseArray(json) ?: return emptyList()
         return array.mapNotNull { element ->
             element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseSessionInfoObject)
         }
@@ -267,7 +260,7 @@ internal object OpenCodeSessionApi {
         val invalid =
             OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         val array =
-            sessionDiffArray((response as OpenCodeProtocolResult.Success).value, vcsDirectory)
+            responseArray((response as OpenCodeProtocolResult.Success).value, vcsDirectory)
                 ?: return invalid
         // An empty working-tree result can open a source editor. Never turn discarded or
         // unaddressable entries into evidence that the clicked file was absent.
@@ -278,19 +271,22 @@ internal object OpenCodeSessionApi {
     }
 
     fun parseSessionDiff(json: String): List<OpenCodeSnapshotFileDiff> {
-        val array = sessionDiffArray(json) ?: return emptyList()
+        val array = responseArray(json) ?: return emptyList()
         return parseSessionDiffArray(array)
     }
 
-    private fun sessionDiffArray(json: String, vcsDirectory: String? = null): JsonArray? {
+    /**
+     * CLI Location reads have an envelope. Never reinterpret a conflicting Location as unscoped.
+     */
+    private fun responseArray(json: String, directory: String? = null): JsonArray? {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
-        if (parsed.isJsonArray && vcsDirectory == null) return parsed.asJsonArray
+        if (parsed.isJsonArray && directory == null) return parsed.asJsonArray
         if (!parsed.isJsonObject) return null
         val root = parsed.asJsonObject
         if (
-            vcsDirectory != null &&
+            directory != null &&
                 root.has("location") &&
-                root.objectMember("location")?.stringMember("directory") != vcsDirectory
+                root.objectMember("location")?.stringMember("directory") != directory
         )
             return null
         return root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -684,18 +680,38 @@ internal object OpenCodeSessionApi {
             }
         val body =
             httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis) ?: return null
-        if (parseJsonObject(body) == null) return null
-        return parseBusySessionIds(body)
+        val root = parseJsonObject(body) ?: return null
+        val statuses =
+            if (usesCliHttpApi(wireProtocol)) root.objectMember("data") ?: return null else root
+        return busySessionIds(statuses, wireProtocol)
     }
 
-    fun parseBusySessionIds(json: String): Set<String> {
-        val root = parseJsonObject(json) ?: return emptySet()
-        val statuses = root.get("data")?.takeIf { it.isJsonObject }?.asJsonObject ?: root
-        return statuses.entrySet().mapNotNullTo(mutableSetOf()) { (sessionID, status) ->
-            if (!sessionID.startsWith("ses_")) return@mapNotNullTo null
+    fun parseBusySessionIds(json: String): Set<String> =
+        responseObject(json)?.let { busySessionIds(it, null) }.orEmpty()
+
+    // A malformed snapshot must not clear the last known activity. Only the generic parser
+    // accepts both shapes: CLI session.active lists running sessions, 1.x reports statuses.
+    private fun busySessionIds(
+        statuses: JsonObject,
+        protocol: OpenCodeWireProtocol?,
+    ): Set<String>? {
+        val active = mutableSetOf<String>()
+        for ((sessionID, status) in statuses.entrySet()) {
             val type = status?.takeIf { it.isJsonObject }?.asJsonObject?.stringMember("type")
-            sessionID.takeIf { type == "busy" || type == "retry" || type == "running" }
+            if (!isSessionId(sessionID)) {
+                if (protocol != null) return null
+                continue
+            }
+            if (protocol != null && usesCliHttpApi(protocol) != (type == "running")) return null
+            when (type) {
+                "busy",
+                "retry",
+                "running" -> active.add(sessionID)
+                "idle" -> Unit
+                else -> if (protocol != null) return null
+            }
         }
+        return active
     }
 
     fun fetchPendingRequestIds(
@@ -727,14 +743,7 @@ internal object OpenCodeSessionApi {
     }
 
     fun parsePendingRequestIds(json: String): List<String> {
-        val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return emptyList()
-        val requests =
-            when {
-                parsed.isJsonArray -> parsed.asJsonArray
-                parsed.isJsonObject ->
-                    parsed.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-                else -> null
-            } ?: return emptyList()
+        val requests = responseArray(json) ?: return emptyList()
         return requests.mapNotNull { request ->
             request
                 .takeIf { it.isJsonObject }
@@ -785,6 +794,7 @@ internal object OpenCodeSessionApi {
                 parsePendingRequestsResult(
                     response.value,
                     allowGlobalForms = locationScoped && path != CLI_PERMISSION_LIST_PATH,
+                    directory = directory.takeIf { locationScoped },
                 )
             }
         }
@@ -796,9 +806,10 @@ internal object OpenCodeSessionApi {
     fun parsePendingRequestsResult(
         json: String,
         allowGlobalForms: Boolean = false,
+        directory: String? = null,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> {
         val parsed =
-            parsePendingRequestsBody(json, allowGlobalForms)
+            parsePendingRequestsBody(json, allowGlobalForms, directory)
                 ?: return OpenCodeProtocolResult.Failure(
                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                 )
@@ -811,39 +822,32 @@ internal object OpenCodeSessionApi {
     private fun parsePendingRequestsBody(
         json: String,
         allowGlobalForms: Boolean = false,
+        directory: String? = null,
     ): ParsedPendingRequests? {
-        val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
-        val requests =
-            when {
-                parsed.isJsonArray -> parsed.asJsonArray
-                parsed.isJsonObject ->
-                    parsed.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-                else -> null
-            } ?: return null
+        val requests = responseArray(json, directory) ?: return null
+        val owners = mutableMapOf<String, String>()
         var malformedEntry = false
-        val summaries =
-            requests
-                .mapNotNull { request ->
-                    val value = request.takeIf { it.isJsonObject }?.asJsonObject
-                    val id = value?.stringMember("id")?.takeIf(::isOpenCodeRecordId)
-                    // MCP elicitation owns the literal global sentinel, not a conversation.
-                    // Validate its ID first; never hide a malformed entry behind the sentinel.
-                    if (
-                        allowGlobalForms &&
-                            id != null &&
-                            value.stringMember("sessionID") == "global"
-                    ) {
-                        return@mapNotNull null
-                    }
-                    val sessionID = value?.stringMember("sessionID")?.takeIf(::isSessionId)
-                    if (id == null || sessionID == null) {
-                        malformedEntry = true
-                        null
-                    } else {
-                        OpenCodePendingRequestSummary(id, sessionID)
-                    }
-                }
-                .distinctBy { it.id }
+        val summaries = requests.mapNotNull { request ->
+            val value = request.takeIf { it.isJsonObject }?.asJsonObject
+            val id = value?.stringMember("id")?.takeIf(::isOpenCodeRecordId)
+            val sessionID = value?.stringMember("sessionID")
+            if (
+                id == null ||
+                    sessionID == null ||
+                    !(isSessionId(sessionID) || allowGlobalForms && sessionID == "global")
+            ) {
+                malformedEntry = true
+                return@mapNotNull null
+            }
+            val previous = owners.putIfAbsent(id, sessionID)
+            if (previous != null) {
+                if (previous != sessionID) malformedEntry = true
+                return@mapNotNull null
+            }
+            // MCP elicitation owns the literal global sentinel, not a conversation.
+            if (sessionID == "global") return@mapNotNull null
+            OpenCodePendingRequestSummary(id, sessionID)
+        }
         return ParsedPendingRequests(summaries, malformedEntry)
     }
 
@@ -993,26 +997,16 @@ internal object OpenCodeSessionApi {
     }
 
     fun extractLastMessageRaw(body: String): String? =
-        messageArray(body)?.firstOrNull { it.isJsonObject }?.toString()
+        responseArray(body)?.firstOrNull { it.isJsonObject }?.toString()
 
     private fun parseLastMessageResponse(body: String): OpenCodeProtocolResult<String?> {
         val invalid =
             OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
-        val messages = messageArray(body) ?: return invalid
+        val messages = responseArray(body) ?: return invalid
         if (messages.isEmpty) return OpenCodeProtocolResult.Success(null)
         val first = messages.first().takeIf { it.isJsonObject } ?: return invalid
         val normalized = normalizeLastMessageForClassification(first.toString()) ?: return invalid
         return OpenCodeProtocolResult.Success(normalized)
-    }
-
-    private fun messageArray(body: String): JsonArray? {
-        val parsed = runCatching { JsonParser.parseString(body) }.getOrNull() ?: return null
-        return when {
-            parsed.isJsonArray -> parsed.asJsonArray
-            parsed.isJsonObject ->
-                parsed.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-            else -> null
-        }
     }
 
     fun sendContinuePromptResult(

@@ -151,6 +151,45 @@ class OpenCodeGlobalEventStreamTest {
     }
 
     @Test
+    fun cliEventsCannotResolveMalformedOrConflictingOwnersThroughFallbacks() {
+        fun parse(fields: String, type: String = "permission.asked") =
+            OpenCodeGlobalEventStream.parseCliEvent(
+                """{"id":"evt_1","type":"$type",$fields}""",
+                "/fallback",
+                resolveLocation = { _, _ -> error("Invalid event reached session lookup") },
+            )
+        val here = """"location":{"directory":"/here"}"""
+        val elsewhere = """"location":{"directory":"/elsewhere"}"""
+        for (fields in
+            listOf(
+                here,
+                """$here,"data":null""",
+                """$here,"data":[]""",
+                """$here,"data":{$elsewhere}""",
+                """$here,"data":{"directory":"/here "}""",
+                """$here,"data":{"directory":null}""",
+                """$here,"data":{"location":false}""",
+                """"data":{$here,"directory":"/elsewhere"}""",
+                """"data":{"directory":"."}""",
+                """"location":null,"data":{$here}""",
+                """"location":{},"data":{"sessionID":"ses_1"}""",
+                """"location":{"directory":42},"data":{}""",
+                """"location":{"directory":"relative"},"data":{}""",
+                """"location":{"directory":"/wrong\u0000path"},"data":{}""",
+            )) assertNull(fields, parse(fields))
+        assertNull(parse(""""data":{"form":{"sessionID":"global"}}""", "form.created"))
+        assertNull(
+            parse(""""data":{"sessionID":"ses_a","form":{"sessionID":"ses_b"}}""", "form.created"),
+        )
+        assertEquals("/here", parse("""$here,"data":{$here,"directory":"/here"}""")?.directory)
+        assertEquals("""C:\work """, parse(""""data":{"directory":"C:\\work "}""")?.directory)
+        assertEquals(
+            "/elsewhere",
+            parse("""$here,"data":{$elsewhere,"sessionID":"ses_1"}""", "session.moved")?.directory,
+        )
+    }
+
+    @Test
     fun parseCliEventUsesFallbackDirectoryForServerConnected() {
         val event =
             OpenCodeGlobalEventStream.parseCliEvent(
@@ -357,6 +396,7 @@ class OpenCodeGlobalEventStreamTest {
                 body.write(
                     ("data: {\"id\":\"evt_c\",\"type\":\"server.connected\",\"data\":{}}\n\n" +
                             ": heartbeat\n\n" +
+                            "data: {\"id\":\"evt_m\",\"type\":\"session.moved\",\"location\":null,\"data\":{\"sessionID\":\"ses_moved\"}}\n\n" +
                             "data: {\"id\":\"evt_s\",\"type\":\"session.execution.started\",\"data\":{\"sessionID\":\"ses_1\"}}\n\n")
                         .toByteArray(StandardCharsets.UTF_8),
                 )
@@ -367,10 +407,16 @@ class OpenCodeGlobalEventStreamTest {
         val events = ConcurrentLinkedQueue<OpenCodeGlobalEvent>()
         val eventsLatch = CountDownLatch(2)
         val connectedLatch = CountDownLatch(1)
+        val invalidated = ConcurrentLinkedQueue<String>()
         val listener =
             object : OpenCodeGlobalEventListener {
                 override fun connected(backendId: String) {
                     connectedLatch.countDown()
+                }
+
+                override fun sessionInvalidated(backendId: String, sessionID: String) {
+                    invalidated.add(sessionID)
+                    error("Listener failure must leave the following event readable")
                 }
 
                 override fun eventReceived(event: OpenCodeGlobalEvent) {
@@ -389,6 +435,7 @@ class OpenCodeGlobalEventStreamTest {
             assertTrue("cli events not received", eventsLatch.await(10, TimeUnit.SECONDS))
             assertTrue("cli stream did not connect", connectedLatch.await(10, TimeUnit.SECONDS))
             val received = events.toList()
+            assertEquals("ses_moved", invalidated.peek())
             assertEquals("server.connected", received[0].type)
             assertEquals("/tmp/project", received[0].directory)
             assertEquals("session.status", received[1].type)

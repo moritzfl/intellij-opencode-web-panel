@@ -303,6 +303,124 @@ class OpenCodeSessionApiTest {
     }
 
     @Test
+    fun pendingReadsValidateLocationAndRequestOwnershipBeforeReconciling() {
+        val body = AtomicReference("")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val bytes = body.get().toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val invalid =
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+            for (path in
+                listOf(
+                    OpenCodeServerProtocol.PERMISSION_LIST_PATH,
+                    OpenCodeServerProtocol.QUESTION_LIST_PATH,
+                )) {
+                fun fetch(
+                    json: String,
+                ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> {
+                    body.set(json)
+                    return OpenCodeServerProtocol.fetchPendingRequestsResult(
+                        "http://127.0.0.1:${server.address.port}",
+                        "Basic test",
+                        path,
+                        "/workspace ",
+                        wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                        version = "2.6.1",
+                    )
+                }
+                val request = """{"id":"req_1","sessionID":"ses_1"}"""
+                val location = """"location":{"directory":"/workspace "}"""
+                assertEquals(
+                    OpenCodeProtocolResult.Success(
+                        listOf(OpenCodePendingRequestSummary("req_1", "ses_1")),
+                    ),
+                    fetch("""{$location,"data":[$request,$request]}"""),
+                )
+                for (json in
+                    listOf(
+                        "[]",
+                        """{"location":null,"data":[]}""",
+                        """{"location":{},"data":[]}""",
+                        """{"location":{"directory":"/workspace"},"data":[$request]}""",
+                        """{"location":{"directory":"/other"},"data":[]}""",
+                        """{$location,"data":{}}""",
+                        """{$location,"data":[$request,{"id":"req_1","sessionID":"ses_2"}]}""",
+                        """{$location,"data":[{"id":"req_1","sessionID":"global"},$request]}""",
+                    )) assertEquals(json, invalid, fetch(json))
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun onlyACompleteActiveSnapshotCanResetTheBusyBadge() {
+        val body = AtomicReference("")
+        val owner = AtomicReference("""{"data":{"id":"ses_1","location":{"directory":"/other"}}}""")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            val bytes =
+                (if (exchange.requestURI.path == "/api/session/ses_1") owner else body)
+                    .get()
+                    .toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            fun fetch(
+                json: String,
+                protocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
+            ): Set<String>? {
+                body.set(json)
+                return OpenCodeServerProtocol.fetchBusySessionIds(
+                    "http://127.0.0.1:${server.address.port}",
+                    "Basic test",
+                    "/workspace",
+                    wireProtocol = protocol,
+                    scopeToLocation = true,
+                )
+            }
+            val session = """"ses_1":{"type":"running"}"""
+            val active = """{"data":{$session}}"""
+            for (json in
+                listOf(
+                    "{}",
+                    """{$session}""",
+                    """{"data":[],$session}""",
+                    """{"data":null}""",
+                    """{"data":{"ses_1":false}}""",
+                    """{"data":{$session,"ses_2":{}}}""",
+                    """{"data":{"ses_1":{"type":"idle"}}}""",
+                    """{"data":{"ses_1":{"type":"busy"}}}""",
+                    """{"data":{"ses_bad/id":{"type":"running"}}}""",
+                )) assertNull(json, fetch(json))
+            assertNull(fetch("""{$session}""", OpenCodeWireProtocol.V1_18))
+            assertEquals(
+                emptySet<String>(),
+                OpenCodeSessionApi.parseBusySessionIds("""{"data":null,$session}"""),
+            )
+            assertEquals(emptySet<String>(), fetch("""{"data":{}}"""))
+            assertEquals(emptySet<String>(), fetch(active))
+            owner.set("""{"data":{"id":"ses_1","location":null}}""")
+            assertNull(fetch(active))
+            owner.set("""{"data":{"id":"ses_1","location":{"directory":"/workspace"}}}""")
+            assertEquals(setOf("ses_1"), fetch(active))
+            assertEquals(
+                setOf("ses_1"),
+                fetch("""{"ses_1":{"type":"retry"}}""", OpenCodeWireProtocol.V1_18),
+            )
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun pendingQuestionsUseTheFormRouteForEveryCliTwoFrontend() {
         val request = AtomicReference("")
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

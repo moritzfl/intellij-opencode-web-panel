@@ -1,7 +1,6 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.thisLogger
 import java.io.IOException
@@ -63,11 +62,7 @@ internal class OpenCodeGlobalEventStream(
          * events.
          */
         fun parseGlobalEvent(json: String): OpenCodeGlobalEvent? {
-            val event =
-                runCatching { JsonParser.parseString(json) }
-                    .getOrNull()
-                    ?.takeIf { it.isJsonObject }
-                    ?.asJsonObject ?: return null
+            val event = parseJsonObject(json) ?: return null
             val directory =
                 event.stringMember("directory")?.takeIf { it.isNotBlank() } ?: return null
             val payload = event.objectMember("payload") ?: return null
@@ -85,33 +80,50 @@ internal class OpenCodeGlobalEventStream(
             json: String,
             fallbackDirectory: String?,
             resolveLocation: ((String, JsonObject) -> String?)? = null,
+            invalidateSession: ((String) -> Unit)? = null,
         ): OpenCodeGlobalEvent? {
-            val event =
-                runCatching { JsonParser.parseString(json) }
-                    .getOrNull()
-                    ?.takeIf { it.isJsonObject }
-                    ?.asJsonObject ?: return null
+            val event = parseJsonObject(json) ?: return null
             val type = event.stringMember("type")?.takeIf { it.isNotBlank() } ?: return null
             val recordId = event.stringMember("id")?.takeIf { it.isNotBlank() } ?: return null
-            val data = event.objectMember("data") ?: JsonObject()
-            val directory =
-                event.objectMember("location")?.stringMember("directory")?.takeIf {
-                    it.isNotBlank()
+            val data = event.objectMember("data") ?: return null
+            val properties = cliEventProperties(type, data)
+            if (type.startsWith("form.")) {
+                // MCP elicitation belongs to "global". Never look it up as a conversation.
+                val owner = properties.stringMember("sessionID") ?: return null
+                if (
+                    owner == "global" ||
+                        data.has("sessionID") && data.stringMember("sessionID") != owner
+                )
+                    return null
+            }
+            val envelope = event.locationDirectory()
+            val nested = data.locationDirectory()
+            val legacy =
+                data.stringMember("directory")?.takeIf(OpenCodeApiContract::isAbsoluteDirectory)
+            val payload = nested ?: legacy
+            // A move may name the old Location in the envelope and the destination in data.
+            // Malformed evidence must never fall back to a cached session or the server cwd.
+            if (
+                event.has("location") && envelope == null ||
+                    data.has("location") && nested == null ||
+                    data.has("directory") && legacy == null ||
+                    nested != null && legacy != null && nested != legacy ||
+                    type != "session.moved" &&
+                        envelope != null &&
+                        payload != null &&
+                        payload != envelope
+            ) {
+                if (type == "session.moved" || type == "session.deleted") {
+                    OpenCodeGlobalEvent.sessionID(data)?.let { invalidateSession?.invoke(it) }
                 }
-                    ?: data.stringMember("directory")?.takeIf { it.isNotBlank() }
-                    ?: data.objectMember("location")?.stringMember("directory")?.takeIf {
-                        it.isNotBlank()
-                    }
+                return null
+            }
+            val directory =
+                payload
+                    ?: envelope
                     ?: resolveLocation?.invoke(type, data)
                     ?: fallbackDirectory?.takeIf { it.isNotBlank() }
                     ?: return null
-            val properties = cliEventProperties(type, data)
-            // MCP elicitation uses the literal "global" owner. It is not a conversation and
-            // must not produce a session notification or poison reconciliation state. Do not
-            // discard other form owners here; endpoint parsing validates their identity.
-            if (type.startsWith("form.") && properties.stringMember("sessionID") == "global") {
-                return null
-            }
             return OpenCodeGlobalEvent(
                 directory,
                 mapCliEventType(type),
@@ -119,6 +131,11 @@ internal class OpenCodeGlobalEventStream(
                 properties,
             )
         }
+
+        private fun JsonObject.locationDirectory(): String? =
+            objectMember("location")
+                ?.stringMember("directory")
+                ?.takeIf(OpenCodeApiContract::isAbsoluteDirectory)
 
         private fun mapCliEventType(type: String): String =
             when (type) {
@@ -368,19 +385,22 @@ internal class OpenCodeGlobalEventStream(
         fallbackDirectory: String?,
     ) {
         val data = sseBlockData(block) ?: return
-        val parsed =
-            if (wireProtocol == OpenCodeWireProtocol.V2_CLI) {
-                parseCliEvent(data, fallbackDirectory, resolveLocation)
-            } else {
-                parseGlobalEvent(data)
-            }
-        val event = parsed?.copy(backendId = backendId) ?: return
-        if (event.type == "sync") return
         if (!isCurrent(myGeneration)) return
         try {
-            listener().eventReceived(event)
+            // Location resolution can publish an invalidation even if no event can be routed.
+            // Keep those callbacks inside the same failure boundary as normal delivery.
+            val event =
+                if (wireProtocol == OpenCodeWireProtocol.V2_CLI) {
+                    parseCliEvent(data, fallbackDirectory, resolveLocation) { id ->
+                        if (isCurrent(myGeneration)) listener().sessionInvalidated(backendId, id)
+                    }
+                } else {
+                    parseGlobalEvent(data)
+                }
+            if (event == null || event.type == "sync" || !isCurrent(myGeneration)) return
+            listener().eventReceived(event.copy(backendId = backendId))
         } catch (e: Exception) {
-            thisLogger().warn("OpenCode event listener failed for ${event.type}: ${e.message}")
+            thisLogger().warn("OpenCode event dispatch failed: ${e.message}")
         }
     }
 }
