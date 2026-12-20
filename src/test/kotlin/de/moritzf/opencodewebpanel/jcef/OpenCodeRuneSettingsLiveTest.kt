@@ -8,6 +8,7 @@ import com.intellij.diff.editor.ChainDiffVirtualFile
 import com.intellij.diff.editor.DiffEditorViewerFileEditor
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.ide.projectView.ProjectView
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -17,6 +18,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.components.ComponentManagerEx
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
@@ -27,22 +29,33 @@ import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.fileEditor.NavigatableFileEditor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.impl.FileEditorManagerImpl
+import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
+import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.wm.RegisterToolWindowTask
+import com.intellij.openapi.wm.ToolWindowAnchor
+import com.intellij.openapi.wm.ToolWindowId
+import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.openapi.wm.impl.IdeGlassPaneImpl
+import com.intellij.openapi.wm.impl.ToolWindowManagerImpl
+import com.intellij.openapi.wm.impl.WindowInfoImpl
 import com.intellij.platform.util.coroutines.childScope
 import com.intellij.pom.Navigatable
+import com.intellij.psi.PsiManager
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
+import com.intellij.testFramework.ProjectViewTestUtil
 import com.intellij.testFramework.replaceService
+import com.intellij.toolWindow.ToolWindowPane
 import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
@@ -53,13 +66,14 @@ import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
-import java.awt.Desktop
-import java.awt.KeyboardFocusManager
 import java.beans.PropertyChangeListener
+import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -67,7 +81,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
 import javax.swing.JPanel
-import javax.swing.SwingUtilities
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -89,8 +104,11 @@ class OpenCodeRuneSettingsLiveTest {
     @get:Rule val disposable = DisposableRule()
     @get:Rule val temp = TemporaryFolder()
 
-    @Test
-    fun settingsAutoAcceptAndClickNavigationWorkEndToEnd() {
+    @Test fun settingsAutoAcceptAndClickNavigationWorkEndToEnd() = runPanel(shared = false)
+
+    @Test fun pairedServiceNavigationWorksOnTheProjectOrigin() = runPanel(shared = true)
+
+    private fun runPanel(shared: Boolean) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
@@ -117,6 +135,8 @@ class OpenCodeRuneSettingsLiveTest {
             "Fixture",
         )
         Files.writeString(workspace.resolve("notes.md"), "note\n")
+        Files.writeString(workspace.resolve("CHANGELOG.md"), "release notes\n")
+        Files.writeString(workspace.resolve("Makefile"), "all:\n")
         Files.createDirectories(workspace.resolve("toolkit"))
         Files.writeString(workspace.resolve("toolkit/toolkit.sh"), "#!/bin/sh\n")
         val specialName = if (SystemInfo.isWindows) "100% #.md" else "100% #?:.md"
@@ -127,9 +147,9 @@ class OpenCodeRuneSettingsLiveTest {
         app.replaceService(
             OpenCodeSettingsState::class.java,
             OpenCodeSettingsState().apply {
-                useSharedService = false
+                useSharedService = shared
                 binaryMode = OpenCodeBinaryMode.CUSTOM.name
-                binaryPath = isolatedLauncher(cli, root).toString()
+                binaryPath = if (shared) cli else isolatedLauncher(cli, root).toString()
                 waitForIntellijMcpServer = false
                 enableServerLogs = false
                 notifyOpenCodeUpdates = false
@@ -137,7 +157,26 @@ class OpenCodeRuneSettingsLiveTest {
             },
             disposable.disposable,
         )
-        val registry = OpenCodeServerBackendRegistry()
+        val registry =
+            if (shared) {
+                val config = root.resolve("config/opencode/service.json")
+                Files.createDirectories(config.parent)
+                val port = ServerSocket(0).use { it.localPort }
+                Files.writeString(config, """{"port":$port}""")
+                val discovery =
+                    OpenCodeSharedServiceDiscovery(
+                        root.resolve("state/opencode/service.json"),
+                        config,
+                        launch = { builder ->
+                            val process = startIsolatedService(builder, root)
+                            Disposer.register(disposable.disposable) {
+                                terminateIsolatedService(process)
+                            }
+                            process
+                        },
+                    )
+                OpenCodeServerBackendRegistry(OpenCodeSharedServiceConnection(discovery))
+            } else OpenCodeServerBackendRegistry()
         app.replaceService(
             OpenCodeServerBackendRegistry::class.java,
             registry,
@@ -162,7 +201,33 @@ class OpenCodeRuneSettingsLiveTest {
         var editorFrame: JFrame? = null
         var editors: FileEditorManagerImpl? = null
         try {
+            // Some platform test containers supply a headless manager even with AWT enabled.
+            val windows =
+                ToolWindowManager.getInstance(project) as? ToolWindowManagerImpl
+                    ?: ToolWindowManagerImpl(
+                            project,
+                            (project as ComponentManagerEx)
+                                .getCoroutineScope()
+                                .childScope("Rune tool windows"),
+                        )
+                        .also {
+                            project.replaceService(
+                                ToolWindowManager::class.java,
+                                it,
+                                disposable.disposable,
+                            )
+                        }
+            lateinit var pane: ToolWindowPane
             app.invokeAndWait {
+                val module =
+                    WriteAction.computeAndWait<
+                        com.intellij.openapi.module.Module,
+                        RuntimeException,
+                    > {
+                        ModuleManager.getInstance(project)
+                            .newModule(ide.resolve("fixture.iml"), "EMPTY_MODULE")
+                    }
+                ModuleRootModificationUtil.addContentRoot(module, workspace.toString())
                 // DiffManager hosts editor tabs in the real FileEditorManager. The application
                 // rule's default manager has no editor component for this standalone project.
                 val editorManager =
@@ -178,6 +243,38 @@ class OpenCodeRuneSettingsLiveTest {
                     editorManager,
                     disposable.disposable,
                 )
+                editorFrame =
+                    JFrame("Rune Settings editors").apply {
+                        glassPane = IdeGlassPaneImpl(rootPane)
+                        setSize(1000, 750)
+                        setLocation(1010, 0)
+                        pane =
+                            ToolWindowPane.create(
+                                this,
+                                checkNotNull(WindowInfoImpl().toolWindowPaneId),
+                            )
+                        pane.setDocumentComponent(editorManager.component)
+                        add(pane)
+                        isVisible = true
+                    }
+            }
+            // Standalone test projects skip normal frame initialization. Use the platform test
+            // entry point to host a real Project View alongside the real editor.
+            runBlocking {
+                windows.doInit(
+                    pane,
+                    project.messageBus.connect(disposable.disposable),
+                    CompletableDeferred(Unit),
+                    null,
+                )
+            }
+            app.invokeAndWait {
+                windows.registerToolWindow(
+                    RegisterToolWindowTask.notClosable(
+                        ToolWindowId.PROJECT_VIEW,
+                        ToolWindowAnchor.LEFT,
+                    ),
+                )
                 controller.ensurePanel()
                 frame =
                     JFrame("Rune Settings live").apply {
@@ -186,21 +283,14 @@ class OpenCodeRuneSettingsLiveTest {
                         add(controller.toolWindowComponent)
                         isVisible = true
                     }
-                editorFrame =
-                    JFrame("Rune Settings editors").apply {
-                        glassPane = IdeGlassPaneImpl(rootPane)
-                        setSize(1000, 750)
-                        setLocation(1010, 0)
-                        add(editorManager.component)
-                        isVisible = true
-                    }
             }
-            OpenCodeJcefTestHelper.awaitCondition("dedicated Rune connection") {
+            OpenCodeJcefTestHelper.awaitCondition("Rune connection (shared=$shared)") {
                 assertEquals(null, backend.startFailureDetail())
                 backend.getConnection()?.version != null
             }
             val connection = checkNotNull(backend.getConnection())
             assertTrue(OpenCodeServerProtocol.isRuneWebUi(connection.version))
+            assertEquals(shared, connection.browserUrl.startsWith("http://ocwp-"))
             val panel = checkNotNull(controller.content())
             val browser =
                 OpenCodeWebToolWindowContent::class
@@ -269,6 +359,8 @@ class OpenCodeRuneSettingsLiveTest {
                 "/api/experimental/session/import",
                 JsonObject()
                     .apply {
+                        // Without an explicit Location the service imports into its own cwd.
+                        add("location", session.getAsJsonObject("location").deepCopy())
                         add(
                             "info",
                             session.deepCopy().apply { addProperty("id", diffSessionID) },
@@ -400,7 +492,10 @@ class OpenCodeRuneSettingsLiveTest {
                                                         addProperty("type", "text")
                                                         addProperty(
                                                             "text",
-                                                            "Live diff response. [Main.kt](src/Main.kt)",
+                                                            "Live diff response. [Main.kt](src/Main.kt)\n\n" +
+                                                                "Read `CHANGELOG.md` before continuing.\n\n" +
+                                                                "See [Makefile](Makefile).\n\n" +
+                                                                "Browse `toolkit/` here.",
                                                         )
                                                     },
                                                 )
@@ -428,33 +523,8 @@ class OpenCodeRuneSettingsLiveTest {
                     connection.version,
                     workspace.toString(),
                 )
-            fun loadSessionUrl() {
-                val loaded = CountDownLatch(1)
-                val loadHandler =
-                    object : CefLoadHandlerAdapter() {
-                        override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
-                            if (frame?.isMain != true || status != 200) return
-                            // Query order can change during navigation. Compare the normalized
-                            // session/directory route, never raw URL strings or the old document.
-                            if (
-                                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                                    connection.browserUrl,
-                                    frame.url,
-                                    sessionUrl,
-                                )
-                            ) {
-                                loaded.countDown()
-                            }
-                        }
-                    }
-                browser.jbCefClient.addLoadHandler(loadHandler, browser.cefBrowser)
-                try {
-                    app.invokeAndWait { browser.cefBrowser.loadURL(sessionUrl) }
-                    OpenCodeJcefTestHelper.await(loaded, "Rune session main-frame load")
-                } finally {
-                    browser.jbCefClient.removeLoadHandler(loadHandler, browser.cefBrowser)
-                }
-            }
+            fun loadSessionUrl() =
+                OpenCodeJcefTestHelper.loadSession(browser, connection.browserUrl, sessionUrl)
             loadSessionUrl()
             fun displayedSessionID(): Any? {
                 val displayed = field("displayedSession") ?: return null
@@ -486,6 +556,7 @@ class OpenCodeRuneSettingsLiveTest {
             }
 
             val action = OpenCodeAutoAcceptPermissionsAction()
+            assertEquals(null, panel.autoAcceptUnavailableReason())
             fun eventFor(target: AnAction) =
                 AnActionEvent.createEvent(
                     target,
@@ -641,173 +712,180 @@ class OpenCodeRuneSettingsLiveTest {
                 modifiers: Int,
                 releaseModifiers: Int = modifiers,
                 moveAway: Boolean = false,
-            ): Boolean {
-                repeat(3) {
-                    try {
-                        app.invokeAndWait {
-                            if (SystemInfo.isMac && Desktop.isDesktopSupported()) {
-                                Desktop.getDesktop().requestForeground(false)
-                            }
-                            frame?.toFront()
-                        }
-                        OpenCodeJcefTestHelper.awaitCondition("Rune browser window active", 5) {
-                            frame?.isActive == true
-                        }
-                        app.invokeAndWait { browser.component.requestFocus() }
-                        OpenCodeJcefTestHelper.awaitCondition("Rune browser component focused", 5) {
-                            val owner =
-                                KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
-                            owner != null &&
-                                (owner == browser.component ||
-                                    SwingUtilities.isDescendingFrom(owner, browser.component))
-                        }
-                        val rectJson =
-                            evaluate(
-                                "JSON.stringify((() => { const element = $expression; " +
-                                    "if (!element) return null; const rect = element.getBoundingClientRect(); " +
-                                    "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })())",
-                            )
-                        check(rectJson != "null") { "Missing click target: $expression" }
-                        val point = JsonParser.parseString(rectJson).asJsonObject
-                        fun dispatch(type: String, at: JsonObject = point, buttons: Int? = null) {
-                            val input =
-                                JsonObject().apply {
-                                    addProperty("type", type)
-                                    addProperty("x", at.get("x").asDouble)
-                                    addProperty("y", at.get("y").asDouble)
-                                    addProperty(
-                                        "button",
-                                        if (type == "mouseMoved") "none" else "left",
-                                    )
-                                    addProperty(
-                                        "buttons",
-                                        buttons ?: if (type == "mousePressed") 1 else 0,
-                                    )
-                                    addProperty("pointerType", "mouse")
-                                    addProperty("clickCount", if (type == "mouseMoved") 0 else 1)
-                                    addProperty(
-                                        "modifiers",
-                                        if (type == "mouseReleased") releaseModifiers
-                                        else modifiers,
-                                    )
+                hover: Boolean = true,
+            ) {
+                // CDP targets this browser even after a previous click gave Swing focus to the
+                // editor or Project View. Wait for layout to settle, then send exactly one press.
+                var previous = ""
+                OpenCodeJcefTestHelper.awaitCondition("stable Rune target: $expression", 15) {
+                    val rect =
+                        evaluate(
+                            """JSON.stringify((() => {
+                                const target = $expression;
+                                if (!target) return null;
+                                const rect = target.getBoundingClientRect();
+                                if (!rect.width || !rect.height) return null;
+                                const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                                if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return null;
+                                for (let node = target.startContainer?.parentElement || target; node; node = node.parentElement) {
+                                  const style = getComputedStyle(node);
+                                  if (node.inert || node.getAttribute('aria-hidden') === 'true' ||
+                                      style.visibility !== 'visible' || style.opacity === '0') return null;
+                                  if (style.overflow === 'visible') continue;
+                                  const box = node.getBoundingClientRect();
+                                  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
                                 }
-                            devTools()
-                                .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
-                                .get(5, TimeUnit.SECONDS)
-                        }
-                        dispatch("mousePressed")
-                        if (moveAway) {
-                            val moved =
-                                JsonObject().apply {
-                                    addProperty("x", point.get("x").asDouble + 20)
-                                    addProperty("y", point.get("y").asDouble)
-                                }
-                            dispatch("mouseMoved", moved, 1)
-                            dispatch("mouseMoved", point, 1)
-                        }
-                        dispatch("mouseReleased")
-                        return true
-                    } catch (_: IllegalStateException) {
-                        Thread.sleep(50)
-                    }
+                                return { x, y };
+                            })())""",
+                        )
+                    val settled = rect != "null" && rect == previous
+                    previous = rect
+                    settled
                 }
-                return false
+                val point = JsonParser.parseString(previous).asJsonObject
+                fun dispatch(type: String, at: JsonObject = point, buttons: Int? = null) {
+                    val input =
+                        JsonObject().apply {
+                            addProperty("type", type)
+                            addProperty("x", at.get("x").asDouble)
+                            addProperty("y", at.get("y").asDouble)
+                            addProperty(
+                                "button",
+                                if (type == "mouseMoved") "none" else "left",
+                            )
+                            addProperty(
+                                "buttons",
+                                buttons ?: if (type == "mousePressed") 1 else 0,
+                            )
+                            addProperty("pointerType", "mouse")
+                            addProperty("clickCount", if (type == "mouseMoved") 0 else 1)
+                            addProperty(
+                                "modifiers",
+                                if (type == "mouseReleased") releaseModifiers else modifiers,
+                            )
+                        }
+                    devTools()
+                        .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
+                        .get(5, TimeUnit.SECONDS)
+                }
+                if (hover) dispatch("mouseMoved")
+                dispatch("mousePressed")
+                if (moveAway) {
+                    val moved =
+                        JsonObject().apply {
+                            addProperty("x", point.get("x").asDouble + 20)
+                            addProperty("y", point.get("y").asDouble)
+                        }
+                    dispatch("mouseMoved", moved, 1)
+                    Thread.sleep(250)
+                    dispatch("mouseMoved", point, 1)
+                }
+                dispatch("mouseReleased")
             }
 
             fun fileRow(text: String) =
                 "[...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
                     ".find(row => row.textContent === '$text')"
 
+            fun inlineRange(name: String) =
+                """(() => {
+                    const node = [...document.querySelectorAll('[data-rune-a11y] p')]
+                      .find(p => p._a11yPath?.includes('/t-msg_live_assistant-') && p.textContent.includes('$name'))?.firstChild;
+                    if (node?.nodeType !== Node.TEXT_NODE) return null;
+                    const start = node.nodeValue.indexOf('$name');
+                    if (start < 0) return null;
+                    const range = document.createRange();
+                    range.setStart(node, start);
+                    range.setEnd(node, start + '$name'.length);
+                    return range;
+                })()"""
+
+            fun assertDirectorySelected(relative: String) {
+                val directory =
+                    checkNotNull(
+                        LocalFileSystem.getInstance()
+                            .refreshAndFindFileByNioFile(workspace.resolve(relative)),
+                    )
+                OpenCodeJcefTestHelper.awaitCondition("Project View selects $relative", 15) {
+                    var selected = false
+                    app.invokeAndWait {
+                        val pane =
+                            ProjectView.getInstance(project).currentProjectViewPane
+                                ?: return@invokeAndWait
+                        val psi =
+                            PsiManager.getInstance(project).findDirectory(directory)
+                                ?: return@invokeAndWait
+                        val path =
+                            ProjectViewTestUtil.getVisiblePath(psi, pane) ?: return@invokeAndWait
+                        selected = pane.selectionPaths.orEmpty().any { it == path }
+                    }
+                    selected
+                }
+            }
+
+            fun panelState() =
+                evaluate(
+                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
+                        "gesture:((g) => g && [g.x,g.y,g.identity,g.outcomes,g.cancelled,g.moved])" +
+                        "(window.__opencodeIntellijRuneActivationState?.gesture), " +
+                        "reads:performance.getEntriesByType('resource').filter(r=>r.name.includes('/fs/read/')).map(r=>[r.startTime,new URL(r.name).pathname])," +
+                        "focus: document.activeElement?.tagName," +
+                        "rows: [...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"], #switcher-scroll button')]" +
+                        ".map(row => ({text: row.textContent, expanded: row.getAttribute('aria-expanded'), " +
+                        "rect: row.getBoundingClientRect(), path: row._a11yPath?.split('/').pop()}))})",
+                )
+
             dispatch(OpenCodeBrowserCommand.OPEN_FILE)
             OpenCodeJcefTestHelper.awaitCondition("Rune file switcher") {
-                evaluate(
-                    "!![...document.querySelectorAll('[data-rune-a11y] button')].find(" +
-                        "button => button._a11yPath?.endsWith('/switcher-input'))",
-                ) == "true"
+                evaluate("!!document.querySelector('#switcher[role=\"dialog\"]')") == "true"
             }
-            devTools()
-                .executeDevToolsMethod("Input.insertText", """{"text":"open file"}""")
-                .get(5, TimeUnit.SECONDS)
+            // JCEF 150 can echo the last character of a multi-character IME commit in Rune.
+            // Use keyboard events, as a user typing in the switcher would.
+            for (key in "open file") {
+                val code = if (key == ' ') "Space" else "Key${key.uppercaseChar()}"
+                for (type in listOf("keyDown", "keyUp")) {
+                    val text = if (type == "keyDown") key.toString() else ""
+                    devTools()
+                        .executeDevToolsMethod(
+                            "Input.dispatchKeyEvent",
+                            """{"type":"$type","key":"$key","code":"$code","text":"$text","windowsVirtualKeyCode":${key.uppercaseChar().code}}""",
+                        )
+                        .get(5, TimeUnit.SECONDS)
+                }
+            }
             val browseOption =
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(" +
-                    "button => button._a11yPath?.endsWith('/sw-command:file.browse'))"
-            OpenCodeJcefTestHelper.awaitCondition("Rune file browser command") {
-                evaluate("!!($browseOption)") == "true"
-            }
-            check(clickElement(browseOption, 0)) { "Rune file browser command disappeared" }
+                    "button => /\\/(?:sw|palette-row)-command:file\\.browse$/.test(button._a11yPath))"
+            clickElement(browseOption, 0)
             val notesRow = fileRow("notes.md")
             val toolkitRow = fileRow("toolkit")
-            OpenCodeJcefTestHelper.awaitCondition("Rune file browser rows") {
-                evaluate("!!($notesRow) && !!($toolkitRow)") == "true"
-            }
-            Thread.sleep(500)
-
-            check(clickElement(notesRow, 0)) { "Rune notes row disappeared before plain click" }
-            val notesFile =
-                checkNotNull(
-                    LocalFileSystem.getInstance()
-                        .refreshAndFindFileByNioFile(workspace.resolve("notes.md")),
-                )
-            lateinit var notesEditor: Editor
-            OpenCodeJcefTestHelper.awaitCondition("Rune file row opens the IDE editor", 20) {
-                val editor =
-                    (FileEditorManager.getInstance(project).getSelectedEditor(notesFile)
-                            as? TextEditor)
-                        ?.editor
-                if (editor?.document?.text == "note\n") {
-                    notesEditor = editor
-                    true
-                } else {
-                    false
+            try {
+                OpenCodeJcefTestHelper.awaitCondition("Rune file browser rows", 20) {
+                    evaluate("!!($notesRow) && !!($toolkitRow)") == "true"
                 }
+            } catch (error: AssertionError) {
+                throw AssertionError("${error.message}: ${panelState()}", error)
             }
-            assertEquals("note\n", notesEditor.document.text)
-
-            val specialRow = fileRow(specialName)
-            OpenCodeJcefTestHelper.awaitCondition("Rune special-character row ready") {
-                evaluate("!!($specialRow)") == "true"
-            }
-            check(clickElement(specialRow, 0)) { "Rune special-character row disappeared" }
-            val specialFile =
-                checkNotNull(
-                    LocalFileSystem.getInstance()
-                        .refreshAndFindFileByNioFile(workspace.resolve(specialName)),
-                )
-            lateinit var specialEditor: Editor
-            OpenCodeJcefTestHelper.awaitCondition("Rune special-character file opens exactly", 20) {
-                val editor =
-                    (FileEditorManager.getInstance(project).getSelectedEditor(specialFile)
-                            as? TextEditor)
-                        ?.editor
-                if (editor?.document?.text == "literal\n") {
-                    specialEditor = editor
-                    true
-                } else {
-                    false
-                }
-            }
-            assertEquals("literal\n", specialEditor.document.text)
-
             fun assertOpensInIde(name: String, expectedText: String) {
                 val file =
                     checkNotNull(
                         LocalFileSystem.getInstance()
                             .refreshAndFindFileByNioFile(workspace.resolve(name)),
                     )
-                lateinit var editor: Editor
-                OpenCodeJcefTestHelper.awaitCondition("Rune $name opens the exact IDE editor", 20) {
-                    val selected =
-                        (FileEditorManager.getInstance(project).getSelectedEditor(file)
-                                as? TextEditor)
-                            ?.editor
-                    if (selected?.document?.text == expectedText) {
-                        editor = selected
-                        true
-                    } else {
-                        false
+                try {
+                    OpenCodeJcefTestHelper.awaitCondition(
+                        "Rune $name opens the exact IDE editor",
+                        20,
+                    ) {
+                        val selected =
+                            (FileEditorManager.getInstance(project).getSelectedEditor(file)
+                                    as? TextEditor)
+                                ?.editor
+                        selected?.document?.text == expectedText
                     }
+                } catch (error: AssertionError) {
+                    throw AssertionError("${error.message}: ${panelState()}", error)
                 }
-                assertEquals(expectedText, editor.document.text)
                 // Native Rune activation can trail the JVM callback; let any duplicate tab arrive.
                 Thread.sleep(500)
                 assertEquals(
@@ -828,45 +906,43 @@ class OpenCodeRuneSettingsLiveTest {
                 }
             }
 
-            val motionRow = fileRow("motion.md")
-            OpenCodeJcefTestHelper.awaitCondition("Rune pointer-motion row ready") {
-                evaluate("!!($motionRow)") == "true"
-            }
-            check(clickElement(motionRow, 0, moveAway = true)) {
-                "Rune pointer-motion row disappeared"
-            }
+            // Rune mounts the mirror while the side panel is still sliding onto the canvas.
+            Thread.sleep(500)
+            clickElement(notesRow, 0)
+            assertOpensInIde("notes.md", "note\n")
+            clickElement(fileRow(specialName), 0)
+            assertOpensInIde(specialName, "literal\n")
+            clickElement(fileRow("motion.md"), 0, moveAway = true)
             assertOpensInIde("motion.md", "motion\n")
 
-            fun panelState() =
-                evaluate(
-                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
-                        "rows: [...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
-                        ".map(row => ({text: row.textContent, expanded: row.getAttribute('aria-expanded'), " +
-                        "path: row._a11yPath}))})",
-                )
-
-            OpenCodeJcefTestHelper.awaitCondition("Rune toolkit row ready") {
-                evaluate("!!($toolkitRow)") == "true"
-            }
-            check(clickElement(toolkitRow, 0)) {
-                "Rune toolkit row disappeared before plain click; ${panelState()}"
-            }
-            assertTrue(
-                "Plain directory click expanded the native tree",
-                evaluate("($toolkitRow)?.getAttribute('aria-expanded')") != "true",
+            clickElement(toolkitRow, 0)
+            assertDirectorySelected("toolkit")
+            assertEquals(
+                "Plain directory click expanded or replaced the native tree: ${panelState()}",
+                "false",
+                evaluate("($toolkitRow)?.getAttribute('aria-expanded')"),
             )
-            check(clickElement(toolkitRow, 1)) {
-                "Rune toolkit row disappeared before modified click; ${panelState()}"
-            }
+            clickElement(toolkitRow, 1)
             OpenCodeJcefTestHelper.awaitCondition("Rune modified directory expansion") {
                 evaluate("($toolkitRow)?.getAttribute('aria-expanded')") == "true"
             }
-            // This standalone project has no Project View tool window. Directory selection is
-            // covered by OpenCodeIdeNavigationTest with a real Project View.
-            app.invokeAndWait {
-                frame?.toFront()
-                browser.component.requestFocusInWindow()
-            }
+            // Rune paints inline paths on the canvas. Its mirror contains plain text here.
+            // Use a physical CDP press without a preceding hover, as in an embedded IDE panel.
+            clickElement(inlineRange("CHANGELOG.md"), 0, hover = false)
+            assertOpensInIde("CHANGELOG.md", "release notes\n")
+            clickElement(
+                "[...document.querySelectorAll('[data-rune-a11y] a[href=\"#\"]')]" +
+                    ".find(a => a.textContent === 'Makefile')",
+                0,
+            )
+            assertOpensInIde("Makefile", "all:\n")
+            assertEquals(
+                "0",
+                evaluate(
+                    "performance.getEntriesByType('resource').filter(e => " +
+                        "/\\/api\\/fs\\/read\\/(CHANGELOG\\.md|Makefile|motion\\.md|notes\\.md)(\\?|$)/.test(e.name)).length",
+                ),
+            )
 
             val mainFile =
                 checkNotNull(
@@ -902,14 +978,9 @@ class OpenCodeRuneSettingsLiveTest {
             }
             selectPreview(mainFile)
 
-            check(
-                clickElement(
-                    "document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
-                    0,
-                ),
-            ) {
-                "Markdown file link disappeared before it could be clicked"
-            }
+            val markdownLink =
+                "document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')"
+            clickElement(markdownLink, 0)
             lateinit var sourceEditor: Editor
             OpenCodeJcefTestHelper.awaitCondition("source text editor", 20) {
                 val editor =
@@ -925,15 +996,7 @@ class OpenCodeRuneSettingsLiveTest {
             }
             assertEquals("new\n", sourceEditor.document.text)
 
-            check(
-                clickElement(
-                    "document.querySelector('[data-rune-a11y] a[aria-description=\"src/Main.kt\"]')",
-                    1,
-                    releaseModifiers = 0,
-                ),
-            ) {
-                "Rune modified Markdown link disappeared before early modifier release"
-            }
+            clickElement(markdownLink, 1, releaseModifiers = 0)
             assertNativeTab("Main.kt")
 
             loadSessionUrl()
@@ -946,27 +1009,8 @@ class OpenCodeRuneSettingsLiveTest {
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
                     "button.textContent === 'src/Main.kt' && " +
                     "button.getAttribute('aria-expanded') !== 'true')"
-            OpenCodeJcefTestHelper.awaitCondition("live edit summary") {
-                evaluate("!!($summaryRow)") == "true"
-            }
-            var rowReady = false
-            repeat(4) {
-                if (rowReady) return@repeat
-                if (!clickElement(summaryRow, 1)) return@repeat
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-                while (System.nanoTime() < deadline && !rowReady) {
-                    rowReady = evaluate("!!($fileRow)") == "true"
-                    if (!rowReady) Thread.sleep(50)
-                }
-            }
-            check(rowReady) {
-                "Edit file row did not appear; buttons=" +
-                    evaluate(
-                        "JSON.stringify([...document.querySelectorAll('[data-rune-a11y] button')].map(button => " +
-                            "({ text: button.textContent, expanded: button.getAttribute('aria-expanded') })))",
-                    )
-            }
-            check(clickElement(fileRow, 0)) { "Edit file row disappeared before plain click" }
+            clickElement(summaryRow, 1)
+            clickElement(fileRow, 0)
             lateinit var diffFile: ChainDiffVirtualFile
             lateinit var diffEditor: DiffEditorViewerFileEditor
             OpenCodeJcefTestHelper.awaitCondition("native diff editor", 20) {

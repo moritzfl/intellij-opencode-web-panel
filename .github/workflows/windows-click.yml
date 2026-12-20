@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   click-navigation:
-    name: Native source and diff clicks (2 tests)
+    name: Native source, directory and diff clicks (3 tests)
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -32,7 +32,7 @@ jobs:
         shell: pwsh
         run: |
           npm install --prefix "$env:RUNNER_TEMP/solid" '@opencode/cli@2.5.1'
-          npm install --prefix "$env:RUNNER_TEMP/rune" '@opencode/cli@2.6.1'
+          npm install --prefix "$env:RUNNER_TEMP/rune" '@opencode/cli@2.6.4'
           & "$env:RUNNER_TEMP/solid/node_modules/@opencode/cli/bin/opencode.exe" --version
           & "$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe" --version
       - name: Solid source and Review diff clicks
@@ -53,12 +53,12 @@ jobs:
             if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
           }
           JS
-      - name: Rune source and tool diff clicks
+      - name: Rune clicks on dedicated and paired servers
         shell: pwsh
         run: |
           $env:OPENCODE_JCEF_EXECUTABLE = "$env:RUNNER_TEMP/rune/node_modules/@opencode/cli/bin/opencode.exe"
           ./gradlew.bat test -Pjcef --tests '*OpenCodeRuneSettingsLiveTest'
-      - name: Reject skipped or failed Rune click test
+      - name: Reject skipped or failed Rune click tests
         shell: bash
         run: |
           node --input-type=module <<'JS'
@@ -66,7 +66,7 @@ jobs:
           const name = 'OpenCodeRuneSettingsLiveTest';
           const xml = readFileSync(`build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.${name}.xml`, 'utf8');
           const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
-          for (const [key, expected] of Object.entries({ tests: 1, skipped: 0, failures: 0, errors: 0 })) {
+          for (const [key, expected] of Object.entries({ tests: 2, skipped: 0, failures: 0, errors: 0 })) {
             const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
             if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
           }

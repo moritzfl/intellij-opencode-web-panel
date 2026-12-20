@@ -17,6 +17,7 @@ import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.wm.impl.IdeGlassPaneImpl
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
@@ -69,10 +70,17 @@ internal fun startIsolatedService(builder: ProcessBuilder, root: Path): Process 
         .directory(root.toFile())
         .apply {
             val env = environment()
-            env.keys.retainAll(setOf("PATH", "SystemRoot", "TMPDIR", "TEMP"))
+            val keep = setOf("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC")
+            env.keys.removeIf { it.uppercase() !in keep }
             env["HOME"] = root.toString()
             env["USERPROFILE"] = root.toString()
+            if (SystemInfo.isWindows) {
+                env["APPDATA"] = Files.createDirectories(root.resolve("appdata")).toString()
+                env["LOCALAPPDATA"] =
+                    Files.createDirectories(root.resolve("local-appdata")).toString()
+            }
             env["OPENCODE_TEST_HOME"] = root.toString()
+            env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
             env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
             env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
             for (dir in listOf("state", "config", "cache", "data")) {
