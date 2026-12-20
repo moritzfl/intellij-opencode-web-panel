@@ -108,6 +108,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const imported = await page.request.post(origin + importPath, {
       headers: { Authorization: authorization },
       data: {
+        location: { directory: workspace },
         info: { ...session, id: session.id + 'fixture', title: 'Browser contract transcript' },
         messages: [
           { id: 'msg_contract_user', type: 'user', text: 'Fixture edit', time: { created: now } },
@@ -629,13 +630,36 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       const meta = document.querySelector('[data-slot="text-part-meta"]');
       return meta && { text: meta.textContent, label: meta.getAttribute('data-opencode-intellij-response-model') };
     };
-    const countMessageRequests = () => {
+    const observeMetadataRequests = () => {
       window.__messageRequests = 0;
+      window.__singleReads = [];
       const original = window.fetch;
-      window.fetch = function(input) {
+      window.fetch = function(input, init) {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
-        if (/\/api\/session\/[^/]+\/message\/[^/?]+/.test(new URL(url, location.href).pathname)) window.__messageRequests += 1;
+        const reply = window.__reply;
+        if (reply && reply.url === url) {
+          const response = Response.json(reply.json);
+          Object.defineProperties(response, {
+            redirected: { value: !!reply.redirected },
+            url: { value: new URL(reply.final || url, location.href).href },
+          });
+          if (reply.defer) return new Promise(resolve => { window.__resume = () => resolve(response); });
+          return Promise.resolve(response);
+        }
+        const path = new URL(url, location.href).pathname;
+        if (/\/api\/session\/[^/]+\/message\/[^/?]+/.test(path)) {
+          window.__messageRequests += 1;
+          window.__singleReads.push({ path, redirect: init?.redirect, bounded: init?.signal instanceof AbortSignal });
+        }
         return original.apply(this, arguments);
+      };
+      window.__supply = async reply => {
+        window.__reply = reply;
+        let pending;
+        try { pending = fetch(reply.url, { method: reply.method || 'GET' }); }
+        finally { window.__reply = null; }
+        await pending;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       };
     };
     for (const early of [true, false]) {
@@ -643,9 +667,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         extraHTTPHeaders: { Authorization: authorization }, viewport: { width: 700, height: 900 },
       });
       const narrow = await narrowContext.newPage();
-      await narrow.addInitScript(countMessageRequests);
       await narrow.addInitScript(seed);
-      if (early) await narrow.addInitScript(snippets.responseModel);
+      await narrow.addInitScript({ content: `(${observeMetadataRequests})();\n${snippets.pathHover}\n${early ? snippets.responseModel : ''}` });
       await narrow.goto(`${origin}/server/${serverKey}/session/${session.id}`);
       await narrow.locator('[data-slot="text-part-meta"]').waitFor({ state: 'attached' });
       // OpenCode before #54775 (e.g. 2.0.x) still names the model below 768px.
@@ -661,6 +684,142 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           .catch(async () => { throw new Error('Response model label missing: ' + JSON.stringify(await narrow.evaluate(metaLabel))); });
         assert(await narrow.evaluate(() => window.__messageRequests) === (early ? 0 : 1),
           early ? 'Response model ignored the page history response' : 'Late response model did not fetch its message once');
+        if (!early) assert(await narrow.evaluate(() => window.__singleReads.every(read =>
+          read.redirect === 'error' && read.bounded)), 'Late model lookup could redirect or stall');
+      }
+      if (early) {
+        const trigger = narrow.locator('[data-slot="mobile-tabs-trigger"]:visible').first();
+        const detail = narrow.locator('[data-opencode-intellij-path-preview] [data-slot="detail"]');
+        await trigger.hover();
+        await detail.waitFor();
+        assert(normalizeTempPath(await detail.textContent()) === normalizeTempPath(workspace), 'Missing active tab Location');
+        const sessionPath = '/api/session/' + session.id;
+        const messagePath = sessionPath + '/message/msg_contract_assistant';
+        const model = { type: 'assistant', id: 'msg_contract_assistant', agent: 'build',
+          model: { providerID: 'test', id: 'unrelated' }, time: { completed: 1 } };
+        const other = { id: session.id, location: { directory: '/other-checkout' } };
+        const before = (await narrow.evaluate(metaLabel)).label;
+        const supply = reply => narrow.evaluate(reply => window.__supply(reply), reply);
+        const hold = reply => narrow.evaluate(reply => {
+          window.__deferred = window.__supply({ ...reply, defer: true });
+        }, reply);
+        const release = () => narrow.evaluate(() => {
+          window.__resume();
+          return window.__deferred;
+        });
+        for (const flags of [{ redirected: true }, { method: 'POST' }, { final: '/another-route' }, { foreign: true }]) {
+          const host = flags.foreign ? 'https://other.invalid' : '';
+          await supply({ ...flags, url: host + sessionPath, json: { data: other } });
+          await supply({ ...flags, url: host + messagePath, json: { data: model } });
+        }
+        for (const [url, json] of [
+          ['/api/session/ses_unrelated/message/' + model.id, { data: model }],
+          ['/api/session/ses_unrelated/message', { data: [model] }],
+          [sessionPath + '/message/msg_other', { data: model }],
+          [sessionPath + '/message', { data: model }],
+          [messagePath, { data: [model] }],
+          [messagePath, { ...model, data: null }],
+          [messagePath, { data: { ...model, sessionID: 'ses_unrelated' } }],
+          ['/api/session/ses_unrelated', { data: other }],
+          [sessionPath, { data: [other] }],
+          [sessionPath, { data: { id: session.id, location: null, directory: '/other-checkout' } }],
+          [sessionPath, { id: session.id, directory: '/other-checkout', data: null }],
+        ]) await supply({ url, json });
+        assert((await narrow.evaluate(metaLabel)).label === before, 'Unrelated response replaced the visible model');
+        assert(normalizeTempPath(await detail.textContent()) === normalizeTempPath(workspace),
+          'Unrelated response replaced the active preview path');
+        // A pending session list can straddle a move and arrive after a fresh session read.
+        await hold({ url: '/api/session', json: { data: [other] } });
+        await supply({ url: sessionPath, json: { data: { id: session.id, location: { directory: workspace } } } });
+        await release();
+        assert(normalizeTempPath(await detail.textContent()) === normalizeTempPath(workspace),
+          'An older list overwrote the latest tab Location');
+        await trigger.click();
+        const drawer = narrow.locator('[data-slot="mobile-drawer-content"] [data-slot="titlebar-tab-item"]')
+          .filter({ has: narrow.locator(`[data-slot="tab-link"][href$="/session/${session.id}"]`) });
+        await drawer.hover();
+        await detail.waitFor();
+        assert(normalizeTempPath(await detail.textContent()) === normalizeTempPath(workspace), 'Drawer tab Location missing');
+        await narrow.keyboard.press('Escape');
+        if (!native) {
+          const catalog = [{ providerID: 'test', id: 'test', name: 'Catalog model' }];
+          const modelsUrl = dir => '/api/model?location%5Bdirectory%5D=' + encodeURIComponent(dir);
+          await supply({ url: modelsUrl('/other'), json: { location: { directory: '/other' }, data: catalog } });
+          await supply({ url: modelsUrl(workspace), json: { location: { directory: '/other' }, data: catalog } });
+          assert((await narrow.evaluate(metaLabel)).label === before, 'Another checkout supplied a model name');
+          await hold({ url: modelsUrl(workspace), json: { location: { directory: workspace }, data: [] } });
+          await supply({ url: modelsUrl(workspace), json: { location: { directory: workspace }, data: catalog } });
+          await release();
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Catalog model · ', 'Session catalog ignored');
+          await hold({ url: messagePath, json: { data: model } });
+          await supply({ url: sessionPath + '/message', json: { data: [{ ...model, model: catalog[0] }] } });
+          await release();
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Catalog model · ', 'Obsolete message overwrote history');
+          await hold({ url: sessionPath, json: { data: other } });
+          await supply({ url: sessionPath, json: { data: { id: session.id, location: { directory: workspace } } } });
+          await release();
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Catalog model · ', 'Obsolete Location changed catalog');
+          await narrow.evaluate(() => history.replaceState(history.state, '', '?tab=review'));
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Catalog model · ' &&
+            await narrow.evaluate(() => !window.__messageRequests), 'View change lost the active response');
+          await hold({ url: messagePath, json: { data: model } });
+          const route = narrow.url();
+          await narrow.evaluate(() => history.replaceState(history.state, '', '/server/foreign/session/ses_unrelated'));
+          assert(!(await narrow.evaluate(metaLabel)).label, 'Session change left a stale response label');
+          await narrow.evaluate(url => history.replaceState(history.state, '', url), route);
+          await release();
+          await narrow.waitForFunction(() => document.querySelector('[data-slot="text-part-meta"]')
+            ?.getAttribute('data-opencode-intellij-response-model') === 'Build · test · ');
+          assert(await narrow.evaluate(() => window.__messageRequests) === 1,
+            'Restoring the session reused a stale capture or read another server’s message');
+          // A catalog is keyed by Location. A response that crosses a tab change still
+          // applies after the destination session has proved it belongs to that Location.
+          const next = session.id + 'prefetch';
+          await hold({ url: modelsUrl(workspace), json: { location: { directory: workspace },
+            data: [{ ...catalog[0], name: 'Updated model' }] } });
+          await supply({ url: '/api/session/' + next, json: { data: { id: next, location: { directory: workspace } } } });
+          await supply({ url: '/api/session/' + next + '/message', json: { data: [{ ...model, model: catalog[0] }] } });
+          await narrow.evaluate(id => history.replaceState(history.state, '', id), next);
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Catalog model · ', 'Lost prefetched tab metadata');
+          await release();
+          assert((await narrow.evaluate(metaLabel)).label === 'Build · Updated model · ', 'Lost catalog across tab switch');
+          // Solid mounts a cached transcript before updating history on a drawer-tab switch.
+          // A synchronous fallback would request the new message from the previous session.
+          const second = session.id + 'other';
+          const now = Date.now();
+          const imported = await narrow.request.post(origin + importPath, {
+            data: { location: { directory: workspace }, info: { ...session, id: second, title: 'Second tab' }, messages: [
+              { id: 'msg_tab_user', type: 'user', text: 'Tab switch', time: { created: now } },
+              { id: 'msg_tab_answer', type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'second' },
+                finish: 'stop', time: { created: now + 1, completed: now + 2 }, content: [{ type: 'text', text: 'Second reply.' }] },
+              { id: 'msg_tab_idle', type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
+            ] },
+          });
+          assert(imported.ok(), `Second tab import failed: ${imported.status()}`);
+          await narrow.evaluate(ids => localStorage.setItem('opencode.window.browser.dat:tabs',
+            JSON.stringify(ids.map(sessionId => ({ type: 'session', server: location.origin, sessionId })))),
+          [session.id, second]);
+          const tabURL = id => `${origin}/server/${serverKey}/session/${id}`;
+          const waitLabel = label => narrow.waitForFunction(value => document.querySelector('[data-slot="text-part-meta"]')
+            ?.getAttribute('data-opencode-intellij-response-model') === value, `Build · ${label} · `, { timeout: 8000 })
+            .catch(async error => {
+              throw new Error(`Expected ${label} on ${narrow.url()}, saw ${JSON.stringify(await narrow.evaluate(metaLabel))}`,
+                { cause: error });
+            });
+          await narrow.goto(tabURL(session.id));
+          await waitLabel('test');
+          await supply({ url: modelsUrl(workspace), json: { location: { directory: workspace }, data: catalog } });
+          await waitLabel('Catalog model');
+          for (const [id, label] of [[second, 'second'], [session.id, 'Catalog model'], [second, 'second'], [session.id, 'Catalog model']]) {
+            await trigger.click();
+            await narrow.locator(`[data-slot="mobile-drawer-content"] [data-slot="tab-link"][href$="/session/${id}"]`).click();
+            await narrow.waitForURL(tabURL(id));
+            await waitLabel(label);
+          }
+          const paths = await narrow.evaluate(() => window.__singleReads.filter(read => read.redirect === 'error').map(read => read.path));
+          assert(paths.every(path => path === messagePath || path === `/api/session/${second}/message/msg_tab_answer`),
+            `Cross-session response lookup: ${JSON.stringify(paths)}`);
+        }
       }
       await narrow.setViewportSize({ width: 1300, height: 900 });
       await narrow.waitForFunction(() => {

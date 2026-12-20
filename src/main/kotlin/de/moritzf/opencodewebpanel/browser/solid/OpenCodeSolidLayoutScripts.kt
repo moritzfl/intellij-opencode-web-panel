@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.browser.solid
 
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeLayoutScripts
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.OBSERVE_READS_JS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.SESSION_ROUTE_JS
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.intellij.lang.annotations.Language
 
@@ -65,8 +67,8 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
 
     /**
      * Solid hides agent/model below 768px. Capture its own message and model responses before the
-     * SPA starts, then match the text part's timeline id. Only a newly completed turn may need a
-     * single-message request. CLI 1.x already shows the model at every width.
+     * SPA starts, then match the text part's timeline id. Newly completed turns and cached tabs can
+     * need a single-message request. CLI 1.x already shows the model at every width.
      */
     fun buildResponseModelLabelScript(enabled: Boolean): String? {
         if (!enabled) return null
@@ -82,14 +84,32 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
               const META = '[data-slot="text-part-meta"]';
               const SEPARATOR = ' \u00B7 ';
               const CSS = META + '[' + ATTR + ']::before { content: attr(' + ATTR + '); }';
-              const MESSAGE_PATH = /^\/api\/session\/[^/]+\/message(?:\/[^/]+)?$/;
-              const nativeFetch = window.fetch;
-              const previousFetch = nativeFetch.bind(window);
-              const messages = new Map();
-              const names = new Map();
-              const requested = new Set();
+              $SESSION_ROUTE_JS
+              $OBSERVE_READS_JS
+              // Solid can start and finish session and history reads before committing a tab
+              // switch. Only the immediately following visit can adopt its own prefetched data.
+              const incoming = new Map();
+              const catalogs = new Map();
+              const remember = (map, key, value) => {
+                map.delete(key);
+                map.set(key, value);
+                if (map.size > 4) map.delete(map.keys().next().value);
+                return value;
+              };
+              const newVisit = id => ({ id, messages: new Map(), requested: new Set(), capturing: 0, sessionRead: 0 });
+              let active;
+              const scope = () => {
+                if (active?.route !== location.href) {
+                  const id = solidSession();
+                  if (active?.id !== id) {
+                    active = incoming.get(id) || newVisit(id);
+                    incoming.clear();
+                  }
+                  active.route = location.href;
+                }
+                return active;
+              };
               const watched = new WeakSet();
-              let capturing = 0;
               let style = null;
               const ensureStyle = () => {
                 if (style && style.isConnected) return;
@@ -104,17 +124,21 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
               };
               const capitalize = (value) => (value ? value[0].toUpperCase() + value.slice(1) : '');
               // Mirrors OpenCode's own label: catalog name (else id), plus a non-default variant.
-              const modelLabel = (info) => {
-                const name = names.get(info.providerID + '/' + info.modelID) || info.modelID;
+              const modelLabel = (owner, info) => {
+                const names = catalogs.get(owner.directory)?.names;
+                const name = names?.get(info.providerID + '\0' + info.modelID) || info.modelID;
                 return !info.variant || info.variant === 'default' ? name : name + ' (' + capitalize(info.variant) + ')';
               };
-              const rememberMessage = (message) => {
-                if (!message || message.type !== 'assistant' || typeof message.id !== 'string') return;
+              const rememberMessage = (owner, message, sequence = 0) => {
+                if (message?.type !== 'assistant' || typeof message.id !== 'string' || !/^msg_[\w-]+$/.test(message.id)) return;
+                if (Object.hasOwn(message, 'sessionID') && message.sessionID !== owner.id) return;
+                if (owner.messages.get(message.id)?.sequence > sequence) return;
                 const model = message.model;
                 const time = message.time;
                 // The line belongs to a finished turn; a record captured mid-turn is refetched.
                 if (!model || typeof model.id !== 'string' || !model.id || !time || time.completed == null) return;
-                messages.set(message.id, {
+                owner.messages.set(message.id, {
+                  sequence,
                   agent: typeof message.agent === 'string' ? message.agent : '',
                   providerID: typeof model.providerID === 'string' ? model.providerID : '',
                   modelID: model.id,
@@ -124,8 +148,7 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
               const messageIDOf = (meta) => {
                 const part = meta.closest('[data-component="text-part"]');
                 const id = (part && part.getAttribute('data-timeline-part-id')) || '';
-                const index = id.indexOf(':text:');
-                return index > 0 ? id.slice(0, index) : '';
+                return /^(msg_[\w-]+):text:(?:0|[1-9]\d*)$/.exec(id)?.[1] || '';
               };
               const narrow = () => {
                 try { return window.matchMedia('(max-width: 767px)').matches === true; }
@@ -141,34 +164,42 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
                 }
                 return (meta.textContent || '').split(SEPARATOR).map((segment) => segment.trim());
               };
-              const requestMessage = (messageID) => {
-                if (requested.has(messageID)) return;
-                const route = location.pathname.match(/\/session\/(ses_[^/]+)\/?$/);
-                if (!route) return;
-                requested.add(messageID);
-                const path = '/api/session/' + route[1] + '/message/' + encodeURIComponent(messageID);
-                previousFetch(path, { headers: { accept: 'application/json' } })
-                  .then((response) => (response && response.ok ? response.json() : null))
+              const requestMessage = (owner, messageID) => {
+                if (owner.requested.has(messageID)) return;
+                owner.requested.add(messageID);
+                const path = '/api/session/' + owner.id + '/message/' + messageID;
+                previousFetch(path, {
+                  headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4000),
+                })
+                  .then(response => response.ok && !response.redirected && response.url === location.origin + path
+                    ? response.json() : null)
                   .then((json) => {
-                    ingest(path, json);
+                    if (owner !== scope() || json?.data?.id !== messageID || owner.messages.has(messageID)) return;
+                    rememberMessage(owner, json.data);
                     refresh();
                   })
                   .catch(() => {});
               };
               const decorate = (meta) => {
+                if (!meta.isConnected) return;
+                const owner = scope();
                 const messageID = messageIDOf(meta);
-                const info = messageID ? messages.get(messageID) : null;
+                const info = owner.messages.get(messageID);
                 let label = '';
-                if (info) {
-                  const model = modelLabel(info);
+                if (info && narrow()) {
+                  const model = modelLabel(owner, info);
                   const segments = metaSegments(meta);
                   // The wide layout already names the model; never repeat it.
                   if (segments.indexOf(model) === -1 && segments.indexOf(info.modelID) === -1) {
                     label = [capitalize(info.agent), model].filter(Boolean).join(SEPARATOR) + SEPARATOR;
                   }
-                } else if (messageID && capturing === 0 && narrow()) {
-                  // The page's own history response may still be parsing; ask only after it settled.
-                  requestMessage(messageID);
+                } else if (owner.id && messageID && !owner.capturing && !owner.requested.has(messageID) && narrow()) {
+                  // Solid can mount a cached transcript just before it commits the new URL.
+                  // Give the router and any in-flight history capture a chance to settle.
+                  requestAnimationFrame(() => {
+                    if (owner === scope() && meta.isConnected && messageIDOf(meta) === messageID &&
+                        !owner.capturing && !owner.messages.has(messageID) && narrow()) requestMessage(owner, messageID);
+                  });
                 }
                 if (label) {
                   if (meta.getAttribute(ATTR) !== label) meta.setAttribute(ATTR, label);
@@ -194,66 +225,74 @@ internal object OpenCodeSolidLayoutScripts : OpenCodeLayoutScripts {
                 decorate(meta);
               };
               const refresh = () => {
+                scope();
                 ensureStyle();
                 document.querySelectorAll(META).forEach(watch);
               };
-              const ingest = (path, json) => {
-                const data = json && typeof json === 'object' ? json.data : null;
-                if (!data) return;
-                if (path === '/api/model') {
-                  if (!Array.isArray(data)) return;
-                  data.forEach((model) => {
-                    if (!model || typeof model.id !== 'string' || typeof model.providerID !== 'string') return;
-                    if (typeof model.name !== 'string' || !model.name || model.status === 'deprecated') return;
-                    names.set(model.providerID + '/' + model.id, model.name);
-                  });
-                } else {
-                  (Array.isArray(data) ? data : [data]).forEach(rememberMessage);
-                }
-              };
-              const requestUrl = (input) => {
-                if (typeof input === 'string') return input;
-                if (input && typeof input.url === 'string') return input.url;
-                if (input && typeof input.href === 'string') return input.href;
-                return '';
-              };
-              const observeFetch = (input, init, pending) => {
-                const method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
-                if (String(method).toUpperCase() !== 'GET') return;
-                let path = '';
-                try { path = new URL(requestUrl(input), location.href).pathname; } catch (_) { return; }
-                if (path !== '/api/model' && !MESSAGE_PATH.test(path)) return;
-                // Reuse the page's own catalog and history responses instead of requesting them again.
-                capturing += 1;
-                const settle = (json) => {
-                  capturing -= 1;
-                  ingest(path, json);
-                  refresh();
-                };
-                Promise.resolve(pending)
-                  .then((response) => (response && response.ok && typeof response.clone === 'function'
-                    ? response.clone().json() : null))
-                  .then(settle, () => settle(null))
-                  .catch(() => {});
-              };
-              window.fetch = function(input, init) {
-                const pending = previousFetch.apply(window, arguments);
-                try { observeFetch(input, init, pending); } catch (_) {}
-                return pending;
-              };
-              if (typeof globalThis === 'object' && globalThis.fetch === nativeFetch) {
-                globalThis.fetch = window.fetch;
-              }
+              observeReads((url, read, sequence) => {
+                const path = url.pathname;
+                const session = /^\/api\/session\/(ses_[\w-]+)$/.exec(path)?.[1];
+                const messages = /^\/api\/session\/(ses_[\w-]+)\/message(?:\/(msg_[\w-]+))?$/.exec(path);
+                const id = session || messages?.[1];
+                if (path !== '/api/model' && !id) return;
+                const current = scope();
+                const owner = !id || current.id === id ? current :
+                  incoming.get(id) || remember(incoming, id, newVisit(id));
+                if (messages) owner.capturing++;
+                read().then(json => {
+                  if (!json?.data) return;
+                  if (id && owner !== scope() && owner !== incoming.get(id)) return;
+                  const data = json.data;
+                  if (messages) {
+                    if (messages[2]) {
+                      if (data.id === messages[2]) rememberMessage(owner, data, sequence);
+                    } else if (Array.isArray(data)) data.forEach(message => rememberMessage(owner, message, sequence));
+                  } else if (session) {
+                    if (data.id !== session || sequence <= owner.sessionRead ||
+                        !absoluteDirectory(data.location?.directory)) return;
+                    owner.sessionRead = sequence;
+                    owner.directory = data.location.directory;
+                  } else {
+                    const dirs = url.searchParams.getAll('location[directory]');
+                    const directory = json.location?.directory;
+                    if (dirs.length !== 1 || dirs[0] !== directory || !absoluteDirectory(directory) ||
+                        !Array.isArray(data) || catalogs.get(directory)?.sequence > sequence) return;
+                    const names = new Map();
+                    data.forEach((model) => {
+                      if (!model || typeof model.id !== 'string' || typeof model.providerID !== 'string') return;
+                      if (typeof model.name !== 'string' || !model.name || model.status === 'deprecated') return;
+                      names.set(model.providerID + '\0' + model.id, model.name);
+                    });
+                    // Catalogs survive tab switches, but names are only applied once a
+                    // matching session.get has confirmed the exact Location.
+                    remember(catalogs, directory, { names, sequence });
+                  }
+                }).finally(() => {
+                  if (messages) owner.capturing--;
+                  if (!id || owner === scope()) refresh();
+                }).catch(() => {});
+              });
               const scan = (node) => {
                 if (!node || node.nodeType !== 1) return;
                 if (node.matches(META)) watch(node);
                 else if (node.firstElementChild) node.querySelectorAll(META).forEach(watch);
               };
               const observer = new MutationObserver((records) => {
+                if (active?.route !== location.href) return refresh();
                 ensureStyle();
-                for (const record of records) record.addedNodes.forEach(scan);
+                for (const record of records) {
+                  if (record.type === 'attributes') scan(record.target);
+                  else record.addedNodes.forEach(scan);
+                }
               });
-              observer.observe(document, { childList: true, subtree: true });
+              observer.observe(document, { childList: true, subtree: true, attributes: true,
+                attributeFilter: ['data-timeline-part-id'] });
+              // History writes can change tabs without a DOM mutation or popstate. Invalidate
+              // synchronously, including a round trip to a tab with identical message IDs.
+              const routeChanged = () => { if (active?.route !== location.href) refresh(); };
+              window.navigation?.addEventListener('currententrychange', routeChanged);
+              window.addEventListener('popstate', routeChanged);
+              window.matchMedia('(max-width: 767px)').addEventListener('change', refresh);
               refresh();
               document.addEventListener('DOMContentLoaded', refresh, { once: true });
             })();

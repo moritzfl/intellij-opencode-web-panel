@@ -1,8 +1,10 @@
 package de.moritzf.opencodewebpanel.browser.solid
 
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.DECODE_ROUTE_DIRECTORY_JS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.OBSERVE_READS_JS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.OPENCODE_TAB_POPOVER_OPEN_DELAY_MILLIS
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.PATH_HOVER_PREVIEW_DELAY_MILLIS
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidScriptSupport.SESSION_ROUTE_JS
 import org.intellij.lang.annotations.Language
 
 /**
@@ -22,21 +24,11 @@ internal object OpenCodePathHoverScripts {
               if (window.__opencodeIntellijPathHoverPreviewInstalled) return;
               if (typeof window.fetch !== 'function' || typeof window.setTimeout !== 'function') return;
               window.__opencodeIntellijPathHoverPreviewInstalled = true;
-              const nativeFetch = window.fetch;
-              const previousFetch = nativeFetch.bind(window);
+              $SESSION_ROUTE_JS
+              $OBSERVE_READS_JS
               const sessions = new Map();
               const projects = new Map();
               let refreshSessionHover = () => {};
-              const requestUrl = (input) => {
-                if (typeof input === 'string') return input;
-                if (input && typeof input.url === 'string') return input.url;
-                if (input && typeof input.href === 'string') return input.href;
-                return '';
-              };
-              const pathnameOf = (input) => {
-                try { return new URL(requestUrl(input), location.href).pathname; }
-                catch (_) { return ''; }
-              };
               const samePath = (left, right) => {
                 if (typeof left !== 'string' || typeof right !== 'string' || !left || !right) return false;
                 const norm = (value) => {
@@ -46,20 +38,16 @@ internal object OpenCodePathHoverScripts {
                 };
                 return norm(left) === norm(right);
               };
-              const sessionDirectoryOf = (raw) => {
-                if (!raw || typeof raw !== 'object') return '';
-                const location = raw.location;
-                if (location && typeof location.directory === 'string' && location.directory) return location.directory;
-                return typeof raw.directory === 'string' ? raw.directory : '';
-              };
-              const rememberSession = (raw) => {
+              const rememberSession = (raw, sequence) => {
                 if (!raw || typeof raw !== 'object') return;
                 const id = raw.id;
-                if (typeof id !== 'string' || id.indexOf('ses_') !== 0) return;
-                const directory = sessionDirectoryOf(raw);
-                if (!directory) return;
+                if (typeof id !== 'string' || !/^ses_[\w-]+$/.test(id)) return;
+                const directory = Object.hasOwn(raw, 'location') ? raw.location?.directory : raw.directory;
+                // A slower list can arrive after a newer session.get following a move.
+                if (!absoluteDirectory(directory) || sessions.get(id)?.sequence > sequence) return;
                 const time = raw.time && typeof raw.time === 'object' ? raw.time : {};
                 sessions.set(id, {
+                  sequence,
                   id: id,
                   title: typeof raw.title === 'string' ? raw.title : '',
                   directory: directory,
@@ -69,16 +57,18 @@ internal object OpenCodePathHoverScripts {
                   projectID: typeof raw.projectID === 'string' ? raw.projectID : '',
                 });
               };
-              const rememberProject = (raw) => {
+              const rememberProject = (raw, sequence) => {
                 if (!raw || typeof raw !== 'object') return;
                 const worktree = typeof raw.worktree === 'string' && raw.worktree
                   ? raw.worktree
                   : (typeof raw.canonical === 'string' ? raw.canonical : '');
-                if (!worktree) return;
+                if (!absoluteDirectory(worktree)) return;
                 const id = typeof raw.id === 'string' && raw.id ? raw.id : worktree;
+                const previous = projects.get(id);
+                if (previous?.sequence > sequence) return;
                 const sandboxes = [];
                 const pushDir = (value) => {
-                  if (typeof value !== 'string' || !value || samePath(value, worktree)) return;
+                  if (!absoluteDirectory(value) || samePath(value, worktree)) return;
                   if (sandboxes.some((item) => samePath(item, value))) return;
                   sandboxes.push(value);
                 };
@@ -89,67 +79,32 @@ internal object OpenCodePathHoverScripts {
                     pushDir(item.directory);
                   });
                 }
-                const previous = projects.get(id);
                 projects.set(id, {
+                  sequence,
                   id: id,
                   worktree: worktree,
                   sandboxes: sandboxes.length ? sandboxes : ((previous && previous.sandboxes) || []),
                 });
               };
-              const eachRecord = (json, visit) => {
-                if (Array.isArray(json)) {
-                  json.forEach(visit);
-                  return;
-                }
-                if (!json || typeof json !== 'object') return;
-                if (Array.isArray(json.data)) {
-                  json.data.forEach(visit);
-                  return;
-                }
-                visit(json.data && typeof json.data === 'object' ? json.data : json);
-              };
-              const isSessionList = (path) => path === '/api/session' || path === '/session';
-              const isSessionItem = (path) => {
-                const marker = '/ses_';
-                const index = path.lastIndexOf(marker);
-                if (index < 0) return false;
-                const tail = path.slice(index + marker.length);
-                if (!tail || tail.indexOf('/') !== -1) return false;
-                return path === '/api/session/ses_' + tail || path === '/session/ses_' + tail;
-              };
-              const isProjectList = (path) => (
-                path === '/api/project' || path === '/project' ||
-                path === '/api/project/current' || path === '/project/current'
-              );
-              const ingestSessionPayload = (path, json) => {
-                if (isSessionList(path) || isSessionItem(path)) {
-                  eachRecord(json, rememberSession);
-                  return;
-                }
-                if (isProjectList(path)) eachRecord(json, rememberProject);
-              };
-              const observeSessionFetch = (input, pending) => {
-                const path = pathnameOf(input);
-                if (!isSessionList(path) && !isSessionItem(path) && !isProjectList(path)) return;
-                Promise.resolve(pending).then((response) => {
-                  if (!response || !response.ok || typeof response.clone !== 'function') return;
-                  const type = response.headers && response.headers.get && response.headers.get('content-type');
-                  if (type && type.indexOf('text/event-stream') !== -1) return;
-                  response.clone().json().then((json) => {
-                    ingestSessionPayload(path, json);
-                    refreshSessionHover();
-                  }).catch(() => {});
+              observeReads((url, read, sequence) => {
+                const session = /^\/(?:api\/)?session(?:\/(ses_[\w-]+))?$/.exec(url.pathname);
+                const project = /^\/(?:api\/)?project(?:\/(current))?$/.exec(url.pathname);
+                if (!session && !project) return;
+                read().then(json => {
+                  if (!json || typeof json !== 'object') return;
+                  const data = Object.hasOwn(json, 'data') ? json.data : json;
+                  if (session?.[1]) {
+                    if (data?.id !== session[1]) return;
+                    rememberSession(data, sequence);
+                  } else if (project?.[1]) rememberProject(data, sequence);
+                  else if (Array.isArray(data)) {
+                    const remember = session ? rememberSession : rememberProject;
+                    data.forEach(item => remember(item, sequence));
+                  }
+                  refreshSessionHover();
                 }).catch(() => {});
-              };
-              window.fetch = function(input, init) {
-                const pending = previousFetch.apply(window, arguments);
-                try { observeSessionFetch(input, pending); } catch (_) {}
-                return pending;
-              };
-              if (typeof globalThis === 'object' && globalThis.fetch === nativeFetch) {
-                globalThis.fetch = window.fetch;
-              }
-               const PREVIEW_DELAY = $previewDelay;
+              });
+              const PREVIEW_DELAY = $previewDelay;
               const TAB_TRIGGER = '[data-component="session-tab-popover-trigger"]';
               const PROJECT_ROW = '[data-component="home-project-row"]';
               const SESSION_ROW = '[data-component="home-session-row"]';
@@ -383,14 +338,9 @@ internal object OpenCodePathHoverScripts {
                 const selected = selectedProjectWorktree();
                 return selected && samePath(selected, directory) ? selected : '';
               };
-              const currentRouteSession = () => {
-                const match = location.pathname.match(/\/session\/(ses_[^/]+)\/?$/);
-                if (!match) return null;
-                return sessions.get(match[1]) || null;
-              };
               const sessionIdFromHref = (href) => {
-                const match = typeof href === 'string' ? href.match(/\/session\/(ses_[^/?#]+)/) : null;
-                return match ? match[1] : '';
+                try { return href ? solidSession(new URL(href, document.baseURI)) : ''; }
+                catch (_) { return ''; }
               };
               const mobileDrawerTabPreview = (row) => {
                 const link = row.querySelector('[data-slot="tab-link"][href]');
@@ -407,7 +357,7 @@ internal object OpenCodePathHoverScripts {
                 return { title: sessionTitle || label, path: path, context: sessionTitle ? label : '' };
               };
               const mobileTriggerPreview = (trigger) => {
-                const session = currentRouteSession();
+                const session = sessions.get(solidSession());
                 const directory = session ? session.directory : '';
                 const path = prettyPath(directory);
                 if (!path) return { title: '', path: '', context: '' };
@@ -507,6 +457,7 @@ internal object OpenCodePathHoverScripts {
                 hidePopover();
               };
               const showRowPreview = (row) => {
+                if (!row.isConnected) return cancelHover(row);
                 if (row.matches(SESSION_ROW) || row.matches(SEARCH_ROW)) {
                   const preview = sessionPreview(row);
                   showPopover(row, preview.title, preview.path, preview.context);
@@ -556,6 +507,8 @@ internal object OpenCodePathHoverScripts {
               }, true);
               document.addEventListener('pointerdown', () => cancelHover(), true);
               document.addEventListener('scroll', () => cancelHover(), true);
+              window.navigation?.addEventListener('currententrychange', () => cancelHover());
+              window.addEventListener('popstate', () => cancelHover());
               document.addEventListener('keydown', (event) => {
                 if (event.key === 'Escape') cancelHover();
               }, true);

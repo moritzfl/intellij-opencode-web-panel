@@ -70,12 +70,14 @@ class OpenCodeAppearanceScriptsTest {
         assertTrue(script.contains("[data-slot=\"text-part-meta-item\"]"))
         assertTrue(script.contains("[data-component=\"text-part\"]"))
         assertTrue(script.contains("data-timeline-part-id"))
-        assertTrue(script.contains("indexOf(':text:')"))
+        assertTrue(script.contains(":text:"))
         assertTrue(script.contains("::before { content: attr("))
         // Chains the earlier fetch wrappers and only reads catalog/history responses.
         assertTrue(script.contains("previousFetch.apply(window, arguments)"))
         assertTrue(script.contains("path !== '/api/model'"))
         assertTrue(script.contains("response.clone().json()"))
+        assertTrue(script.contains("response.redirected"))
+        assertTrue(script.contains("redirect: 'error'"))
         // Fallback requests only while the narrow layout hides the model.
         assertTrue(script.contains("matchMedia('(max-width: 767px)')"))
         // Never rewrites OpenCode's own text node.

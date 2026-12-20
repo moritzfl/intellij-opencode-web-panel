@@ -18,13 +18,42 @@ internal object OpenCodeSolidScriptSupport {
         """
         $ABSOLUTE_DIRECTORY_JS
         $ENCODE_SERVER_KEY_JS
-        const solidSession = () => {
-          const route = /^\/server\/([\w-]+)\/session\/(ses_[\w-]+)\/?$/.exec(location.pathname);
-          if (!route || route[1] !== encodeServerKey(location.origin)) return '';
-          const query = new URLSearchParams(location.search);
+        const solidSession = (url = location) => {
+          const route = /^\/server\/([\w-]+)\/session\/(ses_[\w-]+)\/?$/.exec(url.pathname);
+          if (url.origin !== location.origin || !route || route[1] !== encodeServerKey(location.origin)) return '';
+          const query = new URLSearchParams(url.search);
           const dirs = [...query.getAll('directory'), ...query.getAll('location[directory]')];
           if (query.has('session') || dirs.length > 1 || (dirs.length && !absoluteDirectory(dirs[0]))) return '';
           return route[2];
+        };
+        """
+            .trimIndent()
+
+    /** Observe the SPA's own GETs without consuming its body or treating a redirect as a match. */
+    @Language("JavaScript")
+    val OBSERVE_READS_JS =
+        """
+        const previousFetch = window.fetch.bind(window);
+        const observeReads = observe => {
+          let sequence = 0;
+          window.fetch = function(input, init) {
+            const pending = previousFetch.apply(window, arguments);
+            try {
+              const method = init?.method || input?.method || 'GET';
+              if (method.toUpperCase() !== 'GET') return pending;
+              const url = new URL(input?.url || input, document.baseURI);
+              if (url.origin !== location.origin) return pending;
+              url.hash = '';
+              // Clone only the responses requested by this feature. Never block the SPA.
+              observe(url, async () => {
+                const response = await pending;
+                if (!response.ok || response.redirected || response.url !== url.href ||
+                    response.headers.get('content-type')?.includes('text/event-stream')) return null;
+                return response.clone().json();
+              }, ++sequence);
+            } catch (_) {}
+            return pending;
+          };
         };
         """
             .trimIndent()
