@@ -10,7 +10,7 @@ PASSWORD="${OPENCODE_SERVER_PASSWORD:?set OPENCODE_SERVER_PASSWORD}"
 AUTH="opencode:${PASSWORD}"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
-ENCODED_DIRECTORY="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$DIRECTORY")"
+ENCODED_DIRECTORY="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' -- "$DIRECTORY")"
 
 cli_identity_ok() {
   local path="$1"
@@ -43,21 +43,29 @@ if [ "$PROTOCOL" = "v2" ]; then
   curl -fsu "$AUTH" "$BASE_URL/api/location?$LOCATION" -o "$WORKDIR/location.json"
   curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
   curl -fsu "$AUTH" "$BASE_URL/api/permission/request?$LOCATION" -o "$WORKDIR/permission.json"
-  FORM_PATH="$(python3 - "$WORKDIR/status.json" <<'PY'
-import json, re, sys
-version = json.load(open(sys.argv[1])).get('version', '').lstrip('vV')
-match = re.match(r'^2\.0\.(\d+)', version)
-legacy = bool(match and int(match.group(1)) < 4)
-print('/api/form/request' if legacy else '/api/form')
-PY
-)"
+  FORM_PATH="$(node -e '
+    const match = /^v?2\.0\.(\d+)/i.exec(require(process.argv[1]).version);
+    console.log(match && Number(match[1]) < 4 ? "/api/form/request" : "/api/form");
+  ' "$WORKDIR/status.json")"
   curl -fsu "$AUTH" "$BASE_URL$FORM_PATH?$LOCATION" -o "$WORKDIR/form.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs?$LOCATION" -o "$WORKDIR/vcs.json"
   curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
   if node -e 'process.exit(/^v?2\.(\d+)\./i.exec(require(process.argv[1]).version)?.[1] >= 6 ? 0 : 1)' "$WORKDIR/status.json"; then
     curl -fsu "$AUTH" "$BASE_URL/api/experimental/flag?$LOCATION" -o "$WORKDIR/flags.json"
   fi
-  node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
+else
+  FORM_PATH=""
+  curl -fsu "$AUTH" "$BASE_URL/doc" -o "$WORKDIR/doc.json"
+  curl -fsu "$AUTH" "$BASE_URL/global/health" -o "$WORKDIR/health.json"
+  curl -fsu "$AUTH" "$BASE_URL/session/status?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/status.json"
+  curl -fsu "$AUTH" "$BASE_URL/permission?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/permission.json"
+  curl -fsu "$AUTH" "$BASE_URL/question?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/question.json"
+  curl -fsu "$AUTH" "$BASE_URL/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/sessions.json"
+  curl -fsu "$AUTH" "$BASE_URL/vcs?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs.json"
+  curl -fsu "$AUTH" "$BASE_URL/vcs/diff?mode=git&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs-diff.json"
+fi
+
+node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
 import { readFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 
@@ -69,7 +77,28 @@ const version = /^v?2\.(\d+)\.(\d+)/i.exec(status?.version);
 const shared = version && (Number(version[1]) > 0 || Number(version[2]) >= 17);
 const rune = version && Number(version[1]) >= 6;
 const legacyForm = version && Number(version[1]) === 0 && Number(version[2]) < 4;
-const operations = [
+const operations = !identity ? [
+  ['/api/health', 'get', 'v2.health.get'],
+  ['/global/health', 'get', 'global.health'],
+  ['/global/dispose', 'post', 'global.dispose'],
+  ['/global/event', 'get', 'global.event'],
+  ['/session/status', 'get', 'session.status'],
+  ['/config', 'get', 'config.get'],
+  ['/session', 'post', 'session.create'],
+  ['/session/{sessionID}/prompt_async', 'post', 'session.prompt_async'],
+  ['/session/{sessionID}', 'get', 'session.get'],
+  ['/session/{sessionID}/children', 'get', 'session.children'],
+  ['/session/{sessionID}/diff', 'get', 'session.diff'],
+  ['/session/{sessionID}/message', 'get', 'session.messages'],
+  ['/vcs', 'get', 'vcs.get'],
+  ['/vcs/diff', 'get', 'vcs.diff'],
+  ['/permission', 'get', 'permission.list'],
+  ['/question', 'get', 'question.list'],
+  ['/permission/{requestID}/reply', 'post', 'permission.reply'],
+  ['/api/session', 'get', 'v2.session.list'],
+  ['/api/session/{sessionID}/message', 'get', 'v2.session.messages'],
+  ['/api/session/{sessionID}/prompt', 'post', 'v2.session.prompt'],
+] : [
   [identity, 'get'],
   ...(shared ? [
     ['/api/pair', 'post', 'server.pair'],
@@ -105,6 +134,51 @@ function operationFailures(candidate) {
   return failures;
 }
 const failures = operationFailures(doc);
+for (const [path, method] of operations) {
+  const mutated = structuredClone(doc);
+  delete mutated.paths?.[path]?.[method];
+  const name = `${method.toUpperCase()} ${path}`;
+  if (!operationFailures(mutated).includes(`missing ${name}`)) {
+    failures.push(`checker self-test did not reject missing ${name}`);
+  }
+}
+function finish(summary) {
+  if (failures.length) {
+    for (const failure of failures) console.error(`FAIL: ${failure}`);
+    process.exit(1);
+  }
+  console.log(`OK: ${operations.length} operations, ${summary}`);
+}
+if (!identity) {
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const health = load('health');
+  if (health?.healthy !== true || typeof health.version !== 'string') failures.push('/global/health root/version shape changed');
+  if (!object(status)) failures.push('/session/status root is not object');
+  for (const endpoint of ['permission', 'question']) {
+    const requests = load(endpoint);
+    if (!Array.isArray(requests)) failures.push(`/${endpoint} root is not array`);
+    else requests.forEach((request, index) => {
+      if (typeof request?.id !== 'string' || typeof request.sessionID !== 'string') {
+        failures.push(`/${endpoint}[${index}] request identity shape changed`);
+      }
+    });
+  }
+  const sessions = load('sessions');
+  if (!Array.isArray(sessions?.data) || !object(sessions.cursor)) failures.push('/api/session envelope changed');
+  const vcs = load('vcs');
+  if (!object(vcs) || ['branch', 'default_branch'].some(key => key in vcs && typeof vcs[key] !== 'string')) {
+    failures.push('/vcs branch shape changed');
+  }
+  if (!Array.isArray(load('vcs-diff'))) failures.push('/vcs/diff root is not array');
+  const events = [
+    'session.status', 'session.idle', 'session.error', 'session.created',
+    'permission.asked', 'permission.replied', 'question.asked', 'question.replied', 'question.rejected',
+  ];
+  const text = JSON.stringify(doc);
+  for (const event of events) if (!text.includes(event)) failures.push(`event missing from /doc: ${event}`);
+  finish(`7 live response roots, ${events.length} event types; OpenCode ${health?.version}`);
+  process.exit(0);
+}
 const schemas = doc.components?.schemas;
 const eventData = doc.paths?.['/api/event']?.get?.responses?.[200]?.content?.['text/event-stream']
   ?.schema?.properties?.data;
@@ -124,14 +198,6 @@ if (encodedEvents) {
 if (rune) {
   for (const type of ['form.created', 'form.replied', 'form.cancelled']) {
     if (!doc.components?.schemas?.[type]) failures.push(`missing event schema ${type}`);
-  }
-}
-for (const [path, method] of operations) {
-  const mutated = structuredClone(doc);
-  delete mutated.paths?.[path]?.[method];
-  const name = `${method.toUpperCase()} ${path}`;
-  if (!operationFailures(mutated).includes(`missing ${name}`)) {
-    failures.push(`checker self-test did not reject missing ${name}`);
   }
 }
 if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
@@ -172,110 +238,5 @@ for (const [name, path] of [
     failures.push(`${path} Location or data envelope changed`);
   }
 }
-if (failures.length) {
-  for (const failure of failures) console.error(`FAIL: ${failure}`);
-  process.exit(1);
-}
-console.log(`OK: CLI 2.x ${operations.length} operations, ${rune ? 8 : 7} live response roots; OpenCode ${status.version}`);
+finish(`${rune ? 8 : 7} live response roots; OpenCode ${status.version}`);
 JS
-  exit 0
-fi
-
-curl -fsu "$AUTH" "$BASE_URL/doc" -o "$WORKDIR/doc.json"
-curl -fsu "$AUTH" "$BASE_URL/global/health" -o "$WORKDIR/health.json"
-curl -fsu "$AUTH" "$BASE_URL/session/status?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/status.json"
-curl -fsu "$AUTH" "$BASE_URL/permission?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/permission.json"
-curl -fsu "$AUTH" "$BASE_URL/question?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/question.json"
-curl -fsu "$AUTH" "$BASE_URL/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/sessions.json"
-
-python3 - "$WORKDIR" <<'PY'
-import json
-import pathlib
-import sys
-import copy
-
-root = pathlib.Path(sys.argv[1])
-load = lambda name: json.loads((root / name).read_text())
-doc = load("doc.json")
-
-operations = {
-    ("/api/health", "get"): "v2.health.get",
-    ("/global/health", "get"): "global.health",
-    ("/global/dispose", "post"): "global.dispose",
-    ("/global/event", "get"): "global.event",
-    ("/session/status", "get"): "session.status",
-    ("/config", "get"): "config.get",
-    ("/session", "post"): "session.create",
-    ("/session/{sessionID}/prompt_async", "post"): "session.prompt_async",
-    ("/session/{sessionID}", "get"): "session.get",
-    ("/session/{sessionID}/children", "get"): "session.children",
-    ("/session/{sessionID}/diff", "get"): "session.diff",
-    ("/session/{sessionID}/message", "get"): "session.messages",
-    ("/permission", "get"): "permission.list",
-    ("/question", "get"): "question.list",
-    ("/permission/{requestID}/reply", "post"): "permission.reply",
-    ("/api/session", "get"): "v2.session.list",
-    ("/api/session/{sessionID}/message", "get"): "v2.session.messages",
-    ("/api/session/{sessionID}/prompt", "post"): "v2.session.prompt",
-}
-
-def operation_failures(candidate):
-    result = []
-    for (path, method), operation_id in operations.items():
-        operation = candidate.get("paths", {}).get(path, {}).get(method)
-        if not operation:
-            result.append(f"missing {method.upper()} {path}")
-            continue
-        if operation.get("operationId") != operation_id:
-            result.append(f"{method.upper()} {path}: operationId={operation.get('operationId')!r}")
-        if operation.get("deprecated") is True:
-            result.append(f"{method.upper()} {path}: deprecated")
-    return result
-
-failures = operation_failures(doc)
-
-# Negative fixtures: prove each declared operation is genuinely required by this checker.
-for path, method in operations:
-    mutated = copy.deepcopy(doc)
-    mutated.get("paths", {}).get(path, {}).pop(method, None)
-    expected = f"missing {method.upper()} {path}"
-    if expected not in operation_failures(mutated):
-        failures.append(f"checker self-test did not reject missing {method.upper()} {path}")
-
-health = load("health.json")
-if not isinstance(health, dict) or health.get("healthy") is not True or not isinstance(health.get("version"), str):
-    failures.append("/global/health root/version shape changed")
-if not isinstance(load("status.json"), dict):
-    failures.append("/session/status root is not object")
-permissions = load("permission.json")
-questions = load("question.json")
-if not isinstance(permissions, list):
-    failures.append("/permission root is not array")
-if not isinstance(questions, list):
-    failures.append("/question root is not array")
-for endpoint, requests in (("/permission", permissions), ("/question", questions)):
-    if not isinstance(requests, list):
-        continue
-    for index, request in enumerate(requests):
-        if not isinstance(request, dict) or not isinstance(request.get("id"), str) or not isinstance(request.get("sessionID"), str):
-            failures.append(f"{endpoint}[{index}] request identity shape changed")
-sessions = load("sessions.json")
-if not isinstance(sessions, dict) or not isinstance(sessions.get("data"), list) or not isinstance(sessions.get("cursor"), dict):
-    failures.append("/api/session envelope changed")
-
-doc_text = (root / "doc.json").read_text()
-for event in (
-    "session.status", "session.idle", "session.error", "session.created",
-    "permission.asked", "permission.replied",
-    "question.asked", "question.replied", "question.rejected",
-):
-    if event not in doc_text:
-        failures.append(f"event missing from /doc: {event}")
-
-if failures:
-    for failure in failures:
-        print(f"FAIL: {failure}", file=sys.stderr)
-    raise SystemExit(1)
-
-print(f"OK: {len(operations)} operations, 5 live response roots, 9 event types; OpenCode {health['version']}")
-PY

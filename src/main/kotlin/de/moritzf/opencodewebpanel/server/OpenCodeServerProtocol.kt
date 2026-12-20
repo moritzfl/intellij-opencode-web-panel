@@ -2176,8 +2176,8 @@ internal object OpenCodeServerProtocol {
         )
 
     /**
-     * CLI 2.x `GET /api/vcs/diff?mode=working|branch`. Same `FileDiff.Info` envelope as session
-     * diff (`{data:[]}`). 1.18 has no this route — fail closed.
+     * Review uses `/vcs/diff?mode=git|branch` with a directory and an array on 1.x. CLI 2.x uses
+     * `/api/vcs/diff?mode=working|branch` with a Location and a data envelope.
      */
     fun fetchVcsDiffResult(
         serverUrl: String,

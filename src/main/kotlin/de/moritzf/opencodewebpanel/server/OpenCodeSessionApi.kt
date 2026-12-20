@@ -204,7 +204,13 @@ internal object OpenCodeSessionApi {
                     java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8) +
                     messageParam
             }
-        return fetchDiffResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+        return fetchDiffResult(
+            url,
+            basicAuthHeader,
+            connectTimeoutMillis,
+            readTimeoutMillis,
+            usesCliHttpApi(wireProtocol),
+        )
     }
 
     fun fetchVcsDiffResult(
@@ -216,34 +222,33 @@ internal object OpenCodeSessionApi {
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
     ): OpenCodeProtocolResult<List<OpenCodeSnapshotFileDiff>> {
-        if (!usesCliHttpApi(wireProtocol)) {
+        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
-        val normalizedMode =
-            when (mode) {
-                "working",
-                "branch" -> mode
-                else ->
-                    return OpenCodeProtocolResult.Failure(
-                        OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
-                    )
-            }
-        if (directory.isBlank()) {
+        if (
+            mode !in setOf("working", "branch") ||
+                !OpenCodeApiContract.isAbsoluteDirectory(directory)
+        ) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
         }
+        val root = buildServerRootUrl(serverUrl)
+        val cli = usesCliHttpApi(wireProtocol)
         val url =
-            buildServerRootUrl(serverUrl) +
-                "/api/vcs/diff?mode=" +
-                normalizedMode +
-                "&" +
-                OpenCodeApiContract.locationQuery(directory)
+            if (cli) {
+                "$root/api/vcs/diff?mode=$mode&" + OpenCodeApiContract.locationQuery(directory)
+            } else {
+                val classicMode = if (mode == "working") "git" else "branch"
+                "$root/vcs/diff?mode=$classicMode&directory=" +
+                    java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
+            }
         return fetchDiffResult(
             url,
             basicAuthHeader,
             connectTimeoutMillis,
             readTimeoutMillis,
+            cli,
             directory,
         )
     }
@@ -253,14 +258,16 @@ internal object OpenCodeSessionApi {
         basicAuthHeader: String,
         connectTimeoutMillis: Int,
         readTimeoutMillis: Int,
+        cli: Boolean,
         vcsDirectory: String? = null,
     ): OpenCodeProtocolResult<List<OpenCodeSnapshotFileDiff>> {
         val response = httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
         if (response is OpenCodeProtocolResult.Failure) return response
         val invalid =
             OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+        val body = (response as OpenCodeProtocolResult.Success).value
         val array =
-            responseArray((response as OpenCodeProtocolResult.Success).value, vcsDirectory)
+            (if (cli) parseJsonObject(body)?.dataArray(vcsDirectory) else parseJsonArray(body))
                 ?: return invalid
         // An empty working-tree result can open a source editor. Never turn discarded or
         // unaddressable entries into evidence that the clicked file was absent.
@@ -275,21 +282,18 @@ internal object OpenCodeSessionApi {
         return parseSessionDiffArray(array)
     }
 
-    /**
-     * CLI Location reads have an envelope. Never reinterpret a conflicting Location as unscoped.
-     */
-    private fun responseArray(json: String, directory: String? = null): JsonArray? {
+    private fun responseArray(json: String): JsonArray? {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
-        if (parsed.isJsonArray && directory == null) return parsed.asJsonArray
+        if (parsed.isJsonArray) return parsed.asJsonArray
         if (!parsed.isJsonObject) return null
-        val root = parsed.asJsonObject
-        if (
-            directory != null &&
-                root.has("location") &&
-                root.objectMember("location")?.stringMember("directory") != directory
-        )
+        return parsed.asJsonObject.dataArray()
+    }
+
+    /** A Location-scoped response must confirm the exact requested directory, even when empty. */
+    private fun JsonObject.dataArray(directory: String? = null): JsonArray? {
+        if (directory != null && objectMember("location")?.stringMember("directory") != directory)
             return null
-        return root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+        return get("data")?.takeIf { it.isJsonArray }?.asJsonArray
     }
 
     private fun parseSessionDiffArray(array: JsonArray): List<OpenCodeSnapshotFileDiff> {
@@ -824,7 +828,9 @@ internal object OpenCodeSessionApi {
         allowGlobalForms: Boolean = false,
         directory: String? = null,
     ): ParsedPendingRequests? {
-        val requests = responseArray(json, directory) ?: return null
+        val requests =
+            (if (directory == null) responseArray(json)
+            else parseJsonObject(json)?.dataArray(directory)) ?: return null
         val owners = mutableMapOf<String, String>()
         var malformedEntry = false
         val summaries = requests.mapNotNull { request ->

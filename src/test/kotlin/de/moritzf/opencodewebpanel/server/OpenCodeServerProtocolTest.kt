@@ -4090,14 +4090,50 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun fetchVcsDiffResultSkippedOnV1() {
+    fun classicVcsDiffUsesTheDirectoryAndTheNativeGitAndBranchModes() {
+        for (protocol in
+            listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {
+            for ((mode, query) in listOf("working" to "git", "branch" to "branch")) {
+                val (result, request) =
+                    withCapturedHttpRequest(
+                        responseBody = """[{"file":" notes #1.md ","patch":"diff"}]""",
+                    ) { base ->
+                        OpenCodeServerProtocol.fetchVcsDiffResult(
+                            base,
+                            "",
+                            "/repo #1 ",
+                            mode,
+                            wireProtocol = protocol,
+                        )
+                    }
+                assertEquals("/vcs/diff?mode=$query&directory=%2Frepo+%231+", request.target)
+                assertEquals(
+                    " notes #1.md ",
+                    (result as OpenCodeProtocolResult.Success).value.single().file,
+                )
+            }
+        }
+        for (body in listOf("""{"data":[]}""", """[{"file":null}]""", "<html>")) {
+            val (result, _) =
+                withCapturedHttpRequest(responseBody = body) { base ->
+                    OpenCodeServerProtocol.fetchVcsDiffResult(base, "", "/repo", "working")
+                }
+            assertEquals(
+                OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
+                (result as OpenCodeProtocolResult.Failure).kind,
+            )
+        }
+    }
+
+    @Test
+    fun fetchVcsDiffResultSkippedOnUnknownProtocol() {
         val result =
             OpenCodeServerProtocol.fetchVcsDiffResult(
                 "http://127.0.0.1:1",
                 OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                 "/proj",
                 "working",
-                wireProtocol = OpenCodeWireProtocol.V1_18,
+                wireProtocol = OpenCodeWireProtocol.UNKNOWN,
             )
         assertEquals(
             OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
@@ -4393,6 +4429,45 @@ class OpenCodeServerProtocolTest {
             )
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun sessionDiffAcceptsOnlyTheActiveProtocolsResponseShape() {
+        val classic = "[]"
+        val cli = """{"data":[]}"""
+        for (protocol in
+            listOf(
+                OpenCodeWireProtocol.V1_18,
+                OpenCodeWireProtocol.V1_18_EMBEDDED_V2,
+                OpenCodeWireProtocol.V2_CLI,
+            )) {
+            for (body in listOf(classic, cli)) {
+                val (response, _) =
+                    withCapturedHttpRequest(responseBody = body) { base ->
+                        OpenCodeServerProtocol.fetchSessionDiffResult(
+                            base,
+                            "",
+                            "/project",
+                            "ses_one",
+                            "msg_first",
+                            wireProtocol = protocol,
+                        )
+                    }
+                if ((protocol == OpenCodeWireProtocol.V2_CLI) == (body == cli)) {
+                    assertEquals(
+                        OpenCodeProtocolResult.Success(emptyList<OpenCodeSnapshotFileDiff>()),
+                        response,
+                    )
+                } else {
+                    assertEquals(
+                        OpenCodeProtocolResult.Failure(
+                            OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
+                        ),
+                        response,
+                    )
+                }
+            }
         }
     }
 

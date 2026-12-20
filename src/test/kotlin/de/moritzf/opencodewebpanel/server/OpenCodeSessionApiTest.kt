@@ -41,15 +41,23 @@ class OpenCodeSessionApiTest {
                     """{"file":""}""",
                     """{"file":"bad\u0000name"}""",
                 )) {
-                assertEquals(invalid, fetch("""{"data":[$entry]}"""))
-                assertEquals(invalid, fetch("""{"data":[{"file":"real.kt"},$entry]}"""))
+                assertEquals(
+                    invalid,
+                    fetch("""{"location":{"directory":"/project"},"data":[$entry]}"""),
+                )
+                assertEquals(
+                    invalid,
+                    fetch(
+                        """{"location":{"directory":"/project"},"data":[{"file":"real.kt"},$entry]}""",
+                    ),
+                )
             }
             assertEquals(invalid, fetch("[]"))
             assertEquals(invalid, fetch("""{"location":null,"data":[]}"""))
             assertEquals(invalid, fetch("""{"location":{"directory":"/project "},"data":[]}"""))
             val empty = OpenCodeProtocolResult.Success(emptyList<OpenCodeSnapshotFileDiff>())
             assertEquals(empty, fetch("""{"location":{"directory":"/project"},"data":[]}"""))
-            assertEquals(empty, fetch("""{"data":[]}"""))
+            assertEquals(invalid, fetch("""{"data":[]}"""))
         } finally {
             server.stop(0)
         }
@@ -344,6 +352,8 @@ class OpenCodeSessionApiTest {
                 for (json in
                     listOf(
                         "[]",
+                        """{"data":[]}""",
+                        """{"data":[$request]}""",
                         """{"location":null,"data":[]}""",
                         """{"location":{},"data":[]}""",
                         """{"location":{"directory":"/workspace"},"data":[$request]}""",
@@ -426,7 +436,7 @@ class OpenCodeSessionApiTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
             request.set(exchange.requestURI.toString())
-            val bytes = "{\"data\":[]}".toByteArray()
+            val bytes = """{"location":{"directory":"/workspace"},"data":[]}""".toByteArray()
             exchange.sendResponseHeaders(200, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }
@@ -476,7 +486,7 @@ class OpenCodeSessionApiTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/") { exchange ->
             val bytes =
-                """{"data":[{"id":"frm_global","sessionID":"global"},{"id":"frm_1","sessionID":"ses_1"}]}"""
+                """{"location":{"directory":"/workspace"},"data":[{"id":"frm_global","sessionID":"global"},{"id":"frm_1","sessionID":"ses_1"}]}"""
                     .toByteArray()
             exchange.sendResponseHeaders(200, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }

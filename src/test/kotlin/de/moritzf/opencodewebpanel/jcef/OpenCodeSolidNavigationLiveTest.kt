@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.jcef
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.diff.contents.DocumentContent
@@ -527,7 +528,7 @@ class OpenCodeSolidNavigationLiveTest {
             )
             assertEquals(listOf("", "new"), diffEditor.embeddedEditors.map { it.document.text })
 
-            EmptyDiffProxy(connection.url).use { proxy ->
+            EmptyDiffProxy(connection.url, workspace.toString()).use { proxy ->
                 val previousProxy = proxy.installProxySelector()
                 try {
                     val emptyFile =
@@ -631,8 +632,16 @@ class OpenCodeSolidNavigationLiveTest {
     /**
      * JVM-only forward proxy: the real browser origin stays unchanged; working diffs return empty.
      */
-    private class EmptyDiffProxy(targetUrl: String) : AutoCloseable {
+    private class EmptyDiffProxy(targetUrl: String, directory: String) : AutoCloseable {
         private val target = URI(targetUrl)
+        private val emptyDiff =
+            JsonObject()
+                .apply {
+                    add("location", JsonObject().apply { addProperty("directory", directory) })
+                    add("data", JsonArray())
+                }
+                .toString()
+                .toByteArray()
         private val executor = Executors.newCachedThreadPool()
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val jvmEmptyResponses = AtomicInteger()
@@ -677,7 +686,7 @@ class OpenCodeSolidNavigationLiveTest {
                 exchange.requestURI.path == "/api/vcs/diff" &&
                     exchange.requestURI.rawQuery?.split('&')?.contains("mode=working") == true
             if (workingDiff) {
-                val body = "{\"data\":[]}".toByteArray()
+                val body = emptyDiff
                 exchange.responseHeaders.set("Content-Type", "application/json")
                 exchange.sendResponseHeaders(200, body.size.toLong())
                 exchange.responseBody.use { output ->
