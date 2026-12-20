@@ -1,4 +1,4 @@
-async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks }) => {
+async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks, timelinePoint, suite }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   const hoverElement = async (page, locator) => {
@@ -179,7 +179,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         metadata: { files: [{ file: path, additions: 1, deletions: 1, status: 'modified', patch: patch(path, text) }] } },
     });
     const imported = await rune.request.post(`${origin}/api/experimental/session/import`, {
-      data: { info: { ...session, id, title: 'Rune diff contract' }, messages: [
+      data: { location: { directory: workspace }, info: { ...session, id, title: 'Rune diff contract' }, messages: [
         { id: userID, type: 'user', text: 'Rune fixture', time: { created: now } },
         { id: `msg_rune_assistant_${suffix}`, type: 'assistant', agent: 'build',
           model: { providerID: 'test', id: 'test', variant: 'high' }, finish: 'stop',
@@ -191,6 +191,47 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       ] },
     });
     assert(imported.ok(), `Rune transcript import failed: ${await imported.text()}`);
+    // Each group uses a fresh transcript and only imports the fixtures it needs. Keep
+    // commands bounded on CI machines that compile Rune's Wasm for every context.
+    const modifierID = session.id + 'modifier' + suffix;
+    const modifierUserID = `msg_modifier_user_${suffix}`;
+    const modifierEditID = `call_modifier_edit_${suffix}`;
+    const modifierWriteID = `call_modifier_write_${suffix}`;
+    const modifierPatchID = `call_modifier_patch_${suffix}`;
+    if (suite === 'rune-modifiers' || suite === 'rune-keyboard') {
+      const modifierImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
+        data: { location: { directory: workspace }, info: { ...session, id: modifierID, title: 'Rune modifier contract' }, messages: [
+          { id: modifierUserID, type: 'user', text: 'Modifier fixture', time: { created: now + 50 } },
+          { id: `msg_modifier_assistant_${suffix}`, type: 'assistant', agent: 'build',
+            model: { providerID: 'test', id: 'test' }, time: { created: now + 51, completed: now + 52 },
+            snapshot: { files: ['src/Edit.kt', 'README.md', 'src/Patch.kt'] },
+            content: [tool(modifierEditID, 'edit', 'src/Edit.kt', 'edit'),
+              tool(modifierWriteID, 'write', 'README.md', 'write'),
+              tool(modifierPatchID, 'patch', 'src/Patch.kt', 'patch'),
+              { type: 'text', text: 'Modifier response. [Edit.kt](src/Edit.kt)' }] },
+          { id: `msg_modifier_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 53 } },
+        ] },
+      });
+      assert(modifierImported.ok(), `Rune modifier transcript import failed: ${await modifierImported.text()}`);
+      if (suite === 'rune-keyboard') {
+        await runDispatchContractSuite();
+        await runHeldPhysicalExternalSuite();
+        await runHeldPhysicalKeyboardTransitionSuite();
+        await runKeyboardLinkSuite();
+        await runKeyboardMirrorSuite();
+        await runKeyboardEdgeSuite();
+        await runComposerKeyboardSuite();
+        return;
+      }
+      await runModifierSuite('MacIntel', 'Meta', 'Control');
+      await runModifierSuite('Linux x86_64', 'Control', 'Meta');
+      await runModifierLinkSuite('MacIntel', 'Meta', 'Control');
+      await runModifierLinkSuite('Linux x86_64', 'Control', 'Meta');
+      await runLinkProvenanceSuite();
+      await runScriptedExternalSuite();
+      await runExternalGestureSuite();
+      return;
+    }
     const duplicateID = session.id + 'duplicate' + suffix;
     const duplicateImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
       data: { info: { ...session, id: duplicateID, title: 'Rune duplicate response' }, messages: [
@@ -342,31 +383,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       ] },
     });
     assert(modelFallbackImported.ok(), `Rune model-fallback import failed: ${await modelFallbackImported.text()}`);
-    const modifierID = session.id + 'modifier' + suffix;
-    const modifierUserID = `msg_modifier_user_${suffix}`;
-    const modifierEditID = `call_modifier_edit_${suffix}`;
-    const modifierWriteID = `call_modifier_write_${suffix}`;
-    const modifierPatchID = `call_modifier_patch_${suffix}`;
-    const modifierImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
-      data: { info: { ...session, id: modifierID, title: 'Rune modifier contract' }, messages: [
-        { id: modifierUserID, type: 'user', text: 'Modifier fixture', time: { created: now + 50 } },
-        { id: `msg_modifier_assistant_${suffix}`, type: 'assistant', agent: 'build',
-          model: { providerID: 'test', id: 'test' }, time: { created: now + 51, completed: now + 52 },
-          snapshot: { files: ['src/Edit.kt', 'README.md', 'src/Patch.kt'] },
-          content: [tool(modifierEditID, 'edit', 'src/Edit.kt', 'edit'),
-            tool(modifierWriteID, 'write', 'README.md', 'write'),
-            tool(modifierPatchID, 'patch', 'src/Patch.kt', 'patch'),
-            { type: 'text', text: 'Modifier response. [Edit.kt](src/Edit.kt)' }] },
-        { id: `msg_modifier_idle_${suffix}`, type: 'idle', outcome: 'succeeded', time: { created: now + 53 } },
-      ] },
-    });
-    assert(modifierImported.ok(), `Rune modifier transcript import failed: ${await modifierImported.text()}`);
     const turnsID = session.id + 'turns' + suffix;
     const turnEditA = `call_turn_a_${suffix}`;
     const turnEditOld = `call_turn_old_${suffix}`;
     const turnEditNew = `call_turn_new_${suffix}`;
     const turnsImported = await rune.request.post(`${origin}/api/experimental/session/import`, {
-      data: { info: { ...session, id: turnsID, title: 'Rune turn ownership' }, messages: [
+      data: { location: { directory: workspace }, info: { ...session, id: turnsID, title: 'Rune turn ownership' }, messages: [
         { id: `msg_turn_user_a_${suffix}`, type: 'user', text: 'First turn', time: { created: now + 70 } },
         { id: `msg_turn_assistant_a_${suffix}`, type: 'assistant', agent: 'build',
           model: { providerID: 'test', id: 'test' }, time: { created: now + 71, completed: now + 72 },
@@ -528,17 +550,17 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await turnSummaries.first().waitFor({ timeout: 30000 });
     assert(await turnSummaries.count() === 2,
       `Rune repeated-turn summaries were not both visible: ${JSON.stringify(await turnPage.locator('[data-rune-a11y] button[aria-expanded]').allTextContents())}`);
-    const firstSummary = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
-      .filter({ hasText: /^Edited Main\.kt$/ });
-    const secondSummary = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
-      .filter({ hasText: /^Edited Main\.kt, Main\.kt$/ });
-    const setExpanded = async (handle, expanded) => {
-      if ((await handle.getAttribute('aria-expanded') === 'true') !== expanded) {
-        await handle.click({ force: true, modifiers: ['Alt'] });
-        await turnPage.waitForFunction(({ node, expanded }) =>
-          node.getAttribute('aria-expanded') === String(expanded),
-        { node: await handle.elementHandle(), expanded }, { timeout: 5000 });
-      }
+    const firstSummary = `/timeline/c-${turnEditA}/#0/trigger`;
+    const secondSummary = `/timeline/c-${turnEditOld}/#0/trigger`;
+    const clickTurn = async (key, expand = false) => {
+      const { x, y, expanded } = await timelinePoint(turnPage, key);
+      assert(expanded === 'false', `Unexpected disclosure state for ${key}: ${expanded}`);
+      if (expand) await turnPage.keyboard.down('Alt');
+      try { await turnPage.mouse.click(x, y); }
+      finally { if (expand) await turnPage.keyboard.up('Alt'); }
+      if (expand) await turnPage.waitForFunction(key =>
+        [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded="true"]')]
+          .some(row => row._a11yPath?.endsWith(key)), key, { timeout: 5000 });
     };
     await turnPage.evaluate(() => { window.__diffCalls = []; });
     await turnPage.evaluate(snippets.runeDiffs);
@@ -555,55 +577,46 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         throw new Error(`${label}: ${error.message}; ${JSON.stringify(diagnostic)}`);
       }
     };
-    await firstSummary.click({ force: true });
+    await clickTurn(firstSummary);
     await waitTurnCalls(1, 'first summary');
     let turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.frontend === 'rune-summary',
       `Rune older summary resolved to the newest turn: ${JSON.stringify(turnCall)}`);
-    await secondSummary.click({ force: true });
+    await clickTurn(secondSummary);
     await waitTurnCalls(2, 'second summary');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_b_${suffix}`,
       `Rune second summary lost its clicked identity: ${JSON.stringify(turnCall)}`);
-    await setExpanded(firstSummary, true);
-    const firstTurnRow = turnPage.locator('[data-rune-a11y] button[aria-expanded]:visible')
-      .filter({ hasText: 'src/Main.kt' }).first();
-    await firstTurnRow.waitFor({ timeout: 10000 });
-    await firstTurnRow.click({ force: true });
+    await clickTurn(firstSummary, true);
+    await clickTurn(`/head/tool-${turnEditA}`);
     await waitTurnCalls(3, 'first-turn file row');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.partID === turnEditA,
       `Rune older file row used another turn's part: ${JSON.stringify(turnCall)}`);
-    await setExpanded(firstSummary, false);
-    await setExpanded(secondSummary, true);
-    const aliasedRowBox = await turnPage.evaluate(() => {
-      const buttons = [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
-      const summary = buttons.find(element => element.textContent === 'Edited Main.kt, Main.kt');
-      if (!summary) return null;
-      const summaryRect = summary.getBoundingClientRect();
-      const row = buttons.filter(element => element.textContent.includes('src/Main.kt') &&
-        element.getBoundingClientRect().top >= summaryRect.bottom)
-        .sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top)[0];
-      if (!row) return null;
-      const rect = row.getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, top: rect.top };
-    });
-    assert(aliasedRowBox, 'Rune second-turn alias row was not found below its summary');
-    await turnPage.mouse.click(aliasedRowBox.x, aliasedRowBox.y);
+    // Keep both turns open. Folding the first moves the second while its aria-expanded
+    // change is already visible. The stable key distinguishes three identical row labels.
+    await clickTurn(secondSummary, true);
+    await clickTurn(`/head/tool-${turnEditOld}`);
     await waitTurnCalls(4, 'aliased file row');
     turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
     assert(turnCall?.messageID === `msg_turn_user_b_${suffix}` && turnCall?.partID === turnEditNew,
       `Rune canonical aliases did not preserve the newest equivalent call: ${JSON.stringify(turnCall)}`);
+    await clickTurn(`/head/tool-${turnEditA}`);
+    await waitTurnCalls(5, 'older row with both turns open');
+    turnCall = await turnPage.evaluate(() => window.__diffCalls.at(-1));
+    assert(turnCall?.messageID === `msg_turn_user_a_${suffix}` && turnCall?.partID === turnEditA,
+      `Rune identical labels crossed turns: ${JSON.stringify(turnCall)}`);
     await turnContext.close();
-    step = 'modifiers';
-    const reviewTreeVisible = page => page.evaluate(() => {
-      const tree = document.querySelector('#review-tree-rows');
-      if (!tree) return false;
-      const rect = tree.getBoundingClientRect();
-      const style = getComputedStyle(tree);
-      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility === 'visible';
-    });
-    const openReviewPanel = async page => {
+    function reviewTreeVisible(page) {
+      return page.evaluate(() => {
+        const tree = document.querySelector('#review-tree-rows');
+        if (!tree) return false;
+        const rect = tree.getBoundingClientRect();
+        const style = getComputedStyle(tree);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility === 'visible';
+      });
+    }
+    async function openReviewPanel(page) {
       try {
         await page.evaluate(snippets.runeCommands.ToggleReviewPanel);
         await page.waitForFunction(() => {
@@ -648,11 +661,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         throw new Error(`Rune Review panel did not open: ${error.message}; ${JSON.stringify(diagnostic)}`,
           { cause: error });
       }
-    };
-    const reviewScopeButton = page => page.waitForFunction(() =>
-      [...document.querySelectorAll('#side-panel button')]
+    }
+    function reviewScopeButton(page) {
+      return page.waitForFunction(() => [...document.querySelectorAll('#side-panel button')]
         .find(button => button._a11yPath?.endsWith('/review-mode-btn')), null, { timeout: 8000 });
-    const runModifierSuite = async (platform, primaryModifier, rejectedModifier) => {
+    }
+    async function runModifierSuite(platform, primaryModifier, rejectedModifier) {
       step = `modifiers: ${platform} diff`;
       const modifierContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -1115,10 +1129,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       } finally {
         await modifierContext.close();
       }
-    };
-    await runModifierSuite('MacIntel', 'Meta', 'Control');
-    await runModifierSuite('Linux x86_64', 'Control', 'Meta');
-    const runModifierLinkSuite = async (platform, primaryModifier, rejectedModifier) => {
+    }
+    async function runModifierLinkSuite(platform, primaryModifier, rejectedModifier) {
       step = `modifiers: ${platform} links`;
       const linkContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -1155,10 +1167,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       } finally {
         await linkContext.close();
       }
-    };
-    await runModifierLinkSuite('MacIntel', 'Meta', 'Control');
-    await runModifierLinkSuite('Linux x86_64', 'Control', 'Meta');
-    const runLinkProvenanceSuite = async () => {
+    }
+    async function runLinkProvenanceSuite() {
+      step = 'link provenance';
       const provenanceContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         viewport: { width: 1500, height: 1000 },
@@ -1286,9 +1297,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       } finally {
         await provenanceContext.close();
       }
-    };
-    await runLinkProvenanceSuite();
-    const runScriptedExternalSuite = async () => {
+    }
+    async function runScriptedExternalSuite() {
+      step = 'scripted external links';
       const scriptedContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
       });
@@ -1322,9 +1333,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       } finally {
         await scriptedContext.close();
       }
-    };
-    await runScriptedExternalSuite();
-    const runExternalGestureSuite = async () => {
+    }
+    async function runExternalGestureSuite() {
       const scenarios = [
         'alt', 'ctrl', 'meta', 'route', 'destination', 'node', 'scheme', 'localized',
         'local-external', 'external-local', 'local-detached', 'external-detached',
@@ -1447,9 +1457,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await externalContext.close();
         }
       }
-    };
-    await runExternalGestureSuite();
-    const runDispatchContractSuite = async () => {
+    }
+    async function runDispatchContractSuite() {
       step = 'dispatch ownership';
       const handledNeedle = 'const href = runeAnchorHref(anchor).raw;\n                event.preventDefault();';
       const handledScript = snippets.runeExternal.replace(handledNeedle,
@@ -1559,9 +1568,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await context.close();
         }
       }
-    };
-    await runDispatchContractSuite();
-    const runHeldPhysicalExternalSuite = async () => {
+    }
+    async function runHeldPhysicalExternalSuite() {
+      step = 'held external link';
       for (const altKey of [false, true]) {
         const physicalContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -1614,9 +1623,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await physicalContext.close();
         }
       }
-    };
-    await runHeldPhysicalExternalSuite();
-    const runHeldPhysicalKeyboardTransitionSuite = async () => {
+    }
+    async function runHeldPhysicalKeyboardTransitionSuite() {
+      step = 'keyboard modifier transition';
       const transitionContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         viewport: { width: 1500, height: 1000 },
@@ -1674,9 +1683,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       } finally {
         await transitionContext.close();
       }
-    };
-    await runHeldPhysicalKeyboardTransitionSuite();
-    const runKeyboardLinkSuite = async () => {
+    }
+    async function runKeyboardLinkSuite() {
+      step = 'keyboard links';
       for (const target of [
         { description: 'src/Main.kt', file: 'src/Main.kt' },
         { description: '/src/Main.kt', file: '/src/Main.kt' },
@@ -1763,9 +1772,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await keyboardContext.close();
         }
       }
-    };
-    await runKeyboardLinkSuite();
-    const runKeyboardMirrorSuite = async () => {
+    }
+    async function runKeyboardMirrorSuite() {
+      step = 'keyboard mirror';
       for (const changeDestination of [false, true]) {
         const mirrorContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -1824,9 +1833,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await mirrorContext.close();
         }
       }
-    };
-    await runKeyboardMirrorSuite();
-    const runKeyboardEdgeSuite = async () => {
+    }
+    async function runKeyboardEdgeSuite() {
+      step = 'keyboard edge cases';
       const cases = [
         { scenario: 'duplicate-destinations', external: [], files: [] },
         { scenario: 'same-destination', external: ['https://example.com'], files: [] },
@@ -2071,9 +2080,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await edgeContext.close();
         }
       }
-    };
-    await runKeyboardEdgeSuite();
-    const runComposerKeyboardSuite = async () => {
+    }
+    async function runComposerKeyboardSuite() {
+      step = 'composer keyboard';
       const run = async inject => {
         const composerContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -2141,8 +2150,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         injected.enterRequests === baseline.enterRequests &&
         JSON.stringify(injected.keys) === JSON.stringify(baseline.keys),
         `Rune composer keyboard behavior changed with injections: ${JSON.stringify({ baseline, injected })}`);
-    };
-    await runComposerKeyboardSuite();
+    }
     step = 'links';
     await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
     await rune.evaluate(snippets.runeFiles);
@@ -2157,20 +2165,21 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     // Use the fourth painted target, with only file and external navigation enabled.
     await rune.mouse.click(...(await paintedLinks(rune, 'Rune complete.', 4))[3]);
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt#L2-L3', null, { timeout: 5000 });
+    await rune.waitForFunction(() => window.__opencodeIntellijRuneLinkHandlers?.external === true,
+      null, { timeout: 5000 });
+    await rune.mouse.click(...(await paintedLinks(rune, 'Rune complete.', 4))[2]);
+    await rune.waitForFunction(() => window.__externalCalls.length > 0, null, { timeout: 5000 })
+      .catch(async () => { throw new Error('Rune external link was not forwarded: ' +
+        JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
+    assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
+      'Rune external link was not forwarded');
+    // The modified file click can open a side panel, moving the remaining inline targets.
     const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
     const diffCalls = await rune.evaluate(() => window.__diffCalls.length);
     await fileLink.click({ modifiers: ['Alt'], force: true });
     assert(await rune.evaluate(() => window.__fileCalls.length) === fileCalls &&
       await rune.evaluate(() => window.__diffCalls.length) === diffCalls,
       'Modified Rune Markdown link did not keep native file-link behavior');
-    await rune.waitForFunction(() => window.__opencodeIntellijRuneLinkHandlers?.external === true,
-      null, { timeout: 5000 });
-    await rune.locator('[data-rune-a11y] a[href="https://example.com"]').first().click({ force: true });
-    await rune.waitForFunction(() => window.__externalCalls.length > 0, null, { timeout: 5000 })
-      .catch(async () => { throw new Error('Rune external link was not forwarded: ' +
-        JSON.stringify({url:rune.url(), calls:await rune.evaluate(() => window.__externalCalls), flags:await rune.evaluate(() => window.__opencodeIntellijRuneLinkHandlers), errors})); });
-    assert(await rune.evaluate(() => window.__externalCalls.at(-1)) === 'https://example.com',
-      'Rune external link was not forwarded');
 
     // Ordinary links retain drag rejection; only modified file-tree rows tolerate intermediate motion.
     const dragContext = await page.context().browser().newContext({

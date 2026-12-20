@@ -254,41 +254,49 @@ try {
       await writeFile(path.join(navigationWorkspace, file), 'Changed\n');
     }
   }
-  const scenario = await readFile(path.join(repo, openContractOnly
-    ? 'scripts/rune-open-contract.js'
-    : liveModel ? 'scripts/rune-live-model-contract.js'
-      : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
-  const extraScenarios = [];
+  const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
   const helpers = [];
   if (navigationWorkspace) {
     for (const [name, file] of [['paintedLinks', 'canvas-links'], ['timelinePoint', 'timeline-point']]) {
       const source = await readFile(path.join(repo, `scripts/rune-${file}.js`), 'utf8');
       helpers.push(`args.${name} = (${source});`);
     }
-    for (const suite of ['navigation', 'references', 'rows', 'timeline']) {
-      const scenario = await readFile(path.join(repo, `scripts/rune-${suite}-contract.js`), 'utf8');
-      extraScenarios.push(`await (${scenario})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
-    }
-    const open = await readFile(path.join(repo, 'scripts/rune-open-contract.js'), 'utf8');
-    extraScenarios.push(`await (${open})(page, args);`);
+    suites.push('rune-modifiers', 'rune-keyboard', 'rune-navigation', 'rune-references', 'rune-rows', 'rune-timeline', 'rune-open');
   }
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
-  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; ${helpers.join('\n')} const result = await (${scenario})(page, args); ${extraScenarios.join('\n')} return ${returnResult}; }`;
-  const filename = path.join(root, 'scenario.js');
-  await writeFile(filename, code);
+  const args = { origin, serverKey, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
+    snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.
   await stopServer();
   await browser(['open']);
   browserOpened = true;
   await startServer(origin);
-  const { stdout: output } = await browser(['--raw', 'run-code', '--filename', filename]);
-  // The CLI can return exit 0 for a failed browser command. Only a completed scenario emits this.
-  if (!output.includes('OCWP_BROWSER_CONTRACT_OK')) throw new Error(output || 'Browser scenario did not complete');
-  if (liveModel || openContractOnly) process.stdout.write(output);
-  else console.log('OK: real-page navigation and browser behavior contracts');
+  // Keep the command deadline and failure diagnostics local to each suite. All run against
+  // the same real server and exported scripts, with fresh browser contexts inside each suite.
+  for (const suite of suites) {
+    const script = ['rune-modifiers', 'rune-keyboard'].includes(suite) ? 'rune' : suite;
+    const scenario = await readFile(path.join(repo, `scripts/${script}-contract.js`), 'utf8');
+    const directory = ['rune-navigation', 'rune-references', 'rune-rows', 'rune-timeline'].includes(suite)
+      ? navigationWorkspace : workspace;
+    const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
+    const code = `async (page) => { const args = ${JSON.stringify({ ...args, workspace: directory, suite })};
+      ${helpers.join('\n')} const result = await (${scenario})(page, args); return ${returnResult}; }`;
+    const filename = path.join(root, `${suite}-contract.js`);
+    await writeFile(filename, code);
+    let output;
+    try {
+      ({ stdout: output } = await browser(['--raw', 'run-code', '--filename', filename]));
+    } catch (error) {
+      throw new Error(`${suite}: ${error.killed ? 'browser command timed out' : error.message}\n` +
+        `${error.stdout ?? ''}\n${error.stderr ?? ''}`, { cause: error });
+    }
+    // The CLI can return exit 0 for a failed browser command. Require the completion marker.
+    if (!output.includes('OCWP_BROWSER_CONTRACT_OK')) throw new Error(`${suite}: ${output || 'incomplete scenario'}`);
+    if (liveModel || openContractOnly) process.stdout.write(output);
+    else console.log(`OK: ${suite} real-page behavior`);
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
