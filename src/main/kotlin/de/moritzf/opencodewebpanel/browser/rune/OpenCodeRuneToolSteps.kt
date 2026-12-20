@@ -11,8 +11,9 @@ internal object OpenCodeRuneToolSteps {
         const validChange = f => typeof f?.file === 'string' && f.file.length > 0 &&
           (f.status === undefined || ['added', 'modified', 'deleted'].includes(f.status)) &&
           (f.patch === undefined || typeof f.patch === 'string') &&
-          [f.additions, f.deletions].every(n => n === undefined || Number.isInteger(n) && n >= 0);
-        const patchCard = f => typeof f.patch === 'string' && (f.additions || f.deletions);
+          [f.additions, f.deletions].every(n => n === undefined || Number.isSafeInteger(n) && n >= 0);
+        const patchCard = f => typeof f.patch === 'string' && f.status &&
+          f.additions !== undefined && f.deletions !== undefined && (f.additions || f.deletions);
         // A wait that merely reports job status never occupies a step. Only a claimed
         // result or failure splits the file stack. These are the wire tool's messages,
         // independent of the language in which Rune renders them.
@@ -55,8 +56,7 @@ internal object OpenCodeRuneToolSteps {
           if (Array.isArray(metadata?.files) && metadata.files.length) {
             // Only changed patch cards get ordinals. Count-only and unchanged files must not
             // shift the index onto an adjacent patch.
-            return metadata.files.filter(f => validChange(f) && patchCard(f) && f.status &&
-              f.additions !== undefined && f.deletions !== undefined).map(f => f.file);
+            return metadata.files.filter(f => validChange(f) && patchCard(f)).map(f => f.file);
           }
           return [input?.filePath ?? input?.path ?? metadata?.filediff?.file ?? metadata?.filepath];
         };
@@ -102,8 +102,13 @@ internal object OpenCodeRuneToolSteps {
           const meta = state?.metadata;
           const completed = state?.status === 'completed';
           const files = Array.isArray(meta?.files) ? meta.files : [];
-          const script = full && state?.status !== 'pending' && meta?.jobID == null &&
-            !(completed && meta?.background === true) && files.some(validChange);
+          const foreground = ['completed', 'running', 'error'].includes(state?.status) &&
+            meta?.jobID === undefined && !(completed && meta?.background === true);
+          const script = full && foreground && files.some(validChange);
+          // Keep the entire wire list even when the flag is off and the row belongs to an
+          // inner edit. A background launch, partial record or malformed path cannot own it.
+          const recorded = foreground && files.length && files.every(f =>
+            validChange(f) && f.status && !f.file.includes('\0')) ? files.map(f => f.file) : null;
           const calls = (!full || flatten) && state?.status !== 'pending' && Array.isArray(meta?.toolCalls)
             ? collapsedCalls(meta.toolCalls) : [];
           const steps = [];
@@ -113,14 +118,19 @@ internal object OpenCodeRuneToolSteps {
             // When the flag is off, a flattened edit can still occupy a row. Its diff must
             // also exist in the enclosing call's metadata for the IDE to retrieve it.
             steps.push({ id: id + ':call:' + index, name: call.name, state: call,
-              source: completed && files.some(validChange) ? id : null });
+              source: recorded ? id : null, recorded });
+          }
+          if (calls.length && !stoppedCall(state) && (state.status === 'error' || meta.error === true)) {
+            // Rune inserts the error before the flattened calls. Its group retains the
+            // first visible call's key, or uses the error itself if all calls folded away.
+            steps.unshift({ id: id + ':error', groupID: steps[0]?.id, name, state: { status: 'error' } });
           }
           if (script) {
             for (const [index, file] of files.entries()) {
               if (!validChange(file)) continue;
               const stem = msg.id + '-' + id;
               steps.push({ id: stem + '-file-' + index, groupID: stem + '-f' + index,
-                name: 'patch', state, file, source: completed && patchCard(file) ? id : null });
+                name: 'patch', state, file, source: recorded ? id : null, recorded });
             }
           }
           return steps;
@@ -133,13 +143,15 @@ internal object OpenCodeRuneToolSteps {
           const steps = toolSteps(msg, part, full, flatten).map(step => {
             const { id, name, state, groupID, file } = step;
             const status = state?.status;
-            const source = status === 'completed' ? step.source : null;
+            // A foreground script reports changes as it makes them. Stopping or failing
+            // the enclosing call does not roll back previously recorded files.
+            const source = file || status === 'completed' ? step.source : null;
             const paths = !file && fileTools.has(name) && state ? changedPaths(state) : [];
             const stopped = stoppedCall(state);
             const background = (name === 'shell' || name === 'bash') && state?.input?.background === true;
             const meta = state?.metadata;
             return { id, name, status, source, paths, groupID, assistant: msg.id, file: file?.file,
-              script: file && part.id, countOnly: file?.status === 'deleted' && !patchCard(file),
+              recorded: step.recorded, countOnly: file?.status === 'deleted' && !patchCard(file),
               skip: name === 'wait' && (stopped || status !== 'error' && !waitHasResult(state)),
               seedOnly: stopped && !file && !Object.keys(state.input || {}).length,
               shellID: background && meta?.shellID,

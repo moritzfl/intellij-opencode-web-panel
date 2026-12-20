@@ -2189,6 +2189,7 @@ internal object OpenCodeServerProtocol {
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
         messageByPart: Map<String, String> = emptyMap(),
+        scriptFiles: Map<String, List<String>> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> =
         OpenCodeSessionApi.fetchToolPartChanges(
             serverUrl,
@@ -2200,6 +2201,7 @@ internal object OpenCodeServerProtocol {
             readTimeoutMillis,
             wireProtocol,
             messageByPart,
+            scriptFiles,
         )
 
     /**

@@ -22,7 +22,10 @@ class OpenCodeSessionApiTest {
         }
         server.start()
         try {
-            fun fetch(owners: Map<String, String>) =
+            fun fetch(
+                owners: Map<String, String>,
+                scripts: Map<String, List<String>> = emptyMap(),
+            ) =
                 OpenCodeServerProtocol.fetchToolPartChanges(
                     "http://127.0.0.1:${server.address.port}",
                     "Basic test",
@@ -31,9 +34,10 @@ class OpenCodeSessionApiTest {
                     owners.keys.toList(),
                     wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     messageByPart = owners,
+                    scriptFiles = scripts,
                 )
             fun change(id: String, file: String) =
-                """{"type":"tool","id":"$id","name":"execute","state":{"status":"completed","metadata":{"files":[{"file":"$file","patch":"patch","additions":1,"deletions":1}]}}}"""
+                """{"type":"tool","id":"$id","name":"edit","state":{"status":"completed","metadata":{"files":[{"file":"$file","patch":"patch","additions":1,"deletions":1}]}}}"""
             fun assistant(id: String, vararg parts: String) =
                 """{"type":"assistant","id":"$id","content":[${parts.joinToString(",")}]}"""
             val one = change("call_1", "first.kt")
@@ -55,6 +59,8 @@ class OpenCodeSessionApiTest {
                     assistant("msg_a", one, one, two),
                     assistant("msg_a", one),
                     assistant("msg_b", other, two),
+                    assistant("msg_a", one.replace("edit", "read"), two),
+                    assistant("msg_a", one.replace("edit", "execute"), two),
                     assistant("msg_a", one, two.replace("completed", "running")),
                     assistant("msg_a", one, two).replace("assistant", "user"),
                 )) {
@@ -71,10 +77,60 @@ class OpenCodeSessionApiTest {
                 grouped.value.map { it.diffs.single().file },
             )
             assertEquals("$path?limit=50", requests.last())
+            val three = change("call_3", "third.kt")
+            response.set(
+                """{"data":[${assistant("msg_b", two)},${assistant("msg_a", one)},${assistant("msg_a", three)}]}""",
+            )
+            assertEquals(invalid, fetch(split + ("call_3" to "msg_a")))
             response.set("""{"data":[${assistant("msg_b", other, two)}]}""")
             assertEquals(invalid, fetch(split))
             response.set("""{"data":[${assistant("msg_b", two)}],"cursor":{"next":"repeat"}}""")
             assertEquals(invalid, fetch(split))
+
+            val paths = listOf("src/100%20 #?:.md", "written.kt", "removed.kt")
+            val recorded = mapOf("call_1" to paths)
+            val script =
+                """{"type":"tool","id":"call_1","name":"execute","state":{"status":"error","metadata":{"files":[
+                    {"file":"${paths[0]}","patch":"@@ -1 +1 @@\n-old\n+new","additions":1,"deletions":1,"status":"modified"},
+                    {"file":"written.kt","status":"added"},
+                    {"file":"removed.kt","status":"deleted","deletions":4}
+                ]}}}"""
+            for (status in listOf("completed", "error", "running")) {
+                response.set(assistant("msg_a", script.replace("error", status), two))
+                val value = (fetch(owners, recorded) as OpenCodeProtocolResult.Success).value
+                assertEquals(false, value.first().recordedScript)
+                assertEquals(true, value.last().recordedScript)
+                assertEquals(paths, value.last().diffs.map { it.file })
+                assertEquals(
+                    listOf("@@ -1 +1 @@\n-old\n+new", null, null),
+                    value.last().diffs.map { it.patch },
+                )
+            }
+            // A script cannot authorize someone else's path or a partial list from a stale row.
+            for (bad in
+                listOf(
+                    script.replace("execute", "edit"),
+                    script.replace("error", "pending"),
+                    script.replace("written.kt", "other.kt"),
+                    script.replace("deleted", "unknown"),
+                    script.replace(""""deletions":4""", """"deletions":-4"""),
+                    script.replace(""""deletions":4""", """"deletions":1.5"""),
+                    script.replace(""""deletions":4""", """"deletions":9007199254740992"""),
+                    script.replace(""""deletions":4""", """"deletions":18446744073709551616"""),
+                    script.replace(""""deletions":4""", """"deletions":"4""""),
+                    script.replace(""""status":"added"""", """"status":"added","patch":null"""),
+                    script.replace(""""files":""", """"jobID":null,"files":"""),
+                    script
+                        .replace("error", "completed")
+                        .replace(""""files":""", """"background":true,"files":"""),
+                )) {
+                response.set(assistant("msg_a", bad, two))
+                assertEquals(invalid, fetch(owners, recorded))
+            }
+            response.set(assistant("msg_a", script, two))
+            assertEquals(invalid, fetch(owners))
+            assertEquals(invalid, fetch(owners, mapOf("call_1" to paths.reversed())))
+            assertEquals(invalid, fetch(owners, mapOf("call_1" to paths.take(2))))
             val count = requests.size
             assertEquals(
                 OpenCodeProtocolResult.Failure(

@@ -74,6 +74,28 @@ class OpenCodeDiffNavigationTest {
     }
 
     @Test
+    fun aMergedScriptCardRequiresAnOrderedFileListForEveryAssistantBoundPart() {
+        val payload =
+            """{"messageID":"msg_turn","filePath":"src/A.kt","partID":"call_1,call_2","vcsMode":"","frontend":"rune",
+                "messageByPart":{"call_1":"msg_a","call_2":"msg_b"},
+                "scriptFiles":{"call_1":["src/A.kt","file\n100%20 #?:.md"],"call_2":["src/A.kt"]}}"""
+        val target = checkNotNull(OpenCodeDiffNavigation.parseTarget(payload))
+        assertEquals(listOf("src/A.kt", "file\n100%20 #?:.md"), target.scriptFiles["call_1"])
+        for (invalid in listOf("null", "[]", "[1]", """[""]""", """["\u0000"]""")) {
+            assertNull(
+                OpenCodeDiffNavigation.parseTarget(payload.replace("""["src/A.kt"]""", invalid)),
+            )
+        }
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(payload.replace(""""call_2":[""", """"call_3":[""")),
+        )
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(payload.replace(""","call_2":["src/A.kt"]""", "")),
+        )
+        assertNull(OpenCodeDiffNavigation.parseTarget(payload.replace("scriptFiles", "ignored")))
+    }
+
+    @Test
     fun exactReviewDoesNotSelectAWhitespaceSiblingOrAUniqueSuffix() {
         val file = diff("src/File.kt")
         val spaced = diff("src/File.kt ")
@@ -260,6 +282,43 @@ class OpenCodeDiffNavigationTest {
         assertEquals(listOf(direct, b), resolve(mixed + writes, null))
         assertEquals(2, loads)
         assertNull(OpenCodeDiffNavigation.resolveToolDiffs(writes, null, "/workspace") { null })
+    }
+
+    @Test
+    fun aScriptMayMixInlinePatchesWithExactTurnFilesButCannotClaimTheWholeTurn() {
+        val a = diff("src/A.kt")
+        val b = diff("src/B.kt")
+        val c = diff("removed.kt").copy(status = "deleted")
+        val raw =
+            listOf(a.copy(file = "/workspace/src/A.kt", patch = null), b, c.copy(patch = null))
+        val change = OpenCodeToolPartChange(raw, recordedScript = true)
+        var loads = 0
+        fun resolve(path: String?) =
+            OpenCodeDiffNavigation.resolveToolDiffs(listOf(change), path, "/workspace", true) {
+                loads++
+                listOf(diff("A.kt"), c, b.copy(patch = "wrong patch"), a)
+            }
+        assertEquals(listOf(b), resolve(b.file))
+        assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), resolve("A.kt"))
+        assertEquals(0, loads)
+        assertEquals(listOf(a, b, c), resolve(null))
+        assertEquals(1, loads)
+        assertEquals(listOf(a), resolve(a.file))
+        assertEquals(listOf(c), resolve(c.file))
+        assertEquals(3, loads)
+        assertNull(
+            OpenCodeDiffNavigation.resolveToolDiffs(listOf(change), a.file, "/workspace") { null },
+        )
+        assertEquals(
+            raw,
+            OpenCodeDiffNavigation.resolveToolDiffs(
+                listOf(OpenCodeToolPartChange(raw)),
+                null,
+                "/workspace",
+            ) {
+                error("Unverified metadata must never claim a turn patch")
+            },
+        )
     }
 
     @Test

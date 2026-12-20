@@ -100,7 +100,7 @@ internal object OpenCodeRuneTimeline {
             if (separate && !change) { if (!seedOnly) group = null; return; }
             if (!group || group.separate !== separate) {
               const key = (separate ? 'p-' : 'c-') + (change?.groupID || id);
-              group = { messageID, separate, changes: new Map(), runs: new Map(), run: null };
+              group = { messageID, separate, changes: new Map(), scripts: new Map(), runs: new Map(), run: null };
               if (key === hit.group) {
                 if (owner) conflicts.add(key);
                 owner = group;
@@ -116,7 +116,10 @@ internal object OpenCodeRuneTimeline {
               group.runs.set(id, group.run);
             }
             group.run.steps.push(change);
-            if (change.source) group.changes.set(change.source, change.assistant);
+            if (change.source) {
+              group.changes.set(change.source, change.assistant);
+              if (change.recorded) group.scripts.set(change.source, change.recorded);
+            }
           };
           for (const msg of history) {
             if (msg.type === 'idle') {
@@ -181,9 +184,10 @@ internal object OpenCodeRuneTimeline {
                 }
                 const edit = fileTools.has(name);
                 const category = edit ? 'edit' : ['shell', 'bash', 'execute'].includes(name) ? 'shell' : 'tools';
-                // Running file tools occupy their stack, but cannot own a completed patch.
+                // Pending direct calls occupy their stack. Recorded script changes are
+                // independent steps, even if the script itself never completed.
                 const fileStep = edit && (step.file || ['completed', 'running', 'pending'].includes(status));
-                place(id, category, fileStep ? step : null, step.seedOnly, step.shellID);
+                place(fileStep ? id : step.groupID || id, category, fileStep ? step : null, step.seedOnly, step.shellID);
               }
             }
           }
@@ -201,20 +205,20 @@ internal object OpenCodeRuneTimeline {
           const prefix = normalize(directory).replace(/\/+$/, '') + '/';
           return normalize(file).startsWith(prefix) ? file.slice(prefix.length) : file;
         };
-        const timelineFilePart = (hit, run, directory) => {
-          if (!run || run.stack !== hit.stack || run.script !== !!hit.block || !directory) return '';
+        const timelineFileParts = (hit, run, directory) => {
+          if (!run || run.stack !== hit.stack || run.script !== !!hit.block || !directory) return null;
           if (run.script) {
-            const block = run.steps.findIndex(step => step.id === hit.block);
             const patch = run.steps.findIndex(step => step.id === hit.patch);
             const index = run.steps.findIndex(step => 'tool-' + step.id === hit.head);
-            if (block < 0 || patch < block || index < patch) return '';
+            // A visible execute/output separates file runs. Flattened calls next to one
+            // another share a card, keyed by its first change and first expandable file.
+            if (run.steps[0].id !== hit.block || patch < 0 || index < patch) return null;
             const step = run.steps[index];
-            // A block starts at a script boundary. Only count-only deletions can precede
-            // the first accordion, and the first change of a path owns its disclosure.
-            if ((block && run.steps[block - 1].script === run.steps[block].script) ||
-                run.steps.slice(block, patch).some(item => !item.countOnly) ||
-                run.steps.slice(patch, index).some(item => item.file === step.file)) return '';
-            return displayedPath(step.file, directory) === hit.path ? step.source : '';
+            if (run.steps.slice(0, patch).some(item => !item.countOnly) ||
+                run.steps.slice(patch, index).some(item => item.file === step.file) ||
+                displayedPath(step.file, directory) !== hit.path) return null;
+            // Rune combines repeated writes to one path into a single disclosure.
+            return [...new Set(run.steps.slice(index).filter(item => item.file === step.file).map(item => item.source))];
           }
           // Rune folds identical raw paths into one item. The first item owned by each
           // call has a tool key; additional items use the run's first ID and item ordinal.
@@ -223,18 +227,21 @@ internal object OpenCodeRuneTimeline {
           for (const part of run.steps) {
             for (const file of part.paths) {
               const path = displayedPath(file, directory);
-              if (!path) return '';
+              if (!path) return null;
               if (!paths.has(file)) {
                 const key = owners.has(part.id) ? 'file-' + hit.run + '-' + paths.size : 'tool-' + part.id;
                 paths.set(file, { key, path });
                 owners.add(part.id);
               }
-              if (path === hit.path) latest = part.source;
+              if (path === hit.path) {
+                latest = !part.recorded || part.recorded.some(f => displayedPath(f, directory) === path)
+                  ? part.source : null;
+              }
             }
           }
           // A relative row and its absolute alias can name the same file. Choose the most
           // recent change only inside the validated run, never from another card or turn.
-          return [...paths.values()].some(row => row.key === hit.head && row.path === hit.path) ? latest : '';
+          return latest && [...paths.values()].some(row => row.key === hit.head && row.path === hit.path) ? [latest] : null;
         };
         const resolveTimeline = async (session, hit, current) => {
           const root = '/api/session/' + encodeURIComponent(session);
@@ -258,11 +265,15 @@ internal object OpenCodeRuneTimeline {
           const params = new URLSearchParams({ limit: '${OpenCodeApiContract.MESSAGE_PAGE_LIMIT}' });
           for (let page = 0; page < ${OpenCodeApiContract.MESSAGE_PAGE_MAX}; page++) {
             const json = await read(root + '/message?' + params);
-            if (!current() || !Array.isArray(json.data)) return null;
-            const next = json.cursor?.next;
-            if (next != null && (typeof next !== 'string' || !next || cursors.has(next) || !json.data.length)) return null;
+            // Rune gets a next cursor even on a short page. Only the empty terminal page
+            // proves the start of history; a steering prompt can be on any earlier page.
+            if (!current() || !Array.isArray(json.data) || !json.cursor ||
+                typeof json.cursor !== 'object' || Array.isArray(json.cursor)) return null;
+            const next = json.cursor.next;
+            if (json.data.length ? typeof next !== 'string' || !next.trim() || cursors.has(next)
+                : next != null) return null;
             for (const msg of json.data) {
-              if (!msg?.id || messages.has(msg.id)) return null;
+              if (typeof msg?.id !== 'string' || !msg.id || messages.has(msg.id)) return null;
               messages.add(msg.id);
             }
             if (hit.kind !== 'turn' && full === undefined && json.data.some(msg => msg.type === 'assistant' &&
@@ -286,14 +297,17 @@ internal object OpenCodeRuneTimeline {
             if (owner) {
               const { messageID } = owner;
               if (hit.kind === 'turn') return { messageID, partID: '', frontend: 'rune-turn' };
-              if (hit.kind === 'summary') {
-                const partID = [...owner.changes.keys()].join(',');
-                return partID ? { messageID, partID, frontend: 'rune-summary',
-                  messageByPart: Object.fromEntries(owner.changes) } : { native: true };
-              }
-              const partID = timelineFilePart(hit, owner.runs.get(hit.run), await sessionDirectory());
-              return partID ? { messageID, partID, frontend: 'rune',
-                messageByPart: { [partID]: owner.changes.get(partID) } } : null;
+              const summary = hit.kind === 'summary';
+              const parts = summary ? [...owner.changes.keys()]
+                : timelineFileParts(hit, owner.runs.get(hit.run), await sessionDirectory());
+              if (!parts?.length) return summary ? { native: true } : null;
+              if (!parts.every(id => owner.changes.has(id))) return null;
+              // Recheck the ordered raw paths in the JVM. A running script may have
+              // appended another change between this lookup and the assistant read.
+              const scripts = parts.filter(id => owner.scripts.has(id));
+              return { messageID, partID: parts.join(','), frontend: summary ? 'rune-summary' : 'rune',
+                messageByPart: Object.fromEntries(parts.map(id => [id, owner.changes.get(id)])),
+                scriptFiles: scripts.length ? Object.fromEntries(scripts.map(id => [id, owner.scripts.get(id)])) : undefined };
             }
             if (!next) break;
             cursors.add(next);

@@ -56,13 +56,20 @@ async (page, { origin, workspace, authorization, snippets }) => {
       idle(15),
     ];
     const sources = new Map();
+    const recorded = new Map();
+    let full = true;
     const load = async (suffix, messages, settings = {}, diffs = true, general = settings) => {
       step = 'load ' + suffix;
       const id = session.id + suffix;
       sources.clear();
+      recorded.clear();
       for (const msg of messages) {
         msg.id += '_' + suffix;
-        for (const part of msg.content || []) if (part.type === 'tool') sources.set(part.id, msg.id);
+        for (const part of msg.content || []) {
+          if (part.type !== 'tool') continue;
+          sources.set(part.id, msg.id);
+          if (part.name === 'execute') recorded.set(part.id, part.state.metadata.files.map(f => f.file));
+        }
       }
       await post('/api/experimental/session/import', { location, info: { ...session, id }, messages });
       await tab.addInitScript(({ settings, general, id }) => {
@@ -116,7 +123,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const group = id => `/timeline/c-${id}/#0/trigger`;
     const row = id => `/head/tool-${id}`;
     const calls = async () => tab.evaluate(() => ({
-      diffs: window.__diffCalls.map(c => [c.messageID, c.filePath, c.partID, c.frontend, c.vcsMode, c.messageByPart]),
+      diffs: window.__diffCalls.map(c => [c.messageID, c.filePath, c.partID, c.frontend, c.vcsMode, c.messageByPart, c.scriptFiles]),
       other: [...window.__fileCalls, ...window.__codeCalls, ...window.__externalCalls],
     }));
     let expected = [], current;
@@ -129,7 +136,9 @@ async (page, { origin, workspace, authorization, snippets }) => {
     const diff = async (key, user, path, part) => {
       const expanded = await click(key);
       const byPart = part ? Object.fromEntries(part.split(',').map(p => [p, sources.get(p)])) : undefined;
-      expected.push([`msg_${user}_${current}`, path, part, !path ? 'rune-summary' : part ? 'rune' : 'rune-turn', '', byPart]);
+      const scripts = part.split(',').filter(id => recorded.has(id));
+      const files = scripts.length ? Object.fromEntries(scripts.map(id => [id, recorded.get(id)])) : undefined;
+      expected.push([`msg_${user}_${current}`, path, part, !path ? 'rune-summary' : part ? 'rune' : 'rune-turn', '', byPart, files]);
       await tab.waitForFunction(n => window.__diffCalls.length >= n, expected.length, { timeout: 8000 });
       assert((await point(key)).expanded === expanded, 'IDE navigation also toggled the disclosure');
       await check();
@@ -222,9 +231,26 @@ async (page, { origin, workspace, authorization, snippets }) => {
 
     expected = [];
     const padding = Array.from({ length: 206 }, (_, i) => ({ ...reply(i + 1), content: [] }));
-    await load('paged', [user('original', 0), ...padding, user('later', 208),
+    const paged = await load('paged', [user('original', 0), ...padding, user('later', 208),
       reply(209, tool('call_paged', 'edit', main)), idle(211)]);
     await diff(group('call_paged'), 'original', '', 'call_paged');
+    // The latest page contains the steering prompt but no evidence of where its turn
+    // began. Malformed pagination and overlapping pages must not turn it into the owner.
+    const historyUrl = `${origin}/api/session/${paged}/message?limit=50`;
+    const newest = await (await context.request.get(historyUrl)).json();
+    assert(newest.cursor.next && newest.data.some(m => m.id === 'msg_later_paged'), 'Expected a partial turn');
+    for (const cursor of [undefined, { next: null }, { next: 'again' }]) {
+      const route = historyUrl + '*';
+      const last = cursor?.next ? historyUrl + '&cursor=again' : historyUrl;
+      await tab.route(route, request => request.fulfill({ json: { data: newest.data, cursor } }));
+      try {
+        const [response, expanded] = await Promise.all([tab.waitForResponse(last, { timeout: 5000 }),
+          click(group('call_paged'))]);
+        await response.finished();
+        assert((await point(group('call_paged'))).expanded === expanded, 'Incomplete history toggled a disclosure');
+        await check();
+      } finally { await tab.unroute(route); }
+    }
 
     expected = [];
     const placement = { timelineDetail: { tools: { placement: 'hidden' }, commentary: { placement: 'grouped' } } };
@@ -315,7 +341,6 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await diff(group('call_d'), 'background', '', 'call_d');
 
     const flags = '**/api/experimental/flag*';
-    let full = true;
     await tab.route(flags, async route => {
       const response = await route.fetch();
       const json = await response.json();
@@ -360,6 +385,73 @@ async (page, { origin, workspace, authorization, snippets }) => {
     await diff(row('msg_assistant1_cards-call_script-file-1'), 'script', literal, 'call_script');
     await diff(row('call_direct'), 'script', 'CHANGELOG.md', 'call_direct');
     await toggle(group('call_script:call:0'), '');
+
+    // A real change survives a failed or stopped parent script. Synthetic report and
+    // inner call IDs are display keys only. Patchless files still belong to this turn.
+    const retained = (id, status, tools, message) => {
+      const call = execute(tools);
+      call.id = id;
+      call.state.status = status;
+      if (message) call.state.error = { type: 'test', message };
+      if (status !== 'completed') delete call.state.content;
+      call.state.metadata.files = [{ file: main, status: 'modified' }, change(literal)];
+      return call;
+    };
+    expected = [];
+    await load('retained', [
+      user('failed', 0), reply(1, retained('fail', 'error', ['edit'], 'Example failure')), idle(3),
+      user('cancel', 4), reply(5, retained('stop', 'error', ['edit'], 'Command cancelled')), idle(7),
+      user('live', 8), reply(9, retained('run', 'running', ['read', 'edit'])), idle(11),
+    ]);
+    await diff(group('fail:error'), 'failed', '', 'fail');
+    await toggle(group('fail:error'));
+    await diff(row('msg_assistant1_retained-fail-file-0'), 'failed', main, 'fail');
+    await diff(row('msg_assistant1_retained-fail-file-1'), 'failed', literal, 'fail');
+    await diff(group('msg_assistant5_retained-stop-f0'), 'cancel', '', 'stop');
+    await toggle(group('msg_assistant5_retained-stop-f0'));
+    await diff(row('msg_assistant5_retained-stop-file-1'), 'cancel', literal, 'stop');
+    await diff(group('run:call:0'), 'live', '', 'run');
+    await toggle(group('run:call:0'));
+    await diff(row('msg_assistant9_retained-run-file-1'), 'live', literal, 'run');
+
+    const repeatedScripts = () => {
+      const a = execute(['edit']), b = execute(['edit']);
+      a.id = 'first';
+      b.id = 'second';
+      a.state.metadata.files = [{ file: 'gone.md', status: 'deleted' }, change(main)];
+      return [user('scripts', 0), reply(1, a, b), idle(3)];
+    };
+    expected = [];
+    await load('merged', repeatedScripts());
+    await toggle(group('msg_assistant1_merged-first-f0'));
+    await diff(row('msg_assistant1_merged-first-file-1'), 'scripts', main, 'first,second');
+    await diff(row('msg_assistant1_merged-second-file-1'), 'scripts', literal, 'second');
+    expected = [];
+    await load('output', repeatedScripts(), { newCodeModeTimeline: false });
+    await toggle(group('first'));
+    await diff(row('msg_assistant1_output-first-file-1'), 'scripts', main, 'first');
+    await diff(row('msg_assistant1_output-second-file-0'), 'scripts', main, 'second');
+
+    // A background placeholder can display inner activity before a result is available.
+    // Neither the launch nor a malformed parent change list authorizes a turn snapshot.
+    const placeholder = (id, metadata) => {
+      const call = execute(['edit']);
+      call.id = id;
+      Object.assign(call.state.metadata, metadata);
+      return call;
+    };
+    expected = [];
+    await load('placeholders', [
+      user('job', 0), reply(1, placeholder('job', { jobID: null })), idle(3),
+      user('launch', 4), reply(5, placeholder('launch', { background: true })), idle(7),
+      user('invalid', 8), reply(9, placeholder('invalid', {
+        files: [change(main), { file: 'bad.md', status: 'invalid' }],
+      })), idle(11),
+    ]);
+    await toggle(group('job:call:0'), '', group('launch:call:0'));
+    await toggle(group('launch:call:0'), '', group('msg_assistant9_placeholders-invalid-f0'));
+    await toggle(group('msg_assistant9_placeholders-invalid-f0'), '');
+
     full = false;
     expected = [];
     await load('flattened', scripts(['read', 'read', 'edit']));

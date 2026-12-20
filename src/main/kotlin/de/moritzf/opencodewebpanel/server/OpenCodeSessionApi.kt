@@ -29,6 +29,7 @@ import java.nio.charset.StandardCharsets
 /** Dual-version session REST operations and their loose JSON envelopes. */
 internal object OpenCodeSessionApi {
     const val RECENT_SESSION_WINDOW_MILLIS = 5 * 60 * 1000L
+    private val fileTools = setOf("write", "edit", "multiedit", "patch", "apply_patch")
 
     fun replyToPermission(
         serverUrl: String,
@@ -312,6 +313,7 @@ internal object OpenCodeSessionApi {
         readTimeoutMillis: Int = 5000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
         messageByPart: Map<String, String> = emptyMap(),
+        scriptFiles: Map<String, List<String>> = emptyMap(),
     ): OpenCodeProtocolResult<List<OpenCodeToolPartChange>> {
         val requested = partIDs.distinct()
         if (requested.isEmpty()) return OpenCodeProtocolResult.Success(emptyList())
@@ -327,7 +329,13 @@ internal object OpenCodeSessionApi {
                 (usesCliHttpApi(wireProtocol) &&
                     messageByPart.keys == requested.toSet() &&
                     messageByPart.values.all(::isMessageId))
-        if (!isSessionId(sessionID) || !validParts || !validOwners || directory.isBlank()) {
+        if (
+            !isSessionId(sessionID) ||
+                !validParts ||
+                !validOwners ||
+                directory.isBlank() ||
+                scriptFiles.any { (id, files) -> id !in messageByPart || files.isEmpty() }
+        ) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
@@ -335,13 +343,21 @@ internal object OpenCodeSessionApi {
         val root = buildServerRootUrl(serverUrl)
         val found = mutableMapOf<String, OpenCodeToolPartChange>()
         val remaining = requested.toMutableSet()
+        val owners = messageByPart.values.toSet()
+        val seenOwners = mutableSetOf<String>()
         val invalidBody =
             OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
 
         fun collect(array: JsonArray): Boolean {
             for (element in array) {
                 val message = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                if (bound && message.stringMember("type") != "assistant") continue
+                val messageID = message.stringMember("id")
+                if (bound) {
+                    if (messageID == null || messageID !in owners) continue
+                    // Two partial copies of the same assistant must not combine into one group.
+                    if (!seenOwners.add(messageID) || message.stringMember("type") != "assistant")
+                        return false
+                }
                 val parts =
                     message.get("parts")?.takeIf { !bound && it.isJsonArray }?.asJsonArray
                         ?: message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -350,11 +366,18 @@ internal object OpenCodeSessionApi {
                     val part = partElement.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                     val id = part.stringMember("id") ?: continue
                     if (bound) {
-                        val owner = messageByPart[id] ?: continue
-                        if (owner != message.stringMember("id")) continue
+                        if (messageByPart[id] != messageID) continue
+                        if (id in found || part.stringMember("type") != "tool") return false
+                        val recorded = scriptFiles[id]
+                        if (recorded != null) {
+                            found[id] = recordedScriptChanges(part, recorded) ?: return false
+                            remaining.remove(id)
+                            continue
+                        }
+                        // Only ordinary edits can arrive without a script manifest. Never
+                        // interpret a changed execute or a read tool as a completed edit.
                         if (
-                            id in found ||
-                                part.stringMember("type") != "tool" ||
+                            part.stringMember("name") !in fileTools ||
                                 part.objectMember("state")?.stringMember("status") != "completed"
                         )
                             return false
@@ -375,7 +398,7 @@ internal object OpenCodeSessionApi {
         if (usesCliHttpApi(wireProtocol)) {
             // A single row and most groups belong to one assistant message. A direct read avoids
             // transferring the entire intervening conversation a second time for an older click.
-            val owner = messageByPart.values.toSet().singleOrNull()
+            val owner = owners.singleOrNull()
             if (owner != null) {
                 val url = "$root/api/session/$sessionID/message/$owner"
                 val response =
@@ -499,6 +522,54 @@ internal object OpenCodeSessionApi {
         return parseToolPartChange(part)
     }
 
+    /**
+     * Foreground execute reports files it already changed, including on failure or cancellation.
+     * Bind to the exact ordered file list the page observed. Only this record can authorize a
+     * patchless script change; neither tool input nor an unrelated turn file proves ownership.
+     */
+    private fun recordedScriptChanges(
+        part: JsonObject,
+        paths: List<String>,
+    ): OpenCodeToolPartChange? {
+        if (part.stringMember("name") != "execute") return null
+        val state = part.objectMember("state") ?: return null
+        val status = state.stringMember("status")
+        if (status !in setOf("completed", "error", "running")) return null
+        val metadata = state.objectMember("metadata") ?: return null
+        if (
+            metadata.has("jobID") ||
+                status == "completed" && metadata.booleanMember("background") == true
+        )
+            return null
+        val files = metadata.get("files")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        if (files.size() != paths.size) return null
+        val diffs = files.mapIndexed { index, element ->
+            val file = element.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+            val path = file.stringMember("file") ?: return null
+            if (path.isEmpty() || '\u0000' in path || paths[index] != path) return null
+            val kind = file.stringMember("status")
+            if (kind !in setOf("added", "modified", "deleted")) return null
+            val patch = file.stringMember("patch")
+            if (file.has("patch") && patch == null) return null
+            // Keep the browser's safe integer range; Gson's asLong truncates fractions.
+            fun count(key: String): Long? {
+                val value = file.get(key) ?: return 0L
+                if (!value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) return null
+                return runCatching { value.asBigDecimal.longValueExact() }
+                    .getOrNull()
+                    ?.takeIf { it in 0..9_007_199_254_740_991L }
+            }
+            OpenCodeSnapshotFileDiff(
+                path,
+                patch,
+                count("additions") ?: return null,
+                count("deletions") ?: return null,
+                kind,
+            )
+        }
+        return OpenCodeToolPartChange(diffs, recordedScript = true)
+    }
+
     private fun parseToolPartChange(part: JsonObject): OpenCodeToolPartChange {
         if (part.stringMember("type") != "tool") return OpenCodeToolPartChange(emptyList())
         val state = part.objectMember("state")
@@ -553,8 +624,7 @@ internal object OpenCodeSessionApi {
             )
         }
         val tool = part.stringMember("name") ?: part.stringMember("tool")
-        if (tool !in setOf("write", "edit", "multiedit", "patch", "apply_patch"))
-            return OpenCodeToolPartChange(emptyList())
+        if (tool !in fileTools) return OpenCodeToolPartChange(emptyList())
         val writePath =
             input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
                 ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }

@@ -19,12 +19,13 @@ internal data class OpenCodeSnapshotFileDiff(
 )
 
 /**
- * Per-tool edit/write/apply_patch changes. [diffs] contains only the tool's own patches. Write
- * tools have no patch; [fileHint] lets callers fall back to the turn snapshot.
+ * [diffs] holds a tool's changes in wire order. A write has just a [fileHint]. A verified
+ * [recordedScript] can mix inline patches and changed paths without patch text in the same list.
  */
 internal data class OpenCodeToolPartChange(
     val diffs: List<OpenCodeSnapshotFileDiff>,
     val fileHint: String? = null,
+    val recordedScript: Boolean = false,
 )
 
 internal data class OpenCodePendingRequestSummary(val id: String, val sessionID: String)

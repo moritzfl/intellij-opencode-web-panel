@@ -142,6 +142,7 @@ internal class OpenCodeDiffNavigation(
                 partIds(partID),
                 wireProtocol = connection.wireProtocol,
                 messageByPart = target.messageByPart,
+                scriptFiles = target.scriptFiles,
             )
         val changes = (parts as? OpenCodeProtocolResult.Success)?.value ?: return null
         // A missing user ID must never make an older write borrow the latest turn's snapshot.
@@ -156,6 +157,7 @@ internal class OpenCodeDiffNavigation(
         val partID: String?,
         val vcsMode: String?,
         val messageByPart: Map<String, String>,
+        val scriptFiles: Map<String, List<String>>,
     )
 
     companion object {
@@ -183,9 +185,7 @@ internal class OpenCodeDiffNavigation(
             when (frontend) {
                 "rune-summary" ->
                     if (message.isEmpty() || file.isNotEmpty() || part.isEmpty()) return null
-                "rune" ->
-                    if (message.isEmpty() || file.isEmpty() || part.isEmpty() || ',' in part)
-                        return null
+                "rune" -> if (message.isEmpty() || file.isEmpty() || part.isEmpty()) return null
                 "rune-turn" ->
                     if (message.isEmpty() || file.isEmpty() || part.isNotEmpty()) return null
                 "rune-review",
@@ -206,12 +206,30 @@ internal class OpenCodeDiffNavigation(
                     if (data.has("messageByPart")) return null
                     emptyMap()
                 }
+            val scripts = mutableMapOf<String, List<String>>()
+            if (data.has("scriptFiles")) {
+                val files = data.objectMember("scriptFiles") ?: return null
+                if (files.size() == 0) return null
+                for ((id, paths) in files.entrySet()) {
+                    if (id !in owners || !paths.isJsonArray || paths.asJsonArray.isEmpty)
+                        return null
+                    scripts[id] =
+                        paths.asJsonArray.map { path ->
+                            if (!path.isJsonPrimitive || !path.asJsonPrimitive.isString) return null
+                            path.asString.takeIf { it.isNotEmpty() && '\u0000' !in it }
+                                ?: return null
+                        }
+                }
+            }
+            // Only a merged script card can have multiple calls behind an individual file.
+            if (frontend == "rune" && ids.size > 1 && scripts.keys != owners.keys) return null
             return Target(
                 message.ifEmpty { null },
                 file.ifEmpty { null },
                 part.ifEmpty { null },
                 mode.ifEmpty { null },
                 owners,
+                scripts,
             )
         }
 
@@ -219,7 +237,7 @@ internal class OpenCodeDiffNavigation(
         internal fun partIds(value: String?): List<String> =
             value.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
-        /** Keep tool order. Only a write's own path can claim a patch from its turn snapshot. */
+        /** Keep tool order. Only a recorded path can claim a patch from its turn snapshot. */
         internal fun resolveToolDiffs(
             changes: List<OpenCodeToolPartChange>,
             filePath: String?,
@@ -229,15 +247,22 @@ internal class OpenCodeDiffNavigation(
         ): List<OpenCodeSnapshotFileDiff>? {
             val snapshot by lazy(LazyThreadSafetyMode.NONE, loadSnapshot)
             val diffs = mutableListOf<OpenCodeSnapshotFileDiff>()
+            fun addSnapshot(hint: String): Boolean {
+                if (filePath != null && !pathsEqual(hint, filePath, directory, caseSensitive))
+                    return true
+                val files = snapshot ?: return false
+                diffs.addAll(selectDiffs(files, hint, caseSensitive, directory))
+                return true
+            }
             for (change in changes) {
-                val hint = change.fileHint
-                if (hint == null || change.diffs.isNotEmpty()) {
-                    diffs.addAll(change.diffs)
-                } else if (
-                    filePath == null || pathsEqual(hint, filePath, directory, caseSensitive)
-                ) {
-                    val files = snapshot ?: return null
-                    diffs.addAll(selectDiffs(files, hint, caseSensitive, directory))
+                if (change.diffs.isEmpty()) {
+                    if (change.fileHint != null && !addSnapshot(change.fileHint)) return null
+                    continue
+                }
+                for (diff in change.diffs) {
+                    if (change.recordedScript && diff.patch == null) {
+                        if (!addSnapshot(diff.file ?: return null)) return null
+                    } else diffs.add(diff)
                 }
             }
             return selectDiffs(diffs.distinct(), filePath, caseSensitive, directory)
