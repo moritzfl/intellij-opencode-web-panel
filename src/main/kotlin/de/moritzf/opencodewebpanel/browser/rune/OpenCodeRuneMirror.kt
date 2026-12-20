@@ -40,6 +40,23 @@ internal object OpenCodeRuneMirror {
             .trimIndent()
 
     @Language("JavaScript")
+    val sessionLookup =
+        """
+        // Restored routes can omit the directory or retain a previous draft's. Use the
+        // verified session Location for both persisted settings and Location-scoped reads.
+        const readSessionDirectory = async (session, signal) => {
+          const response = await fetch('/api/session/' + encodeURIComponent(session), {
+            signal, redirect: 'error', headers: { accept: 'application/json' },
+          });
+          if (!response.ok) return '';
+          const { data } = await response.json();
+          const path = data?.location?.directory;
+          return data?.id === session && absoluteDirectory(path) ? path : '';
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
     val linkState =
         """
         $ready

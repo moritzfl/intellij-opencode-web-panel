@@ -19,17 +19,7 @@ internal object OpenCodeRuneNavigationScripts {
               $${OpenCodeRuneMirror.geometry}
               $${OpenCodeRuneMirror.focus}
               $${OpenCodeRuneMirror.release}
-              // Restored Rune routes can omit the directory or retain a previous draft's.
-              // Like Rune, use the session's Location for storage and Location-scoped reads.
-              const readSessionDirectory = async (session, signal) => {
-                const response = await fetch('/api/session/' + encodeURIComponent(session), {
-                  signal, redirect: 'error', headers: { accept: 'application/json' },
-                });
-                if (!response.ok) return '';
-                const { data } = await response.json();
-                const path = data?.location?.directory;
-                return data?.id === session && absoluteDirectory(path) ? path : '';
-              };
+              $${OpenCodeRuneMirror.sessionLookup}
               const contains = runePointInTarget;
               const rows = () => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
               $${OpenCodeRuneReview.script}

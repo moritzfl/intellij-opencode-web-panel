@@ -3128,7 +3128,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         .find(element => element._a11yPath?.endsWith('/actions/copy') === true);
       if (!copy) throw new Error('Copy identity fixture is missing');
       const rect = copy.getBoundingClientRect();
-      const root = document.querySelector('[data-rune-a11y]');
+      const root = copy.closest('section[id^="scroll-ses_"]');
       const makeControl = (path, top, hiddenAncestor) => {
         const button = document.createElement('button');
         button.type = 'button';
@@ -3242,12 +3242,16 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       `Rune mutation burst did not coalesce into one trailing read: ${afterFirstMutation} -> ${messageRequests}`);
     await appendSyntheticReply(response, 'Second session response.', 'Second plain response.');
     await response.evaluate(({ secondID, workspace }) => {
-      // Query-route fixture: Rune's own popstate handler requires app-owned numeric history
-      // entries. Change the route and supply the corresponding accessibility text directly;
-      // the overlay must still invalidate the old session and read the new one.
+      // Route and mirror can update in separate frames. While they disagree, neither
+      // transcript may receive labels from the other session.
       history.replaceState(history.state, '', `/?session=${encodeURIComponent(secondID)}&directory=${encodeURIComponent(workspace)}`);
       window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
     }, { secondID, workspace });
+    await response.waitForFunction(() => !document.querySelector('[data-opencode-intellij-response-model]'),
+      null, { timeout: 5000 });
+    await response.evaluate(secondID => {
+      window.__lastSyntheticPart.closest('section[id^="scroll-ses_"]').id = `scroll-${secondID}`;
+    }, secondID);
     await response.getByText('Second session response.', { exact: true }).waitFor({ state: 'attached', timeout: 15000 });
     await hoverElement(response, response.getByText('Second session response.', { exact: true }).first());
     await response.locator(`[data-opencode-intellij-response-model="msg_second_assistant_${suffix}"]`)
@@ -3269,7 +3273,20 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const modelFallback = await modelFallbackContext.newPage();
     await modelFallback.goto(`${origin}/?session=${encodeURIComponent(modelFallbackID)}&directory=${encodeURIComponent(workspace)}`);
     await modelFallback.getByText('Model fallback response.', { exact: true }).first().waitFor({ timeout: 30000 });
-    await modelFallback.evaluate(snippets.runeResponseModel);
+    // Keep Rune's real session intact and supply conflicting Location evidence only to the
+    // overlay. Its duration may still come from the reply, but it cannot pick a model catalog.
+    await modelFallback.evaluate(() => {
+      window.__footerReads = [];
+      window.__footerFetch = async (url, init) => {
+        window.__footerReads.push({ url, redirect: init.redirect });
+        if (/^\/api\/session\/[^/?]+$/.test(url)) {
+          return Response.json({ data: { id: 'ses_wrong', location: { directory: '/other' } } });
+        }
+        if (url.startsWith('/api/model')) return Response.json({ data: [] });
+        return fetch(url, init);
+      };
+    });
+    await modelFallback.evaluate(`((fetch) => { ${snippets.runeResponseModel} })(window.__footerFetch)`);
     const fallbackLabel = modelFallback.locator(
       `[data-opencode-intellij-response-model="msg_model_fallback_reply_${suffix}"]`,
     );
@@ -3282,6 +3299,20 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     assert(fallbackText.includes('1s') && !fallbackText.includes('test (unavailable)') &&
       !fallbackText.includes('High'),
       `Rune response borrowed an earlier step's model: ${fallbackText}`);
+    const footerReads = await modelFallback.evaluate(() => window.__footerReads);
+    assert(footerReads.some(read => read.url === '/api/session/' + modelFallbackID) &&
+      !footerReads.some(read => read.url.startsWith('/api/model')) &&
+      footerReads.every(read => read.redirect === 'error'),
+      `Rune overlay followed unverified Location evidence: ${JSON.stringify(footerReads)}`);
+    const invalidReads = await modelFallback.evaluate(async () => {
+      const before = window.__footerReads.length;
+      history.replaceState(history.state, '', '/?session=ses_wrong&session=ses_other');
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return window.__footerReads.slice(before);
+    });
+    assert(!invalidReads.length && await fallbackLabel.count() === 0,
+      `Rune overlay accepted an ambiguous route: ${JSON.stringify(invalidReads)}`);
     await modelFallbackContext.close();
     step = 'review';
     const reviewContext = await page.context().browser().newContext({

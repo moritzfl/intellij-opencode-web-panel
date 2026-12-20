@@ -11,6 +11,8 @@ internal object OpenCodeRuneOverlays {
 
             (() => {
               ${OpenCodeRuneMirror.ready}
+              ${OpenCodeRuneMirror.route}
+              ${OpenCodeRuneMirror.sessionLookup}
               const install = () => {
                 if (window.__opencodeIntellijRuneResponseModelInstalled) return true;
                 const canvas = document.querySelector('canvas[data-rune-canvas]');
@@ -20,11 +22,10 @@ internal object OpenCodeRuneOverlays {
                 window.__opencodeIntellijRuneResponseModelInstalled = true;
                 const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
                 const narrow = () => window.matchMedia('(max-width: 767px)').matches;
+                const transcript = session => session && root.querySelector('section#scroll-' + session);
                 const sessionID = () => {
-                  const query = new URLSearchParams(location.search).get('session') || '';
-                  if (/^ses_[A-Za-z0-9_-]+$/.test(query)) return query;
-                  const scroller = document.querySelector('section[id^="scroll-ses_"]');
-                  return scroller ? scroller.id.slice('scroll-'.length) : '';
+                  const session = sessionFromLocation();
+                  return transcript(session) ? session : '';
                 };
                 const labels = new Map();
                 let generation = 0;
@@ -59,7 +60,7 @@ internal object OpenCodeRuneOverlays {
                 })();
                 const capitalize = (value) => value ? value[0].toUpperCase() + value.slice(1) : '';
                 const locale = () => localePromise ||= fetch('i18n/' + encodeURIComponent(catalogID) + '.json', {
-                  headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                  headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4000),
                 }).then(response => response.ok ? response.json() : {}).catch(() => ({}));
                 const format = (template, values) => String(template).replace(
                   /\{\{(count|minutes|seconds|value|model)\}\}/g,
@@ -75,27 +76,19 @@ internal object OpenCodeRuneOverlays {
                   }
                 };
                 const load = async (session) => {
-                  if (!session) return { messages: [], names: new Map(), catalogLoaded: false, locale: {} };
-                  let directory = '';
-                  const infoResponse = await fetch('/api/session/' + encodeURIComponent(session), {
-                    headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
-                  });
-                  if (infoResponse.ok) {
-                    const infoJson = await infoResponse.json();
-                    const info = infoJson.data || infoJson;
-                    directory = info.location?.directory || info.directory || '';
-                  }
+                  const directory = await readSessionDirectory(session, AbortSignal.timeout(4000)).catch(() => '');
                   const messages = [];
                   let cursor = '';
                   for (let page = 0; page < 4; page++) {
+                    if (session !== sessionID()) throw new Error('session changed');
                     const params = new URLSearchParams({ limit: '50' });
                     if (cursor) params.set('cursor', cursor);
                     const response = await fetch('/api/session/' + encodeURIComponent(session) + '/message?' + params, {
-                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                      headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4000),
                     });
                     if (!response.ok) throw new Error('message request failed: ' + response.status);
                     const json = await response.json();
-                    const entries = json.data || json;
+                    const entries = Array.isArray(json) ? json : json.data;
                     if (!Array.isArray(entries)) throw new Error('invalid message response');
                     messages.push(...entries);
                     if (entries.length < 50) {
@@ -107,17 +100,20 @@ internal object OpenCodeRuneOverlays {
                   }
                   const names = new Map();
                   let catalogLoaded = false;
-                  try {
-                    const modelParams = new URLSearchParams();
-                    if (directory) modelParams.set('location[directory]', directory);
-                    const modelQuery = modelParams.toString();
-                    const response = await fetch('/api/model' + (modelQuery ? '?' + modelQuery : ''), {
-                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
+                  if (directory && session === sessionID()) try {
+                    const modelParams = new URLSearchParams({ 'location[directory]': directory });
+                    const response = await fetch('/api/model?' + modelParams, {
+                      headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(4000),
                     });
                     if (response.ok) {
-                      catalogLoaded = true;
                       const json = await response.json();
-                      for (const model of json.data || json || []) {
+                      const models = Array.isArray(json) ? json : json.data;
+                      if (!Array.isArray(models) ||
+                          (Object.hasOwn(json, 'location') && json.location?.directory !== directory)) {
+                        throw new Error('invalid model catalog');
+                      }
+                      catalogLoaded = true;
+                      for (const model of models) {
                         const id = model?.id || model?.modelID;
                         if (model && typeof id === 'string' && typeof model.providerID === 'string' &&
                             typeof model.name === 'string' && model.name && model.status !== 'deprecated') {
@@ -438,7 +434,7 @@ internal object OpenCodeRuneOverlays {
                   retryAttempts = 0;
                   const seen = new Set();
                   const chronological = [...messages].reverse();
-                  const dom = [...root.querySelectorAll('*')].map(element => ({
+                  const dom = [...transcript(session).querySelectorAll('*')].map(element => ({
                     element, text: clean(element.textContent), rect: element.getBoundingClientRect(),
                   }));
                   const candidateIndex = new Map();
@@ -542,7 +538,9 @@ internal object OpenCodeRuneOverlays {
                     queuePosition();
                   }
                 });
-                new MutationObserver(queue).observe(root, { childList: true, subtree: true, characterData: true });
+                new MutationObserver(queue).observe(root, {
+                  childList: true, subtree: true, characterData: true, attributeFilter: ['id'],
+                });
                 window.addEventListener('resize', queueResize);
                 window.addEventListener('popstate', queue);
                 window.addEventListener('hashchange', queue);
