@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.16.2] - 2026-12-20
+
 ### Changed
 
 - **Click** a file or code reference to open the IDE editor, a change to open the IDE diff viewer,
@@ -1596,7 +1598,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.2...HEAD
+[2.16.2]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...2.16.2
 [2.16.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...2.16.1
 [2.16.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...2.16.0
 [2.15.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.14.1...2.15.0
