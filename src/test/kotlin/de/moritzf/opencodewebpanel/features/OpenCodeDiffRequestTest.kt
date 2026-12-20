@@ -3,13 +3,17 @@ package de.moritzf.opencodewebpanel.features
 import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.actions.impl.OpenInEditorAction
 import com.intellij.diff.contents.DocumentContent
+import com.intellij.diff.tools.util.DiffDataKeys
 import com.intellij.diff.util.LineCol
-import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
-import com.intellij.openapi.fileEditor.FileEditorManagerKeys
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.fileEditor.FileEditorState
@@ -18,8 +22,8 @@ import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.project.impl.ProjectImpl
 import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.util.ActionCallback
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -27,7 +31,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.pom.Navigatable
 import com.intellij.testFramework.FileEditorManagerTestCase
-import com.intellij.testFramework.LightProjectDescriptor
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import java.beans.PropertyChangeListener
@@ -35,8 +39,6 @@ import java.nio.file.Files
 import javax.swing.JPanel
 
 class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
-    override fun getProjectDescriptor(): LightProjectDescriptor = PROJECT_DESCRIPTOR
-
     private val source = (1..100).joinToString("\n") { "source line $it" }
     private val patch =
         """
@@ -151,12 +153,7 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         // A navigatable preview can consume generic Jump to Source without selecting source text.
         val platformContent =
             DiffContentFactory.getInstance().create(project, "source line 89\nsource line 90", file)
-        assertTrue(
-            OpenInEditorAction.openEditor(
-                requireNotNull(platformContent.getNavigatable(LineCol(1, 3))),
-                null,
-            ),
-        )
+        jumpToSource(requireNotNull(platformContent.getNavigatable(LineCol(1, 3))))
         assertTrue(editorManager.getSelectedEditor(file) is PreviewEditor)
         for (content in contents(file)) {
             editorManager.setSelectedEditor(file, provider.editorTypeId)
@@ -234,6 +231,30 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         return requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path))
     }
 
+    /** F4's action and success callback work with both synchronous and asynchronous navigation. */
+    private fun jumpToSource(navigatable: Navigatable) {
+        val action = OpenInEditorAction()
+        val done = ActionCallback()
+        val context =
+            SimpleDataContext.builder()
+                .add(CommonDataKeys.PROJECT, project)
+                .add(DiffDataKeys.NAVIGATABLE_ARRAY, arrayOf(navigatable))
+                .add(DiffDataKeys.NAVIGATION_CALLBACK, Runnable { done.setDone() })
+                .build()
+        action.actionPerformed(
+            AnActionEvent.createEvent(
+                action,
+                context,
+                null,
+                ActionPlaces.UNKNOWN,
+                ActionUiKind.NONE,
+                null,
+            ),
+        )
+        PlatformTestUtil.waitForCallback(done)
+        UIUtil.dispatchAllInvocationEvents()
+    }
+
     private fun openInEditor(
         navigatable: Navigatable,
         file: VirtualFile,
@@ -243,8 +264,7 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
     ) {
         val editorManager = FileEditorManager.getInstance(project)
         if (closeExisting) editorManager.openFiles.forEach(editorManager::closeFile)
-        assertTrue(OpenInEditorAction.openEditor(navigatable, null))
-        UIUtil.dispatchAllInvocationEvents()
+        jumpToSource(navigatable)
         val editor = (editorManager.getSelectedEditor(file) as? TextEditor)?.editor
         assertNotNull("F4 must open a text editor for ${file.path}", editor)
         assertSame(FileDocumentManager.getInstance().getDocument(file), editor!!.document)
@@ -279,21 +299,5 @@ class OpenCodeDiffRequestTest : FileEditorManagerTestCase() {
         override fun removePropertyChangeListener(listener: PropertyChangeListener) = Unit
 
         override fun dispose() = Unit
-    }
-
-    companion object {
-        private val PROJECT_DESCRIPTOR =
-            object : LightProjectDescriptor() {
-                override fun getOpenProjectOptions(): OpenProjectTask =
-                    OpenProjectTask.build()
-                        .copy(
-                            beforeInit = {
-                                it.putUserData(FileEditorManagerKeys.ALLOW_IN_LIGHT_PROJECT, true)
-                                // Installed Ultimate startup activities are unrelated to
-                                // diff/editor navigation.
-                                it.putUserData(ProjectImpl.RUN_START_UP_ACTIVITIES, false)
-                            },
-                        )
-            }
     }
 }
