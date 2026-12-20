@@ -420,7 +420,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await summary.click({ force: true });
     await waitDiffCalls(1, 'initial summary');
     let call = await rune.evaluate(() => window.__diffCalls.at(-1));
-    assert(call?.messageID === userID && call?.filePath === '' && call?.partID === '' &&
+    assert(call?.messageID === userID && call?.filePath === '' && call?.partID === [editID, writeID, patchID].join(',') &&
       call?.frontend === 'rune-summary', `Rune summary target mismatch: ${JSON.stringify(call)}`);
     assert(await summary.getAttribute('aria-expanded') === 'false', 'Plain IDE click toggled the Rune summary');
     await summary.click({ modifiers: ['Alt'], force: true });
@@ -700,13 +700,17 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         for (const modifier of ['Alt', primaryModifier, rejectedModifier]) {
           const result = await clickAndRead(modifierSummary, [modifier], 0);
           assert(result.calls.length === result.before,
-            `${platform} ${modifier} guessed a diff from an unowned counted disclosure`);
+            `${platform} ${modifier} opened an IDE diff for a counted disclosure`);
         }
         // Control-click is a native context menu on macOS; dismiss it before the plain-click control.
         await modifierPage.keyboard.press('Escape');
-        if (await modifierSummary.getAttribute('aria-expanded') !== 'true') {
-          await modifierSummary.click({ force: true });
-        }
+        const expanded = await modifierSummary.getAttribute('aria-expanded');
+        const counted = await clickAndRead(modifierSummary, []);
+        assert(counted.calls.length === counted.before + 1 && counted.call?.messageID === modifierUserID &&
+          counted.call?.partID === [modifierEditID, modifierWriteID, modifierPatchID].join(',') &&
+          counted.call?.frontend === 'rune-summary' && counted.expanded === expanded,
+        `${platform} counted edit group lost its call IDs or toggled natively: ${JSON.stringify(counted)}`);
+        if (expanded !== 'true') await modifierSummary.click({ force: true, modifiers: ['Alt'] });
         await modifierPage.waitForFunction(() => ['src/Edit.kt', 'README.md', 'src/Patch.kt'].every(path =>
           [...document.querySelectorAll('[data-rune-a11y] button')].some(button => button.textContent === path)),
           null, { timeout: 10000 });
@@ -909,6 +913,26 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         });
         assert(modifiedPendingClick.after === modifiedPendingClick.before && modifiedPendingClick.native >= 1,
           `${platform} modified pending click delivered IDE instead of native: ${JSON.stringify(modifiedPendingClick)}`);
+
+        const earlyRelease = await keyboardReviewRow.evaluate(element => {
+          const before = window.__diffCalls.length;
+          let native = 0;
+          const listener = () => { native++; };
+          element.addEventListener('click', listener);
+          element.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'Enter', altKey: true, bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new KeyboardEvent('keyup', {
+            key: 'Enter', bubbles: true, cancelable: true, composed: true,
+          }));
+          element.dispatchEvent(new PointerEvent('click', {
+            bubbles: true, cancelable: true, composed: true, detail: 0, button: 0, pointerId: -1,
+          }));
+          element.removeEventListener('click', listener);
+          return { delta: window.__diffCalls.length - before, native };
+        });
+        assert(!earlyRelease.delta && earlyRelease.native === 1,
+          `${platform} modified Enter lost native ownership after key release: ${JSON.stringify(earlyRelease)}`);
 
         const physicalPendingClick = await keyboardReviewRow.evaluate(element => {
           const before = window.__diffCalls.length;

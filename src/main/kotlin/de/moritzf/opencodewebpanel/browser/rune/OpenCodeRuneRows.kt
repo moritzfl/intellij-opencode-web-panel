@@ -13,12 +13,11 @@ internal object OpenCodeRuneRows {
         const runeRowPath = (row, kind) => {
           const match = /(?:^|\/)(#!)?(ft|ff|sw-file|palette-row-file|rt|rf):([^/]+)$/.exec(row?._a11yPath || '');
           if (!match || (match[2] === 'palette-row-file' ? 'sw-file' : match[2]) !== kind) return '';
-          try {
-            const path = match[1] ? decodeURIComponent(match[3]) : match[3];
-            return runeRelativePath(path);
-          } catch (_) {
-            return '';
-          }
+          if (!match[1]) return runeRelativePath(match[3]);
+          // Rune escapes just '%' and '/' when a path contains '/'. URI decoding any other
+          // spelling would turn a malformed key into a different, apparently valid file.
+          if (!match[3].includes('%2F') || /%(?!25|2F)/.test(match[3])) return '';
+          return runeRelativePath(match[3].replace(/%(25|2F)/g, (_, code) => code === '25' ? '%' : '/'));
         };
         // The narrow Changes list uses its own reversible escaping. Decode in one pass so
         // a literal "~1", percent escape, or colon cannot turn into a different filename.

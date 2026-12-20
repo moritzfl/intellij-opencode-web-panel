@@ -260,7 +260,7 @@ try {
       : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
   const extraScenarios = [];
   if (navigationWorkspace) {
-    for (const suite of ['navigation', 'rows']) {
+    for (const suite of ['navigation', 'rows', 'timeline']) {
       const scenario = await readFile(path.join(repo, `scripts/rune-${suite}-contract.js`), 'utf8');
       extraScenarios.push(`await (${scenario})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
     }

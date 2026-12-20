@@ -11,6 +11,7 @@ internal object OpenCodeRuneLinkScripts {
     private val KIT =
         """
         ${OpenCodeRuneMirror.geometry}
+        ${OpenCodeRuneMirror.release}
         $RUNE_ROW_PATH_JS
         const runeFileRowSelector = '#files-tree-rows button[role="treeitem"], ' +
           '#review-tree-rows button[role="treeitem"][aria-expanded], ' +
@@ -32,8 +33,7 @@ internal object OpenCodeRuneLinkScripts {
         const runeFileTreeRowAt = (event) => {
           const direct = runeFileTreeRow(event.target);
           if (direct) return direct;
-          const matches = runeFileRows().filter(row =>
-            runePointInRect(row.getBoundingClientRect(), event) && runePointInTarget(row, event));
+          const matches = runeFileRows().filter(row => runePointInTarget(row, event));
           if (matches.length !== 1) return null;
           const row = matches[0];
           return runeCovered(row, event) ? null : row;
@@ -42,12 +42,10 @@ internal object OpenCodeRuneLinkScripts {
           const row = runeFileTreeRowAt(event);
           if (row) return row;
           const matches = [...document.querySelectorAll('[data-rune-a11y] a[href]')]
-            .filter(anchor => runePointInRect(anchor.getBoundingClientRect(), event) && runePointInTarget(anchor, event));
+            .filter(anchor => runePointInTarget(anchor, event));
           if (matches.length !== 1) return null;
           const anchor = matches[0];
-          return [...document.querySelectorAll('[data-rune-a11y] button')].some(other =>
-            !other.contains(anchor) && runePointInRect(other.getBoundingClientRect(), event) &&
-            runePointInTarget(other, event)) ? null : anchor;
+          return runeCovered(anchor, event) ? null : anchor;
         };
         const runeClosestAnchor = (target) => {
           const treeRow = runeFileTreeRow(target);
@@ -494,20 +492,7 @@ internal object OpenCodeRuneLinkScripts {
                     gesture.pointerId === event.pointerId) &&
                   ((gesture.owners[channel] && runeFileTreeRow(gesture.anchor)) ||
                     (gesture.markdown && markdown.claim(gesture, event)))) {
-                // Rune can open a file or toggle a directory from pointerup before the click.
-                event.stopImmediatePropagation();
-                // Normally Chromium releases capture after pointerup and Rune clears the
-                // unfinished press. Dragging can release it earlier (buttons still down).
-                // Finish that press now, or Rune can open this file on the *next* click.
-                const canvas = event.target;
-                if (canvas.matches?.('canvas[data-rune-canvas]') &&
-                    (event.pointerType === 'mouse' || event.pointerType === 'pen') &&
-                    !canvas.hasPointerCapture(event.pointerId)) {
-                  canvas.dispatchEvent(new PointerEvent('lostpointercapture', {
-                    pointerId: event.pointerId, pointerType: event.pointerType, isPrimary: true,
-                    clientX: event.clientX, clientY: event.clientY, button: -1,
-                  }));
-                }
+                runeSuppressRelease(event);
               }
             }, true);
             window.addEventListener('pointercancel', (event) => {
@@ -540,6 +525,7 @@ internal object OpenCodeRuneLinkScripts {
               queueRuneAnchorCache();
             }, true);
             window.addEventListener('click', (event) => {
+              if (event.target === linkIntent.nativeDisclosure) return;
               // A cancelled held gesture owns this event's native dispatch only. Other channel
               // listeners must not reclassify the same click after the owning listener returns.
               if (state.events.get(event)?.heldCancellation) return;

@@ -40,9 +40,26 @@ class OpenCodeDiffNavigationTest {
         val tool =
             """{"messageID":"msg_turn","filePath":"src/Main.kt","partID":"call-1","vcsMode":"","frontend":"rune"}"""
         assertEquals("call-1", OpenCodeDiffNavigation.parseTarget(tool)?.partID)
-        for (invalid in listOf("", "call-1,", "call-1,,call-2", " call-1")) {
+        for (invalid in
+            listOf("", "call-1,", "call-1,,call-2", " call-1", "call-1,call-2", "bad id")) {
             assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("call-1", invalid)))
         }
+    }
+
+    @Test
+    fun runeTimelineDisclosuresAndChangedFilesUseDifferentOwners() {
+        val group =
+            """{"messageID":"msg_turn","filePath":"","partID":"call-1,call-2","vcsMode":"","frontend":"rune-summary"}"""
+        assertEquals("call-1,call-2", OpenCodeDiffNavigation.parseTarget(group)?.partID)
+        for (invalid in listOf("", "call-1,call-1", "call-1, call-2", "call-1,\\u0000")) {
+            assertNull(OpenCodeDiffNavigation.parseTarget(group.replace("call-1,call-2", invalid)))
+        }
+        val turn =
+            """{"messageID":"msg_turn","filePath":"Makefile","partID":"","vcsMode":"","frontend":"rune-turn"}"""
+        assertEquals("Makefile", OpenCodeDiffNavigation.parseTarget(turn)?.filePath)
+        assertNull(OpenCodeDiffNavigation.parseTarget(turn.replace("msg_turn", "")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(turn.replace("rune-turn", "rune-review")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(turn.replace("rune-turn", "rune-summary")))
     }
 
     @Test

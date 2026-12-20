@@ -4,7 +4,7 @@ import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneRows.RUNE_ROW_PATH_J
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.LINK_INTENT_JS
 import org.intellij.lang.annotations.Language
 
-/** Diff/edit hit-testing for OpenCode 2.6's canvas UI and its semantic accessibility mirror. */
+/** Match one plain Rune gesture to one live Review or timeline row. */
 internal object OpenCodeRuneNavigationScripts {
     fun buildDiffNavigationScript(openDiffCallback: String): String {
         @Language("JavaScript")
@@ -16,578 +16,198 @@ internal object OpenCodeRuneNavigationScripts {
               $$RUNE_ROW_PATH_JS
               $${OpenCodeRuneMirror.geometry}
               $${OpenCodeRuneMirror.focus}
-              const clean = cleanRuneText;
-              const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
-              // Plain primary clicks own IDE diffs. Alt/Ctrl/Cmd stays with OpenCode.
-              const isDiffGesture = (event) => !hasNativeModifier(event) &&
-                (event.type === 'click' || event.isPrimary !== false) &&
-                (typeof event.button !== 'number' || event.button === 0);
+              $${OpenCodeRuneMirror.release}
               const sessionFromLocation = () => {
                 const ids = new URLSearchParams(location.search).getAll('session');
                 return ids.length === 1 && /^ses_[\w-]+$/.test(ids[0]) ? ids[0] : '';
               };
               const contains = runePointInTarget;
-              const rows = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-expanded]'));
-              const actions = () => Array.from(document.querySelectorAll('[data-rune-a11y] button[aria-haspopup="menu"]'));
-              const centerY = (rect) => rect.top + rect.height / 2;
-              // Rune file rows have a sibling actions button ending in the same locale-independent
-              // path. This distinguishes them from translated disclosure labels without scraping text.
-              const pathFor = (button) => {
-                const path = clean(button.textContent);
-                if (!path) return '';
-                const rect = button.getBoundingClientRect();
-                const owner = actions().find(action => {
-                  const other = action.getBoundingClientRect();
-                  return Math.abs(centerY(other) - centerY(rect)) <= 10 &&
-                    clean(action.textContent).endsWith(': ' + path);
-                });
-                return owner ? path : '';
-              };
-              const inTurn = (button) => button.closest('section[id^="scroll-ses_"]') !== null &&
-                (button.parentElement?.hasAttribute('data-rune-scroll-content') === true ||
-                  (button.parentElement?.id === 'timeline' &&
-                    button.parentElement?.getAttribute('role') === 'document'));
-              const isSummary = (button) => {
-                if (pathFor(button)) return false;
-                // Group triggers must be direct disclosures in the original scroll content or the
-                // newer timeline document. Nested tool wrappers, toolbar and composer disclosures
-                // remain excluded even when their labels contain numbers.
-                if (!inTurn(button)) return false;
-                const label = clean(button.textContent);
-                // Up to two edited files are named. Counted labels have no locale-independent
-                // ownership marker in Rune's mirror; never guess that “Turn 2” or “2 errors” is
-                // a file group. A future explicit aria-controls relationship can opt in safely.
-                const namedFiles = /\.[A-Za-z0-9]{1,8}(?:\s*,\s*[^,]*\.[A-Za-z0-9]{1,8})*$/.test(label);
-                if (namedFiles) return true;
-                const controlled = button.getAttribute('aria-controls');
-                const owner = controlled ? document.getElementById(controlled) : null;
-                return !!owner && [...owner.querySelectorAll('button[aria-expanded]')].some(pathFor);
-              };
+              const rows = () => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
               $${OpenCodeRuneReview.script}
-              const summaryOwners = new WeakMap();
-              const summaryIdentity = (button) => {
-                const cached = summaryOwners.get(button);
-                if (cached) return cached;
-                const summaries = rows().filter(isSummary);
-                const identity = {
-                  label: clean(button.textContent),
-                  index: summaries.indexOf(button),
-                  count: summaries.length,
-                };
-                if (isSummary(button)) summaryOwners.set(button, identity);
-                return identity;
+              $${OpenCodeRuneTimeline.script}
+              const hitTest = point => {
+                const hit = reviewHit(point) || timelineTargetAt(point);
+                return hit && !runeCovered(hit.node, point) ? hit : null;
               };
-              const rememberSummaryOwners = () => {
+              const timelineTargetAt = point => {
                 for (const button of rows()) {
-                  if (isSummary(button)) summaryIdentity(button);
-                }
-              };
-              const ownedGroupIdentity = (button, all, index) => {
-                if (!inTurn(button) || pathFor(button)) return null;
-                const paths = [];
-                for (let cursor = index + 1; cursor < all.length; cursor++) {
-                  const path = pathFor(all[cursor]);
-                  if (!path) break;
-                  paths.push(path);
-                }
-                // Counted text is not ownership evidence. The following structural file rows are.
-                // Repeated counted groups remain fail-closed because they have no safe row index.
-                return paths.length ? {
-                  label: clean(button.textContent), paths, index: -1, count: 0,
-                } : null;
-              };
-              const ownerForRow = (button) => {
-                const all = rows();
-                for (let index = all.indexOf(button) - 1; index >= 0; index--) {
-                  const cached = summaryOwners.get(all[index]);
-                  if (cached) return cached;
-                  if (isSummary(all[index])) return summaryIdentity(all[index]);
-                  if (pathFor(all[index])) continue;
-                  return ownedGroupIdentity(all[index], all, index);
+                  if (contains(button, point)) return timelineTarget(button);
                 }
                 return null;
               };
-              const unambiguousDiffHit = (hit, event) => {
-                const node = hit?.node;
-                if (!node) return hit;
-                // Rune activates native controls on pointerdown. If another visible mirror button
-                // shares this point, the diff target is ambiguous: leave the complete gesture to
-                // OpenCode instead of stealing a switcher, menu, or neighboring action.
-                return runeCovered(node, event) ? null : hit;
+              const sameHit = (first, second) => !!first && !!second &&
+                first.node === second.node && first.key === second.key && first.kind === second.kind &&
+                first.path === second.path && first.mode === second.mode &&
+                first.label === second.label && first.expanded === second.expanded;
+              const center = node => {
+                const rect = node.getBoundingClientRect();
+                return { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
               };
-              const hitTest = (event) => {
-                const review = reviewHit(event);
-                if (review) return unambiguousDiffHit(review, event);
-                for (const button of rows()) {
-                  if (!contains(button, event)) continue;
-                  const path = pathFor(button);
-                  if (path) {
-                    return unambiguousDiffHit(
-                      { kind: 'file', path, owner: ownerForRow(button), node: button }, event,
-                    );
-                  }
-                  if (isSummary(button)) {
-                    return unambiguousDiffHit(
-                      { kind: 'summary', owner: summaryIdentity(button), node: button }, event,
-                    );
-                  }
-                }
-                return null;
-              };
-              const keyboardButtons = () => [...new Set([
-                ...rows(),
-                ...document.querySelectorAll('#review-tree-rows button[role="treeitem"], #review-filter-rows button[role="option"]'),
-              ])];
-              const keyboardButtonFor = (candidate) => {
-                const direct = candidate.closest?.('[data-rune-a11y] button');
+              const proxyButton = proxy => {
+                if (!proxy?.isConnected) return null;
+                const direct = proxy.closest('[data-rune-a11y] button');
                 if (direct) return direct;
-                const role = candidate.getAttribute('role');
+                const role = proxy.getAttribute('role');
                 if (!['button', 'treeitem', 'option'].includes(role)) return null;
-                const proxyRect = candidate.getBoundingClientRect?.();
-                if (!proxyRect || proxyRect.width <= 0 || proxyRect.height <= 0) return null;
-                const name = clean(candidate.getAttribute('aria-label') || candidate.textContent);
-                const description = clean(candidate.getAttribute('aria-description'));
-                let matches = keyboardButtons().filter(button => {
-                  if ((button.getAttribute('role') || 'button') !== role ||
-                      !button.isConnected || runeVisibleRects(button).length === 0) return false;
-                  if (role === 'option' &&
-                      (!button.closest('#review-filter-rows') ||
-                        candidate.getAttribute('aria-selected') !== 'true' ||
-                        button.getAttribute('aria-selected') !== 'true')) return false;
-                  const buttonName = clean(button.getAttribute('aria-label') || button.textContent);
-                  const buttonDescription = clean(button.getAttribute('aria-description'));
-                  const path = pathFor(button);
-                  if (description && description !== buttonDescription && description !== buttonName &&
-                      description !== path) return false;
-                  return !name || name === buttonName || name === path || path.endsWith('/' + name);
+                const rect = proxy.getBoundingClientRect();
+                if (!rect.width || !rect.height) return null;
+                const name = cleanRuneText(proxy.getAttribute('aria-label') || proxy.textContent);
+                const description = cleanRuneText(proxy.getAttribute('aria-description'));
+                if (!name && !description) return null;
+                const candidates = [...document.querySelectorAll(
+                  '[data-rune-a11y] button[aria-expanded], #review-tree-rows button[role="treeitem"], #review-filter-rows button[role="option"]'
+                )].filter(button => {
+                  if ((button.getAttribute('role') || 'button') !== role || !runeVisibleRects(button).length) return false;
+                  if (role === 'option' && (proxy.getAttribute('aria-selected') !== 'true' ||
+                      button.getAttribute('aria-selected') !== 'true')) return false;
+                  const path = runeRowPath(button, 'rt') || runeRowPath(button, 'rf') ||
+                    runeNarrowPath(button, 'h') || timelineTarget(button)?.path || '';
+                  const label = cleanRuneText(button.getAttribute('aria-label') || button.textContent);
+                  if (description && description !== cleanRuneText(button.getAttribute('aria-description')) &&
+                      description !== label && description !== path) return false;
+                  return !name || name === label || name === path || path.endsWith('/' + name);
                 });
-                const point = {
-                  clientX: proxyRect.left + proxyRect.width / 2,
-                  clientY: proxyRect.top + proxyRect.height / 2,
-                };
-                const geometric = matches.filter(button => contains(button, point));
-                if (role === 'option' && !geometric.length) return null;
-                if (geometric.length > 0) matches = geometric;
-                return (name || description) && matches.length === 1 ? matches[0] : null;
+                const aligned = candidates.filter(button => contains(button, center(proxy)));
+                if (aligned.length || role === 'option') return aligned.length === 1 ? aligned[0] : null;
+                return candidates.length === 1 ? candidates[0] : null;
               };
-              const keyboardDiffHit = (event) => {
+              const keyboardHit = event => {
                 const target = runeTargetElement(event.target);
                 // A direct activation must never inherit an unrelated canvas focus proxy.
-                const candidate = target?.matches('canvas[data-rune-canvas], [aria-activedescendant]')
-                  ? runeFocusedProxy(event) : target?.closest('[data-rune-a11y] button');
-                const button = candidate && keyboardButtonFor(candidate);
-                if (!button?.isConnected ||
-                    button.closest('#files-tree-rows, a[href], code, input, textarea, select')) return null;
-                const rect = button.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0) return null;
-                const hit = hitTest({
-                  clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
-                });
+                const button = target?.matches('canvas[data-rune-canvas], [aria-activedescendant]')
+                  ? proxyButton(runeFocusedProxy(event)) : target?.closest('[data-rune-a11y] button');
+                if (!button?.isConnected || button.closest('#files-tree-rows, a[href], code, input, textarea, select')) return null;
+                const hit = hitTest(center(button));
                 return hit?.node === button ? hit : null;
-              };
-              const messageCache = new Map();
-              const messagesFor = (session) => {
-                const cached = messageCache.get(session);
-                if (cached) return cached;
-                const pending = (async () => {
-                  let directory = '';
-                  try {
-                    const infoResponse = await fetch('/api/session/' + encodeURIComponent(session), {
-                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
-                    });
-                    if (infoResponse.ok) {
-                      const infoJson = await infoResponse.json();
-                      const info = infoJson.data || infoJson;
-                      directory = info.location?.directory || info.directory || '';
-                    }
-                  } catch (_) {}
-                  const messages = [];
-                  let cursor = '';
-                  for (let page = 0; page < 4; page++) {
-                    const params = new URLSearchParams({ limit: '50' });
-                    if (cursor) params.set('cursor', cursor);
-                    const response = await fetch('/api/session/' + encodeURIComponent(session) + '/message?' + params, {
-                      headers: { accept: 'application/json' }, signal: AbortSignal.timeout(4000),
-                    });
-                    if (!response.ok) throw new Error('message request failed: ' + response.status);
-                    const json = await response.json();
-                    const entries = json.data || json;
-                    if (!Array.isArray(entries)) throw new Error('invalid message response');
-                    messages.push(...entries);
-                    cursor = json.cursor?.next || '';
-                    if (!cursor) break;
-                  }
-                  return { messages, directory };
-                })();
-                messageCache.set(session, pending);
-                if (messageCache.size > 4) messageCache.delete(messageCache.keys().next().value);
-                // Cache only in-flight work. Fulfilled message lists can gain new tool calls
-                // between two clicks and must never become a stale permanent snapshot.
-                pending.then(() => {
-                  if (messageCache.get(session) === pending) messageCache.delete(session);
-                }, () => {
-                  if (messageCache.get(session) === pending) messageCache.delete(session);
-                });
-                return pending;
-              };
-              const normalize = (value) => clean(value).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
-              const samePath = (first, second) => {
-                const a = normalize(first);
-                const b = normalize(second);
-                return !!a && !!b && (a === b || a.endsWith('/' + b) || b.endsWith('/' + a));
-              };
-              const partPathGroups = (part) => {
-                const state = part.state || {};
-                const metadata = state.metadata || {};
-                const input = state.input || {};
-                const present = value => typeof value === 'string' && clean(value);
-                const groups = [[input.path, input.filePath, metadata.filepath, metadata.filediff?.file]
-                  .filter(present)];
-                for (const file of metadata.files || []) {
-                  groups.push([file.file, file.relativePath, file.filePath].filter(present));
-                }
-                return groups.filter(group => group.length);
-              };
-              const partPaths = (part) => partPathGroups(part).flat();
-              const changePart = (part) => {
-                if (part?.type !== 'tool') return false;
-                const name = clean(part.name).toLowerCase().replace(/[-_]/g, '');
-                const metadata = part.state?.metadata || {};
-                return ['edit', 'write', 'patch', 'applypatch', 'multiedit'].includes(name) ||
-                  !!metadata.filediff || (Array.isArray(metadata.files) && metadata.files.length > 0);
-              };
-              const matchRank = (paths, target) => {
-                if (paths.some(path => normalize(path) === normalize(target))) return 2;
-                return paths.some(path => samePath(path, target)) ? 1 : 0;
-              };
-              const pathSpecificity = (value) => {
-                const raw = clean(value).replace(/\\/g, '/');
-                return (/^(?:[A-Za-z]:\/|\/)/.test(raw) ? 1000 : 0) +
-                  normalize(value).split('/').filter(Boolean).length;
-              };
-              const canonicalPath = (directory, value) => {
-                const raw = clean(value).replace(/\\/g, '/');
-                if (!raw) return '';
-                const base = clean(directory).replace(/\\/g, '/').replace(/\/+$/, '');
-                const combined = /^(?:[A-Za-z]:\/|\/)/.test(raw) ? raw : base ? base + '/' + raw : raw;
-                const drive = /^[A-Za-z]:\//.test(combined);
-                const prefix = combined.startsWith('//') ? '//' : combined.startsWith('/') ? '/' :
-                  drive ? combined.slice(0, 3).toLowerCase() : '';
-                const rest = prefix ? combined.slice(prefix.length) : combined;
-                const parts = [];
-                for (const part of rest.split('/')) {
-                  if (!part || part === '.') continue;
-                  if (part === '..') {
-                    if (parts.length && parts[parts.length - 1] !== '..') parts.pop();
-                    else if (!prefix) parts.push(part);
-                    continue;
-                  }
-                  parts.push(part);
-                }
-                return prefix + parts.join('/');
-              };
-              const turnsFor = (messages) => {
-                const turns = [];
-                let current = null;
-                for (const message of [...messages].reverse()) {
-                  if (message?.type === 'user' && message.id) {
-                    current = { userID: message.id, messages: [], paths: [] };
-                    turns.push(current);
-                  }
-                  if (!current) continue;
-                  current.messages.push(message);
-                  for (const part of message.content || message.parts || []) {
-                    if (changePart(part)) current.paths.push(...partPaths(part));
-                  }
-                }
-                return turns;
-              };
-              const fileSet = (paths) => new Set(paths.map(path => normalize(path).split('/').pop()).filter(Boolean));
-              const labelFileSet = (label) => new Set(clean(label).match(/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}/g) || []);
-              const sameFileSet = (left, right) => left.size === right.size && [...left].every(value => right.has(value));
-              const ownerTurn = (owner, turns) => {
-                if (!owner?.label) return null;
-                const expected = owner.paths?.length ? fileSet(owner.paths) : labelFileSet(owner.label);
-                if (!expected.size) return null;
-                const candidates = turns.filter(turn => sameFileSet(fileSet(turn.paths), expected));
-                if (candidates.length === 1) return candidates[0];
-                // Repeated file sets are safe only when every turn and every summary is visible
-                // in the same chronological order. Virtualization makes ownership unknown.
-                if (owner.index >= 0 && owner.count === turns.length && candidates.length === turns.length) {
-                  return turns[owner.index] || null;
-                }
-                return null;
-              };
-              const resolveFile = async (session, path, owner) => {
-                const { messages, directory } = await messagesFor(session);
-                const turns = turnsFor(messages);
-                const owned = ownerTurn(owner, turns);
-                if (!owned) return null;
-                const candidates = [];
-                for (const message of [...owned.messages].reverse()) {
-                  for (const part of [...(message.content || message.parts || [])].reverse()) {
-                    if (!changePart(part) || !part.id) continue;
-                    for (const paths of partPathGroups(part)) {
-                      const rank = matchRank(paths, path);
-                      if (!rank) continue;
-                      const matching = paths.filter(candidate => rank === 2
-                        ? normalize(candidate) === normalize(path) : samePath(candidate, path));
-                      const matched = [...matching].sort((left, right) =>
-                        pathSpecificity(right) - pathSpecificity(left))[0];
-                      const resolved = canonicalPath(directory, matched);
-                      if (resolved) candidates.push({ part, rank, resolved });
-                    }
-                  }
-                }
-                const groups = new Map();
-                for (const candidate of candidates) {
-                  const group = groups.get(candidate.resolved) || [];
-                  group.push(candidate);
-                  groups.set(candidate.resolved, group);
-                }
-                let bestRank = 0;
-                for (const group of groups.values()) {
-                  for (const candidate of group) bestRank = Math.max(bestRank, candidate.rank);
-                }
-                const best = [...groups.values()].filter(group =>
-                  group.some(candidate => candidate.rank === bestRank));
-                const ambiguous = best.length > 1;
-                // Each group is newest-first. Recency wins inside one resolved file even when an
-                // older alias had a better spelling rank; distinct equal-best files stay ambiguous.
-                const selected = ambiguous ? null : best[0]?.[0];
-                return { messageID: owned.userID, partID: selected ? selected.part.id : '' };
               };
               const install = () => {
                 if (window.__opencodeIntellijRuneDiffNavInstalled) return true;
-                if (document.querySelector('[data-component="session-composer-dock"], [data-slot="titlebar-v2"]')) return true;
-                const canvas = document.querySelector('canvas[data-rune-canvas]');
-                if (!canvas) return false;
+                if (!document.querySelector('canvas[data-rune-canvas]')) return false;
                 window.__opencodeIntellijRuneDiffNavInstalled = true;
-                let activation = 0;
                 installReviewScope();
-                let pendingDiff = null;
-                let pendingKeyboardDiff = null;
-                let heldEnterDiff = null;
-                const sameDiffHit = (first, second) => !!first && !!second &&
-                  first.kind === second.kind && first.path === second.path && first.key === second.key &&
-                  first.mode === second.mode && first.node === second.node &&
-                  JSON.stringify(first.owner || null) === JSON.stringify(second.owner || null);
-                const pendingMatches = (event) => {
-                  if (!pendingDiff) return false;
-                  const samePointer = pendingDiff.pointerId == null || event.pointerId == null ||
-                    pendingDiff.pointerId === event.pointerId;
-                  if (pendingDiff.route === location.href && samePointer) return true;
-                  // A route or pointer change abandons the old gesture instead of allowing a
-                  // later click to resurrect its destination.
-                  pendingDiff = null;
-                  activation++;
-                  return false;
-                };
-                const latchPendingModifier = (event) => {
-                  if (!pendingMatches(event)) return false;
-                  pendingDiff.modified = pendingDiff.modified || hasNativeModifier(event) ||
-                    (event.type !== 'click' && event.isPrimary === false) ||
-                    (event.type !== 'pointermove' && typeof event.button === 'number' && event.button !== 0);
-                  return pendingDiff.modified;
-                };
-                const deliverDiff = (hit, current, route) => {
-                  const session = sessionFromLocation();
+                let pointer = null, held = null, duplicate = null;
+                const reset = () => { pointer = held = duplicate = null; };
+                const modified = event => event.altKey || event.ctrlKey || event.metaKey ||
+                  (event.type !== 'click' && event.isPrimary === false) ||
+                  (event.type !== 'pointermove' && typeof event.button === 'number' && event.button !== 0);
+                const claim = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+                const deliver = (hit, route, point = center(hit.node)) => {
                   const intent = linkIntent.generation;
-                  const finish = (messageID, filePath, partID, frontend, mode = '') => {
-                    if (current !== activation || intent !== linkIntent.generation || route !== location.href) return;
-                    const vcsMode = mode;
+                  const current = () => intent === linkIntent.generation && route === location.href;
+                  const finish = (messageID, filePath, partID, frontend, vcsMode = '') => {
+                    if (!current()) return;
                     try {
                       $${openDiffCallback};
                     } catch (error) {
-                      if (window.console && window.console.warn) {
-                        window.console.warn('Failed to forward Rune diff target to IntelliJ', error);
-                      }
+                      window.console?.warn('Failed to forward Rune diff target to IntelliJ', error);
                     }
                   };
                   if (hit.kind === 'review') {
-                    // Rune's Last turn uses the session diff without `from`, even when the
-                    // latest user message steered a turn already in progress.
+                    // Rune's Last turn requests the session diff without `from`.
                     finish('', hit.path, '', 'rune-review', hit.mode === 'turn' ? '' : hit.mode);
                     return;
                   }
+                  const session = sessionFromLocation();
                   if (!session) return;
-                  if (hit.kind === 'summary') {
-                    messagesFor(session).then(({ messages }) => {
-                      const owned = ownerTurn(hit.owner, turnsFor(messages));
-                      if (owned) finish(owned.userID, '', '', 'rune-summary');
-                    }).catch(() => {});
-                  } else {
-                    resolveFile(session, hit.path, hit.owner).then(target => {
-                      if (target) finish(target.messageID, hit.path, target.partID, 'rune');
-                    }).catch(() => {});
-                  }
+                  resolveTimeline(session, hit, current).catch(() => null).then(target => {
+                    if (!current() || !hit.node.isConnected || !sameHit(hit, hitTest(point))) return;
+                    if (target) {
+                      finish(target.messageID, hit.path || '', target.partID, target.frontend);
+                    } else if (hit.kind === 'summary') {
+                      // Rune gives explorations and edits identical disclosure keys. A group
+                      // without a verified edit stays a native disclosure. Activate that exact
+                      // mirror button once, without reinterpreting it as a new keyboard gesture.
+                      linkIntent.nativeDisclosure = hit.node;
+                      try { hit.node.click(); } finally { linkIntent.nativeDisclosure = null; }
+                    }
+                  });
                 };
-                window.addEventListener('pointerdown', (event) => {
-                  // Every new pointer intent invalidates older async diff resolution, including
-                  // native modified clicks and scope controls that return below.
-                  const current = ++activation;
-                  pendingDiff = null;
-                  pendingKeyboardDiff = null;
-                  heldEnterDiff = null;
-                  rememberSummaryOwners();
-                  if (event.defaultPrevented || !isDiffGesture(event)) return;
+                // Let Rune start the press. This keeps a modifier added after pointerdown
+                // native. For a still-plain gesture, intercept the activation at pointerup.
+                window.addEventListener('pointerdown', event => {
+                  reset();
+                  if (event.defaultPrevented || modified(event)) return;
                   const hit = hitTest(event);
-                  if (!hit) return;
-                  // Claim the native pointer sequence, but do not emit IDE delivery until click.
-                  pendingDiff = { id: current, pointerId: event.pointerId, route: location.href,
-                    hit, modified: false };
-                  event.preventDefault();
-                  event.stopImmediatePropagation();
-                }, true);
-                window.addEventListener('pointermove', (event) => { latchPendingModifier(event); }, true);
-                window.addEventListener('pointerup', (event) => {
-                  if (!pendingMatches(event) || latchPendingModifier(event)) return;
-                  // Rune can toggle a disclosure on pointerup. Suppress only a still-plain owned
-                  // gesture; a modified transition returns to native behavior without IDE delivery.
-                  event.stopImmediatePropagation();
-                }, true);
-                window.addEventListener('pointercancel', (event) => {
-                  if (!pendingMatches(event)) return;
-                  pendingDiff = null;
-                  pendingKeyboardDiff = null;
-                  heldEnterDiff = null;
-                  activation++;
-                }, true);
-                // Blur does not bubble: without capture this is window blur, not a Rune mirror
-                // or disclosure losing focus during an otherwise valid pointer sequence.
-                window.addEventListener('blur', () => {
-                  pendingDiff = null;
-                  pendingKeyboardDiff = null;
-                  heldEnterDiff = null;
-                  activation++;
-                });
-                window.addEventListener('keydown', (event) => {
-                  if (event.key === 'Tab') {
-                    pendingDiff = null;
-                    pendingKeyboardDiff = null;
-                    heldEnterDiff = null;
-                    activation++;
-                    return;
+                  if (hit && (event.target.matches?.('canvas[data-rune-canvas]') || hit.node.contains(event.target))) {
+                    pointer = { id: event.pointerId, route: location.href, hit, modified: false,
+                      rects: runeVisibleRects(hit.node) };
                   }
+                }, true);
+                const track = event => {
+                  if (!pointer || (pointer.id != null && event.pointerId != null && pointer.id !== event.pointerId)) return false;
+                  pointer.modified ||= modified(event);
+                  return !pointer.modified;
+                };
+                window.addEventListener('pointermove', track, true);
+                window.addEventListener('pointerup', event => {
+                  if (!track(event)) return;
+                  pointer.released = sameHit(pointer.hit, hitTest(event));
+                  runeSuppressRelease(event);
+                }, true);
+                window.addEventListener('pointercancel', reset, true);
+                window.addEventListener('blur', reset);
+                window.addEventListener('pagehide', reset);
+                window.addEventListener('keydown', event => {
+                  if (event.key === 'Tab' || event.key === 'Escape') { reset(); return; }
                   if (event.key !== 'Enter') return;
-                  if (event.repeat && heldEnterDiff) {
-                    if (hasNativeModifier(event) && !heldEnterDiff.modified) {
-                      // A modified repeat invalidates the older plain resolution and keeps the
-                      // rest of this held gesture native, even if the modifier is released early.
-                      heldEnterDiff.modified = true;
-                      pendingKeyboardDiff = null;
-                      activation++;
-                    }
-                    if (!heldEnterDiff.modified) {
-                      event.preventDefault();
-                      event.stopImmediatePropagation();
+                  if (event.repeat) {
+                    if (held) {
+                      held.modified ||= modified(event);
+                      if (!held.modified) claim(event);
                     }
                     return;
                   }
-                  const current = ++activation;
-                  pendingDiff = null;
-                  pendingKeyboardDiff = null;
-                  heldEnterDiff = null;
-                  if (event.defaultPrevented || event.isComposing || event.repeat ||
-                      hasNativeModifier(event) || event.isPrimary === false ||
-                      (typeof event.button === 'number' && event.button !== 0)) return;
-                  const hit = keyboardDiffHit(event);
+                  reset();
+                  if (event.defaultPrevented || event.isComposing) return;
+                  const hit = keyboardHit(event);
                   if (!hit) return;
-                  // Claim Enter without delivering until keyup settles the modifier state. A modified
-                  // repeat cancels this pending hit instead of producing IDE and native duplicates.
-                  event.preventDefault();
-                  event.stopImmediatePropagation();
-                  heldEnterDiff = { current, route: location.href, hit, intent: linkIntent.generation, modified: false };
-                  pendingKeyboardDiff = { current, route: location.href };
+                  held = { hit, target: event.target, intent: linkIntent.generation,
+                    route: location.href, modified: modified(event) };
+                  if (!held.modified) claim(event);
                 }, true);
-                window.addEventListener('keyup', (event) => {
-                  if (event.key !== 'Enter') return;
-                  const held = heldEnterDiff;
-                  if (held && hasNativeModifier(event)) {
-                    held.modified = true;
-                    pendingKeyboardDiff = null;
-                    activation++;
-                  }
-                  heldEnterDiff = null;
-                  if (pendingKeyboardDiff) {
-                    const pending = pendingKeyboardDiff;
-                    // Keep immediate duplicate-click protection, but do not let an unclicked
-                    // gesture suppress a later independent activation.
-                    setTimeout(() => {
-                      if (pendingKeyboardDiff === pending) pendingKeyboardDiff = null;
-                    }, 0);
-                  }
-                  if (held && !held.modified && !event.defaultPrevented && !event.isComposing &&
-                      held.intent === linkIntent.generation && held.route === location.href &&
-                      sameDiffHit(held.hit, keyboardDiffHit(event))) {
-                    deliverDiff(held.hit, held.current, held.route);
-                  }
+                window.addEventListener('keyup', event => {
+                  if (event.key !== 'Enter' || !held) return;
+                  const press = held;
+                  held = null;
+                  press.modified ||= modified(event);
+                  duplicate = press;
+                  setTimeout(() => { if (duplicate === press) duplicate = null; }, 0);
+                  if (!press.modified && !event.defaultPrevented && !event.isComposing &&
+                      press.intent === linkIntent.generation && press.route === location.href &&
+                      sameHit(press.hit, keyboardHit(event))) deliver(press.hit, press.route);
                 }, true);
-                window.addEventListener('click', (event) => {
-                  const keyboardClick = event.detail === 0 && !event.pointerType;
-                  if (keyboardClick && heldEnterDiff) {
-                    if (hasNativeModifier(event) ||
-                        (typeof event.button === 'number' && event.button !== 0)) {
-                      heldEnterDiff.modified = true;
-                      pendingKeyboardDiff = null;
-                      activation++;
-                    }
-                    if (heldEnterDiff.modified) return;
-                  }
-                  if (!keyboardClick) {
-                    pendingKeyboardDiff = null;
-                    heldEnterDiff = null;
-                  }
-                  // Detail-zero activation is delivered only from a fresh structural keyboard hit.
-                  // A matching pointer's latched modifier still wins; cancellation does not block
-                  // an independent unmodified keyboard gesture.
-                  if (keyboardClick) {
-                    if (pendingKeyboardDiff) {
-                      const pending = pendingKeyboardDiff;
-                      if (hasNativeModifier(event) ||
-                          (typeof event.button === 'number' && event.button !== 0)) {
-                        const owned = pending.current === activation && pending.route === location.href;
-                        pendingKeyboardDiff = null;
-                        if (owned) activation++;
-                        return;
-                      }
-                      if (heldEnterDiff && !heldEnterDiff.modified) {
-                        // The gesture is still unsettled: suppress this native click but retain the
-                        // pending hit for keyup instead of delivering early or losing it.
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                        return;
-                      }
-                      pendingKeyboardDiff = null;
-                      if (pending.current === activation && pending.route === location.href) {
-                        event.preventDefault();
-                        event.stopImmediatePropagation();
-                      }
+                window.addEventListener('click', event => {
+                  if (event.target === linkIntent.nativeDisclosure) return;
+                  if (event.detail === 0 && !event.pointerType) {
+                    if (held) {
+                      held.modified ||= modified(event);
+                      if (!held.modified) claim(event);
                       return;
                     }
-                    const modified = pendingDiff && pendingMatches(event)
-                      ? latchPendingModifier(event) : false;
-                    pendingDiff = null;
-                    const current = ++activation;
-                    if (event.defaultPrevented || modified || hasNativeModifier(event) ||
-                        (typeof event.button === 'number' && event.button !== 0)) return;
-                    const hit = keyboardDiffHit(event);
+                    if (duplicate && (event.target === duplicate.target || duplicate.hit.node.contains(event.target))) {
+                      const press = duplicate;
+                      duplicate = null;
+                      if (!press.modified && !modified(event) && press.route === location.href &&
+                          press.intent === linkIntent.generation) claim(event);
+                      return;
+                    }
+                    if (event.defaultPrevented || modified(event)) return;
+                    const hit = keyboardHit(event);
                     if (!hit) return;
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    deliverDiff(hit, current, location.href);
+                    claim(event);
+                    deliver(hit, location.href);
                     return;
                   }
-                  if (!pendingMatches(event)) return;
-                  const pending = pendingDiff;
-                  const modified = latchPendingModifier(event);
-                  const hit = hitTest(event);
-                  const valid = !modified && sameDiffHit(pending.hit, hit);
-                  pendingDiff = null;
-                  if (modified) return;
-                  event.preventDefault();
-                  event.stopImmediatePropagation();
-                  if (valid) deliverDiff(pending.hit, pending.id, pending.route);
+                  held = duplicate = null;
+                  const press = pointer;
+                  const owned = track(event);
+                  pointer = null;
+                  if (!owned || event.defaultPrevented) return;
+                  claim(event);
+                  if (press.released && press.route === location.href &&
+                      press.rects.some(rect => runePointInRect(rect, event)) && sameHit(press.hit, hitTest(event))) {
+                    deliver(press.hit, press.route, { clientX: event.clientX, clientY: event.clientY });
+                  }
                 }, true);
                 return true;
               };

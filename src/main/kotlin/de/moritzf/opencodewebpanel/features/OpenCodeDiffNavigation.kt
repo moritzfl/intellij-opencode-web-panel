@@ -28,9 +28,9 @@ import de.moritzf.opencodewebpanel.server.stringMember
  * Opens the IDE's native diff viewer for a diff target the user clicked without Alt/Ctrl/Cmd in the
  * OpenCode page (see `OpenCodeFrontend.buildDiffNavigationScript`). Modified clicks stay with
  * OpenCode's native UI. JSON preserves file names containing whitespace and newlines. Chat
- * edit/write/patch uses `partID` (`prt_…`, or a comma-joined group from newer Solid timelines) and
- * the tool parts' own patches; review/turn-summary uses `messageID` + `session.diff`. Session id
- * and directory are derived here.
+ * edit/write/patch uses `partID` (a single ID or a comma-joined group) and the tool parts' own
+ * patches; Review and turn rows use `messageID` + `session.diff`. Session id and directory are
+ * derived here.
  */
 internal class OpenCodeDiffNavigation(
     private val project: Project,
@@ -167,15 +167,27 @@ internal class OpenCodeDiffNavigation(
             if (mode !in setOf("", "working", "branch")) return null
             if (mode.isNotEmpty() && (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()))
                 return null
-            if (part.isNotEmpty() && partIds(part).joinToString(",") != part) return null
+            if (part.isNotEmpty()) {
+                val ids = partIds(part)
+                if (
+                    ids.distinct().joinToString(",") != part ||
+                        ids.any { id -> id.any { it.isISOControl() || it.isWhitespace() } }
+                )
+                    return null
+            }
             if (message.isEmpty() && file.isEmpty() && part.isEmpty()) return null
             if ('\u0000' in file) return null
             when (frontend) {
                 "rune-summary" ->
-                    if (message.isEmpty() || file.isNotEmpty() || part.isNotEmpty()) return null
-                "rune" -> if (message.isEmpty() || file.isEmpty() || part.isEmpty()) return null
+                    if (message.isEmpty() || file.isNotEmpty() || part.isEmpty()) return null
+                "rune" ->
+                    if (message.isEmpty() || file.isEmpty() || part.isEmpty() || ',' in part)
+                        return null
+                "rune-turn" ->
+                    if (message.isEmpty() || file.isEmpty() || part.isNotEmpty()) return null
                 "rune-review",
-                "solid-review" -> if (file.isEmpty() || part.isNotEmpty()) return null
+                "solid-review" ->
+                    if (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()) return null
                 "" -> Unit // Solid timeline, 1.x Review, or Solid VCS
                 else -> return null
             }

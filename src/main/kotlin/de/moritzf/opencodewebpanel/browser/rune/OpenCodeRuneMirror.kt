@@ -58,6 +58,27 @@ internal object OpenCodeRuneMirror {
             .trimIndent()
 
     @Language("JavaScript")
+    val release =
+        """
+        const runeSuppressRelease = event => {
+          event.stopImmediatePropagation();
+          // Normally Chromium releases capture after pointerup and Rune clears the
+          // unfinished press. Dragging can release it earlier (buttons still down).
+          // Finish that press now, or Rune can apply it to the next click.
+          const canvas = event.target;
+          if (canvas.matches?.('canvas[data-rune-canvas]') &&
+              (event.pointerType === 'mouse' || event.pointerType === 'pen') &&
+              !canvas.hasPointerCapture(event.pointerId)) {
+            canvas.dispatchEvent(new PointerEvent('lostpointercapture', {
+              pointerId: event.pointerId, pointerType: event.pointerType, isPrimary: true,
+              clientX: event.clientX, clientY: event.clientY, button: -1,
+            }));
+          }
+        };
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
     val focus =
         """
         // Rune can remove aria-activedescendant during Enter. Keep the last connected proxy
