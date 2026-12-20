@@ -15,8 +15,8 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, timelin
   const errors = [], reads = [];
   tab.on('pageerror', error => errors.push(error.message));
   tab.on('request', request => {
-    const path = new URL(request.url()).pathname;
-    if (path.startsWith('/api/fs/read/')) reads.push(path);
+    const path = request.url().split('?')[0];
+    if (path.startsWith(origin + '/api/fs/read/')) reads.push(path.slice(origin.length));
   });
   let step = 'import';
   try {
@@ -195,7 +195,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, timelin
     await check();
     step = 'native prompt';
     const nativeLinks = await paintedLinks(tab, 'OpenUser', 3);
-    const read = tab.waitForRequest(req => new URL(req.url()).pathname === '/api/fs/read/Makefile',
+    const read = tab.waitForRequest(req => req.url().split('?')[0] === origin + '/api/fs/read/Makefile',
       { timeout: 10000 });
     await tab.keyboard.down('Alt');
     await tab.mouse.click(...nativeLinks[1]);
