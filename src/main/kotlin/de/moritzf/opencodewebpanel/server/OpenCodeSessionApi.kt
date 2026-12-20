@@ -91,7 +91,13 @@ internal object OpenCodeSessionApi {
                     java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
             }
         val body =
-            httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis) ?: return null
+            httpGet(
+                url,
+                basicAuthHeader,
+                connectTimeoutMillis,
+                readTimeoutMillis,
+                followRedirects = false,
+            ) ?: return null
         return parseSessionInfo(body)?.takeIf { it.id == sessionID }
     }
 
@@ -127,11 +133,13 @@ internal object OpenCodeSessionApi {
         return parseSessionChildren(body)
     }
 
-    fun parseSessionInfo(json: String): OpenCodeSessionInfo? {
+    private fun sessionObject(json: String): JsonObject? {
         val root = parseJsonObject(json) ?: return null
-        val session = root.objectMember("data") ?: root
-        return parseSessionInfoObject(session)
+        return if (root.has("data")) root.objectMember("data") else root
     }
+
+    fun parseSessionInfo(json: String): OpenCodeSessionInfo? =
+        sessionObject(json)?.let(::parseSessionInfoObject)
 
     fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> {
         val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return emptyList()
@@ -891,16 +899,12 @@ internal object OpenCodeSessionApi {
         return parseSessionPage(json, maxAgeMillis, nowMillis)?.sessions.orEmpty()
     }
 
-    fun parseSessionDirectory(json: String): String? {
-        val root = parseJsonObject(json) ?: return null
-        val session = root.objectMember("data") ?: root
-        return sessionDirectory(session)
-    }
+    fun parseSessionDirectory(json: String): String? = sessionObject(json)?.let(::sessionDirectory)
 
     private fun sessionDirectory(session: JsonObject): String? {
-        return session.objectMember("location")?.stringMember("directory")?.takeIf {
-            it.isNotBlank()
-        } ?: session.stringMember("directory")?.takeIf { it.isNotBlank() }
+        // A malformed Location is not permission to use a possibly stale legacy directory.
+        val owner = if (session.has("location")) session.objectMember("location") else session
+        return owner?.stringMember("directory")?.takeIf(OpenCodeApiContract::isAbsoluteDirectory)
     }
 
     private fun parseSessionPage(json: String, maxAgeMillis: Long, nowMillis: Long): SessionPage? {

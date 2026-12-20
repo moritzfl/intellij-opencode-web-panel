@@ -248,8 +248,9 @@ internal class OpenCodeBrowserShortcutHandler(
             if (frontend == null || pageUrl == null) return false
             if (!ownsProcess)
                 return verifiedSession?.matchesSharedProject(connection, pageUrl) == true
+            val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
             if (!frontend.shortcuts.verifyOwnedAutoAcceptSession) return true
-            return if (OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) != null) {
+            return if (route.sessionID != null) {
                 verifiedSession?.isCurrent(connection, pageUrl) == true
             } else {
                 // Only an intentional global toggle may proceed on Home or in a draft.

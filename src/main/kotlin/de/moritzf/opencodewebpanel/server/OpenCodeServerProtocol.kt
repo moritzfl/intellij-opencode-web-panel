@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.isAbsoluteDirectory
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResult
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpPostResult
 import java.io.File
@@ -216,36 +217,69 @@ internal object OpenCodeServerProtocol {
             }
             .orEmpty()
 
-    fun routeDirectoryFromUrl(frameUrl: String?): String? {
-        if (frameUrl.isNullOrBlank()) return null
-        return try {
-            val uri = URI(frameUrl)
-            if (uri.rawPath.orEmpty().trimEnd('/').isEmpty()) {
-                val directories =
-                    queryParameters(uri).filter {
-                        it.first == "directory" || it.first == "location[directory]"
-                    }
-                if (directories.size == 1) {
-                    return directories.single().second.takeIf(::looksLikeAbsoluteFilesystemPath)
-                }
-                if (directories.size > 1) return null
-            }
-            val path = uri.path?.takeIf { it.isNotBlank() } ?: return null
-            // Directoryless 1.18 routes never encode a project directory.
-            if (
-                path == "/new-session" ||
-                    path.startsWith("/new-session/") ||
-                    path.startsWith("/server/")
-            ) {
-                return null
-            }
-            val encodedDirectory =
-                path.trimStart('/').substringBefore('/').takeIf { it.isNotBlank() } ?: return null
-            val directory = decodeDirectory(encodedDirectory) ?: return null
-            directory.takeIf(::looksLikeAbsoluteFilesystemPath)
-        } catch (_: Exception) {
-            null
+    internal data class NavigationRoute(val sessionID: String?, val directory: String?)
+
+    private val SESSION_PATH = Regex("/session/([^/]*)")
+
+    /** A malformed session route must never be treated as a draft in the IDE's project. */
+    internal fun navigationRoute(url: String): NavigationRoute? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val parameters = runCatching { queryParameters(uri) }.getOrNull() ?: return null
+        return navigationRoute(uri, parameters)
+    }
+
+    internal fun navigationRoute(
+        uri: URI,
+        parameters: List<Pair<String, String>>,
+    ): NavigationRoute? {
+        val sessions = parameters.filter { it.first == "session" }
+        val directories = parameters.filter {
+            it.first == "directory" || it.first == "location[directory]"
         }
+        if (
+            sessions.size > 1 ||
+                directories.size > 1 ||
+                directories.any { !isAbsoluteDirectory(it.second) }
+        )
+            return null
+        // Inspect raw segments so an encoded slash cannot truncate an invalid ID.
+        val path = uri.rawPath.orEmpty().trimEnd('/')
+        if (path.contains("%2F", ignoreCase = true)) return null
+        // Query sessions are only valid at the Rune root. Solid owns the final path
+        // segment, so even identical IDs in both places are conflicting route evidence.
+        if (path.isNotEmpty() && sessions.isNotEmpty()) return null
+        val match = SESSION_PATH.find(path)
+        if (match == null && SESSION_PATH.containsMatchIn(uri.path.orEmpty().trimEnd('/')))
+            return null
+        if (match != null && match.range.last != path.lastIndex) return null
+        val id =
+            if (match == null) sessions.singleOrNull()?.second
+            else URLDecoder.decode(match.groupValues[1], StandardCharsets.UTF_8)
+        if (id != null && !isSessionId(id)) return null
+        val directory =
+            if (path.isEmpty()) directories.singleOrNull()?.second else pathDirectory(uri)
+        return NavigationRoute(id, directory)
+    }
+
+    fun routeDirectoryFromUrl(frameUrl: String?): String? {
+        val uri = runCatching { URI(frameUrl) }.getOrNull() ?: return null
+        // A classic route names the project in its first segment independently of the view.
+        if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return pathDirectory(uri)
+        return navigationRoute(uri, queryParameters(uri))?.directory
+    }
+
+    private fun pathDirectory(uri: URI): String? {
+        val path = uri.path?.takeIf { it.isNotBlank() } ?: return null
+        // Directoryless 1.18 routes never encode a project directory.
+        if (
+            path == "/new-session" ||
+                path.startsWith("/new-session/") ||
+                path.startsWith("/server/")
+        )
+            return null
+        val encoded =
+            path.trimStart('/').substringBefore('/').takeIf { it.isNotBlank() } ?: return null
+        return decodeDirectory(encoded)?.takeIf(::isAbsoluteDirectory)
     }
 
     fun isOpenCodeRouteAlreadyOpen(
@@ -320,16 +354,10 @@ internal object OpenCodeServerProtocol {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return null
         val parameters = runCatching { queryParameters(uri) }.getOrNull() ?: return null
-        val session =
-            parameters.singleOrNull { it.first == "session" }?.second?.takeIf(::isSessionId)
-                ?: return null
-        val directories = parameters.filter {
-            it.first == "directory" || it.first == "location[directory]"
-        }
-        if (directories.size > 1) return null
+        val route = navigationRoute(uri, parameters) ?: return null
         return RuneQueryRoute(
-            session,
-            directories.singleOrNull()?.second,
+            route.sessionID ?: return null,
+            route.directory,
             parameters.any {
                 it.first != "session" &&
                     it.first != "directory" &&
@@ -378,6 +406,7 @@ internal object OpenCodeServerProtocol {
         guessIncomplete: Boolean = true,
         environment: Map<String, String> = System.getenv(),
         allowDirectory: Boolean = false,
+        includeMountRoots: Boolean = true,
     ): FileLinkTarget? {
         if (href.isNullOrBlank()) return null
         val cleanedHref =
@@ -396,11 +425,15 @@ internal object OpenCodeServerProtocol {
         val parsed = parseFileLink(cleanedHref, environment) ?: return null
         val aliased =
             parsed.copy(paths = aliasedFileLinkSpellings(parsed, guestToHostPrefixes, home))
-        val bases =
-            (basePaths + guestToHostPrefixes.map { it.second })
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
+        val bases = buildList {
+            for (base in basePaths) {
+                if (base.isNotBlank()) add(applyGuestToHostPrefixes(base, guestToHostPrefixes))
+            }
+            if (includeMountRoots) {
+                for ((_, host) in guestToHostPrefixes) if (host.isNotBlank()) add(host)
+            }
+        }
+            .distinct()
         if (bases.isEmpty()) return null
         val hit =
             candidateFileLinkPaths(aliased, bases).firstOrNull {
@@ -475,7 +508,7 @@ internal object OpenCodeServerProtocol {
         // Legacy directory-encoded project root or session: first segment decodes to an abs path.
         val match = Regex("""^/([^/]+)(?:/session(?:/|$)|$)""").find(path) ?: return false
         val directory = decodeDirectory(match.groupValues[1]) ?: return false
-        return looksLikeAbsoluteFilesystemPath(directory)
+        return isAbsoluteDirectory(directory)
     }
 
     fun isSameFilesystemPath(first: String?, second: String?): Boolean {
@@ -894,12 +927,6 @@ internal object OpenCodeServerProtocol {
         )
 
     fun isPermissionId(value: String): Boolean = OpenCodeApiContract.isPermissionId(value)
-
-    private fun looksLikeAbsoluteFilesystemPath(value: String): Boolean {
-        return value.startsWith('/') ||
-            value.startsWith("\\\\") ||
-            Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(value)
-    }
 
     private fun parseFileLink(
         href: String,
@@ -1803,9 +1830,7 @@ internal object OpenCodeServerProtocol {
             )
         val location = jsonObject(result) ?: return null
         val resolved =
-            location.stringMember("directory")?.takeIf {
-                looksLikeAbsoluteFilesystemPath(it) && '\u0000' !in it
-            } ?: return null
+            location.stringMember("directory")?.takeIf(::isAbsoluteDirectory) ?: return null
         if (directory != null && !isSameFilesystemPath(resolved, directory)) return null
         val project = location.objectMember("project")
         return ServerLocation(
@@ -2071,9 +2096,8 @@ internal object OpenCodeServerProtocol {
     // ─── Session lookup for notifications ───────────────────────────────────────
 
     /**
-     * Fetches one session (`GET /session/{sessionID}?directory=...`), used for notification titles
-     * and to skip notifications for child sessions. Handles both the bare session object and the
-     * `{"data": {...}}` envelope. Returns null on any error.
+     * Reads one session by ID. CLI 2.x supplies its own Location; only 1.x takes a directory
+     * parameter. Accept a bare session or a `{"data": {...}}` envelope with the requested ID.
      */
     fun fetchSessionInfo(
         serverUrl: String,
@@ -2260,38 +2284,8 @@ internal object OpenCodeServerProtocol {
         return buildSessionRoute(serverUrl = null, directory = directory, sessionID = sessionID)
     }
 
-    /**
-     * Extracts the session ID from an OpenCode route URL (`.../session/<id>`), or null when the URL
-     * shows no session. Both the classic and the new `/server/<key>/session/<id>` layout put the ID
-     * after a `/session/` path segment.
-     */
-    fun sessionIdFromUrl(url: String?): String? {
-        if (url.isNullOrBlank()) return null
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        // rawPath keeps percent-encoding, so an encoded slash cannot split the segment early.
-        val pathID =
-            Regex("/session/([^/?#]+)")
-                .find(uri.rawPath.orEmpty())
-                ?.groupValues
-                ?.get(1)
-                ?.let { encoded ->
-                    runCatching { URLDecoder.decode(encoded, StandardCharsets.UTF_8) }.getOrNull()
-                }
-                ?.takeIf { isSessionId(it) }
-        if (pathID != null) return pathID
-        if (hasRuneQueryParameters(url)) return runeQueryRoute(url)?.sessionId
-        val queryID =
-            uri.rawQuery
-                .orEmpty()
-                .split('&')
-                .firstOrNull { it.substringBefore('=') == "session" }
-                ?.substringAfter('=', "")
-                ?.let { encoded ->
-                    runCatching { URLDecoder.decode(encoded, StandardCharsets.UTF_8) }.getOrNull()
-                }
-                ?.takeIf { isSessionId(it) }
-        return queryID
-    }
+    /** All route consumers must agree on the displayed session, including permission shortcuts. */
+    fun sessionIdFromUrl(url: String?): String? = url?.let(::navigationRoute)?.sessionID
 
     /** The last path segment of a project directory, for human-readable notification texts. */
     fun projectDisplayName(directory: String): String {

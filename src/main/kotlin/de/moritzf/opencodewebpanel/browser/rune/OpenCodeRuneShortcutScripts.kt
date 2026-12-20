@@ -38,12 +38,9 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
         val draft = uri.rawPath == "/new-session"
         if (!draft && !uri.rawPath.isNullOrEmpty() && uri.rawPath != "/") return false
         // A malformed or repeated session must never turn a project toggle into a global one.
-        val sessions = parameters.filter { it.first == "session" }
-        val session = sessions.singleOrNull()?.second?.takeIf(OpenCodeServerProtocol::isSessionId)
-        if (sessions.isNotEmpty() && (session == null || draft)) return false
-        if (parameters.count { it.first == "directory" || it.first == "location[directory]" } > 1)
-            return false
-        val directory = parameters.any { (key, value) -> key == "directory" && value.isNotBlank() }
+        val route = OpenCodeServerProtocol.navigationRoute(uri, parameters) ?: return false
+        val session = route.sessionID
+        val directory = parameters.any { it.first == "directory" }
         when (command) {
             OpenCodeBrowserCommand.CHOOSE_MCP -> return true
             OpenCodeBrowserCommand.OPEN_FILE,

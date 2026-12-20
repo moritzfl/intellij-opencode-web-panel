@@ -5,9 +5,48 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class OpenCodeSessionApiTest {
+    @Test
+    fun sessionLookupRejectsOtherOwnersAndRedirects() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val followed = AtomicInteger()
+        server.createContext("/api/session/") { exchange ->
+            val id = exchange.requestURI.path.substringAfterLast('/')
+            if (id == "ses_redirect") {
+                exchange.responseHeaders.add("Location", "/api/session/redirected")
+                exchange.sendResponseHeaders(302, -1)
+                exchange.close()
+            } else {
+                if (id == "redirected") followed.incrementAndGet()
+                val body =
+                    """{"data":{"id":"ses_actual","location":{"directory":"/actual "}}}"""
+                        .toByteArray()
+                exchange.sendResponseHeaders(200, body.size.toLong())
+                exchange.responseBody.use { it.write(body) }
+            }
+        }
+        server.start()
+        try {
+            fun fetch(id: String) =
+                OpenCodeSessionApi.fetchSessionInfo(
+                    "http://127.0.0.1:${server.address.port}",
+                    "",
+                    "/stale",
+                    id,
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                )
+            assertEquals("/actual ", fetch("ses_actual")?.directory)
+            assertNull(fetch("ses_other"))
+            assertNull(fetch("ses_redirect"))
+            assertEquals(0, followed.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test
     fun toolChangesStayBoundToTheClickedAssistantEvenWhenCallIdsRecur() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

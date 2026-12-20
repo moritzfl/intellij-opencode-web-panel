@@ -84,11 +84,19 @@ internal object OpenCodeApiContract {
     fun usesCliHttpApi(protocol: OpenCodeWireProtocol): Boolean =
         protocol == OpenCodeWireProtocol.V2_CLI
 
+    /** A Location can use the server's Unix or Windows spelling, independent of the IDE's OS. */
+    fun isAbsoluteDirectory(value: String): Boolean =
+        '\u0000' !in value &&
+            (value.startsWith('/') ||
+                value.startsWith("\\\\") ||
+                Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(value))
+
     /** IDs are URL-safe by construction; endpoint-specific helpers validate kind. */
     fun isOpenCodeRecordId(value: String): Boolean =
         value.isNotBlank() && Regex("^[A-Za-z0-9_-]+$").matches(value)
 
-    fun isSessionId(value: String): Boolean = value.startsWith("ses_") && isOpenCodeRecordId(value)
+    fun isSessionId(value: String): Boolean =
+        value.startsWith("ses_") && value.length > 4 && isOpenCodeRecordId(value)
 
     fun isMessageId(value: String): Boolean = value.startsWith("msg_") && isOpenCodeRecordId(value)
 

@@ -603,6 +603,15 @@ class OpenCodeServerProtocolTest {
             "ses_one",
             OpenCodeServerProtocol.sessionIdFromUrl("$server/?%73ession=ses_one"),
         )
+        for (route in
+            listOf(
+                "/?session=ses_",
+                "/?session=ses_one&directory=relative",
+                "/server/key/session/ses_one?session=ses_other",
+                "/server/key/session/ses_one/session/ses_other",
+            )) {
+            assertNull(route, OpenCodeServerProtocol.sessionIdFromUrl(server + route))
+        }
     }
 
     @Test
@@ -2207,6 +2216,29 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun verifiedSessionLinksResolveOnlyWithinTheSelectedMount() {
+        val first = tempDir("opencode-first-mount")
+        val second = tempDir("opencode-second-mount")
+        val prefixes = listOf("/guest/a" to first.toString(), "/guest/b" to second.toString())
+        val selected = Files.createDirectory(second.resolve("selected"))
+        Files.writeString(first.resolve("doc.md"), "wrong")
+        Files.writeString(second.resolve("doc.md"), "wrong")
+        val expected = Files.writeString(selected.resolve("doc.md"), "right")
+        fun resolve(href: String) =
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    href,
+                    listOf("/guest/b/selected"),
+                    guestToHostPrefixes = prefixes,
+                    includeMountRoots = false,
+                )
+                ?.path
+        assertEquals(expected, resolve("doc.md"))
+        Files.delete(expected)
+        assertNull(resolve("doc.md"))
+        assertEquals(first.resolve("doc.md"), resolve("/guest/a/doc.md"))
+    }
+
+    @Test
     fun fileLinkPathAliasesIncludeWindowsDriveGuestAndTilde() {
         val aliases =
             OpenCodeServerProtocol.fileLinkPathAliases(
@@ -3280,6 +3312,27 @@ class OpenCodeServerProtocolTest {
             OpenCodeServerProtocol.parseSessionDirectory(
                 """{"id":"ses_1","directory":"/tmp/project","location":{"directory":"/private/tmp/project"}}""",
             ),
+        )
+        for (location in
+            listOf(
+                "null",
+                "{}",
+                "false",
+                """{"directory":" "}""",
+                """{"directory":12}""",
+                """{"directory":"relative"}""",
+                """{"directory":"/invalid\u0000dir"}""",
+            )) {
+            val session = """{"id":"ses_1","directory":"/stale","location":$location}"""
+            assertNull(OpenCodeServerProtocol.parseSessionDirectory(session))
+            assertNull(OpenCodeServerProtocol.parseSessionInfo(session)?.directory)
+        }
+        val malformed = """{"data":null,"id":"ses_1","directory":"/stale"}"""
+        assertNull(OpenCodeServerProtocol.parseSessionInfo(malformed))
+        assertNull(OpenCodeServerProtocol.parseSessionDirectory(malformed))
+        assertEquals(
+            "/legacy",
+            OpenCodeServerProtocol.parseSessionDirectory("""{"directory":"/legacy"}"""),
         )
     }
 

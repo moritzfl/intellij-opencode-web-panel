@@ -126,6 +126,8 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertFalse(allowed(homeUrl, verified))
         assertTrue(allowed(draftUrl, null))
         assertFalse(allowed(draftUrl, verified))
+        assertFalse(allowed("$sessionUrl&session=ses_other", null))
+        assertFalse(allowed("$draftUrl&session=ses_other", null))
 
         // Shared Service never uses the owned global-toggle branch.
         assertTrue(allowed(sessionUrl, verified, owned = false))
@@ -517,6 +519,8 @@ class OpenCodeBrowserShortcutHandlerTest {
             assertTrue(command.name, available(command, "$origin/new-session"))
             assertTrue(command.name, available(command, "$origin/?directory=%2Ftmp%2Fproject"))
             assertFalse(command.name, available(command, "$origin/?directory="))
+            assertFalse(command.name, available(command, "$origin/?directory=relative"))
+            assertFalse(command.name, available(command, "$origin/?directory=%2Fa%00b"))
             assertFalse(command.name, available(command, "$origin/?directory=/a&directory=/b"))
             assertFalse(command.name, available(command, "$origin/?directory=/a&session=ses_123"))
             assertFalse(command.name, available(command, "$origin/?directory=/a&settings"))
