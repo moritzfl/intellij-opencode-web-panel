@@ -1,7 +1,6 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -161,24 +160,20 @@ internal object OpenCodeServerProtocol {
     fun parseOpenFileLinkPayload(payload: String?): OpenFileLinkPayload? {
         val text = payload?.takeIf { it.isNotBlank() } ?: return null
         if (text.trimStart().startsWith("{")) {
-            val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
-            if (json != null) {
-                if (json.get("literal")?.asBoolean != true) return null
-                val href = json.get("href")?.asString?.takeIf { it.isNotEmpty() } ?: return null
-                val basePath =
-                    json
-                        .get("basePath")
-                        ?.takeIf { !it.isJsonNull }
-                        ?.asString
-                        ?.takeIf { it.isNotEmpty() }
-                val partID =
-                    json
-                        .get("partID")
-                        ?.takeIf { !it.isJsonNull }
-                        ?.asString
-                        ?.takeIf { it.isNotEmpty() }
-                return OpenFileLinkPayload(href, basePath, partID, literal = true)
+            val json = parseJsonObject(text) ?: return null
+            if (json.has("markdown") && json.booleanMember("markdown") == null) return null
+            for (key in listOf("basePath", "partID")) {
+                if (json.has(key) && !json.get(key).isJsonNull && json.stringMember(key) == null)
+                    return null
             }
+            return OpenFileLinkPayload(
+                json.stringMember("href")?.takeIf { it.isNotEmpty() && '\u0000' !in it }
+                    ?: return null,
+                json.stringMember("basePath")?.takeIf { it.isNotEmpty() },
+                json.stringMember("partID")?.takeIf { it.isNotEmpty() },
+                literal = json.booleanMember("literal") ?: return null,
+                markdown = json.booleanMember("markdown") == true,
+            )
         }
         val parts = text.split('\n', limit = 3)
         val href = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
@@ -431,7 +426,7 @@ internal object OpenCodeServerProtocol {
             candidateFileLinkPaths(aliased, bases).firstOrNull {
                 Files.isRegularFile(it.second) || (allowDirectory && Files.isDirectory(it.second))
             }
-                ?: (if (guessIncomplete && !allowDirectory)
+                ?: (if (guessIncomplete && !cleanedHref.endsWith('/'))
                     bestGuessFileLinkPath(aliased, bases, caseSensitive)
                 else null)
                 ?: return null
@@ -464,13 +459,17 @@ internal object OpenCodeServerProtocol {
             )
         if (parsed.paths.isEmpty()) return null
         val bases =
-            (basePaths + guestToHostPrefixes.map { it.second })
+            basePaths
                 .filter { it.isNotEmpty() }
+                .map { applyGuestToHostPrefixes(it, guestToHostPrefixes) }
+                .ifEmpty { guestToHostPrefixes.map { it.second } }
                 .distinct()
         if (bases.isEmpty()) return null
+        val directoryOnly = literalPath.endsWith('/')
         val hit =
             candidateFileLinkPaths(parsed, bases).firstOrNull {
-                Files.isRegularFile(it.second) || (allowDirectory && Files.isDirectory(it.second))
+                (!directoryOnly && Files.isRegularFile(it.second)) ||
+                    (allowDirectory && Files.isDirectory(it.second))
             } ?: return null
         return FileLinkTarget(hit.second, null, null)
     }
@@ -939,16 +938,20 @@ internal object OpenCodeServerProtocol {
         // a `src/Main.kt:42` reference can be probed both stripped (a line reference, by far the
         // common case) and whole (a file whose name really ends in `:42`) without the line number
         // leaking onto the wrong reading.
-        val spellings =
-            decodedPaths
-                .flatMap { text ->
-                    val trailing = if (explicitLine == null) parseTrailingLineColumn(text) else null
-                    listOfNotNull(
-                        trailing?.let { spellingOf(it.path, it.line, it.column, it.endLine) },
-                        spellingOf(text, explicitLine, explicitColumn, explicitEndLine),
-                    )
+        // Split before decoding: `%3A42` belongs to the name even in `line.md%3A42:7`.
+        val trailing = if (explicitLine == null) parseTrailingLineColumn(pathPart) else null
+        val located =
+            trailing
+                ?.let {
+                    decodeFileLinkPaths(it.path, environment).mapNotNull { path ->
+                        spellingOf(path, it.line, it.column, it.endLine)
+                    }
                 }
-                .distinctBy { it.text }
+                .orEmpty()
+        val whole = decodedPaths.mapNotNull {
+            spellingOf(it, explicitLine, explicitColumn, explicitEndLine)
+        }
+        val spellings = (located + whole).distinctBy { it.text }
         if (spellings.isEmpty()) return null
         return ParsedFileLink(
             spellings,
@@ -1541,6 +1544,8 @@ internal object OpenCodeServerProtocol {
         val basePath: String?,
         val partID: String? = null,
         val literal: Boolean = false,
+        /** A source link may name a directory without a slash; structural file rows cannot. */
+        val markdown: Boolean = false,
     )
 
     data class DroppedFilePayload(

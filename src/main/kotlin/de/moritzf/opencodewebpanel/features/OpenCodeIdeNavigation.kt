@@ -20,53 +20,43 @@ import com.intellij.openapi.wm.ToolWindowId
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
-import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
-import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeUnifiedDiff
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerRuntimeLabel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.atomic.AtomicLong
 
 internal class OpenCodeIdeNavigation(
     private val project: Project,
-    private val browser: JBCefBrowser,
+    private val requests: OpenCodeNavigationRequests,
     private val serverManager: OpenCodeServerBackend,
     private val projectDirectory: () -> String?,
-    private val coalesceKey: Any,
     private val serverDirectory: () -> String? = projectDirectory,
     private val disposed: () -> Boolean = { false },
 ) {
-    private val fileLinkRequestGeneration = AtomicLong()
-    private val codeReferenceRequestGeneration = AtomicLong()
-
-    fun openFileLinkInIde(href: String?, basePath: String? = null) {
-        val payload = OpenCodeServerProtocol.parseOpenFileLinkPayload(href)
-        val targetHref = payload?.href ?: href
-        val partID = payload?.partID
-        val directoryLink = targetHref?.endsWith('/') == true
-        val pageUrl = browser.cefBrowser.url
-        val connection = serverManager.getConnection()
-        val directory = serverDirectory()?.takeIf { it.isNotBlank() }
-        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(pageUrl)
+    fun openFileLinkInIde(payload: OpenCodeServerProtocol.OpenFileLinkPayload) {
+        val request = requests.begin() ?: return
+        val targetHref = payload.href
+        val partID = payload.partID
+        val directoryLink = targetHref.endsWith('/')
+        val allowDirectory = directoryLink || payload.markdown
+        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(request.pageUrl)
+        val directory = routeBasePath ?: serverDirectory()?.takeIf { it.isNotBlank() }
         val projectBasePath = projectDirectory()
         val baseCandidates =
             listOfNotNull(
-                    basePath,
-                    payload?.basePath,
                     routeBasePath,
+                    payload.basePath,
                     projectBasePath,
                     project.basePath,
                 )
                 .distinct()
-        val requestGeneration = fileLinkRequestGeneration.incrementAndGet()
         val recordMiss =
             navigationMissRecorder(
                 OpenCodeNavigationMissKind.FILE_LINK,
@@ -78,13 +68,13 @@ internal class OpenCodeIdeNavigation(
         // must not run on the browser callback thread. Neither caller uses the result.
         ApplicationManager.getApplication().executeOnPooledThread {
             val target =
-                if (payload?.literal == true) {
+                if (payload.literal) {
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                         targetHref,
-                        baseCandidates,
+                        baseCandidates.take(1),
                         guestToHostPrefixes = guestToHostPrefixes(),
                         home = pathHome(),
-                        allowDirectory = directoryLink,
+                        allowDirectory = allowDirectory,
                     )
                 } else {
                     OpenCodeServerProtocol.resolveFileLinkWithBases(
@@ -93,35 +83,37 @@ internal class OpenCodeIdeNavigation(
                         guestToHostPrefixes = guestToHostPrefixes(),
                         home = pathHome(),
                         guessIncomplete = !directoryLink,
-                        allowDirectory = directoryLink,
+                        allowDirectory = allowDirectory,
                     )
                 }
-            if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@executeOnPooledThread
+            if (!request.isCurrent()) return@executeOnPooledThread
             val virtualFile = target?.let {
                 LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it.path)
             }
-            if (target == null || virtualFile == null || directoryLink != virtualFile.isDirectory) {
-                if (requestGeneration == fileLinkRequestGeneration.get()) {
-                    recordMiss?.invoke()
-                }
+            if (
+                target == null ||
+                    virtualFile == null ||
+                    (directoryLink && !virtualFile.isDirectory) ||
+                    (virtualFile.isDirectory && (!allowDirectory || target.line != null))
+            ) {
+                if (request.isCurrent()) recordMiss?.invoke()
                 return@executeOnPooledThread
             }
-            if (directoryLink) {
+            if (virtualFile.isDirectory) {
                 ApplicationManager.getApplication().invokeLater {
-                    if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
-                    revealDirectory(virtualFile)
+                    if (request.isCurrent()) revealDirectory(virtualFile, request)
                 }
                 return@executeOnPooledThread
             }
             val hintedLine = target.line
             ApplicationManager.getApplication().invokeLater {
-                if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
+                if (!request.isCurrent()) return@invokeLater
                 navigateToEditor(virtualFile, hintedLine, target.column, target.endLine)
             }
             if (hintedLine != null || partID.isNullOrBlank()) return@executeOnPooledThread
             val line =
                 runCatching {
-                    firstChangeLineFromPart(partID, targetHref, pageUrl, connection, directory)
+                    firstChangeLineFromPart(partID, targetHref, request, directory)
                 }
                     .onFailure { error ->
                         if (error is ProcessCanceledException) throw error
@@ -129,7 +121,7 @@ internal class OpenCodeIdeNavigation(
                     }
                     .getOrNull() ?: return@executeOnPooledThread
             ApplicationManager.getApplication().invokeLater {
-                if (!fileLinkRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
+                if (!request.isCurrent()) return@invokeLater
                 navigateToEditor(virtualFile, line, target.column, target.endLine)
             }
         }
@@ -142,13 +134,12 @@ internal class OpenCodeIdeNavigation(
     }
 
     fun openCodeReferenceInIde(ref: String?) {
-        val text = ref?.trim()?.ifBlank { null } ?: return
+        val text = ref?.takeIf { it.isNotBlank() } ?: return
         val parsed = OpenCodeServerProtocol.parseCodeReference(text) ?: return
-        val pageUrl = browser.cefBrowser.url
-        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(pageUrl)
+        val request = requests.begin() ?: return
+        val routeBasePath = OpenCodeServerProtocol.routeDirectoryFromUrl(request.pageUrl)
         val projectBasePath = projectDirectory()
         val bases = listOfNotNull(routeBasePath, projectBasePath, project.basePath).distinct()
-        val requestGeneration = codeReferenceRequestGeneration.incrementAndGet()
         val recordMiss =
             navigationMissRecorder(
                 OpenCodeNavigationMissKind.CODE_REFERENCE,
@@ -159,12 +150,34 @@ internal class OpenCodeIdeNavigation(
         // Path resolve hits the filesystem and may best-guess an incomplete subpath; keep it
         // off the browser JS-query callback thread.
         ApplicationManager.getApplication().executeOnPooledThread {
-            val directVirtualFile = resolveCodeReferencePath(parsed, bases)
+            val literal =
+                if (text != parsed.path)
+                    OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                        text,
+                        bases,
+                        guestToHostPrefixes = guestToHostPrefixes(),
+                        home = pathHome(),
+                        allowDirectory = true,
+                    )
+                else null
+            val directVirtualFile =
+                if (literal == null) resolveCodeReferencePath(parsed, bases)
+                else LocalFileSystem.getInstance().refreshAndFindFileByNioFile(literal.path)
+            if (!request.isCurrent()) return@executeOnPooledThread
             if (directVirtualFile != null) {
-                val line = parsed.line ?: memberLine(directVirtualFile, parsed.memberName)
+                if (directVirtualFile.isDirectory) {
+                    ApplicationManager.getApplication().invokeLater {
+                        if (request.isCurrent()) revealDirectory(directVirtualFile, request)
+                    }
+                    return@executeOnPooledThread
+                }
+                val line =
+                    if (literal != null) null
+                    else parsed.line ?: memberLine(directVirtualFile, parsed.memberName)
                 ApplicationManager.getApplication().invokeLater {
-                    if (!navigationRequestIsCurrent(requestGeneration, pageUrl)) return@invokeLater
-                    navigateToEditor(directVirtualFile, line, parsed.column, parsed.endLine)
+                    if (!request.isCurrent()) return@invokeLater
+                    if (literal != null) navigateToEditor(directVirtualFile, null, null)
+                    else navigateToEditor(directVirtualFile, line, parsed.column, parsed.endLine)
                 }
                 return@executeOnPooledThread
             }
@@ -180,20 +193,18 @@ internal class OpenCodeIdeNavigation(
                     if (target == null) {
                         if (recordMiss != null) {
                             ApplicationManager.getApplication().executeOnPooledThread {
-                                if (requestGeneration == codeReferenceRequestGeneration.get()) {
-                                    recordMiss()
-                                }
+                                if (request.isCurrent()) recordMiss()
                             }
                         }
                         return@finishOnUiThread
                     }
-                    if (navigationRequestIsCurrent(requestGeneration, pageUrl)) {
+                    if (request.isCurrent()) {
                         navigateToEditor(target.first, target.second, parsed.column, parsed.endLine)
                     }
                 }
                 .expireWith(project)
                 .inSmartMode(project)
-                .coalesceBy(coalesceKey)
+                .expireWhen { !request.isCurrent() }
                 .submit(AppExecutorUtil.getAppExecutorService())
         }
     }
@@ -228,28 +239,15 @@ internal class OpenCodeIdeNavigation(
         }
     }
 
-    private fun navigationRequestIsCurrent(generation: Long, pageUrl: String?): Boolean =
-        !project.isDisposed &&
-            !disposed() &&
-            generation == codeReferenceRequestGeneration.get() &&
-            pageUrl == browser.cefBrowser.url
-
-    private fun fileLinkRequestIsCurrent(generation: Long, pageUrl: String?): Boolean =
-        !project.isDisposed &&
-            !disposed() &&
-            generation == fileLinkRequestGeneration.get() &&
-            pageUrl == browser.cefBrowser.url
-
     private fun firstChangeLineFromPart(
         partID: String?,
         fileHint: String?,
-        pageUrl: String?,
-        connection: OpenCodeServerConnection?,
+        request: OpenCodeNavigationRequests.Request,
         directory: String?,
     ): Int? {
         if (partID.isNullOrBlank()) return null
-        val connection = connection ?: return null
-        val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(pageUrl) ?: return null
+        val connection = request.connection ?: return null
+        val sessionID = OpenCodeServerProtocol.sessionIdFromUrl(request.pageUrl) ?: return null
         val directory = directory ?: return null
         val partIDs = OpenCodeDiffNavigation.partIds(partID)
         if (partIDs.isEmpty()) return null
@@ -262,24 +260,21 @@ internal class OpenCodeIdeNavigation(
                 partIDs,
                 wireProtocol = connection.wireProtocol,
             )
-        if (
-            !connection.sameProcess(serverManager.getConnection()) ||
-                pageUrl != browser.cefBrowser.url ||
-                disposed()
-        ) {
-            return null
-        }
+        if (!request.isCurrent()) return null
         val changes = (result as? OpenCodeProtocolResult.Success)?.value ?: return null
         val diffs =
-            if (partIDs.size == 1)
-                OpenCodeDiffNavigation.resolvePartDiffs(changes.single().diffs, fileHint)
-            else OpenCodeDiffNavigation.resolveGroupedPartDiffs(changes, fileHint)
+            OpenCodeDiffNavigation.resolveToolDiffs(changes, fileHint, directory) ?: return null
         return diffs.firstNotNullOfOrNull { OpenCodeUnifiedDiff.firstChangedLineIndex(it.patch) }
     }
 
-    private fun revealDirectory(directory: VirtualFile) {
+    private fun revealDirectory(
+        directory: VirtualFile,
+        request: OpenCodeNavigationRequests.Request,
+    ) {
         if (project.isDisposed || disposed() || !directory.isValid || !directory.isDirectory) return
-        revealDirectoryInProjectView(project, directory, disposed)
+        revealDirectoryInProjectView(project, directory) {
+            !request.isCurrent() || !directory.isValid
+        }
     }
 
     private fun navigateToEditor(
@@ -329,7 +324,6 @@ internal class OpenCodeIdeNavigation(
         bases: List<String>,
     ): VirtualFile? {
         if (parsed.qualifiedName != null) return null
-        if (!parsed.hasPath && parsed.extension == null) return null
         if (bases.isEmpty()) {
             val absolute =
                 runCatching { Path.of(parsed.path) }.getOrNull()?.takeIf { it.isAbsolute }
@@ -339,6 +333,19 @@ internal class OpenCodeIdeNavigation(
         }
         val prefixes = guestToHostPrefixes()
         val home = pathHome()
+        // A path-style inline reference can point to an existing directory without a final slash.
+        // Only a direct hit may reveal a directory. Never use filename search for that decision.
+        val exact =
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                parsed.path,
+                bases,
+                guestToHostPrefixes = prefixes,
+                home = home,
+                allowDirectory = parsed.line == null && parsed.memberName == null,
+            )
+        if (exact != null)
+            return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(exact.path)
+        if (!parsed.hasPath && parsed.extension == null) return null
         val target =
             OpenCodeServerProtocol.resolveFileLinkWithBases(
                 parsed.path,

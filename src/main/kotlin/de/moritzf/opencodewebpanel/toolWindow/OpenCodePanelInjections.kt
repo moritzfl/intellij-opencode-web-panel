@@ -238,7 +238,7 @@ internal class OpenCodePanelInjections(
                     openDiffCallback =
                         query(OpenCodeUiSetting.DIFF_NAVIGATION)
                             .inject(
-                                "messageID + '\\n' + filePath + '\\n' + partID + '\\n' + (typeof vcsMode === 'string' ? vcsMode : '') + '\\n' + (typeof frontend === 'string' ? frontend : '')",
+                                "JSON.stringify({messageID, filePath, partID, vcsMode, frontend})",
                             ),
                     rune = !isSolidWebUi(),
                 )

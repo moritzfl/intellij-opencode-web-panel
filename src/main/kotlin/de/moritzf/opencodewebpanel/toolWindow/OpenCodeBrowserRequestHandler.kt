@@ -68,10 +68,14 @@ internal class OpenCodeBrowserRequestHandler(
                         browser?.url,
                     )
             ) {
-                ideNavigation.openFileLinkInIde(
-                    OpenCodeServerProtocol.openFileLinkHref(requestUrl),
-                    OpenCodeServerProtocol.openFileLinkBase(requestUrl),
-                )
+                OpenCodeServerProtocol.openFileLinkHref(requestUrl)?.let { href ->
+                    ideNavigation.openFileLinkInIde(
+                        OpenCodeServerProtocol.OpenFileLinkPayload(
+                            href,
+                            OpenCodeServerProtocol.openFileLinkBase(requestUrl),
+                        ),
+                    )
+                }
             }
             return true
         }

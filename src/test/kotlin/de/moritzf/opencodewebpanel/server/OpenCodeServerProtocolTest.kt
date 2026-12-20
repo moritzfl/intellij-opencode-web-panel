@@ -1397,6 +1397,85 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun markdownPayloadAllowsExactDirectoryWithoutSlashAndPreservesPositions() {
+        val base = tempDir("opencode-markdown")
+        val folder = Files.createDirectories(base.resolve("src/nested"))
+        val payload =
+            checkNotNull(
+                OpenCodeServerProtocol.parseOpenFileLinkPayload(
+                    """{"href":"src/nested","basePath":"a\nb","literal":false,"markdown":true}""",
+                ),
+            )
+        assertEquals("a\nb", payload.basePath)
+        assertTrue(payload.markdown)
+        assertFalse(payload.literal)
+        assertEquals(
+            folder,
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                    payload.href,
+                    listOf(base.toString()),
+                    allowDirectory = payload.markdown,
+                )
+                ?.path,
+        )
+        assertNull(
+            OpenCodeServerProtocol.resolveFileLinkWithBases(
+                "nested",
+                listOf(base.toString()),
+                allowDirectory = true,
+            ),
+        )
+        assertNull(
+            OpenCodeServerProtocol.parseOpenFileLinkPayload("""{"href":[],"literal":true}"""),
+        )
+        assertNull(
+            OpenCodeServerProtocol.parseOpenFileLinkPayload("""{"href":"x","literal":"yes"}"""),
+        )
+        for (invalid in listOf(""""basePath":{}""", """"partID":[]""", """"markdown":"true"""")) {
+            assertNull(
+                OpenCodeServerProtocol.parseOpenFileLinkPayload(
+                    """{"href":"x","literal":true,$invalid}""",
+                ),
+            )
+        }
+        assertNull(OpenCodeServerProtocol.parseOpenFileLinkPayload("{broken"))
+    }
+
+    @Test
+    fun escapedLocatorDelimiterIsFilenameDataEvenBeforeAnExplicitPosition() {
+        assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val base = tempDir("opencode-locator")
+        val literal = Files.writeString(base.resolve("line.md:42"), "literal")
+        Files.writeString(base.resolve("line.md"), "other")
+        for (suffix in listOf("", ":7", "#L7", "(7)")) {
+            val result =
+                OpenCodeServerProtocol.resolveFileLink("line.md%3A42$suffix", base.toString())
+            assertEquals(literal, result?.path)
+            assertEquals(if (suffix.isEmpty()) null else 6, result?.line)
+        }
+    }
+
+    @Test
+    fun literalRowsResolveWithinTheSelectedMountAndRespectDirectoryIntent() {
+        val root = tempDir("opencode-mounts")
+        val other = Files.createDirectory(root.resolve("other"))
+        val subdirectory = Files.createDirectory(root.resolve("src"))
+        val file = Files.writeString(subdirectory.resolve("file.md"), "selected")
+        Files.writeString(other.resolve("sibling.md"), "unrelated")
+        val mappings = listOf("/other" to other.toString(), "/workspace" to root.toString())
+        fun resolve(path: String) =
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
+                path,
+                listOf("/workspace/src"),
+                guestToHostPrefixes = mappings,
+                allowDirectory = true,
+            )
+        assertEquals(file, resolve("file.md")?.path)
+        assertNull(resolve("file.md/"))
+        assertNull(resolve("sibling.md"))
+    }
+
+    @Test
     fun openFileLinkPayloadMarksLiteralFileBrowserPaths() {
         fun json(href: String) =
             JsonObject().apply {
@@ -3800,6 +3879,12 @@ class OpenCodeServerProtocolTest {
         val change = OpenCodeServerProtocol.parseToolPartChange(json)
         assertTrue(change.diffs.isEmpty())
         assertEquals("/proj/src/New.kt", change.fileHint)
+        assertNull(
+            OpenCodeServerProtocol.parseToolPartChange(json.replace("write", "read")).fileHint,
+        )
+        assertNull(
+            OpenCodeServerProtocol.parseToolPartChange(json.replace("completed", "error")).fileHint,
+        )
     }
 
     @Test

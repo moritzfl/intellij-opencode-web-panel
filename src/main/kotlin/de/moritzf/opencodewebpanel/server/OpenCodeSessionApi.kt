@@ -289,7 +289,7 @@ internal object OpenCodeSessionApi {
             val entry = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             results.add(
                 OpenCodeSnapshotFileDiff(
-                    file = entry.stringMember("file")?.takeIf { it.isNotBlank() },
+                    file = entry.stringMember("file")?.takeIf { it.isNotEmpty() },
                     patch = entry.stringMember("patch"),
                     additions = entry.longMember("additions") ?: 0L,
                     deletions = entry.longMember("deletions") ?: 0L,
@@ -464,6 +464,8 @@ internal object OpenCodeSessionApi {
     private fun parseToolPartChange(part: JsonObject): OpenCodeToolPartChange {
         if (part.stringMember("type") != "tool") return OpenCodeToolPartChange(emptyList())
         val state = part.objectMember("state")
+        if (state?.stringMember("status") in setOf("error", "failed", "pending", "running"))
+            return OpenCodeToolPartChange(emptyList())
         val metadata = state?.objectMember("metadata")
         val input = state?.objectMember("input")
         val files = metadata?.get("files")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -472,11 +474,11 @@ internal object OpenCodeSessionApi {
                 val file =
                     element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
                 val filePath =
-                    file.stringMember("relativePath")?.takeIf { it.isNotBlank() }
-                        ?: file.stringMember("file")?.takeIf { it.isNotBlank() }
-                        ?: file.stringMember("filePath")?.takeIf { it.isNotBlank() }
-                        ?: input?.stringMember("path")?.takeIf { it.isNotBlank() }
-                        ?: input?.stringMember("filePath")?.takeIf { it.isNotBlank() }
+                    file.stringMember("relativePath")?.takeIf { it.isNotEmpty() }
+                        ?: file.stringMember("file")?.takeIf { it.isNotEmpty() }
+                        ?: file.stringMember("filePath")?.takeIf { it.isNotEmpty() }
+                        ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
+                        ?: input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
                 OpenCodeSnapshotFileDiff(
                     file = filePath,
                     patch = file.stringMember("patch") ?: file.stringMember("diff"),
@@ -497,8 +499,9 @@ internal object OpenCodeSessionApi {
         val filediff = metadata?.objectMember("filediff")
         if (filediff != null) {
             val path =
-                filediff.stringMember("file")?.takeIf { it.isNotBlank() }
-                    ?: input?.stringMember("filePath")?.takeIf { it.isNotBlank() }
+                filediff.stringMember("file")?.takeIf { it.isNotEmpty() }
+                    ?: input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
+                    ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
             return OpenCodeToolPartChange(
                 listOf(
                     OpenCodeSnapshotFileDiff(
@@ -511,10 +514,13 @@ internal object OpenCodeSessionApi {
                 ),
             )
         }
+        val tool = part.stringMember("name") ?: part.stringMember("tool")
+        if (tool !in setOf("write", "edit", "multiedit", "patch", "apply_patch"))
+            return OpenCodeToolPartChange(emptyList())
         val writePath =
-            input?.stringMember("filePath")?.takeIf { it.isNotBlank() }
-                ?: input?.stringMember("path")?.takeIf { it.isNotBlank() }
-                ?: metadata?.stringMember("filepath")?.takeIf { it.isNotBlank() }
+            input?.stringMember("filePath")?.takeIf { it.isNotEmpty() }
+                ?: input?.stringMember("path")?.takeIf { it.isNotEmpty() }
+                ?: metadata?.stringMember("filepath")?.takeIf { it.isNotEmpty() }
         return OpenCodeToolPartChange(emptyList(), fileHint = writePath)
     }
 

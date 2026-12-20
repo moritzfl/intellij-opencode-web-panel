@@ -47,6 +47,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeInterruptedSessionRecovery
 import de.moritzf.opencodewebpanel.features.OpenCodeLocalStorageBridge
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
+import de.moritzf.opencodewebpanel.features.OpenCodeNavigationRequests
 import de.moritzf.opencodewebpanel.features.OpenCodePermissionAutoResponder
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
@@ -188,20 +189,28 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val browserCursorEpoch = AtomicLong()
     private val serverManager = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
     private var startingNavigationAnalysis = false
+    private val pageLifecycle = OpenCodePageLifecycle()
+    private val navigationRequests =
+        OpenCodeNavigationRequests(
+            { browser.cefBrowser.url },
+            serverManager::getConnection,
+            { pageLifecycle.browserRevision },
+            { project.isDisposed || isContentDisposed() },
+            { if (serverManager.ownsProcess) serverManager.getAuthServerUrl() else null },
+        )
     private val ideNavigation =
         OpenCodeIdeNavigation(
             project,
-            browser,
+            navigationRequests,
             serverManager,
             ::openCodeProjectDirectory,
-            this,
             ::openCodeServerDirectory,
             ::isContentDisposed,
         )
     private val diffNavigation =
         OpenCodeDiffNavigation(
             project,
-            browser,
+            navigationRequests,
             serverManager,
             ::openCodeProjectDirectory,
             ::openCodeServerDirectory,
@@ -333,7 +342,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private var openProjectScriptScheduled = false
     private var panelReplacementScheduled = false
     private val documentStartInjector = OpenCodeDocumentStartInjector(browser)
-    private val pageLifecycle = OpenCodePageLifecycle()
     private var cefBrowserCreated = false
 
     // Bumps on every chunk-failure report from the injected listener; a full-load (onLoadStart)
@@ -973,7 +981,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         pageChannelsAttached = true
         openFileLinkQuery.addHandler { href ->
             if (OpenCodeSettingsState.getInstance().openFileLinksInIde)
-                ideNavigation.openFileLinkInIde(href)
+                OpenCodeServerProtocol.parseOpenFileLinkPayload(href)
+                    ?.let(ideNavigation::openFileLinkInIde)
             null
         }
         openExternalLinkQuery.addHandler { href ->

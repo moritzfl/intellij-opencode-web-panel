@@ -12,8 +12,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
@@ -21,68 +21,61 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
+import de.moritzf.opencodewebpanel.server.parseJsonObject
+import de.moritzf.opencodewebpanel.server.stringMember
 
 /**
  * Opens the IDE's native diff viewer for a diff target the user clicked without Alt/Ctrl/Cmd in the
  * OpenCode page (see `OpenCodeBrowserSnippets.buildDiffNavigationScript`). Modified clicks stay
- * with OpenCode's native UI. The page sends `messageID\nfilePath\npartID` (each optional). Chat
+ * with OpenCode's native UI. JSON preserves file names containing whitespace and newlines. Chat
  * edit/write/patch uses `partID` (`prt_…`, or a comma-joined group from newer Solid timelines) and
  * the tool parts' own patches; review/turn-summary uses `messageID` + `session.diff`. Session id
  * and directory are derived here.
  */
 internal class OpenCodeDiffNavigation(
     private val project: Project,
-    private val browser: JBCefBrowser,
+    private val navigation: OpenCodeNavigationRequests,
     private val serverManager: OpenCodeServerBackend,
     private val projectDirectory: () -> String?,
     private val serverDirectory: () -> String? = projectDirectory,
 ) {
     fun openDiff(payload: String?) {
-        val parts = (payload ?: return).split('\n')
-        val messageID = parts.getOrNull(0)?.trim()?.ifBlank { null }
-        val filePath = parts.getOrNull(1)?.trim()?.ifBlank { null }
-        val partID = parts.getOrNull(2)?.trim()?.ifBlank { null }
-        val vcsMode = parts.getOrNull(3)?.trim()?.ifBlank { null }
-        val connection = serverManager.getConnection() ?: return
-        val directory = serverDirectory()?.takeIf { it.isNotBlank() } ?: return
+        val target = parseTarget(payload) ?: return
+        val request = navigation.begin() ?: return
+        val connection = request.connection ?: return
+        val directory =
+            OpenCodeServerProtocol.routeDirectoryFromUrl(request.pageUrl)
+                ?: serverDirectory()?.takeIf { it.isNotBlank() }
+                ?: return
         val sessionID =
-            if (vcsMode != null) {
+            if (target.vcsMode != null) {
                 null
             } else {
-                OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ?: return
+                OpenCodeServerProtocol.sessionIdFromUrl(request.pageUrl) ?: return
             }
         ApplicationManager.getApplication().executeOnPooledThread {
+            if (!request.isCurrent()) return@executeOnPooledThread
             val diffs =
-                loadDiffs(
-                    connection,
-                    directory,
-                    sessionID,
-                    messageID,
-                    filePath,
-                    partID,
-                    vcsMode,
-                )
+                loadDiffs(connection, directory, sessionID, target)
                     ?: run {
                         ApplicationManager.getApplication().invokeLater {
-                            if (
-                                !project.isDisposed &&
-                                    connection.sameProcess(serverManager.getConnection())
-                            )
-                                notifyDiffLoadFailed()
+                            if (request.isCurrent()) notifyDiffLoadFailed()
                         }
                         return@executeOnPooledThread
                     }
-            val requests = diffs.mapNotNull(::buildDiffRequest)
+            if (!request.isCurrent()) return@executeOnPooledThread
+            val requests = diffs.mapNotNull { diff ->
+                createOpenCodeDiffRequest(project, diff, resolveHighlightFile(diff.file, directory))
+            }
             // Git status lists untracked files, but `git diff` omits them. Open the workspace
             // file instead of reporting that a visible Git change has no diff. A returned patch
             // that cannot be reconstructed is still a diff failure, not an untracked file.
             val untrackedFile =
-                workspaceFileFallback(vcsMode, filePath, diffs)
-                    ?.let(::resolveHighlightFile)
+                workspaceFileFallback(target.vcsMode, target.filePath, diffs)
+                    ?.let { resolveHighlightFile(it, directory) }
                     ?.takeIf { it.isValid && !it.isDirectory }
             ApplicationManager.getApplication().invokeLater {
-                if (project.isDisposed || !connection.sameProcess(serverManager.getConnection()))
-                    return@invokeLater
+                if (!request.isCurrent()) return@invokeLater
                 when {
                     requests.isNotEmpty() -> showDiffRequests(requests)
                     untrackedFile != null ->
@@ -101,11 +94,9 @@ internal class OpenCodeDiffNavigation(
         connection: OpenCodeServerConnection,
         directory: String,
         sessionID: String?,
-        messageID: String?,
-        filePath: String?,
-        partID: String?,
-        vcsMode: String?,
+        target: Target,
     ): List<OpenCodeSnapshotFileDiff>? {
+        val (messageID, filePath, partID, vcsMode) = target
         val serverUrl = connection.url
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
         if (vcsMode != null) {
@@ -119,53 +110,15 @@ internal class OpenCodeDiffNavigation(
                     wireProtocol = connection.wireProtocol,
                 )
             if (result is OpenCodeProtocolResult.Failure) return null
-            return selectDiffs((result as OpenCodeProtocolResult.Success).value, filePath)
+            return selectDiffs(
+                (result as OpenCodeProtocolResult.Success).value,
+                filePath,
+                directory = directory,
+            )
         }
         if (sessionID == null) return emptyList()
-        val partIDs = partIds(partID)
-        if (partIDs.isNotEmpty()) {
-            if (partIDs.size == 1) {
-                val partResult =
-                    OpenCodeServerProtocol.fetchToolPartChange(
-                        serverUrl,
-                        auth,
-                        directory,
-                        sessionID,
-                        partIDs.single(),
-                        wireProtocol = connection.wireProtocol,
-                    )
-                if (partResult is OpenCodeProtocolResult.Failure) return null
-                val change = (partResult as OpenCodeProtocolResult.Success).value
-                if (change.diffs.isNotEmpty()) {
-                    return resolvePartDiffs(change.diffs, filePath)
-                }
-                val hint = change.fileHint ?: return emptyList()
-                val snapshot =
-                    OpenCodeServerProtocol.fetchSessionDiffResult(
-                        serverUrl,
-                        auth,
-                        directory,
-                        sessionID,
-                        messageID,
-                        wireProtocol = connection.wireProtocol,
-                    )
-                if (snapshot is OpenCodeProtocolResult.Failure) return null
-                return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, hint)
-            }
-            val partResult =
-                OpenCodeServerProtocol.fetchToolPartChanges(
-                    serverUrl,
-                    auth,
-                    directory,
-                    sessionID,
-                    partIDs,
-                    wireProtocol = connection.wireProtocol,
-                )
-            if (partResult is OpenCodeProtocolResult.Failure) return null
-            val changes = (partResult as OpenCodeProtocolResult.Success).value
-            val direct = resolveGroupedPartDiffs(changes, filePath)
-            if (direct.isNotEmpty()) return direct
-            val snapshot =
+        fun snapshot(): List<OpenCodeSnapshotFileDiff>? {
+            val result =
                 OpenCodeServerProtocol.fetchSessionDiffResult(
                     serverUrl,
                     auth,
@@ -174,54 +127,92 @@ internal class OpenCodeDiffNavigation(
                     messageID,
                     wireProtocol = connection.wireProtocol,
                 )
-            if (snapshot is OpenCodeProtocolResult.Failure) return null
-            return resolveGroupedSnapshotDiffs(
-                (snapshot as OpenCodeProtocolResult.Success).value,
-                changes,
-                filePath,
-            )
+            return (result as? OpenCodeProtocolResult.Success)?.value
         }
-        val snapshot =
-            OpenCodeServerProtocol.fetchSessionDiffResult(
+        if (partID == null) {
+            return selectDiffs(snapshot() ?: return null, filePath, directory = directory)
+        }
+        val parts =
+            OpenCodeServerProtocol.fetchToolPartChanges(
                 serverUrl,
                 auth,
                 directory,
                 sessionID,
-                messageID,
+                partIds(partID),
                 wireProtocol = connection.wireProtocol,
             )
-        if (snapshot is OpenCodeProtocolResult.Failure) return null
-        return selectDiffs((snapshot as OpenCodeProtocolResult.Success).value, filePath)
+        val changes = (parts as? OpenCodeProtocolResult.Success)?.value ?: return null
+        // A missing user ID must never make an older write borrow the latest turn's snapshot.
+        return resolveToolDiffs(changes, filePath, directory) {
+            if (messageID == null) emptyList() else snapshot()
+        }
     }
 
+    internal data class Target(
+        val messageID: String?,
+        val filePath: String?,
+        val partID: String?,
+        val vcsMode: String?,
+    )
+
     companion object {
+        internal fun parseTarget(payload: String?): Target? {
+            val data = parseJsonObject(payload ?: return null) ?: return null
+            val message = data.stringMember("messageID") ?: return null
+            val file = data.stringMember("filePath") ?: return null
+            val part = data.stringMember("partID") ?: return null
+            val mode = data.stringMember("vcsMode") ?: return null
+            val frontend = data.stringMember("frontend") ?: return null
+            if (message.isNotEmpty() && !OpenCodeApiContract.isMessageId(message)) return null
+            if (mode !in setOf("", "working", "branch")) return null
+            if (mode.isNotEmpty() && (file.isEmpty() || message.isNotEmpty() || part.isNotEmpty()))
+                return null
+            if (part.isNotEmpty() && partIds(part).joinToString(",") != part) return null
+            if (message.isEmpty() && file.isEmpty() && part.isEmpty()) return null
+            if ('\u0000' in file) return null
+            when (frontend) {
+                "rune-summary" ->
+                    if (message.isEmpty() || file.isNotEmpty() || part.isNotEmpty()) return null
+                "rune" -> if (message.isEmpty() || file.isEmpty() || part.isEmpty()) return null
+                "rune-review",
+                "solid-review" -> if (file.isEmpty() || part.isNotEmpty()) return null
+                "" -> Unit // Solid timeline, 1.x Review, or Solid VCS
+                else -> return null
+            }
+            return Target(
+                message.ifEmpty { null },
+                file.ifEmpty { null },
+                part.ifEmpty { null },
+                mode.ifEmpty { null },
+            )
+        }
+
         /** Singular and comma-joined timeline part IDs share the existing payload field. */
         internal fun partIds(value: String?): List<String> =
             value.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
 
-        /**
-         * Group rows own several tools. Filter their combined diffs globally: applying the
-         * singleton mismatch leniency to each member could return an unrelated file.
-         */
-        internal fun resolveGroupedPartDiffs(
+        /** Keep tool order. Only a write's own path can claim a patch from its turn snapshot. */
+        internal fun resolveToolDiffs(
             changes: List<OpenCodeToolPartChange>,
             filePath: String?,
+            directory: String,
             caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
-        ): List<OpenCodeSnapshotFileDiff> =
-            selectDiffs(changes.flatMap { it.diffs }.distinct(), filePath, caseSensitive)
-
-        /** Fall back only to snapshot entries belonging to the clicked path or write hints. */
-        internal fun resolveGroupedSnapshotDiffs(
-            snapshot: List<OpenCodeSnapshotFileDiff>,
-            changes: List<OpenCodeToolPartChange>,
-            filePath: String?,
-            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
-        ): List<OpenCodeSnapshotFileDiff> {
-            val paths =
-                if (filePath != null) listOf(filePath)
-                else changes.mapNotNull { it.fileHint }.distinct()
-            if (paths.isEmpty()) return selectDiffs(snapshot, null, caseSensitive)
-            return paths.flatMap { selectDiffs(snapshot, it, caseSensitive) }.distinct()
+            loadSnapshot: () -> List<OpenCodeSnapshotFileDiff>? = { emptyList() },
+        ): List<OpenCodeSnapshotFileDiff>? {
+            val snapshot by lazy(LazyThreadSafetyMode.NONE, loadSnapshot)
+            val diffs = mutableListOf<OpenCodeSnapshotFileDiff>()
+            for (change in changes) {
+                val hint = change.fileHint
+                if (hint == null || change.diffs.isNotEmpty()) {
+                    diffs.addAll(change.diffs)
+                } else if (
+                    filePath == null || pathsEqual(hint, filePath, directory, caseSensitive)
+                ) {
+                    val files = snapshot ?: return null
+                    diffs.addAll(selectDiffs(files, hint, caseSensitive, directory))
+                }
+            }
+            return selectDiffs(diffs.distinct(), filePath, caseSensitive, directory)
         }
 
         /** Working-tree clicks whose file Git status lists but `git diff` omits. */
@@ -231,15 +222,6 @@ internal class OpenCodeDiffNavigation(
             diffs: List<OpenCodeSnapshotFileDiff>,
         ): String? = filePath?.takeIf { vcsMode == "working" && diffs.isEmpty() }
 
-        internal fun resolvePartDiffs(
-            diffs: List<OpenCodeSnapshotFileDiff>,
-            filePath: String?,
-            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
-        ): List<OpenCodeSnapshotFileDiff> {
-            if (diffs.size <= 1 || filePath == null) return diffs
-            return selectDiffs(diffs, filePath, caseSensitive)
-        }
-
         /**
          * Keeps only the requested file's diff. A path that cannot be matched yields empty — never
          * the whole turn (basename-only matching used to open the wrong sibling file).
@@ -248,55 +230,51 @@ internal class OpenCodeDiffNavigation(
             diffs: List<OpenCodeSnapshotFileDiff>,
             filePath: String?,
             caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+            directory: String = "",
         ): List<OpenCodeSnapshotFileDiff> {
             if (filePath == null) return diffs
-            val exact = diffs.filter { pathsEqual(it.file, filePath, caseSensitive) }
-            if (exact.isNotEmpty()) return exact
-            return listOfNotNull(
-                diffs.singleOrNull { matchesFile(it.file, filePath, caseSensitive) },
-            )
+            val literal = diffs.filter { it.file == filePath }
+            if (literal.isNotEmpty()) return literal
+            val exact = diffs.filter { pathsEqual(it.file, filePath, directory, caseSensitive) }
+            if (exact.map { it.file }.distinct().size > 1) return emptyList()
+            return exact
         }
 
-        /** Match a unique relative-path suffix after exact matches have been exhausted. */
-        internal fun matchesFile(
-            diffFile: String?,
-            requested: String,
-            caseSensitive: Boolean = SystemInfo.isFileSystemCaseSensitive,
+        /** A tool can report an absolute path for a relative row. Never match by suffix alone. */
+        private fun pathsEqual(
+            first: String?,
+            second: String,
+            directory: String,
+            caseSensitive: Boolean,
         ): Boolean {
-            val a = normalizePath(diffFile) ?: return false
-            val b = normalizePath(requested) ?: return false
-            if (a.isEmpty() || b.isEmpty()) return false
-            return a.endsWith("/$b", ignoreCase = !caseSensitive) ||
-                b.endsWith("/$a", ignoreCase = !caseSensitive)
+            if (first.isNullOrEmpty() || second.isEmpty()) return false
+            fun path(value: String): String {
+                val normalized = if (SystemInfo.isWindows) value.replace('\\', '/') else value
+                val base = directory.replace('\\', '/').trimEnd('/')
+                if (
+                    base.isNotEmpty() &&
+                        normalized.startsWith("$base/", ignoreCase = !caseSensitive)
+                )
+                    return normalized.substring(base.length + 1)
+                return normalized.removePrefix("./")
+            }
+            return path(first).equals(path(second), ignoreCase = !caseSensitive)
         }
-
-        private fun pathsEqual(first: String?, second: String, caseSensitive: Boolean): Boolean {
-            val a = normalizePath(first) ?: return false
-            val b = normalizePath(second) ?: return false
-            return a.equals(b, ignoreCase = !caseSensitive)
-        }
-
-        private fun normalizePath(path: String?): String? = path?.replace('\\', '/')?.trim(' ', '/')
     }
 
-    private fun buildDiffRequest(diff: OpenCodeSnapshotFileDiff): DiffRequest? =
-        createOpenCodeDiffRequest(project, diff, resolveHighlightFile(diff.file))
-
-    private fun resolveHighlightFile(filePath: String?): VirtualFile? {
-        val directory = projectDirectory()?.takeIf { it.isNotBlank() } ?: return null
+    private fun resolveHighlightFile(filePath: String?, directory: String): VirtualFile? {
         val target =
-            OpenCodeServerProtocol.resolveFileLinkWithBases(
+            OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                 filePath,
                 listOf(directory),
                 guestToHostPrefixes =
                     OpenCodeHostPaths.guestToHostPrefixes(
                         serverManager.backendId,
-                        directory,
+                        projectDirectory(),
                         OpenCodeProjectSettingsState.getInstance(project)
                             .effectiveProjectDirectory(project.basePath),
                     ),
                 home = OpenCodeHostPaths.pathHome(serverManager.backendId),
-                guessIncomplete = false,
             ) ?: return null
         return LocalFileSystem.getInstance().refreshAndFindFileByNioFile(target.path)
     }

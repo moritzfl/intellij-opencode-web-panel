@@ -3,7 +3,6 @@ package de.moritzf.opencodewebpanel.features
 import de.moritzf.opencodewebpanel.server.OpenCodeSnapshotFileDiff
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -20,38 +19,65 @@ class OpenCodeDiffNavigationTest {
         )
 
     @Test
-    fun matchesSuffixPathsUsingPlatformCaseSemantics() {
+    fun structuredReviewTargetsKeepLiteralPathsAndRejectMalformedOrConflictingFields() {
+        val json =
+            """{"messageID":"","filePath":"  dir/\n100%20 #?:.md:42 ","partID":"","vcsMode":"working","frontend":"rune-review"}"""
+        val target = checkNotNull(OpenCodeDiffNavigation.parseTarget(json))
+        assertEquals("  dir/\n100%20 #?:.md:42 ", target.filePath)
+        assertEquals("working", target.vcsMode)
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("working", "unknown")))
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(
+                json.replace(""""messageID":""", """"messageID":"msg_other"""),
+            ),
+        )
+        assertNull(
+            OpenCodeDiffNavigation.parseTarget(json.replace(""""partID":""""", """"partID":[]""")),
+        )
+        assertNull(OpenCodeDiffNavigation.parseTarget("msg_x\nfile\n\n\nrune"))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "rune-summary")))
+        assertNull(OpenCodeDiffNavigation.parseTarget(json.replace("rune-review", "other")))
+        val tool =
+            """{"messageID":"msg_turn","filePath":"src/Main.kt","partID":"call-1","vcsMode":"","frontend":"rune"}"""
+        assertEquals("call-1", OpenCodeDiffNavigation.parseTarget(tool)?.partID)
+        for (invalid in listOf("", "call-1,", "call-1,,call-2", " call-1")) {
+            assertNull(OpenCodeDiffNavigation.parseTarget(tool.replace("call-1", invalid)))
+        }
+    }
+
+    @Test
+    fun exactReviewDoesNotSelectAWhitespaceSiblingOrAUniqueSuffix() {
+        val file = diff("src/File.kt")
+        val spaced = diff("src/File.kt ")
+        val other = diff("SRC/FILE.KT")
+        val all = listOf(file, spaced, other)
+        assertEquals(
+            listOf(spaced),
+            OpenCodeDiffNavigation.selectDiffs(all, spaced.file, false),
+        )
+        assertEquals(listOf(file), OpenCodeDiffNavigation.selectDiffs(all, file.file, false))
+        assertTrue(OpenCodeDiffNavigation.selectDiffs(all, "src/file.kt", false).isEmpty())
         assertTrue(
-            OpenCodeDiffNavigation.matchesFile(
-                "packages/app/src/Main.kt",
-                "src/Main.kt",
-                caseSensitive = true,
-            ),
-        )
-        assertFalse(
-            OpenCodeDiffNavigation.matchesFile(
-                "packages/Src/Main.kt",
-                "src/main.kt",
-                caseSensitive = true,
-            ),
+            OpenCodeDiffNavigation.selectDiffs(listOf(file), "File.kt", true).isEmpty(),
         )
         assertTrue(
-            OpenCodeDiffNavigation.matchesFile(
-                "packages/Src/Main.kt",
-                "src/main.kt",
-                caseSensitive = false,
-            ),
+            OpenCodeDiffNavigation.selectDiffs(listOf(file), spaced.file, true).isEmpty(),
         )
-        assertFalse(
-            OpenCodeDiffNavigation.matchesFile(
-                "src/a/Main.kt",
-                "src/b/Main.kt",
-                caseSensitive = true,
-            ),
-        )
-        assertFalse(
-            OpenCodeDiffNavigation.matchesFile("src/Other.kt", "Main.kt", caseSensitive = true),
-        )
+    }
+
+    @Test
+    fun absoluteAndRelativePathsAreOnlyEquivalentUnderTheClickedDirectory() {
+        val change = diff("/workspace/src/Main.kt")
+        fun matching(path: String, caseSensitive: Boolean = true) =
+            OpenCodeDiffNavigation.selectDiffs(listOf(change), path, caseSensitive, "/workspace/")
+        assertEquals(listOf(change), matching("src/Main.kt"))
+        assertEquals(listOf(change), matching("./src/Main.kt"))
+        assertEquals(listOf(change), matching("src/main.kt", false))
+        assertTrue(matching("src/main.kt").isEmpty())
+        assertTrue(matching("Main.kt").isEmpty())
+        assertTrue(matching("/other/src/Main.kt").isEmpty())
+        assertTrue(matching("/src/Main.kt").isEmpty())
+        assertTrue(matching("workspace/src/Main.kt").isEmpty())
     }
 
     @Test
@@ -147,84 +173,76 @@ class OpenCodeDiffNavigationTest {
 
         assertEquals(
             listOf(first, other, second),
-            OpenCodeDiffNavigation.resolveGroupedPartDiffs(changes, null, caseSensitive = true),
+            OpenCodeDiffNavigation.resolveToolDiffs(
+                changes,
+                null,
+                "/workspace",
+                caseSensitive = true,
+            ),
         )
         assertEquals(
             listOf(first, second),
-            OpenCodeDiffNavigation.resolveGroupedPartDiffs(
+            OpenCodeDiffNavigation.resolveToolDiffs(
                 changes,
                 "src/A.kt",
+                "/workspace",
                 caseSensitive = true,
             ),
         )
         assertEquals(
             listOf(other),
-            OpenCodeDiffNavigation.resolveGroupedPartDiffs(
+            OpenCodeDiffNavigation.resolveToolDiffs(
                 changes,
                 "src/B.kt",
+                "/workspace",
                 caseSensitive = true,
             ),
         )
         assertEquals(
             emptyList<OpenCodeSnapshotFileDiff>(),
-            OpenCodeDiffNavigation.resolveGroupedPartDiffs(
+            OpenCodeDiffNavigation.resolveToolDiffs(
                 listOf(OpenCodeToolPartChange(listOf(first))),
                 "src/missing.kt",
+                "/workspace",
                 caseSensitive = true,
             ),
         )
     }
 
     @Test
-    fun groupedSnapshotFallbackUsesOnlyClickedPathOrWriteHints() {
+    fun groupedSnapshotFallbackRequiresAnOwnedWriteAndPreservesToolOrder() {
         val a = diff("src/A.kt")
         val b = diff("src/B.kt")
         val snapshot = listOf(a, b)
-        val writes = listOf(OpenCodeToolPartChange(emptyList(), fileHint = "src/B.kt"))
-
-        assertEquals(
-            listOf(b),
-            OpenCodeDiffNavigation.resolveGroupedSnapshotDiffs(
-                snapshot,
-                writes,
-                null,
-                caseSensitive = true,
-            ),
-        )
-        assertEquals(
-            emptyList<OpenCodeSnapshotFileDiff>(),
-            OpenCodeDiffNavigation.resolveGroupedSnapshotDiffs(
-                snapshot,
-                writes,
-                "src/missing.kt",
-                caseSensitive = true,
-            ),
-        )
+        val writes = listOf(OpenCodeToolPartChange(emptyList(), fileHint = "/workspace/src/B.kt"))
+        val direct = diff("src/C.kt")
+        val mixed = listOf(OpenCodeToolPartChange(listOf(direct))) + writes
+        var loads = 0
+        fun resolve(changes: List<OpenCodeToolPartChange>, path: String?) =
+            OpenCodeDiffNavigation.resolveToolDiffs(changes, path, "/workspace", true) {
+                loads++
+                snapshot
+            }
+        assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), resolve(emptyList(), a.file))
+        assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), resolve(mixed, a.file))
+        assertEquals(emptyList<OpenCodeSnapshotFileDiff>(), resolve(writes, "B.kt"))
+        assertEquals(listOf(direct), resolve(mixed, direct.file))
+        assertEquals(0, loads)
+        assertEquals(listOf(b), resolve(mixed, b.file))
+        assertEquals(listOf(direct, b), resolve(mixed + writes, null))
+        assertEquals(2, loads)
+        assertNull(OpenCodeDiffNavigation.resolveToolDiffs(writes, null, "/workspace") { null })
     }
 
     @Test
-    fun resolvePartDiffsKeepsSingleFileAndFiltersMultiFile() {
+    fun aSingleToolPatchCannotProvideALineOrADiffForADifferentFile() {
         val a = diff("src/A.kt")
         val b = diff("src/B.kt")
-        assertEquals(
-            listOf(a),
-            OpenCodeDiffNavigation.resolvePartDiffs(
-                listOf(a),
-                "src/other.kt",
-                caseSensitive = true,
-            ),
-        )
-        assertEquals(
-            listOf(a, b),
-            OpenCodeDiffNavigation.resolvePartDiffs(listOf(a, b), null, caseSensitive = true),
-        )
-        assertEquals(
-            listOf(b),
-            OpenCodeDiffNavigation.resolvePartDiffs(listOf(a, b), "src/B.kt", caseSensitive = true),
-        )
+        val tool = listOf(OpenCodeToolPartChange(listOf(a)))
+        assertEquals(listOf(a), OpenCodeDiffNavigation.resolveToolDiffs(tool, null, "/workspace"))
         assertEquals(
             emptyList<OpenCodeSnapshotFileDiff>(),
-            OpenCodeDiffNavigation.resolvePartDiffs(listOf(a, b), "src/C.kt", caseSensitive = true),
+            OpenCodeDiffNavigation.resolveToolDiffs(tool, b.file, "/workspace") { listOf(b) },
         )
     }
 }
