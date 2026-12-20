@@ -264,7 +264,7 @@ try {
   }
   const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
   if (identity && !rune) suites.push('solid-review');
-  if (!rune) suites.push('solid-compact');
+  if (!rune) suites.push('solid-compact', 'solid-gestures');
   const helpers = [];
   if (navigationWorkspace) {
     for (const [name, file] of [['paintedLinks', 'canvas-links'], ['buttonPoint', 'button-point']]) {

@@ -342,12 +342,8 @@ class OpenCodeNavigationScriptsTest {
                 enabled = true,
                 openDiffCallback = "callback(diffTarget)",
             )!!
-        assertTrue(diff.contains("!hasNativeModifier(event)"))
-        assertTrue(diff.contains("event.type === 'click' || event.isPrimary !== false"))
-        assertTrue(diff.contains("pointer.modified || hasNativeModifier(event)"))
         assertTrue(diff.contains("window.addEventListener('click'"))
-        assertTrue(diff.contains("const noteDiffPointer"))
-        assertFalse(diff.contains("let handledPointer"))
+        assertTrue(diff.contains("trackLocalPointer(resolveDiffTarget, sameDiffTarget)"))
         assertTrue(diff.contains("a[data-local-link], a[href], code"))
 
         val external =
@@ -368,6 +364,12 @@ class OpenCodeNavigationScriptsTest {
                 "event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey",
             ),
         )
-        assertTrue(code.contains("event.button !== 0"))
+        for (handler in listOf(script, code, diff)) {
+            assertTrue(handler.contains("event.button !== 0"))
+            assertTrue(handler.contains("event.isPrimary === false"))
+            assertTrue(handler.contains("trackLocalPointer("))
+            assertTrue(handler.contains("trackSolidPointer"))
+            assertTrue(handler.contains("pointercancel"))
+        }
     }
 }

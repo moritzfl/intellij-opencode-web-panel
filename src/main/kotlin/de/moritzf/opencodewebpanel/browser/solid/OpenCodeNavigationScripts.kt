@@ -45,40 +45,83 @@ internal object OpenCodeNavigationScripts {
         """
 
     /**
-     * Preserve modifier intent until click without stopping pointer events on prose or controls.
+     * One gesture contract for Solid code, files and diffs. Only tree rows isolate pointer events.
      */
     @Language("JavaScript")
     private const val LOCAL_POINTER_JS =
         """
-              const trackLocalPointer = (resolve) => {
-                let pointer = null;
-                const modified = event => event.altKey || event.ctrlKey || event.metaKey;
-                const matches = event => pointer && (event.pointerId == null ||
-                  pointer.id == null || pointer.id === event.pointerId);
-                window.addEventListener('pointerdown', event => {
-                  pointer = { id: event.pointerId, route: location.href, target: resolve(event),
-                    revision: linkIntent.sessionRevision,
-                    native: modified(event) || event.isPrimary === false || event.button !== 0 ||
-                      event.defaultPrevented };
-                }, true);
-                const note = event => {
-                  if (matches(event) && (modified(event) || event.isPrimary === false ||
-                      event.type === 'pointercancel')) pointer.native = true;
-                };
-                window.addEventListener('pointermove', note, true);
-                window.addEventListener('pointerup', note, true);
-                window.addEventListener('pointercancel', note, true);
-                window.addEventListener('blur', () => { if (pointer) pointer.native = true; });
-                return (event, target) => {
-                  if (event.type === 'keydown' || (event.type === 'click' &&
-                      event.detail === 0 && !event.pointerType)) return true;
-                  const accepted = matches(event) && !pointer.native && pointer.route === location.href &&
-                    pointer.revision === linkIntent.sessionRevision &&
-                    pointer.target?.element === target.element && pointer.target?.href === target.href;
-                  if (event.type === 'click') pointer = null;
-                  return accepted;
-                };
+              const messageIdOf = node => node?.closest?.('[data-message-id]')?.getAttribute('data-message-id') || '';
+              const partIdOf = node => {
+                const el = node?.closest?.('[data-timeline-part-id], [data-timeline-part-ids]');
+                return el ? (el.getAttribute('data-timeline-part-id') || el.getAttribute('data-timeline-part-ids') || '') : '';
               };
+              const hasNativeModifier = event => event.altKey || event.ctrlKey || event.metaKey;
+              const sameLocalTarget = (a, b) => a.element === b.element && a.element?.isConnected &&
+                ['href', 'label', 'adjacent', 'literal', 'markdown', 'directory', 'sidebar', 'review'].every(k => a[k] === b[k]);
+              // Install before any handler can stop propagation. Each enabled integration
+              // records its own destination, but all observe and retire the same press.
+              const trackLocalPointer = linkIntent.trackSolidPointer ||= (() => {
+                let pointer = null;
+                const handlers = new Map(), clicks = new WeakMap();
+                const matches = (press, event) => press && (event.pointerId == null ||
+                  press.id == null || press.id === event.pointerId);
+                const current = (press, resolve, target) => {
+                  const start = press?.targets.get(resolve);
+                  return start && target && !press.native && press.route === location.href &&
+                    press.revision === linkIntent.sessionRevision && start.message === messageIdOf(target.element) &&
+                    start.part === partIdOf(target.element) && handlers.get(resolve)(start.target, target);
+                };
+                window.addEventListener('pointerdown', event => {
+                  pointer = { id: event.pointerId, route: location.href, targets: new Map(),
+                    revision: linkIntent.sessionRevision,
+                    native: hasNativeModifier(event) || event.isPrimary === false || event.button !== 0 ||
+                      event.defaultPrevented };
+                  if (pointer.native) return;
+                  for (const resolve of handlers.keys()) {
+                    const target = resolve(event);
+                    if (target) pointer.targets.set(resolve, {
+                      target, message: messageIdOf(target.element), part: partIdOf(target.element),
+                    });
+                  }
+                }, true);
+                window.addEventListener('pointermove', event => {
+                  if (matches(pointer, event) && (hasNativeModifier(event) || event.isPrimary === false)) pointer.native = true;
+                }, true);
+                window.addEventListener('pointerup', event => {
+                  if (!matches(pointer, event)) return;
+                  pointer.native ||= hasNativeModifier(event) || event.isPrimary === false || event.button !== 0;
+                  if (pointer.native) return;
+                  for (const [resolve, start] of pointer.targets) {
+                    start.released = current(pointer, resolve, resolve(event));
+                  }
+                }, true);
+                window.addEventListener('pointercancel', event => {
+                  if (matches(pointer, event)) pointer = null;
+                }, true);
+                // Blur on a child control must not cancel an otherwise valid press.
+                window.addEventListener('blur', () => { pointer = null; });
+                window.addEventListener('dragstart', () => { pointer = null; }, true);
+                window.addEventListener('keydown', event => {
+                  if (['Tab', 'Enter', ' ', 'Escape'].includes(event.key)) pointer = null;
+                  else if (pointer && hasNativeModifier(event)) pointer.native = true;
+                }, true);
+                window.addEventListener('click', event => {
+                  if (pointer) clicks.set(event, pointer);
+                  pointer = null;
+                }, true);
+                return (resolve, same = sameLocalTarget) => {
+                  handlers.set(resolve, same);
+                  return (event, target) => {
+                    if (event.type === 'keydown') return true;
+                    if (event.type !== 'click') return matches(pointer, event) && current(pointer, resolve, target);
+                    const press = clicks.get(event);
+                    // An independent keyboard click has no pointer. During a modified press
+                    // even a synthetic detail-zero click must stay native.
+                    if (event.detail === 0 && !event.pointerType) return !press || current(press, resolve, target);
+                    return matches(press, event) && press.targets.get(resolve)?.released && current(press, resolve, target);
+                  };
+                };
+              })();
         """
 
     fun buildExternalLinkHandlerScript(enabled: Boolean, openExternalCallback: String?): String? {
@@ -296,7 +339,7 @@ internal object OpenCodeNavigationScripts {
               const codeTarget = (event) => {
                 const code = event.target?.closest?.('code') || codeBesideLocator(event);
                 const ref = (!inOutput(event.target) && code && extractRef(code)) || fileLocAtEvent(event);
-                return { element: code || event.target, href: ref };
+                return ref ? { element: code || event.target, href: ref } : null;
               };
               const plainCodePointer = trackLocalPointer(codeTarget);
               document.addEventListener('click', (event) => {
@@ -304,7 +347,7 @@ internal object OpenCodeNavigationScripts {
                     (typeof event.button === 'number' && event.button !== 0)) return;
                 if (window.getSelection()?.isCollapsed === false) return;
                 const target = codeTarget(event);
-                const ref = target.href;
+                const ref = target?.href;
                 if (!ref || !plainCodePointer(event, target)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
@@ -490,11 +533,8 @@ internal object OpenCodeNavigationScripts {
                 const rawHref = reviewV2Href || localHref || link?.getAttribute('href');
                 if (!rawHref || (link && !isLocalFileLink(rawHref, !!localHref))) return null;
                 const element = reviewV2Href ? target.closest(reviewV2FileButtonSelector) : link;
-                return { element, href: rawHref, literal: !!reviewV2Href, markdown: !!link };
-              };
-              const partIdOf = (node) => {
-                const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
-                return el ? (el.getAttribute('data-timeline-part-id') || el.getAttribute('data-timeline-part-ids') || '') : '';
+                return { element, href: rawHref, literal: !!reviewV2Href, markdown: !!link,
+                  label: link?.textContent, adjacent: locatorAtStart.exec(link?.nextSibling?.nodeValue || '')?.[1] || '' };
               };
               const insertToolOpenIcons = (roots) => {
                 for (const root of roots) {
@@ -613,7 +653,7 @@ internal object OpenCodeNavigationScripts {
                 const link = resolved.element;
                 if (link?.matches('a[data-local-link]')) {
                   const href = resolved.href;
-                  const adjacent = locatorAtStart.exec(link.nextSibling?.nodeValue || '')?.[1] || '';
+                  const adjacent = resolved.adjacent;
                   const deliver = target => openFileInIde(target + (locatorAtEnd.test(target) ? '' : adjacent), '', false, true);
                   const part = partIdOf(link);
                   const owner = /^(msg_[\w-]+):text:(0|[1-9]\d*)$/.exec(part);
@@ -621,10 +661,10 @@ internal object OpenCodeNavigationScripts {
                   if (owner && session) {
                     const current = linkIntent.generation;
                     const route = location.href;
-                    const label = link.textContent;
+                    const label = resolved.label, message = messageIdOf(link);
                     originalHref(href, label, session, owner[1], owner[2]).catch(() => href).then(target => {
                       if (current === linkIntent.generation && link.isConnected && location.href === route &&
-                          partIdOf(link) === part && link.textContent === label &&
+                           messageIdOf(link) === message && partIdOf(link) === part && link.textContent === label &&
                           link.getAttribute('data-local-link') === href &&
                           (locatorAtStart.exec(link.nextSibling?.nodeValue || '')?.[1] || '') === adjacent) deliver(target);
                     });
@@ -677,15 +717,8 @@ internal object OpenCodeNavigationScripts {
               $$LINK_INTENT_JS
               $$TREE_ROW_JS
               $$REVIEW_ROW_JS
+              $$LOCAL_POINTER_JS
               const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '');
-              const messageIdOf = (node) => {
-                const el = node && node.closest ? node.closest('[data-message-id]') : null;
-                return el ? (el.getAttribute('data-message-id') || '') : '';
-              };
-              const partIdOf = (node) => {
-                const el = node && node.closest ? node.closest('[data-timeline-part-id], [data-timeline-part-ids]') : null;
-                return el ? (el.getAttribute('data-timeline-part-id') || el.getAttribute('data-timeline-part-ids') || '') : '';
-              };
               const pathFrom = (root, dirSel, nameSel) => {
                 if (!root || !root.querySelector) return '';
                 const dir = clean(root.querySelector(dirSel)?.textContent);
@@ -693,19 +726,9 @@ internal object OpenCodeNavigationScripts {
                 if (!name) return '';
                 return dir ? dir.replace(/[\\/]?$/, '/') + name : name;
               };
-              const hasNativeModifier = (event) => event.altKey || event.ctrlKey || event.metaKey;
-              const isDiffGesture = (event) => !hasNativeModifier(event) &&
-                (event.type === 'click' || event.isPrimary !== false) &&
-                (typeof event.button !== 'number' || event.button === 0);
-              // Track pointer evidence passively. Physical delivery requires the same live route,
-              // node and resolved destination; keyboard activation remains independent.
-              let diffPointer = null;
-              const diffEventNode = (event) => treeRow(event)?.element ||
-                (event.target?.nodeType === 1 ? event.target : event.target?.parentElement || null);
               const sameDiffTarget = (first, second) => {
-                if (!!first !== !!second) return false;
-                if (!first) return true;
-                return ['messageID', 'filePath', 'partID', 'frontend'].every(key =>
+                return !!second && sameDiffNode(first.element, second.element) &&
+                  ['messageID', 'filePath', 'partID', 'frontend'].every(key =>
                   (first[key] || '') === (second[key] || '')) &&
                   ['scope', 'trigger', 'picked', 'label'].every(key => first.review?.[key] === second.review?.[key]);
               };
@@ -714,36 +737,6 @@ internal object OpenCodeNavigationScripts {
                 return !!first && !!second && first.isConnected && second.isConnected &&
                   (first.contains(second) || second.contains(first));
               };
-              const noteDiffPointer = (event) => {
-                if (event.type === 'pointerdown') {
-                  diffPointer = {
-                    pointerId: event.pointerId, route: location.href, revision: linkIntent.sessionRevision,
-                    node: diffEventNode(event), target: resolveDiffTarget(event),
-                    modified: hasNativeModifier(event) || event.isPrimary === false ||
-                      (typeof event.button === 'number' && event.button !== 0),
-                    cancelled: event.defaultPrevented,
-                  };
-                  return;
-                }
-                if (!diffPointer || (diffPointer.pointerId != null && event.pointerId != null &&
-                    diffPointer.pointerId !== event.pointerId)) return;
-                diffPointer.modified = diffPointer.modified || hasNativeModifier(event) ||
-                  (event.type !== 'click' && event.isPrimary === false) ||
-                  (event.type !== 'pointermove' && typeof event.button === 'number' && event.button !== 0);
-                if (event.type === 'pointercancel') diffPointer.cancelled = true;
-              };
-              window.addEventListener('pointerdown', noteDiffPointer, true);
-              window.addEventListener('pointermove', noteDiffPointer, true);
-              window.addEventListener('pointerup', noteDiffPointer, true);
-              window.addEventListener('pointercancel', noteDiffPointer, true);
-              // Blur does not bubble: without capture this is window blur, not an accordion or
-              // button losing focus during an otherwise valid pointer sequence.
-              window.addEventListener('blur', () => {
-                if (diffPointer) diffPointer.cancelled = true;
-              });
-              window.addEventListener('keydown', (event) => {
-                if (event.key === 'Tab' || event.key === 'Enter' || event.key === ' ') diffPointer = null;
-              }, true);
               $${OpenCodeSolidReview.buildScript(version)}
               const changesSidebarOf = (node) => {
                 if (!node || !node.closest) return null;
@@ -768,7 +761,7 @@ internal object OpenCodeNavigationScripts {
               // there is no GET-by-part, so the JVM pages session.messages to find it.
               // Changes: Git/Branch use vcs.diff; Last turn uses session.diff.
               // Files tab file-tree rows are not diffs — file-link opens them.
-              const resolveDiffTarget = (event) => {
+              const diffDestination = (event) => {
                 const start = event.target;
                 if (!start || !start.closest) return null;
                 // Links and code references have their own default IDE handlers. Plain prose is
@@ -790,7 +783,7 @@ internal object OpenCodeNavigationScripts {
                   const path = tree?.href || reviewFilePath(start);
                   if (!path) return null;
                   const review = reviewSource(changesSidebar);
-                  return review ? { filePath: path, frontend: 'solid-review', review } : null;
+                  return review ? { element: tree?.element || start, filePath: path, frontend: 'solid-review', review } : null;
                 }
                 const turnRow = start.closest('[data-slot="session-turn-diff-trigger"]');
                 if (turnRow) return { messageID: messageIdOf(turnRow), filePath: pathFrom(turnRow, '[data-slot="session-turn-diff-directory"]', '[data-slot="session-turn-diff-filename"]'), partID: '' };
@@ -806,6 +799,12 @@ internal object OpenCodeNavigationScripts {
                 if (indicator) return { messageID: messageIdOf(indicator), filePath: '', partID: '' };
                 return null;
               };
+              const resolveDiffTarget = event => {
+                const target = diffDestination(event);
+                if (target) target.element ||= event.target;
+                return target;
+              };
+              const plainDiffPointer = trackLocalPointer(resolveDiffTarget, sameDiffTarget);
               // Resolve only at click time. This keeps modifier transitions and canceled pointers
               // from emitting an early IDE request, and lets the structural resolver reject stale
               // targets before any native click duplicate is suppressed.
@@ -821,31 +820,10 @@ internal object OpenCodeNavigationScripts {
                 }
               };
               window.addEventListener('click', (event) => {
-                const keyboardClick = event.detail === 0 && !event.pointerType;
-                const pointer = diffPointer;
+                if (event.defaultPrevented || hasNativeModifier(event) ||
+                    (typeof event.button === 'number' && event.button !== 0)) return;
                 const target = resolveDiffTarget(event);
-                if (pointer) {
-                  const matching = pointer.route === location.href && pointer.revision === linkIntent.sessionRevision &&
-                    (pointer.pointerId == null || event.pointerId == null ||
-                      pointer.pointerId === event.pointerId) &&
-                    sameDiffNode(pointer.node, diffEventNode(event)) &&
-                    sameDiffTarget(pointer.target, target);
-                  if (!matching) {
-                    diffPointer = null;
-                    return;
-                  }
-                  if (pointer.modified || hasNativeModifier(event) ||
-                      (typeof event.button === 'number' && event.button !== 0) ||
-                      (!keyboardClick && pointer.cancelled)) {
-                    diffPointer = null;
-                    return;
-                  }
-                } else if (!keyboardClick) {
-                  // A physical click without its pointer-down evidence is not a fresh IDE gesture.
-                  return;
-                }
-                diffPointer = null;
-                if (event.defaultPrevented || !isDiffGesture(event) || !target) return;
+                if (!target || !plainDiffPointer(event, target)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation();
                 if (!target.review) return deliverDiff(target);
@@ -853,9 +831,9 @@ internal object OpenCodeNavigationScripts {
                 // and re-resolve its current path after the session and VCS reads.
                 const generation = linkIntent.generation, nodes = event.composedPath();
                 const source = { target: event.target, composedPath: () => nodes };
-                const node = diffEventNode(source);
+                const node = target.element;
                 const current = () => generation === linkIntent.generation && node?.isConnected &&
-                  node.getClientRects().length && node === diffEventNode(source) &&
+                  node.getClientRects().length &&
                   sameDiffTarget(target, resolveDiffTarget(source));
                 resolveReview(target.review, current, target.filePath).then(review => {
                   if (review && current()) deliverDiff(target, review);

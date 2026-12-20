@@ -114,6 +114,14 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version, 
     await expanded(true);
     await name.click({ modifiers: ['Alt'] });
     await expanded(false);
+    await name.hover();
+    await page.mouse.down();
+    await page.keyboard.press('Alt');
+    await page.mouse.up();
+    await expanded(true);
+    assert((await counts()).join() === '1,1', 'A modifier released before pointerup also opened an IDE diff');
+    await name.click({ modifiers: ['Alt'] });
+    await expanded(false);
     step = 'ambiguous row';
     const ignored = await trigger.evaluate(button => {
       const key = button.getAttribute('data-key');
