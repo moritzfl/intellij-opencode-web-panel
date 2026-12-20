@@ -338,14 +338,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                         )
                     assertTrue(pasteHandler.isResultChannelAvailable())
                     pasteHandler.install()
-                    OpenCodeBrowserShortcutHandler(
-                            it,
-                            backend,
-                            disposable.disposable,
-                            pasteHandler::paste,
-                            {},
-                        )
-                        .install()
+                    OpenCodeBrowserShortcutHandler(it, backend, disposable.disposable)
+                        .install(pasteHandler::paste, {})
                     menu = OpenCodeBrowserContextMenuHandler(pasteHandler::paste)
                     it.jbCefClient.addContextMenuHandler(menu, it.cefBrowser)
                 },

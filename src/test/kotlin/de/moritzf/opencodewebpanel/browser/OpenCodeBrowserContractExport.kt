@@ -2,11 +2,11 @@ package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.GsonBuilder
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserShortcutHandler
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -15,18 +15,11 @@ object OpenCodeBrowserContractExport {
     @JvmStatic
     fun main(args: Array<String>) {
         val (directory, origin, output) = args
-        /**
-         * The plugin's real dispatch script for one command, using the production keybind
-         * resolution (so an audit can never drift from what ships).
-         */
-        fun dispatch(command: OpenCodeBrowserCommand, requiredPageUrl: String? = null): String? {
-            val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
-            return OpenCodeBrowserSnippets.buildShortcutDispatchScript(
-                keybinds.newLayout,
-                keybinds.classic,
-                requiredPageUrl,
-            )
-        }
+        fun commands(frontend: OpenCodeFrontend) =
+            OpenCodeBrowserCommand.entries.associate { command ->
+                command.intellijActionID.substringAfterLast('.') to
+                    frontend.shortcuts.buildDispatchScript(command)
+            }
         val snippets =
             mapOf(
                 "seed" to OpenCodeSolidFrontend.storage.buildOpenProjectScript(directory, origin),
@@ -258,7 +251,10 @@ object OpenCodeBrowserContractExport {
                         wireProtocol = OpenCodeWireProtocol.V2_CLI,
                     ),
                 "sharedAutoAcceptDispatch" to
-                    dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "FIXTURE_URL"),
+                    OpenCodeSolidFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                        "FIXTURE_URL",
+                    ),
                 "autoAcceptState" to
                     OpenCodeSolidFrontend.storage.buildAutoAcceptStateScript(
                         "window.__states.push(state)",
@@ -269,23 +265,8 @@ object OpenCodeBrowserContractExport {
                         "window.__states.push(state)",
                         projectID = "FIXTURE_PROJECT_ID",
                     ),
-                "commands" to
-                    OpenCodeBrowserCommand.entries.associate { command ->
-                        command.intellijActionID.substringAfterLast('.') to dispatch(command)
-                    },
-                "runeCommands" to
-                    OpenCodeBrowserCommand.entries.associate { command ->
-                        val bindings =
-                            command.newLayoutBindings.map { binding ->
-                                val commandID =
-                                    if (command == OpenCodeBrowserCommand.CANCEL_OR_STOP)
-                                        "prompt.stop"
-                                    else binding.commandID
-                                commandID to binding.defaultKeybind
-                            }
-                        command.intellijActionID.substringAfterLast('.') to
-                            OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(bindings)
-                    },
+                "commands" to commands(OpenCodeSolidFrontend),
+                "runeCommands" to commands(OpenCodeRuneFrontend),
             )
         val target = Path.of(output)
         Files.createDirectories(target.parent)

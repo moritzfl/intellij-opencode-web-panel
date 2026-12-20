@@ -10,6 +10,7 @@ import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRuntimeMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OPEN_CODE_TOOL_WINDOW_ID
@@ -21,10 +22,8 @@ import de.moritzf.opencodewebpanel.server.SharedOpenCodeServerManager
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.toolWindow.OPEN_CODE_RESET_ZOOM_ACTION_ID
-import de.moritzf.opencodewebpanel.toolWindow.OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID
 import de.moritzf.opencodewebpanel.toolWindow.OPEN_CODE_ZOOM_IN_ACTION_ID
 import de.moritzf.opencodewebpanel.toolWindow.OPEN_CODE_ZOOM_OUT_ACTION_ID
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowFactoryImpl
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
@@ -269,7 +268,11 @@ class OpenCodePluginTest : BasePlatformTestCase() {
             if (SystemInfo.isMac) InputEvent.META_DOWN_MASK else InputEvent.CTRL_DOWN_MASK
         val ideSideDefaults =
             listOf(
-                Triple(OPEN_CODE_TOGGLE_AUTO_ACCEPT_ACTION_ID, KeyEvent.VK_S, alt or shift),
+                Triple(
+                    OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT.intellijActionID,
+                    KeyEvent.VK_S,
+                    alt or shift,
+                ),
                 Triple("OpenCodeWebPanel.ToggleReviewPanel", KeyEvent.VK_H, alt),
                 Triple("OpenCodeWebPanel.JumpToMessage", KeyEvent.VK_I, alt),
                 Triple("OpenCodeWebPanel.SearchSessions", KeyEvent.VK_1, alt),

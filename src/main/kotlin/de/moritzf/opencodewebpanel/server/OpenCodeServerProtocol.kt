@@ -206,28 +206,25 @@ internal object OpenCodeServerProtocol {
         return runCatching { URI(text).rawPathWithQuery() }.getOrNull()
     }
 
+    /** Preserve duplicate keys so route consumers can reject ambiguous session or directory IDs. */
+    internal fun queryParameters(uri: URI): List<Pair<String, String>> =
+        uri.rawQuery
+            ?.split('&')
+            ?.map { parameter ->
+                URLDecoder.decode(parameter.substringBefore('='), StandardCharsets.UTF_8) to
+                    URLDecoder.decode(parameter.substringAfter('=', ""), StandardCharsets.UTF_8)
+            }
+            .orEmpty()
+
     fun routeDirectoryFromUrl(frameUrl: String?): String? {
         if (frameUrl.isNullOrBlank()) return null
         return try {
             val uri = URI(frameUrl)
             if (uri.rawPath.orEmpty().trimEnd('/').isEmpty()) {
-                val parameters =
-                    uri.rawQuery.orEmpty().split('&').map { parameter ->
-                        val name =
-                            URLDecoder.decode(
-                                parameter.substringBefore('='),
-                                StandardCharsets.UTF_8,
-                            )
-                        val value =
-                            URLDecoder.decode(
-                                parameter.substringAfter('=', ""),
-                                StandardCharsets.UTF_8,
-                            )
-                        name to value
+                val directories =
+                    queryParameters(uri).filter {
+                        it.first == "directory" || it.first == "location[directory]"
                     }
-                val directories = parameters.filter {
-                    it.first == "directory" || it.first == "location[directory]"
-                }
                 if (directories.size == 1) {
                     return directories.single().second.takeIf(::looksLikeAbsoluteFilesystemPath)
                 }
@@ -322,23 +319,7 @@ internal object OpenCodeServerProtocol {
     private fun runeQueryRoute(url: String?): RuneQueryRoute? {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         if (uri.rawPath.orEmpty().trimEnd('/').isNotEmpty()) return null
-        val parameters =
-            runCatching {
-                uri.rawQuery.orEmpty().split('&').map { parameter ->
-                    val name =
-                        URLDecoder.decode(
-                            parameter.substringBefore('='),
-                            StandardCharsets.UTF_8,
-                        )
-                    val value =
-                        URLDecoder.decode(
-                            parameter.substringAfter('=', ""),
-                            StandardCharsets.UTF_8,
-                        )
-                    name to value
-                }
-            }
-                .getOrNull() ?: return null
+        val parameters = runCatching { queryParameters(uri) }.getOrNull() ?: return null
         val session =
             parameters.singleOrNull { it.first == "session" }?.second?.takeIf(::isSessionId)
                 ?: return null

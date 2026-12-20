@@ -1,14 +1,12 @@
 package de.moritzf.opencodewebpanel.browser
 
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
-import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneShortcutScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeAppearanceScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeClipboardScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeRecoveryScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
-import de.moritzf.opencodewebpanel.browser.solid.OpenCodeNavigationScripts
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -24,6 +22,14 @@ internal object OpenCodeBrowserSnippets {
     fun frontend(version: String?): OpenCodeFrontend =
         if (OpenCodeServerProtocol.isRuneWebUi(version)) OpenCodeRuneFrontend
         else OpenCodeSolidFrontend
+
+    /** Synthetic shortcuts and permission commands require a positively identified client. */
+    fun knownFrontend(version: String?): OpenCodeFrontend? =
+        version?.takeIf { OpenCodeServerProtocol.parseOpenCodeVersion(it) != null }?.let(::frontend)
+
+    /** While identity is unknown, remember any settings visit that could invalidate a keymap. */
+    fun isSettingsRoute(frontend: OpenCodeFrontend?, url: String?): Boolean =
+        (frontend ?: OpenCodeRuneFrontend).shortcuts.isSettingsRoute(url)
 
     /**
      * Maps a CSS cursor computed value to the closest AWT predefined cursor type. Custom `url(...)`
@@ -44,24 +50,6 @@ internal object OpenCodeBrowserSnippets {
 
     fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? =
         OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(openStorageCallback)
-
-    /** Dispatches a remapped IntelliJ action through OpenCode's current page-local command map. */
-    fun buildShortcutDispatchScript(
-        newLayoutKeybinds: List<String>,
-        classicKeybinds: List<String>,
-        requiredPageUrl: String? = null,
-    ): String? =
-        OpenCodeNavigationScripts.buildShortcutDispatchScript(
-            newLayoutKeybinds,
-            classicKeybinds,
-            requiredPageUrl,
-        )
-
-    /** Dispatches through Rune's live keymap instead of Solid's layout-specific chord lists. */
-    fun buildRuneShortcutDispatchScript(
-        bindings: List<Pair<String?, String>>,
-        requiredPageUrl: String? = null,
-    ): String = OpenCodeRuneShortcutScripts.buildShortcutDispatchScript(bindings, requiredPageUrl)
 
     /**
      * Gives the SPA's `/global/event` reader the stall detection it does not have, so a socket the

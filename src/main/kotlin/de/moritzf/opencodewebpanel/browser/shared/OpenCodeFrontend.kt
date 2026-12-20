@@ -6,6 +6,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 internal interface OpenCodeFrontend {
     val layout: OpenCodeLayoutScripts?
     val storage: OpenCodeStorageScripts
+    val shortcuts: OpenCodeShortcutScripts
 
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 

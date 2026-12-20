@@ -29,6 +29,8 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
@@ -245,42 +247,48 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private var foreignSessionNotification: Notification? = null
     // Rune applies keymap edits immediately but persists them behind. Keep synthetic dispatch
     // blocked after Settings until a full document load provides a flush/rehydration boundary.
-    @Volatile private var runeSettingsBarrier = false
-    @Volatile private var runeSettingsOpenedRevision = -1L
-    private val runeFrontendLock = Any()
-    @Volatile private var runeFrontendBackendId: String? = null
-    @Volatile private var lastFrontendVersion: String? = null
+    @Volatile private var settingsBarrier = false
+    private var settingsOpenedRevision = -1L
+    private val frontendLock = Any()
+    private var frontendBackendId: String? = null
+    private var lastFrontend: OpenCodeFrontend? = null
+    private val shortcutHandler =
+        OpenCodeBrowserShortcutHandler(
+            browser,
+            serverManager,
+            this,
+            settingsBarrier = { settingsBarrier },
+            cachedFrontend = ::knownFrontend,
+        )
 
     /** Last known frontend identity; null means unknown, never automatically Solid. */
-    private fun knownFrontendVersion(): String? =
-        synchronized(runeFrontendLock) {
+    private fun knownFrontend(): OpenCodeFrontend? =
+        synchronized(frontendLock) {
             val backendId = serverManager.backendId
-            if (runeFrontendBackendId != backendId) {
-                runeFrontendBackendId = backendId
-                lastFrontendVersion = null
+            if (frontendBackendId != backendId) {
+                frontendBackendId = backendId
+                lastFrontend = null
             }
             val connection = serverManager.getConnection()
             val version = connection?.version ?: serverManager.getServerVersion()
             if (version != null) {
-                lastFrontendVersion = version
+                lastFrontend = OpenCodeBrowserSnippets.knownFrontend(version)
             }
-            lastFrontendVersion
+            lastFrontend
         }
 
-    private fun runeFrontend(): Boolean? =
-        knownFrontendVersion()?.let(OpenCodeServerProtocol::isRuneWebUi)
-
-    private fun noteRuneSettingsRoute(url: String?, revision: Long) {
+    private fun noteSettingsRoute(url: String?, revision: Long): Boolean {
         // Same monitor as PageLifecycle's revision mutations: a load cannot clear a newer latch.
         synchronized(pageLifecycle) {
             if (
                 revision == pageLifecycle.browserRevision &&
-                    runeFrontend() != false &&
-                    OpenCodeBrowserShortcutHandler.isRuneSettingsRoute(url)
+                    OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), url)
             ) {
-                runeSettingsOpenedRevision = maxOf(runeSettingsOpenedRevision, revision)
-                runeSettingsBarrier = true
+                settingsOpenedRevision = maxOf(settingsOpenedRevision, revision)
+                settingsBarrier = true
+                return true
             }
+            return false
         }
     }
 
@@ -546,21 +554,17 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     if (completedRevision != pageLifecycle.documentRevision) return@invokeLater
                     synchronized(pageLifecycle) {
                         if (completedRevision != pageLifecycle.documentRevision) return@invokeLater
-                        val identity = runeFrontend()
-                        if (
-                            identity != false &&
-                                OpenCodeBrowserShortcutHandler.isRuneSettingsRoute(completedUrl)
-                        ) {
-                            runeSettingsOpenedRevision =
-                                maxOf(runeSettingsOpenedRevision, completedBrowserRevision)
-                            runeSettingsBarrier = true
+                        val identity = knownFrontend()
+                        if (OpenCodeBrowserSnippets.isSettingsRoute(identity, completedUrl)) {
+                            settingsOpenedRevision =
+                                maxOf(settingsOpenedRevision, completedBrowserRevision)
+                            settingsBarrier = true
                         } else if (
-                            identity != null &&
-                                runeSettingsOpenedRevision <= completedBrowserRevision
+                            identity != null && settingsOpenedRevision <= completedBrowserRevision
                         ) {
                             // A later SPA redirect does not erase a completed full load. A newer
                             // Settings opening, recorded by its browser revision, still wins.
-                            runeSettingsBarrier = false
+                            settingsBarrier = false
                         }
                     }
                     noteOpenCodePageVisible(completedUrl)
@@ -663,7 +667,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                 pageLifecycle.addressChanged()
                                 val revision = pageLifecycle.browserRevision
                                 // Advance and latch atomically before any EDT handoff.
-                                noteRuneSettingsRoute(url, revision)
+                                noteSettingsRoute(url, revision)
                                 revision
                             }
                         systemNotifications.browserAddressChanged()
@@ -765,7 +769,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     displayedSession.displayedSessionID &&
                                 nativeAutoAcceptSession == null
                         ) {
-                            retrySharedSessionLookup()
+                            retrySessionLookup()
                         }
                         if (
                             (event.type == "session.moved" && serverManager.ownsProcess) ||
@@ -1080,16 +1084,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 this,
             )
         fileDropHandler.install()
-        OpenCodeBrowserShortcutHandler(
-                browser,
-                serverManager,
-                this,
-                fileDropHandler::paste,
-                ::togglePermissionAutoAccept,
-                settingsBarrier = { runeSettingsBarrier },
-                runeFrontend = ::runeFrontend,
-            )
-            .install()
+        shortcutHandler.install(fileDropHandler::paste, ::togglePermissionAutoAccept)
         browser.jbCefClient.addContextMenuHandler(
             OpenCodeBrowserContextMenuHandler(
                 fileDropHandler::paste,
@@ -2427,18 +2422,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     internal fun dispatchOpenCodeCommand(command: OpenCodeBrowserCommand) {
-        OpenCodeBrowserShortcutHandler.dispatch(
-            browser,
-            serverManager,
-            command,
-            settingsBarrier = { runeSettingsBarrier },
-            runeFrontend = ::runeFrontend,
-        )
+        shortcutHandler.dispatch(command)
     }
 
     internal fun currentPageUrl(): String? = browser.cefBrowser.url
 
-    internal fun openCodeServerUrl(): String? = serverManager.getBrowserUrl()
+    internal fun isCommandAvailable(command: OpenCodeBrowserCommand): Boolean =
+        shortcutHandler.isAvailable(command)
 
     internal fun backendId(): String = serverManager.backendId
 
@@ -2526,8 +2516,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         revision: Long? = null,
     ) {
         if (revision != null && revision != pageLifecycle.browserRevision) return
-        noteRuneSettingsRoute(url, revision ?: pageLifecycle.browserRevision)
-        if (runeFrontend() != false && OpenCodeBrowserShortcutHandler.isRuneSettingsRoute(url)) {
+        if (noteSettingsRoute(url, revision ?: pageLifecycle.browserRevision)) {
             clearAutoAcceptPreview()
         }
         val connection = serverManager.getConnection()
@@ -2561,26 +2550,20 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      */
     internal fun togglePermissionAutoAccept() {
         if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            if (!serverManager.ownsProcess && autoAcceptUnavailableReason() != null) return
-            val sent =
-                OpenCodeBrowserShortcutHandler.dispatch(
-                    browser,
-                    serverManager,
+            if (autoAcceptUnavailableReason() != null) return
+            val frontend = knownFrontend() ?: return
+            if (
+                !shortcutHandler.dispatch(
                     OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
                     nativeAutoAcceptSession,
-                    settingsBarrier = { runeSettingsBarrier },
-                    runeFrontend = ::runeFrontend,
                 )
-            if (!sent) return
+            )
+                return
             // IntelliJ may update the still-open menu in this very EDT turn. Preview only the
-            // check mark until the page reports its actual value. Rune's storage write-behind is
-            // two seconds, so its stale-preview budget must be comfortably longer than that.
+            // check mark until the page reports its actual value or its write deadline expires.
             nativeAutoAcceptPreview = !(nativeAutoAcceptPreview ?: nativeAutoAcceptState)
             autoAcceptPreviewAlarm.cancelAllRequests()
-            val previewTimeout =
-                if (OpenCodeServerProtocol.isRuneWebUi(serverManager.getServerVersion())) 4_000
-                else 500
-            addAlarmRequest(autoAcceptPreviewAlarm, previewTimeout) {
+            addAlarmRequest(autoAcceptPreviewAlarm, frontend.shortcuts.autoAcceptPreviewMillis) {
                 nativeAutoAcceptPreview = null
             }
         } else {
@@ -2603,15 +2586,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val connection = serverManager.getConnection() ?: return
         if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) return
         val revision = ++nativeAutoAcceptRevision
-        val version = connection.version ?: knownFrontendVersion() ?: return
+        val frontend = knownFrontend() ?: return
         val script =
-            OpenCodeBrowserSnippets.frontend(version)
-                .storage
-                .buildAutoAcceptStateScript(
-                    autoAcceptStateQuery.inject("'$revision:' + state"),
-                    projectID = nativeAutoAcceptSession?.info?.projectID,
-                ) ?: return
-        if (!connection.sameProcess(serverManager.getConnection())) return
+            frontend.storage.buildAutoAcceptStateScript(
+                autoAcceptStateQuery.inject("'$revision:' + state"),
+                projectID = nativeAutoAcceptSession?.info?.projectID,
+            ) ?: return
+        if (connection != serverManager.getConnection()) return
         browser.cefBrowser.executeJavaScript(
             script,
             OpenCodeServerProtocol.buildServerRootUrl(connection.browserUrl),
@@ -2644,7 +2625,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     // Address callbacks can be missed, or a busy service can outlast the initial retry series.
     // Re-read the route on the EDT. Never queue a permission change for a later conversation.
-    private fun retrySharedSessionLookup() {
+    private fun retrySessionLookup() {
         val revision = pageLifecycle.browserRevision
         ApplicationManager.getApplication().invokeLater {
             if (
@@ -2669,27 +2650,49 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     internal fun autoAcceptUnavailableReason(): String? {
-        if (serverManager.ownsProcess) {
-            return if (
-                serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI ||
-                    displayedPermissionAutoAcceptSessionID() != null
-            )
-                null
+        if (
+            serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
+                !shortcutHandler.isAvailable(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT)
+        ) {
+            if (
+                settingsBarrier ||
+                    OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), currentPageUrl())
+            ) {
+                return "Reload the panel after closing OpenCode Settings to use Auto-Accept."
+            }
+            return "Waiting for an OpenCode page with a known permission scope."
+        }
+        val owned = serverManager.ownsProcess
+        if (owned && serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI) {
+            return if (displayedPermissionAutoAcceptSessionID() != null) null
             else "Open a conversation first."
         }
         val connection = serverManager.getConnection() ?: return "Connect to OpenCode first."
         val url = currentPageUrl()
+        val session = nativeAutoAcceptSession
+        if (
+            owned &&
+                OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                    connection,
+                    url,
+                    owned,
+                    session,
+                    knownFrontend(),
+                )
+        )
+            return null
         if (
             !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url) ||
                 OpenCodeServerProtocol.sessionIdFromUrl(url) == null
-        )
+        ) {
+            if (owned) return "Waiting for OpenCode to finish changing conversations."
             return "Open a conversation first. On Home or a draft, OpenCode changes the global default."
-        val session = nativeAutoAcceptSession
+        }
         if (session?.isCurrent(connection, url) != true) {
-            retrySharedSessionLookup()
+            retrySessionLookup()
             return "Checking the conversation’s OpenCode project."
         }
-        return session.unavailableReason(connection)
+        return if (owned) null else session.unavailableReason(connection)
     }
 
     private fun isContentDisposed(): Boolean {

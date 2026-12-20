@@ -57,6 +57,7 @@ import com.intellij.testFramework.ProjectViewTestUtil
 import com.intellij.testFramework.replaceService
 import com.intellij.toolWindow.ToolWindowPane
 import com.intellij.ui.jcef.JBCefBrowser
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
@@ -69,7 +70,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.beans.PropertyChangeListener
@@ -88,6 +88,7 @@ import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.ClassRule
@@ -625,6 +626,8 @@ class OpenCodeRuneSettingsLiveTest {
             )
 
             val blockedKeys = keyCount()
+            assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+            assertNotNull(panel.autoAcceptUnavailableReason())
             dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
             dispatch(OpenCodeBrowserCommand.FOCUS_INPUT)
             app.invokeAndWait { action.actionPerformed(eventFor(action)) }
@@ -647,6 +650,8 @@ class OpenCodeRuneSettingsLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("SPA Settings close") { !settingsOpen() }
 
             val closedKeys = keyCount()
+            assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+            assertNotNull(panel.autoAcceptUnavailableReason())
             dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
             app.invokeAndWait { action.actionPerformed(eventFor(action)) }
             Thread.sleep(500)
@@ -691,6 +696,8 @@ class OpenCodeRuneSettingsLiveTest {
             toggleAndAwait(true)
             toggleAndAwait(false)
 
+            assertTrue(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+            assertEquals(null, panel.autoAcceptUnavailableReason())
             val reloadedKeys = keyCount()
             dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
             OpenCodeJcefTestHelper.awaitCondition("persisted alt+j Settings chord") {

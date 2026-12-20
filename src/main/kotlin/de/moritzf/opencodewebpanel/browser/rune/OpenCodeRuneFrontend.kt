@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeLayoutScripts
 
 internal object OpenCodeRuneFrontend : OpenCodeFrontend {
     override val storage = OpenCodeRuneStorage
+    override val shortcuts = OpenCodeRuneShortcutScripts
 
     // Rune owns its canvas layout and session hover preview.
     override val layout: OpenCodeLayoutScripts? = null

@@ -1,6 +1,10 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
+import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeResolvedKeybinds
+import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
@@ -15,11 +19,11 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun everyOpenCodeCommandResolvesDefaultKeybinds() {
         OpenCodeBrowserCommand.entries.forEach { command ->
-            val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
+            val keybinds = OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(command, null)
             assertTrue(command.name, keybinds.newLayout.isNotEmpty())
             assertTrue(
                 "classic binding for ${command.name}",
-                keybinds.classic.isNotEmpty() || command.classicBindings.isEmpty(),
+                keybinds.classic.isNotEmpty() == command.supportsClassic,
             )
         }
     }
@@ -27,7 +31,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun autoAcceptUsesOpenCodesNativeToggleAndOnlyForItsLayout() {
         val keybinds =
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
                 null,
             )
@@ -181,11 +185,25 @@ class OpenCodeBrowserShortcutHandlerTest {
     fun dispatchPinsEveryCommandToItsInvokingRoute() {
         val url = "http://127.0.0.1:4141/?session=ses_123"
         OpenCodeBrowserCommand.entries.forEach { command ->
-            assertEquals(
-                command.name,
-                url,
-                OpenCodeBrowserShortcutHandler.dispatchRequiredPageUrl(command, url),
-            )
+            for (frontend in listOf(OpenCodeSolidFrontend, OpenCodeRuneFrontend)) {
+                val script =
+                    frontend.shortcuts.buildDispatchScript(command, url) {
+                        assertEquals(
+                            "Unexpected mirrored keymap read",
+                            OpenCodeSolidFrontend,
+                            frontend,
+                        )
+                        null
+                    }
+                if (
+                    frontend == OpenCodeRuneFrontend &&
+                        command == OpenCodeBrowserCommand.TOGGLE_HOME
+                ) {
+                    assertNull(script)
+                } else {
+                    assertTrue(command.name, script?.contains("location.href !== '$url'") == true)
+                }
+            }
         }
     }
 
@@ -199,7 +217,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 session,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
             ),
         )
         assertFalse(
@@ -208,7 +226,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 session,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
                 settingsBarrier = true,
             ),
         )
@@ -218,29 +236,36 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 "$origin/server/key/session/ses_123",
                 OpenCodeWireProtocol.V2_CLI,
-                "2.5.1",
+                OpenCodeSolidFrontend,
                 settingsBarrier = true,
             ),
         )
-        assertTrue(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&settings="))
-        assertFalse(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&settings=0"))
-        assertFalse(OpenCodeBrowserShortcutHandler.isRuneSettingsRoute("$session&notsettings="))
+        assertTrue(OpenCodeRuneFrontend.shortcuts.isSettingsRoute("$session&settings="))
+        assertFalse(OpenCodeRuneFrontend.shortcuts.isSettingsRoute("$session&settings=0"))
+        assertFalse(OpenCodeRuneFrontend.shortcuts.isSettingsRoute("$session&settings=false"))
+        assertTrue(OpenCodeRuneFrontend.shortcuts.isSettingsRoute("$session&settings=FALSE"))
+        assertFalse(OpenCodeRuneFrontend.shortcuts.isSettingsRoute("$session&notsettings="))
+        assertTrue(OpenCodeBrowserSnippets.isSettingsRoute(null, "$session&settings="))
+        assertFalse(
+            OpenCodeBrowserSnippets.isSettingsRoute(OpenCodeSolidFrontend, "$session&settings="),
+        )
     }
 
     @Test
     fun nullVersionReconnectFailsClosedAndKeepsFrontendIdentity() {
         val origin = "http://127.0.0.1:4141"
         val session = "$origin/?session=ses_123"
-        assertNull(OpenCodeBrowserShortcutHandler.resolveRuneFrontend(null))
-        assertEquals(false, OpenCodeBrowserShortcutHandler.resolveRuneFrontend("2.5.1"))
-        assertEquals(true, OpenCodeBrowserShortcutHandler.resolveRuneFrontend(null, true))
+        assertNull(OpenCodeBrowserSnippets.knownFrontend(null))
+        assertNull(OpenCodeBrowserSnippets.knownFrontend("development"))
+        assertEquals(OpenCodeSolidFrontend, OpenCodeBrowserSnippets.knownFrontend("2.5.1"))
+        assertEquals(OpenCodeRuneFrontend, OpenCodeBrowserSnippets.knownFrontend(" v2.6.1 "))
         assertFalse(
             OpenCodeBrowserShortcutHandler.isCommandAvailable(
                 OpenCodeBrowserCommand.OPEN_FILE,
                 origin,
                 session,
                 OpenCodeWireProtocol.V2_CLI,
-                version = null,
+                frontend = null,
                 settingsBarrier = true,
             ),
         )
@@ -250,8 +275,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 session,
                 OpenCodeWireProtocol.V2_CLI,
-                version = null,
-                runeFrontend = true,
+                frontend = OpenCodeRuneFrontend,
             ),
         )
         assertFalse(
@@ -260,8 +284,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 "$session&settings=",
                 OpenCodeWireProtocol.V2_CLI,
-                version = null,
-                settingsRoute = true,
+                frontend = null,
             ),
         )
         assertTrue(
@@ -270,19 +293,16 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 "$session&settings=",
                 OpenCodeWireProtocol.V2_CLI,
-                version = null,
-                runeFrontend = false,
-                settingsRoute = true,
+                frontend = OpenCodeSolidFrontend,
             ),
         )
-        assertTrue(
+        assertFalse(
             OpenCodeBrowserShortcutHandler.isCommandAvailable(
                 OpenCodeBrowserCommand.COMMAND_PALETTE,
                 origin,
                 "$session&settings=",
                 OpenCodeWireProtocol.V2_CLI,
-                version = "2.5.1",
-                settingsRoute = true,
+                frontend = OpenCodeRuneFrontend,
             ),
         )
         val connection =
@@ -308,7 +328,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 session,
                 ownsProcess = true,
                 verifiedSession = null,
-                runeFrontend = true,
+                frontend = OpenCodeRuneFrontend,
             ),
         )
         assertTrue(
@@ -317,7 +337,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 session,
                 ownsProcess = true,
                 verifiedSession = null,
-                runeFrontend = false,
+                frontend = OpenCodeSolidFrontend,
             ),
         )
     }
@@ -353,13 +373,13 @@ class OpenCodeBrowserShortcutHandlerTest {
             )
 
         expected.forEach { (command, chord) ->
-            val keybinds = OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(command, null)
+            val keybinds = OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(command, null)
             assertEquals(command.name, listOf(chord), keybinds.newLayout)
             assertTrue(command.name, keybinds.classic.isEmpty())
         }
         // An OpenCode keybind override is honoured, as for every other forwarded command.
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL,
                 """{"settings.v3":"{\"keybinds\":{\"review.toggle\":\"alt+r\"}}"}""",
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+r"), classic = emptyList()),
@@ -375,7 +395,14 @@ class OpenCodeBrowserShortcutHandlerTest {
             command: OpenCodeBrowserCommand,
             url: String,
             protocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V2_CLI,
-        ) = OpenCodeBrowserShortcutHandler.isCommandAvailable(command, origin, url, protocol)
+        ) =
+            OpenCodeBrowserShortcutHandler.isCommandAvailable(
+                command,
+                origin,
+                url,
+                protocol,
+                OpenCodeSolidFrontend,
+            )
         assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, draft))
         assertFalse(available(OpenCodeBrowserCommand.SELECT_WORKTREE, session))
         assertTrue(available(OpenCodeBrowserCommand.FIND_IN_SESSION, session))
@@ -401,7 +428,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 url,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
             )
 
         assertTrue(available(OpenCodeBrowserCommand.FOCUS_INPUT, session))
@@ -415,6 +442,29 @@ class OpenCodeBrowserShortcutHandlerTest {
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, draft))
         assertTrue(available(OpenCodeBrowserCommand.CHOOSE_MCP, "$origin/"))
         assertFalse(available(OpenCodeBrowserCommand.TOGGLE_HOME, session))
+        assertFalse(
+            available(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "$session&session=ses_other"),
+        )
+        assertFalse(available(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "$origin/?session=bad"))
+        assertFalse(available(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, "$session&%73ettings="))
+        assertFalse(
+            available(
+                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                "$session&directory=/a&directory=/b",
+            ),
+        )
+        assertFalse(
+            available(
+                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                "$origin/session/ses_1?session=ses_2",
+            ),
+        )
+        assertFalse(
+            available(
+                OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
+                "$origin/new-session?session=ses_2",
+            ),
+        )
     }
 
     @Test
@@ -430,7 +480,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 url,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
             )
 
         listOf(OpenCodeBrowserCommand.OPEN_FILE, OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL)
@@ -458,7 +508,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 url,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
             )
 
         commands.forEach { command ->
@@ -480,7 +530,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 "$origin/?notdirectory=%2Ftmp%2Fproject",
                 OpenCodeWireProtocol.V2_CLI,
-                "2.6.1",
+                OpenCodeRuneFrontend,
             ),
         )
     }
@@ -494,7 +544,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 origin,
                 url,
                 OpenCodeWireProtocol.V2_CLI,
-                "2.5.1",
+                OpenCodeSolidFrontend,
             )
 
         assertTrue(available(OpenCodeBrowserCommand.SELECT_WORKTREE, "$origin/new-session"))
@@ -519,7 +569,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun newSessionUsesLayoutSpecificOpenCodeCommands() {
         val keybinds =
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.NEW_SESSION,
                 null,
             )
@@ -532,7 +582,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun closeTabUsesOpenCodeTabCloseCommand() {
         val keybinds =
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CLOSE_TAB,
                 null,
             )
@@ -547,7 +597,7 @@ class OpenCodeBrowserShortcutHandlerTest {
             """{"settings.v3":"{\"keybinds\":{\"tab.new\":\"alt+t\",\"session.new\":\"alt+s\"}}"}"""
 
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.NEW_SESSION,
                 snapshot,
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+t"), classic = listOf("alt+s")),
@@ -559,7 +609,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         val snapshot = """{"settings.v3":"{\"keybinds\":{\"agent.cycle\":\"alt+j\"}}"}"""
 
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CYCLE_AGENT,
                 snapshot,
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+j"), classic = listOf("alt+j")),
@@ -569,7 +619,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun cycleAgentReverseUsesOpenCodeDefaultChord() {
         val keybinds =
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CYCLE_AGENT_REVERSE,
                 null,
             )
@@ -583,7 +633,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         val snapshot = """{"settings.v3":"{\"keybinds\":{\"agent.cycle.reverse\":\"alt+k\"}}"}"""
 
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CYCLE_AGENT_REVERSE,
                 snapshot,
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("alt+k"), classic = listOf("alt+k")),
@@ -595,7 +645,7 @@ class OpenCodeBrowserShortcutHandlerTest {
         val snapshot = """{"settings.v3":"{\"keybinds\":{\"agent.cycle\":\"none\"}}"}"""
 
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CYCLE_AGENT,
                 snapshot,
             ) == OpenCodeResolvedKeybinds(newLayout = emptyList(), classic = emptyList()),
@@ -605,7 +655,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun malformedSnapshotFallsBackToOpenCodeDefault() {
         assertTrue(
-            OpenCodeBrowserShortcutHandler.resolveOpenCodeKeybinds(
+            OpenCodeSolidFrontend.shortcuts.resolveOpenCodeKeybinds(
                 OpenCodeBrowserCommand.CYCLE_AGENT,
                 "not-json",
             ) == OpenCodeResolvedKeybinds(newLayout = listOf("mod+."), classic = listOf("mod+.")),
@@ -621,6 +671,8 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.CHOOSE_MODEL,
                 serverUrl,
                 "$serverUrl/server/key/session/ses_123",
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeSolidFrontend,
             ),
         )
         assertTrue(
@@ -628,6 +680,8 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.CHOOSE_MODEL,
                 serverUrl,
                 "$serverUrl/new-session?draftId=draft",
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeSolidFrontend,
             ),
         )
         assertFalse(
@@ -635,6 +689,8 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.CHOOSE_MODEL,
                 serverUrl,
                 "$serverUrl/",
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeSolidFrontend,
             ),
         )
         assertFalse(
@@ -642,6 +698,8 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.CHOOSE_MODEL,
                 serverUrl,
                 "https://example.com/session/ses_123",
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeSolidFrontend,
             ),
         )
         assertTrue(
@@ -649,6 +707,8 @@ class OpenCodeBrowserShortcutHandlerTest {
                 OpenCodeBrowserCommand.NEW_SESSION,
                 serverUrl,
                 "$serverUrl/",
+                OpenCodeWireProtocol.V2_CLI,
+                OpenCodeSolidFrontend,
             ),
         )
     }
@@ -656,7 +716,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun shortcutDispatchScriptSelectsLayoutAndDispatchesCancelableKeyboardEvent() {
         val script =
-            OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+            OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(
                 newLayoutKeybinds = listOf("mod+t"),
                 classicKeybinds = listOf("mod+shift+s"),
             )!!
@@ -673,7 +733,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     @Test
     fun shortcutDispatchScriptEscapesQuoteKeybindsAndMapsNamedKeys() {
         val script =
-            OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+            OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(
                 newLayoutKeybinds = listOf("mod+'"),
                 classicKeybinds = listOf("escape"),
             )!!
@@ -688,7 +748,7 @@ class OpenCodeBrowserShortcutHandlerTest {
     fun pinnedSolidShortcutNeedsOnlyTheCapturedUrlNotAComposer() {
         val url = "http://127.0.0.1:4141/"
         val script =
-            OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+            OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(
                 newLayoutKeybinds = listOf("mod+shift+a"),
                 classicKeybinds = emptyList(),
                 requiredPageUrl = url,
@@ -700,6 +760,8 @@ class OpenCodeBrowserShortcutHandlerTest {
 
     @Test
     fun shortcutDispatchScriptIsMissingWithoutBindings() {
-        assertNull(OpenCodeBrowserSnippets.buildShortcutDispatchScript(emptyList(), emptyList()))
+        assertNull(
+            OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(emptyList(), emptyList()),
+        )
     }
 }

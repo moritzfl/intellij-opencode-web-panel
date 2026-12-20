@@ -30,6 +30,7 @@ import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.intellij.util.ui.update.UiNotifyConnector
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -335,14 +336,8 @@ internal class OpenCodeNewSessionAction :
     }
 
     override fun update(e: AnActionEvent) {
-        val content = openCodePanelContent(e)
         e.presentation.isEnabled =
-            content != null &&
-                OpenCodeBrowserShortcutHandler.isCommandAvailable(
-                    OpenCodeBrowserCommand.NEW_SESSION,
-                    content.openCodeServerUrl(),
-                    content.currentPageUrl(),
-                )
+            openCodePanelContent(e)?.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION) == true
         e.presentation.description = "Start a new conversation"
     }
 

@@ -155,7 +155,7 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openDiffCallback = callback,
                     ),
                 "shortcuts" to
-                    OpenCodeBrowserSnippets.buildShortcutDispatchScript(
+                    OpenCodeSolidFrontend.shortcuts.buildShortcutDispatchScript(
                         listOf("Mod+Shift+'"),
                         listOf("Mod+N"),
                     ),
@@ -183,7 +183,7 @@ class OpenCodeInjectedScriptSyntaxTest {
                         openDiffCallback = callback,
                     ),
                 "runeShortcuts" to
-                    OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
+                    OpenCodeRuneFrontend.shortcuts.buildShortcutDispatchScript(
                         listOf("tab.new" to "mod+n,mod+t"),
                     ),
             )

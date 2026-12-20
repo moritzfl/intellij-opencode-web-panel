@@ -603,8 +603,9 @@ class OpenCodeScriptBehaviorTest {
         runJavaScript(
             mapOf(
                 "dispatch" to
-                    OpenCodeBrowserSnippets.buildRuneShortcutDispatchScript(
+                    OpenCodeRuneFrontend.shortcuts.buildShortcutDispatchScript(
                         listOf("settings.open" to "mod+comma"),
+                        requiredPageUrl = "http://127.0.0.1:4096/",
                     ),
             ),
             """
@@ -702,6 +703,13 @@ class OpenCodeScriptBehaviorTest {
                 keybinds: { 'settings.open': 'alt+j' },
               }));
               check(events[0], 'j', 'KeyJ', { altKey: true }, 'Rune-only split keybinds');
+              global.requestAnimationFrame = callback => {
+                location.href += '?session=ses_other';
+                callback();
+              };
+              events = await dispatchWith(settings('mod+alt+j mod+alt+k'));
+              assert.equal(events.length, 1, 'Second key followed the first into another route');
+              check(events[0], 'j', 'KeyJ', { ctrlKey: true, altKey: true });
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """,
         )

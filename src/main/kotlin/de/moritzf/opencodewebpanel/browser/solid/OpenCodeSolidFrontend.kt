@@ -6,6 +6,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 internal object OpenCodeSolidFrontend : OpenCodeFrontend {
     override val layout = OpenCodeSolidLayoutScripts
     override val storage = OpenCodeSolidStorage
+    override val shortcuts = OpenCodeSolidShortcutScripts
 
     override fun buildResponseModelLabelScript(enabled: Boolean): String? =
         OpenCodeSolidLayoutScripts.buildResponseModelLabelScript(enabled)

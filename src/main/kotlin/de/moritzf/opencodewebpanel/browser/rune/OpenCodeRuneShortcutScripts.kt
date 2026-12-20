@@ -1,10 +1,82 @@
 package de.moritzf.opencodewebpanel.browser.rune
 
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeCommandScope
+import de.moritzf.opencodewebpanel.browser.shared.OpenCodeShortcutScripts
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import java.net.URI
 import org.intellij.lang.annotations.Language
 
 /** Keyboard dispatch for OpenCode 2.6 Rune's persisted keymap. */
-internal object OpenCodeRuneShortcutScripts {
+internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
+    // Settings writes can be deferred by two seconds, even after the surface closes.
+    override val autoAcceptPreviewMillis = 4_000
+    override val verifyOwnedAutoAcceptSession = true
+
+    private fun settingsOpen(parameters: List<Pair<String, String>>) =
+        parameters.any { (key, value) ->
+            // Rune's page_args compares these two literal values case-sensitively.
+            key == "settings" && value != "0" && value != "false"
+        }
+
+    override fun isSettingsRoute(pageUrl: String?): Boolean = runCatching {
+        settingsOpen(OpenCodeServerProtocol.queryParameters(URI(pageUrl)))
+    }
+        .getOrDefault(false)
+
+    override fun isAvailable(
+        command: OpenCodeBrowserCommand,
+        pageUrl: String,
+        settingsBarrier: Boolean,
+    ): Boolean {
+        // home.toggle opens session search in Rune. Settings retains the underlying session URL.
+        if (settingsBarrier || command == OpenCodeBrowserCommand.TOGGLE_HOME) return false
+        val uri = runCatching { URI(pageUrl) }.getOrNull() ?: return false
+        val parameters = OpenCodeServerProtocol.queryParameters(uri)
+        if (settingsOpen(parameters)) return false
+        val draft = uri.rawPath == "/new-session"
+        if (!draft && !uri.rawPath.isNullOrEmpty() && uri.rawPath != "/") return false
+        // A malformed or repeated session must never turn a project toggle into a global one.
+        val sessions = parameters.filter { it.first == "session" }
+        val session = sessions.singleOrNull()?.second?.takeIf(OpenCodeServerProtocol::isSessionId)
+        if (sessions.isNotEmpty() && (session == null || draft)) return false
+        if (parameters.count { it.first == "directory" || it.first == "location[directory]" } > 1)
+            return false
+        when (command) {
+            OpenCodeBrowserCommand.CHOOSE_MCP -> return true
+            OpenCodeBrowserCommand.OPEN_FILE,
+            OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL -> return session != null
+            else -> Unit
+        }
+        return when (command.scope) {
+            OpenCodeCommandScope.PANEL -> true
+            OpenCodeCommandScope.COMPOSER ->
+                session != null ||
+                    draft ||
+                    parameters.any { (key, value) -> key == "directory" && value.isNotBlank() }
+            OpenCodeCommandScope.SESSION -> session != null
+            OpenCodeCommandScope.DRAFT ->
+                session == null &&
+                    (draft ||
+                        parameters.any { (key, value) ->
+                            (key == "draft_id" || key == "draftId") && value.isNotBlank()
+                        })
+        }
+    }
+
+    override fun buildDispatchScript(
+        command: OpenCodeBrowserCommand,
+        requiredPageUrl: String?,
+        snapshot: () -> String?,
+    ): String? {
+        if (command == OpenCodeBrowserCommand.TOGGLE_HOME) return null
+        val id =
+            if (command == OpenCodeBrowserCommand.CANCEL_OR_STOP) "prompt.stop"
+            else command.commandID
+        return buildShortcutDispatchScript(listOf(id to command.defaultKeybind), requiredPageUrl)
+    }
+
     /** Dispatches a command using Rune's live, namespaced keybind overrides. */
     fun buildShortcutDispatchScript(
         bindings: List<Pair<String?, String>>,
@@ -16,9 +88,7 @@ internal object OpenCodeRuneShortcutScripts {
             }
         val guard =
             requiredPageUrl
-                ?.let {
-                    "if (location.href !== '${escapeJavaScript(it)}' || !document.querySelector('canvas[data-rune-canvas]')) return;"
-                }
+                ?.let { "if (location.href !== '${escapeJavaScript(it)}') return;" }
                 .orEmpty()
         @Language("JavaScript")
         val script =
@@ -273,8 +343,8 @@ internal object OpenCodeRuneShortcutScripts {
               };
               // Dispatch on the canvas without moving DOM focus. Rune's canvas key listener
               // receives these events while the active text proxy and its selection stay intact.
-              const target = document.querySelector('canvas[data-rune-canvas]') ||
-                (document.activeElement instanceof Element ? document.activeElement : document);
+              const target = document.querySelector('canvas[data-rune-canvas]');
+              if (!target) return;
               const shiftedKeys = {
                 '`': '~', '1': '!', '2': '@', '3': '#', '4': '$', '5': '%', '6': '^', '7': '&',
                 '8': '*', '9': '(', '0': ')', '-': '_', '=': '+', '[': '{', ']': '}', '\\': '|',
@@ -299,6 +369,10 @@ internal object OpenCodeRuneShortcutScripts {
                 for (const sequence of alternatives) {
                   let handled = false;
                   for (const binding of sequence) {
+                    // Chords span animation frames. A route change or canvas replacement
+                    // invalidates the rest of the sequence, including alternative chords.
+                    $$guard
+                    if (target !== document.querySelector('canvas[data-rune-canvas]')) return;
                     const event = new KeyboardEvent('keydown', {
                       ...binding, key: eventKey(binding), location: binding.location || 0,
                       bubbles: true, cancelable: true, composed: true, repeat: false, isComposing: false,
