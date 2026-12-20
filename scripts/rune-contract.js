@@ -657,6 +657,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       }) || null;
     });
     const runModifierSuite = async (platform, primaryModifier, rejectedModifier) => {
+      step = `modifiers: ${platform} diff`;
       const modifierContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         viewport: { width: 1500, height: 1000 },
@@ -952,7 +953,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           `${platform} retained pending click blocked independent activation: ${JSON.stringify({ pendingBefore, afterKeyUp, afterIndependent })}`);
 
         const nativeOverlay = await modifierPage.evaluate(() => {
-          const header = document.querySelector('#side-panel button[aria-expanded]');
+          const header = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
+            .find(button => button._a11yPath?.endsWith('/inner/file-header'));
           const canvas = document.querySelector('canvas[data-rune-canvas]');
           const root = document.querySelector('[data-rune-a11y]');
           if (!header || !canvas || !root) return { error: 'Overlay fixture is missing' };
@@ -988,7 +990,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           `${platform} Rune diff stole an overlapping native control: ${JSON.stringify(nativeOverlay)}`);
 
         const hiddenOverlay = await modifierPage.evaluate(() => {
-          const header = document.querySelector('#side-panel button[aria-expanded]');
+          const header = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
+            .find(button => button._a11yPath?.endsWith('/inner/file-header'));
           const canvas = document.querySelector('canvas[data-rune-canvas]');
           const root = document.querySelector('[data-rune-a11y]');
           if (!header || !canvas || !root) return { error: 'Hidden overlay fixture is missing' };
@@ -1069,6 +1072,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await runModifierSuite('MacIntel', 'Meta', 'Control');
     await runModifierSuite('Linux x86_64', 'Control', 'Meta');
     const runModifierLinkSuite = async (platform, primaryModifier, rejectedModifier) => {
+      step = `modifiers: ${platform} links`;
       const linkContext = await page.context().browser().newContext({
         extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
         viewport: { width: 1500, height: 1000 },
@@ -1332,6 +1336,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         'local-external', 'external-local', 'local-detached', 'external-detached',
       ];
       for (const scenario of scenarios) {
+        step = `external gesture: ${scenario}`;
         const externalContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
           viewport: { width: 1500, height: 1000 },
@@ -1451,6 +1456,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     };
     await runExternalGestureSuite();
     const runDispatchContractSuite = async () => {
+      step = 'dispatch ownership';
       const handledNeedle = 'const href = runeAnchorHref(anchor).raw;\n                event.preventDefault();';
       const handledScript = snippets.runeExternal.replace(handledNeedle,
         handledNeedle + '\n                window.open(\'https://example.com/handled-duplicate\');');
@@ -1681,7 +1687,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         { description: 'src/Main.kt', file: 'src/Main.kt' },
         { description: '/src/Main.kt', file: '/src/Main.kt' },
         { description: 'example.com', external: 'https://example.com' },
-        { description: 'src/Main.kt:2-3', file: 'src/Main.kt:2-3' },
+        { description: 'src/Main.kt:2-3', file: 'src/Main.kt#L2-L3' },
       ]) {
         const keyboardContext = await page.context().browser().newContext({
           extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
@@ -2150,14 +2156,11 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const fileLink = rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt"]').first();
     await fileLink.waitFor();
     await fileLink.click({ force: true });
-    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/Main.kt',
-      'Rune relative Markdown file link was not forwarded');
+    await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt', null, { timeout: 5000 });
     await rune.locator('[data-rune-a11y] a[aria-description="/src/Main.kt"]').first().click({ force: true });
-    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === '/src/Main.kt',
-      'Rune absolute Markdown file link was not forwarded');
+    await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt', null, { timeout: 5000 });
     await rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt:2-3"]').first().click({ force: true });
-    assert(await rune.evaluate(() => window.__fileCalls.at(-1)?.href) === 'src/Main.kt:2-3',
-      'Rune line-ranged Markdown link lost its locator');
+    await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt#L2-L3', null, { timeout: 5000 });
     const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
     const diffCalls = await rune.evaluate(() => window.__diffCalls.length);
     await fileLink.click({ modifiers: ['Alt'], force: true });
@@ -3225,10 +3228,18 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     call = await review.evaluate(() => window.__diffCalls.at(-1));
     assert(call?.filePath === 'README.md' && call?.partID === '' && call?.vcsMode === 'working' &&
       call?.frontend === 'rune-review', `Rune Review tree target mismatch: ${JSON.stringify(call)}`);
-    const reviewHeader = review.locator('#side-panel button[aria-expanded]').first();
     const clickReviewHeader = async label => {
       try {
-        await reviewHeader.click({ force: true });
+        const header = await review.waitForFunction(() => {
+          const buttons = [...document.querySelectorAll('#side-panel button[aria-expanded]')]
+            .filter(button => button._a11yPath?.endsWith('/inner/file-header'));
+          return buttons.length === 1 && buttons[0];
+        }, null, { timeout: 5000 });
+        const before = await header.evaluate(button => button.getAttribute('aria-expanded'));
+        await header.asElement().click({ force: true });
+        await review.waitForTimeout(150);
+        assert(await header.evaluate(button => button.getAttribute('aria-expanded')) === before,
+          `${label}: plain click toggled the native Review header`);
       } catch (error) {
         throw new Error(`${label}: ${error.message}; page=${(await review.locator('body').innerText()).slice(-3000)}`);
       }
@@ -3293,7 +3304,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await review.waitForTimeout(500);
     const nativeLastTurnHeader = await review.evaluate(() => {
       const pane = document.querySelector('#side-panel');
-      const button = pane?.querySelector('button[aria-expanded]');
+      const button = [...(pane?.querySelectorAll('button[aria-expanded]') || [])]
+        .find(button => button._a11yPath?.endsWith('/inner/file-header'));
       const heading = pane?.querySelector('h2');
       const rect = button?.getBoundingClientRect();
       return !!button && !!rect?.width && !!rect?.height && heading?.textContent.includes('README.md');
@@ -3303,6 +3315,9 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await review.evaluate(({ headingText, structuralPath }) => {
         window.__syntheticReviewNodes?.forEach(node => node.remove());
         window.__syntheticReviewNodes = [];
+        for (const button of document.querySelectorAll('#side-panel button[aria-expanded]')) {
+          if (button._a11yPath?.endsWith('/inner/file-header')) button.remove();
+        }
         let pane = document.querySelector('#side-panel');
         if (!pane) {
           pane = document.createElement('section');
@@ -3328,6 +3343,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         heading.style.cssText = 'position:fixed;left:32px;top:200px;width:320px;height:32px;';
         const button = document.createElement('button');
         button.setAttribute('aria-expanded', 'true');
+        button._a11yPath = '/side-panel/scroll/rows/df2/inner/file-header';
         button.textContent = 'Collapse file';
         button.style.cssText = 'position:fixed;left:32px;top:240px;width:320px;height:32px;';
         pane.prepend(heading, button);
@@ -3448,12 +3464,10 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           (document.querySelector('[data-rune-a11y]') || document.body).appendChild(pane);
         }
         pane.setAttribute('data-contract-review-pane', '');
-        let button = pane.querySelector('button[aria-expanded]');
-        if (!button) {
-          button = document.createElement('button');
-          button.setAttribute('aria-expanded', 'true');
-          pane.appendChild(button);
-        }
+        const button = document.createElement('button');
+        button.setAttribute('aria-expanded', 'true');
+        button._a11yPath = '/side-panel/scroll/rows/df2/inner/file-header';
+        pane.appendChild(button);
         button.textContent = 'Collapse file';
         button.style.cssText = 'position:fixed;left:1200px;top:700px;width:280px;height:28px;pointer-events:none;';
       });

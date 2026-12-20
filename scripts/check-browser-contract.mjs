@@ -210,6 +210,7 @@ try {
     process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   }
   let fileWorkspace = '';
+  let navigationWorkspace = '';
   let fileSpecialNames = [];
   let fileNestedSpecialName = '';
   if (rune && !liveModel && !openContractOnly) {
@@ -234,19 +235,38 @@ try {
     if (fileNestedSpecialName) {
       await writeFile(path.join(fileWorkspace, fileNestedSpecialName), 'nested literal\n');
     }
+    // Keep repeated basenames and multiple Review rows separate from the single-file fixtures.
+    navigationWorkspace = path.join(root, 'navigation-workspace');
+    await mkdir(path.join(navigationWorkspace, 'src/nested'), { recursive: true });
+    const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'src/Main.kt', 'src/Makefile',
+      'src/nested/CHANGELOG.md', 'src/nested/100%20.md'];
+    if (process.platform !== 'win32') {
+      files.push('line.md:42', ' note.md ', 'src/100%20 #?.md', 'src/nested/100%20 #?:.md');
+    }
+    for (const file of files) await writeFile(path.join(navigationWorkspace, file), 'Original\n');
+    await run('git', ['init', '-q', '-b', 'main'], { cwd: navigationWorkspace });
+    await run('git', ['add', '.'], { cwd: navigationWorkspace });
+    await run('git', ['-c', 'user.name=Contract test', '-c', 'user.email=contract@example.invalid',
+      'commit', '-qm', 'Fixture'], { cwd: navigationWorkspace });
+    for (const file of ['CHANGELOG.md', 'src/Main.kt', 'src/nested/CHANGELOG.md']) {
+      await writeFile(path.join(navigationWorkspace, file), 'Changed\n');
+    }
   }
   const scenario = await readFile(path.join(repo, openContractOnly
     ? 'scripts/rune-open-contract.js'
     : liveModel ? 'scripts/rune-live-model-contract.js'
       : rune ? 'scripts/rune-contract.js' : 'scripts/browser-contract.js'), 'utf8');
-  const openScenario = !openContractOnly && !liveModel && rune
-    ? await readFile(path.join(repo, 'scripts/rune-open-contract.js'), 'utf8')
-    : null;
+  const extraScenarios = [];
+  if (navigationWorkspace) {
+    const navigation = await readFile(path.join(repo, 'scripts/rune-navigation-contract.js'), 'utf8');
+    const open = await readFile(path.join(repo, 'scripts/rune-open-contract.js'), 'utf8');
+    extraScenarios.push(`await (${navigation})(page, { ...args, workspace: ${JSON.stringify(navigationWorkspace)} });`);
+    extraScenarios.push(`await (${open})(page, args);`);
+  }
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const runOpen = openScenario ? `await (${openScenario})(page, args);` : '';
   const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
-  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${runOpen} return ${returnResult}; }`;
+  const code = `async (page) => { const args = ${JSON.stringify({ origin, serverKey, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' })}; const result = await (${scenario})(page, args); ${extraScenarios.join('\n')} return ${returnResult}; }`;
   const filename = path.join(root, 'scenario.js');
   await writeFile(filename, code);
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
