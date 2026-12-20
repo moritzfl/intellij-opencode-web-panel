@@ -15,26 +15,27 @@ ENCODED_DIRECTORY="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.qu
 cli_identity_ok() {
   local path="$1"
   local out="$2"
-  curl -fsu "$AUTH" "$BASE_URL$path" -o "$out" && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("pid"), int) and isinstance(d.get("version"), str)' "$out" 2>/dev/null
+  curl -fsu "$AUTH" "$BASE_URL$path" -o "$out" && node -e '
+    const data = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    if (!Number.isInteger(data?.pid) || !/^v?2\.\d+\.\d+/i.test(data.version)) process.exit(1);
+  ' "$out" 2>/dev/null
 }
 
 PROTOCOL="${3:-}"
-if [ -z "$PROTOCOL" ]; then
-  if cli_identity_ok /api/info "$WORKDIR/status-probe.json" || cli_identity_ok /api/status "$WORKDIR/status-probe.json"; then
-    PROTOCOL=v2
-  else
-    PROTOCOL=v1
-  fi
+IDENTITY=""
+if [ "$PROTOCOL" != v1 ]; then
+  for path in /api/info /api/status /api/health; do
+    if cli_identity_ok "$path" "$WORKDIR/status.json"; then
+      IDENTITY="$path"
+      PROTOCOL=v2
+      break
+    fi
+  done
 fi
 
 if [ "$PROTOCOL" = "v2" ]; then
-  IDENTITY=""
-  if cli_identity_ok /api/info "$WORKDIR/status.json"; then
-    IDENTITY=/api/info
-  elif cli_identity_ok /api/status "$WORKDIR/status.json"; then
-    IDENTITY=/api/status
-  else
-    echo "FAIL: CLI 2.x identity missing (/api/info or /api/status)" >&2
+  if [ -z "$IDENTITY" ]; then
+    echo "FAIL: CLI 2.x identity missing (/api/info, /api/status or /api/health)" >&2
     exit 1
   fi
   curl -fsu "$AUTH" "$BASE_URL/openapi.json" -o "$WORKDIR/doc.json"
@@ -70,7 +71,7 @@ const operations = [
     ['/api/pair', 'post', 'server.pair'],
     ['/auth/connect/{code}', 'get', 'server.connect'],
   ] : []),
-  ['/api/location', 'get', 'location.get'],
+  ['/api/location', 'get', legacyForm ? 'v2.location.get' : 'location.get'],
   ['/api/event', 'get'],
   ['/api/session', 'get'],
   ['/api/session', 'post'],
@@ -98,9 +99,21 @@ function operationFailures(candidate) {
   return failures;
 }
 const failures = operationFailures(doc);
-for (const type of ['session.created', 'session.moved']) {
-  const data = doc.components?.schemas?.[type]?.properties?.data;
-  if (!data?.properties?.sessionID) failures.push(`${type} missing data.sessionID`);
+const schemas = doc.components?.schemas;
+const eventData = doc.paths?.['/api/event']?.get?.responses?.[200]?.content?.['text/event-stream']
+  ?.schema?.properties?.data;
+// Early 2.0.x publishes the SSE payload as a JSON-encoded string, without event variants.
+const encodedEvents = version && Number(version[1]) === 0 &&
+  eventData?.$ref === '#/components/schemas/V2EventEncoded' &&
+  schemas?.V2EventEncoded?.type === 'string' && schemas.V2EventEncoded.contentMediaType === 'application/json' &&
+  !schemas['session.created'] && !schemas['session.moved'];
+if (encodedEvents) {
+  console.log('INFO: CLI 2.0 SSE schema covers the JSON envelope only; event fields unavailable');
+} else {
+  for (const type of ['session.created', 'session.moved']) {
+    const data = schemas?.[type]?.properties?.data;
+    if (!data?.properties?.sessionID) failures.push(`${type} missing data.sessionID`);
+  }
 }
 if (rune) {
   for (const type of ['form.created', 'form.replied', 'form.cancelled']) {

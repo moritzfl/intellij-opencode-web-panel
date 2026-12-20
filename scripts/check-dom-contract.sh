@@ -45,7 +45,8 @@ const authorization = `Basic ${Buffer.from(AUTH).toString('base64')}`;
 const asset = /_?assets\/([A-Za-z0-9._-]+\.js)/g;
 const imports = /(?:from\s*|import\s*\(?\s*)(["'`])\.\/([A-Za-z0-9._-]+\.js)\1/g;
 const lazy = /^(?:route|file|shell|screen|session|command|dialog|incompatible|composer|panel|home|titlebar|new-session|server|select|loader)-/;
-const excluded = /^(?:alert|bip-bop|nope|yup|staplebops|mermaid)-/;
+// Vite's browser-external placeholders contain no UI and early 2.0 omits them from the server.
+const excluded = /^(?:alert|bip-bop|nope|yup|staplebops|mermaid|__vite-browser-external)-/;
 const entries = new Set(Array.from((await readFile(join(root, 'index.html'), 'utf8')).matchAll(asset), match => match[1]));
 const queued = new Set();
 const queue = [];

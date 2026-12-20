@@ -12,13 +12,17 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       ? response.json() : null;
   };
   const health = await getJson('/global/health');
-  const identity = health?.healthy === true ? null : (await getJson('/api/info')) ?? (await getJson('/api/status'));
+  const identity = health?.healthy === true ? null : (await getJson('/api/info')) ??
+    (await getJson('/api/status')) ?? (await getJson('/api/health'));
   const v2 = Number.isInteger(identity?.pid) && typeof identity?.version === 'string';
   const version = v2 ? identity.version.match(/(\d+)\.(\d+)\.(\d+)/) : null;
   const usesProjectIds = version && (Number(version[1]) > 2 || Number(version[2]) >= 2);
   const isAtLeast25 = version && (Number(version[1]) > 2 || Number(version[2]) >= 5);
   const usesSidePane = version && (Number(version[2]) > 2 ||
     (Number(version[2]) === 2 && Number(version[3]) >= 5));
+  const importPath = version && Number(version[2]) === 0 && Number(version[3]) < 4
+    ? '/api/session/import' : '/api/experimental/session/import';
+  const legacyMarkdown = version && Number(version[2]) === 0 && Number(version[3]) < 12;
   const seed = usesProjectIds ? snippets.seedProjectIds : snippets.seed;
   const normalizeTempPath = value => value.replace(/^\/private(?=\/var\/)/, '');
   if (version && (Number(version[2]) > 0 || Number(version[3]) >= 17)) {
@@ -101,7 +105,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   if (v2) {
     // Import a projected transcript: real tool DOM, without executing a tool/provider turn.
     const now = Date.now();
-    const imported = await page.request.post(`${origin}/api/experimental/session/import`, {
+    const imported = await page.request.post(origin + importPath, {
       headers: { Authorization: authorization },
       data: {
         info: { ...session, id: session.id + 'fixture', title: 'Browser contract transcript' },
@@ -117,7 +121,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
                 metadata: { files: [{ file: 'src/Main.kt', additions: 1, deletions: 1, status: 'modified',
                   patch: '--- a/src/Main.kt\n+++ b/src/Main.kt\n@@ -1 +1 @@\n-fun main() = Unit\n+fun main() = println("fixture")\n' }] },
               },
-            }, { type: 'text', text: 'Fixture complete. See `src/Main.kt`:L1, `Dockerfile` and `example/Tool.java`:99–109.' }],
+            }, { type: 'text', text: 'Fixture complete. See `src/Main.kt`:L1, `Dockerfile` and `example/Tool.java`:99–109.' +
+              (legacyMarkdown ? '\n\n[Relative file](src/Main.kt) and [Absolute file](/src/Main.kt)' : '') }],
           },
           { id: 'msg_contract_idle', type: 'idle', outcome: 'succeeded', time: { created: now + 3 } },
         ],
@@ -140,7 +145,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       // final answer would make selecting its prompt indistinguishable from resuming follow.
       const id = session.id + 'keys';
       const now = Date.now();
-      const imported = await tab.request.post(`${origin}/api/experimental/session/import`, {
+      const imported = await tab.request.post(origin + importPath, {
         data: { info: { ...session, id, title: 'Keyboard navigation' }, messages: [1, 2].flatMap(n => [
           { id: `msg_keys_u${n}`, type: 'user', text: `Question ${n}`, time: { created: now + n * 4 } },
           { id: `msg_keys_a${n}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
@@ -274,7 +279,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       if (channel === 'file' && !isAtLeast25) continue; // Pin CLI 2.5's local-link normalization.
       const now = Date.now();
       const id = session.id + 'nav' + i;
-      const result = await page.request.post(`${origin}/api/experimental/session/import`, {
+      const result = await page.request.post(origin + importPath, {
         headers: { Authorization: authorization },
         data: { info: { ...session, id, title: question }, messages: [
           { id: `msg_nav_user${i}`, type: 'user', text: question, time: { created: now } },
@@ -659,7 +664,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
           state: { status: 'completed', input: { path }, content: [{ type: 'text', text: 'Updated.' }],
             metadata: { files: [{ file: path, additions: 1, deletions: 1, status: 'modified', patch: patch(path, text) }] } },
         });
-        const imported = await grouped.request.post(`${origin}/api/experimental/session/import`, {
+        const imported = await grouped.request.post(origin + importPath, {
           headers: { Authorization: authorization },
           data: { info: { ...session, id, title: 'Grouped diff contract' }, messages: [
             { id: userID, type: 'user', text: 'Grouped fixture', time: { created: now } },
@@ -886,6 +891,10 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     await reviewHeader.waitFor();
     const pierreTree = page.locator('file-tree-container:visible');
     const usesPierre = !!await pierreTree.count();
+    // The earliest 2.0 builds show raw Markdown in Files. Exercise their real chat anchors.
+    const markdownLink = path => page.locator(legacyMarkdown
+      ? `[data-markdown-key*=":msg_contract_assistant:"] a[target="_blank"][href="${path}"]`
+      : `[data-component="markdown"] a[data-local-link="${path}"]`);
     if (isAtLeast25) assert(usesPierre, 'Missing the native Pierre tree in Changes');
     const filter = page.locator('[data-slot="session-review-v2-sidebar"]:visible input[type="search"]');
     const nestedResult = page.locator('[data-slot="file-tree-v2-row"][data-path="nested/README.md"]');
@@ -1002,10 +1011,10 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         window.__fileCalls[1].href === 'src/Main.kt' && window.__fileCalls[1].literal &&
         window.__fileCalls[2].href === 'README.md' && window.__fileCalls[2].literal &&
         window.__diffCalls.length === before, before) &&
-        !await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').count(),
+        !await markdownLink('src/Main.kt').count(),
       'Pierre files also opened a native preview or lost the full literal path');
       await readme.click({ modifiers: ['Alt'] });
-      await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').waitFor();
+      await markdownLink('src/Main.kt').waitFor();
       assert(await page.evaluate(() => window.__fileCalls.length === 3), 'Modified Pierre preview was intercepted');
     } else {
       const folder = page.locator('[data-slot="file-tree-v2-row"][data-path="src"]');
@@ -1026,14 +1035,20 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href) === 'README.md',
         'Plain file-tree click did not open the IDE editor');
       const afterFileCalls = await page.evaluate(() => window.__fileCalls.length);
+      const read = legacyMarkdown && page.waitForResponse(response =>
+        response.url().split('?')[0] === origin + '/api/fs/read/README.md' && response.ok());
       await readmeRow.click({ modifiers: ['Alt'] });
-      await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').waitFor();
+      if (read) {
+        await read;
+        await page.locator('[data-slot="session-review-v2-preview"] diffs-container').waitFor();
+      }
+      await markdownLink('src/Main.kt').waitFor();
       assert(await page.evaluate(() => window.__fileCalls.length) === afterFileCalls,
         'Modified file-tree click opened an IDE destination instead of native preview');
     }
-    await page.locator('[data-component="markdown"] a[data-local-link="src/Main.kt"]').click();
+    await markdownLink('src/Main.kt').click();
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt'), 'Semantic Markdown file link was ignored');
-    const absolute = page.locator('[data-component="markdown"] a[data-local-link="/src/Main.kt"]');
+    const absolute = markdownLink('/src/Main.kt');
     await absolute.focus();
     await absolute.press('Enter');
     assert(await page.evaluate(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt'), 'Keyboard/root-relative Markdown link was ignored');

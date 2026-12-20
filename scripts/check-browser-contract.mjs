@@ -193,7 +193,8 @@ try {
   const legacy = globalHealth?.healthy === true;
   const identity = legacy
     ? null
-    : (await readCliIdentity('/api/info')) ?? (await readCliIdentity('/api/status'));
+    : (await readCliIdentity('/api/info')) ?? (await readCliIdentity('/api/status')) ??
+      (await readCliIdentity('/api/health'));
   if (!legacy && !identity) throw new Error('OpenCode JSON identity/health probe failed');
   const version = identity?.version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) || [1, 0, 0];
   const rune = identity !== null && (version[0] > 2 || (version[0] === 2 && version[1] >= 6));
