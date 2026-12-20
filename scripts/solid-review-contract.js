@@ -60,9 +60,10 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version }
     };
     const reload = async key => {
       await Promise.all([page.waitForRequest(request => {
-        const url = new URL(request.url());
-        return key === 'turn' ? url.pathname === `/api/session/${id}/diff` :
-          url.pathname === '/api/vcs/diff' && url.searchParams.get('mode') === key;
+        // The Playwright CLI's run-code context has no URL constructor.
+        const [path, query = ''] = request.url().split('?');
+        return key === 'turn' ? path === `${origin}/api/session/${id}/diff` :
+          path === `${origin}/api/vcs/diff` && query.split('&').includes(`mode=${key}`);
       }), page.reload().then(open)]);
       assert(!await mode.getAttribute('data-opencode-intellij-review-mode'), 'Reload retained a stale menu selection');
     };
@@ -123,7 +124,7 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version }
         if (!session && fault === 'incomplete branch') {
           return Response.json({ location: { directory: workspace }, data: { branch: { current: '', default: 'main' } } });
         }
-        if (fault === (session ? 'hold session' : 'hold vcs')) {
+        if (fault === (session ? 'hold session' : 'hold vcs') || (session && fault === 'hold across tabs')) {
           const reply = await original(input, init);
           await new Promise(resolve => { window.__finish = resolve; });
           return reply;
@@ -146,6 +147,11 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version }
       if (fault.startsWith('hold')) {
         await page.waitForFunction(() => window.__finish != null);
         if (fault === 'hold session') await page.evaluate(snippets.invalidateNavigation);
+        else if (fault === 'hold across tabs') await page.evaluate(() => {
+          const current = location.href;
+          history.replaceState(history.state, '', '/new-session');
+          history.replaceState(history.state, '', current);
+        });
         else await page.keyboard.press('Escape');
         await page.evaluate(() => window.__finish());
       }
@@ -157,7 +163,7 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version }
         (!vcs || reads[1][0] === '/api/vcs' && reads[1][1] === workspace),
       `${fault}: ${JSON.stringify({ calls, reads })}`);
     };
-    for (const fault of ['wrong session', 'offline', 'hold session', 'wrong checkout', 'hold vcs',
+    for (const fault of ['wrong session', 'offline', 'hold session', 'hold across tabs', 'wrong checkout', 'hold vcs',
       'incomplete branch', 'invalid store']) {
       await noDelivery(fault);
     }

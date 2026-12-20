@@ -54,7 +54,8 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     const webRequests = [];
     await context.route('https://example.com/**', route => {
       webRequests.push(route.request().url());
-      return route.abort();
+      // A failed popup can retry in the background during a subsequent local click.
+      return route.fulfill({ contentType: 'text/html', body: '<title>Web fixture</title>' });
     });
     const endpoint = `/api/session/${id}/message/${message}`;
     tab.on('request', request => {
@@ -209,12 +210,19 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     await tab.mouse.up();
     await tab.waitForTimeout(200);
     await verify('cancelled press');
-    await tab.mouse.move(...change);
-    await tab.mouse.down();
-    await tab.evaluate(snippets.invalidateNavigation);
-    await tab.mouse.up();
-    await tab.waitForTimeout(250);
-    await verify('session moved during inline press');
+    for (const interrupt of ['move', 'round trip']) {
+      await tab.mouse.move(...change);
+      await tab.mouse.down();
+      if (interrupt === 'move') await tab.evaluate(snippets.invalidateNavigation);
+      else await tab.evaluate(() => {
+        const current = location.href;
+        history.replaceState(history.state, '', '?session=ses_other');
+        history.replaceState(history.state, '', current);
+      });
+      await tab.mouse.up();
+      await tab.waitForTimeout(250);
+      await verify(`${interrupt} during inline press`);
+    }
     await tab.mouse.move(...change);
     await tab.mouse.down();
     await tab.mouse.move(change[0] + 30, change[1], { steps: 4 });
@@ -321,10 +329,17 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
       await tab.mouse.up();
       if (phase === 'held' || phase === 'late') await tab.keyboard.up('Alt');
     };
+    const nativeWeb = async action => {
+      const [popup] = await Promise.all([context.waitForEvent('page', { timeout: 8000 }), action()]);
+      await popup.waitForURL(web, { timeout: 8000 });
+      await popup.close();
+    };
     for (const phase of ['early', 'held', 'late']) {
       const positions = await startMixed(phase === 'late');
-      await activate(positions[2], phase);
-      await tab.waitForTimeout(200);
+      if (phase === 'early') {
+        await activate(positions[2], phase);
+        await tab.waitForFunction(() => window.__externalCalls.length, null, { timeout: 8000 });
+      } else await nativeWeb(() => activate(positions[2], phase));
       const actual = await snapshot();
       const routed = phase === 'early' ? actual.external : webRequests;
       assert(!actual.files.length && !actual.code.length && !reads.length &&
@@ -390,8 +405,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
 
     const noExternal = await startMixed(false, true, true, false);
     await click(noExternal[1], 'code', 'Makefile');
-    await tab.mouse.click(...noExternal[2]);
-    await tab.waitForTimeout(300);
+    await nativeWeb(() => tab.mouse.click(...noExternal[2]));
     assert(!reads.length && !(await snapshot()).external.length &&
       JSON.stringify(webRequests) === JSON.stringify([web]),
     `Disabled web navigation: ${JSON.stringify({ reads, webRequests })}`);

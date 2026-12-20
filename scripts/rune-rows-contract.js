@@ -226,7 +226,7 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
       await check([], restored);
       assert(await row.getAttribute('aria-expanded') === initial, `${kind} invalidation toggled Review`);
     }
-    for (const change of ['session moved', 'Escape', 'new route', 'wrong session', 'missing Location', 'Enter']) {
+    for (const change of ['session moved', 'Escape', 'new route', 'round trip', 'wrong session', 'missing Location', 'Enter']) {
       await tab.evaluate(snippets.invalidateNavigation);
       let release;
       const hold = new Promise(resolve => { release = resolve; });
@@ -248,6 +248,11 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
         if (change === 'session moved') await tab.evaluate(snippets.invalidateNavigation);
         if (change === 'Escape') await tab.keyboard.press('Escape');
         if (change === 'new route') await tab.evaluate(() => history.replaceState(null, '', '?session=ses_other'));
+        if (change === 'round trip') await tab.evaluate(() => {
+          const current = location.href;
+          history.replaceState(history.state, '', '?session=ses_other');
+          history.replaceState(history.state, '', current);
+        });
         if (change === 'Enter') await row.dispatchEvent('keydown', { key: 'Enter' });
         const response = tab.waitForResponse(lookup, { timeout: 5000 });
         release();

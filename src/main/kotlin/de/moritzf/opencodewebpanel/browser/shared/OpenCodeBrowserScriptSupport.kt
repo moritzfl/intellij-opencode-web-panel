@@ -36,9 +36,16 @@ internal object OpenCodeBrowserScriptSupport {
           // signals a reconnect, when the browser may have missed that move.
           linkIntent.sessionRevision = 0;
           linkIntent.invalidateSession = () => { invalidate(); linkIntent.sessionRevision++; };
-          for (const type of ['pointerdown', 'pointercancel', 'popstate', 'hashchange', 'pagehide']) {
-            window.addEventListener(type, invalidate, true);
+          // pushState and replaceState can switch sessions and back before a pending
+          // lookup or a pointer press finishes. Same-URL state writes keep the gesture.
+          window.navigation?.addEventListener('currententrychange', event => {
+            if (event.from.url !== location.href) linkIntent.invalidateSession();
+          });
+          for (const type of ['popstate', 'hashchange', 'pagehide']) {
+            window.addEventListener(type, linkIntent.invalidateSession, true);
           }
+          window.addEventListener('pointerdown', invalidate, true);
+          window.addEventListener('pointercancel', invalidate, true);
           window.addEventListener('click', event => {
             // Chromium can send a detail-zero PointerEvent (pointerId -1) after Enter.
             // Its duplicate must not cancel the original keyup's asynchronous lookup.
