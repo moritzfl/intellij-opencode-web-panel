@@ -78,7 +78,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
         localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({ general }));
       }, { settings, general, id });
       await tab.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
-      await tab.locator('section[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 15000 });
+      await tab.locator('[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 15000 });
       await tab.evaluate(() => {
         window.__fileCalls = []; window.__codeCalls = []; window.__externalCalls = []; window.__diffCalls = [];
       });
@@ -124,7 +124,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
       // When the next click is below this group, wait for the fold to move its neighbour.
       // aria-expanded can change several frames before Rune commits the new row positions.
       if (following) await tab.waitForFunction(({ key, following }) => {
-        const rows = [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')];
+        const rows = [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')];
         const top = suffix => rows.find(b => b._a11yPath?.endsWith(suffix))?.getBoundingClientRect().top;
         const gap = top(following) - top(key);
         if (!(gap > 0)) return false;
@@ -133,7 +133,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
       }, { key, following }, { timeout: 6000 });
       const before = await click(key, modifier);
       await tab.waitForFunction(({ key, before, following }) => {
-        const rows = [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')];
+        const rows = [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')];
         const trigger = rows.find(b => b._a11yPath?.endsWith(key));
         if (!trigger || trigger.getAttribute('aria-expanded') === before) return false;
         if (!following) return true;
@@ -458,7 +458,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
   } catch (error) {
     const state = await tab.evaluate(() => ({
       diffs: window.__diffCalls,
-      rows: [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')]
+      rows: [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')]
         .map(row => [row._a11yPath?.split('/timeline/').at(-1), row.getAttribute('aria-expanded')]),
     }));
     throw new Error(`Rune timeline ${step}: ${error.message}; ${JSON.stringify({ state, errors })}`, { cause: error });

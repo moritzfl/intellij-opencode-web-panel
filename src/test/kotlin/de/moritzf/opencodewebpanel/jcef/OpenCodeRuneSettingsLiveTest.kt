@@ -386,7 +386,7 @@ class OpenCodeRuneSettingsLiveTest {
                 ) {
                     evaluate(
                         "!!document.querySelector('canvas[data-rune-canvas]') && " +
-                            "!!document.querySelector('section[id^=\"scroll-ses_\"]') && " +
+                            "!!document.querySelector('[id^=\"scroll-ses_\"]') && " +
                             "!!document.querySelector('#composer') && " +
                             "!!window.__opencodeIntellijAutoAcceptStateReport",
                     ) == "true" && field("nativeAutoAcceptSession") != null

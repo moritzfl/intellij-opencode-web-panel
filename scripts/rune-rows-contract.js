@@ -25,7 +25,7 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     const load = async (width, diffs = true, route = url) => {
       await tab.setViewportSize({ width, height: 980 });
       await tab.goto(route);
-      await tab.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+      await tab.locator('[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
       await tab.evaluate(async () => {
         await document.fonts.ready;
         window.__fileCalls = []; window.__codeCalls = []; window.__diffCalls = []; window.__externalCalls = [];

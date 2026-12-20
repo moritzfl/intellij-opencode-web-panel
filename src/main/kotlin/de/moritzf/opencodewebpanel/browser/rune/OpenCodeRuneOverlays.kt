@@ -23,7 +23,7 @@ internal object OpenCodeRuneOverlays {
                 window.__opencodeIntellijRuneResponseModelInstalled = true;
                 const clean = (value) => (value || '').replace(/[\u202A-\u202E]/g, '').trim();
                 const narrow = () => window.matchMedia('(max-width: 767px)').matches;
-                const transcript = session => session && root.querySelector('section#scroll-' + session);
+                const transcript = session => session && root.querySelector('[id="scroll-' + session + '"]');
                 const sessionID = () => {
                   const session = sessionFromLocation();
                   return transcript(session) ? session : '';

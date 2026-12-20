@@ -59,7 +59,7 @@ internal object OpenCodeRuneMirror {
         const runeControlSelector = 'button, a, input, textarea, select, [role="treeitem"], ' +
           '[role="button"], [role="link"], [role="textbox"], [contenteditable]:not([contenteditable="false"])';
         const runeTranscriptSession = node => {
-          const session = node.closest('section[id^="scroll-ses_"]')?.id.slice(7);
+          const session = node.closest('[id^="scroll-ses_"]')?.id.slice(7);
           return session && session === sessionFromLocation() &&
             node._a11yPath?.includes('/scroll-' + session + '/timeline/') ? session : '';
         };

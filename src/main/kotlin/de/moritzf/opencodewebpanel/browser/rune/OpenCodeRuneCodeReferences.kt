@@ -51,7 +51,7 @@ internal object OpenCodeRuneCodeReferences {
                 const root = document.querySelector('[data-rune-a11y]');
                 if (!root || !event.target.matches?.('canvas[data-rune-canvas]')) return null;
                 let hit = null;
-                for (const paragraph of root.querySelectorAll('section[id^="scroll-ses_"] p')) {
+                for (const paragraph of root.querySelectorAll('[id^="scroll-ses_"] p')) {
                   const key = paragraph._a11yPath;
                   if (!key?.endsWith('/console/scroll/bash-body/result/text/#0') ||
                       !runePointInTarget(paragraph, event) || !runeTranscriptSession(paragraph) ||

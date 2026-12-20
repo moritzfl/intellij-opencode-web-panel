@@ -48,7 +48,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonP
       ],
     });
     await tab.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
-    const root = 'section[id^="scroll-ses_"]';
+    const root = '[id^="scroll-ses_"]';
     await tab.locator(root + ' p').filter({ hasText: 'Complete:' }).first().waitFor();
     await tab.evaluate(() => {
       window.__codeCalls = []; window.__fileCalls = []; window.__externalCalls = []; window.__diffCalls = [];
@@ -62,7 +62,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonP
       const { x, y, expanded } = await buttonPoint(tab, suffix);
       if (expanded === 'false') await tab.mouse.click(x, y);
       await tab.waitForFunction(suffix =>
-        [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded=true]')]
+        [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded=true]')]
           .some(button => button._a11yPath?.endsWith(suffix)), suffix, { timeout: 10000 });
     }
     // Let the console finish displacing the transcript before measuring the prompt.
@@ -211,7 +211,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonP
     const state = await tab.evaluate(() => {
       const last = window.__opencodeIntellijRuneActivationState?.gesture;
       return {
-        rows: [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')]
+        rows: [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')]
           .map(row => [row._a11yPath?.split('/timeline/').at(-1), row.getAttribute('aria-expanded')]),
         selected: !window.getSelection().isCollapsed, block: last?.markdown?.path,
         pointer: last?.markdown?.pointer, outcomes: last?.outcomes, cancelled: last?.cancelled,

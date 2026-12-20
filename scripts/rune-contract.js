@@ -559,7 +559,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       try { await turnPage.mouse.click(x, y); }
       finally { if (expand) await turnPage.keyboard.up('Alt'); }
       if (expand) await turnPage.waitForFunction(key =>
-        [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded="true"]')]
+        [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded="true"]')]
           .some(row => row._a11yPath?.endsWith(key)), key, { timeout: 5000 });
     };
     await turnPage.evaluate(() => { window.__diffCalls = []; });
@@ -683,7 +683,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         await modifierPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
         await modifierPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
         const modifierSummary = `/timeline/c-${modifierEditID}/#0/trigger`;
-        await modifierPage.locator('section[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 30000 });
+        await modifierPage.locator('[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 30000 });
         await modifierPage.evaluate(() => { window.__diffCalls = []; });
         await modifierPage.evaluate(snippets.runeDiffs);
         await modifierPage.evaluate(() => {
@@ -735,7 +735,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
             }
           } else if (key === modifierSummary && down === 'Alt' && up === 'Alt') {
             await modifierPage.waitForFunction(({ key, expanded }) =>
-              [...document.querySelectorAll('section[id^="scroll-ses_"] button[aria-expanded]')]
+              [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')]
                 .some(row => row._a11yPath?.endsWith(key) && row.getAttribute('aria-expanded') !== expanded),
             { key, expanded }, { timeout: 5000 });
           }
@@ -2516,7 +2516,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await busyPage.goto(`${origin}/?session=${encodeURIComponent(busyID)}&directory=${encodeURIComponent(workspace)}`,
         { waitUntil: 'domcontentloaded' });
       await busyPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-      await busyPage.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 15000 });
+      await busyPage.locator('[id^="scroll-ses_"]').waitFor({ timeout: 15000 });
       await busyPage.getByText(/Busy fixture/).first().waitFor({ state: 'attached', timeout: 15000 });
       await busyPage.locator('#composer').waitFor({ timeout: 15000 });
       const busyComposerPoint = await busyPage.evaluate(() => {
@@ -3167,7 +3167,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         .find(element => element._a11yPath?.endsWith('/actions/copy') === true);
       if (!copy) throw new Error('Copy identity fixture is missing');
       const rect = copy.getBoundingClientRect();
-      const root = copy.closest('section[id^="scroll-ses_"]');
+      const root = copy.closest('[id^="scroll-ses_"]');
       const makeControl = (path, top, hiddenAncestor) => {
         const button = document.createElement('button');
         button.type = 'button';
@@ -3289,7 +3289,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await response.waitForFunction(() => !document.querySelector('[data-opencode-intellij-response-model]'),
       null, { timeout: 5000 });
     await response.evaluate(secondID => {
-      window.__lastSyntheticPart.closest('section[id^="scroll-ses_"]').id = `scroll-${secondID}`;
+      window.__lastSyntheticPart.closest('[id^="scroll-ses_"]').id = `scroll-${secondID}`;
     }, secondID);
     await response.getByText('Second session response.', { exact: true }).waitFor({ state: 'attached', timeout: 15000 });
     await hoverElement(response, response.getByText('Second session response.', { exact: true }).first());
@@ -3362,7 +3362,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await review.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
     await review.evaluate(() => { window.__diffCalls = []; });
     await review.evaluate(snippets.runeDiffs);
-    await review.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+    await review.locator('[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
     await openReviewPanel(review);
     const reviewRow = review.locator('#review-tree-rows button[role="treeitem"]').filter({ hasText: 'README.md' }).first();
     await reviewRow.waitFor({ timeout: 15000 });
@@ -3455,7 +3455,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         request.url().split('?')[0] === origin + '/api/vcs/diff' &&
           /[?&]mode=branch(?:&|$)/.test(request.url()), { timeout: 30000 });
       await review.reload();
-      await review.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+      await review.locator('[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
       await review.evaluate(() => { window.__diffCalls = []; });
       await review.evaluate(snippets.runeDiffs);
       if (!await reviewTreeVisible(review) && !await review.locator('#side-panel').count()) {
@@ -3749,7 +3749,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         window.__states = [];
       }, projectKey);
       await auto.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
-      await auto.locator(`section[id="scroll-${id}"]`).waitFor({ timeout: 30000 });
+      await auto.locator(`[id="scroll-${id}"]`).waitFor({ timeout: 30000 });
       await auto.evaluate(snippets.runeAutoAcceptState.replaceAll('FIXTURE_PROJECT_ID', session.projectID));
       assert(await auto.evaluate(() => window.__states.at(-1)) === '0',
         'Rune Auto-Accept restored an obsolete project override');
@@ -3782,7 +3782,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       const fileSession = (await created.json()).data;
       await files.goto(`${origin}/?session=${encodeURIComponent(fileSession.id)}&directory=${encodeURIComponent(fileWorkspace)}`);
       await files.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-      await files.locator('section[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
+      await files.locator('[id^="scroll-ses_"]').waitFor({ timeout: 30000 });
       const primaryModifier = await files.evaluate(() =>
         /Mac|iPhone|iPod|iPad/.test(navigator.platform) ? 'Meta' : 'Control');
       const row = text => {

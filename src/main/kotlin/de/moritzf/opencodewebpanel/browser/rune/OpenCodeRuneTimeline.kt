@@ -12,7 +12,7 @@ internal object OpenCodeRuneTimeline {
         // group's disclosure, previous prompt or sibling file actions are off screen.
         const timelineTarget = button => {
           const session = sessionFromLocation();
-          if (!session || button.closest('section[id^="scroll-ses_"]')?.id !== 'scroll-' + session ||
+          if (!session || button.closest('[id^="scroll-ses_"]')?.id !== 'scroll-' + session ||
               !(button.parentElement?.hasAttribute('data-rune-scroll-content') ||
                 (button.parentElement?.id === 'timeline' &&
                   button.parentElement?.getAttribute('role') === 'document'))) return null;

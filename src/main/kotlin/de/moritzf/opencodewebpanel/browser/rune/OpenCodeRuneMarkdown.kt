@@ -105,7 +105,7 @@ internal object OpenCodeRuneMarkdown {
         const sameMarkdown = (block, event) => {
           const node = block.node;
           if (!node.isConnected || node._a11yPath !== block.path || node.textContent !== block.text ||
-              node.closest('section[id^="scroll-ses_"]')?.id !== 'scroll-' + block.session ||
+              node.closest('[id^="scroll-ses_"]')?.id !== 'scroll-' + block.session ||
               (event && (!runePointInTarget(node, event) || coveredMarkdown(block, event)))) return false;
           const rect = node.getBoundingClientRect();
           if (!['left', 'top', 'width', 'height'].every(key => Math.abs(rect[key] - block.rect[key]) < 1)) return false;

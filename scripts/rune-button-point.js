@@ -19,7 +19,7 @@ async (page, key) => {
     return { x, y, expanded: row.getAttribute('aria-expanded') };
   }, key, { timeout: 10000 }).catch(async error => {
     const buttons = await page.evaluate(() => [...document.querySelectorAll(
-      'section[id^="scroll-ses_"] button, #review-tree-rows button',
+      '[id^="scroll-ses_"] button, #review-tree-rows button',
     )].slice(0, 24).map(b => [b._a11yPath?.slice(-80), Math.round(b.getBoundingClientRect().y)]));
     throw new Error(`No stable Rune button for ${key}: ${JSON.stringify(buttons)}`, { cause: error });
   });
