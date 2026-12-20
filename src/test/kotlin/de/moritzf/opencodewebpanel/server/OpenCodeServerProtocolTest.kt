@@ -424,6 +424,8 @@ class OpenCodeServerProtocolTest {
     @Test
     fun runeSessionRoutesUseQueryAndParseBothFrontendForms() {
         assertTrue(OpenCodeServerProtocol.isRuneWebUi("2.6.1"))
+        assertTrue(OpenCodeServerProtocol.isRuneWebUi(" v2.6.0 "))
+        assertTrue(OpenCodeServerProtocol.isRuneWebUi("V2.6.4"))
         assertFalse(OpenCodeServerProtocol.isRuneWebUi("2.5.1"))
         assertFalse(OpenCodeServerProtocol.isRuneWebUi("development"))
         val rune =

@@ -54,11 +54,10 @@ internal object OpenCodeServerProtocol {
     private val runeWebUiVersion = requireNotNull(SemVer.parseFromText("2.6.0"))
 
     /** Rune 2.6 replaced Solid's path router with query-based browser history. */
-    fun isRuneWebUi(version: String?): Boolean =
-        version?.let { candidate ->
-            runCatching { SemVer.parseFromText(candidate)?.let { it >= runeWebUiVersion } == true }
-                .getOrDefault(false)
-        } == true
+    fun isRuneWebUi(version: String?): Boolean = runCatching {
+        parseOpenCodeVersion(version)?.let { it >= runeWebUiVersion } == true
+    }
+        .getOrDefault(false)
 
     fun buildServerRootUrl(serverUrl: String): String =
         OpenCodeApiContract.buildServerRootUrl(serverUrl)
