@@ -60,7 +60,7 @@ The live gate needs an existing Docker sign-in. It reads sandbox inventory, each
 
 ## Validation scope
 
-See [Validation scope and remaining limitations](validation-limitations.md) for the evidence and accepted boundaries. Presence checks and unit tests do not prove real DOM behavior; injection and wire-contract changes require the appropriate live gates.
+See [Validation summary and retest steps](validation-limitations.md) for the compact tested/retest matrix and current boundaries. Presence checks and unit tests do not prove real DOM behavior; injection and wire-contract changes require the appropriate live gates.
 
 ## Implementation contracts
 

@@ -74,7 +74,7 @@ The project uses **JDK 21** and the included Gradle wrapper.
 
 - [User guide](docs/user-guide.md) — detailed settings, panel controls, runtimes, sandboxes, and troubleshooting.
 - [Development guide](docs/development.md) — architecture, formatting, compatibility gates, CI, and validation.
-- [Validation scope and limitations](docs/validation-limitations.md) — what has and has not been verified.
+- [Validation summary and retest steps](docs/validation-limitations.md) — tested targets, current boundaries, and how to retest.
 
 ## License and disclaimer
 

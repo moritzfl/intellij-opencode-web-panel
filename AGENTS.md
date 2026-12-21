@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Project-specific guidance for future implementation work. Keep this file short: detailed implementation contracts live in [docs/development.md](docs/development.md); validation evidence and accepted limitations live in [docs/validation-limitations.md](docs/validation-limitations.md).
+Project-specific guidance for future implementation work. Keep this file short: detailed implementation contracts live in [docs/development.md](docs/development.md); concise validation results and retest steps live in [docs/validation-limitations.md](docs/validation-limitations.md).
 
 ## Project and source layout
 
@@ -45,6 +45,7 @@ Project-specific guidance for future implementation work. Keep this file short: 
 - After OpenCode updates or injection/wire changes, run gates in order: **DOM → wire → feature-specific real-browser**. `node scripts/check-browser-contract.mjs [/path/to/opencode]` selects the Solid or Rune harness. Update marker/Persist classifications and operation inventories in the same commit as the integration.
 - Headful JCEF tests are opt-in: `rtk ./gradlew test -Pjcef`; use `-PlocalIdePath=/path/to/IDE` for an installed IDE. `-Pjcef` does not replace full `check`. Presence checks do not prove selector meaning, storage semantics, or synthetic-event acceptance.
 - Before release, run `./gradlew verifyPlugin` against recommended IDEs and require Compatible targets with zero deprecated API usages. Record evidence and remaining limitations in `docs/validation-limitations.md`; do not claim unrun platform/live coverage.
+- Keep `docs/validation-limitations.md` compact (about 30 lines): what was tested, target/date, and how to retest. No run narratives, stopped attempts, superseded diagnostics, or internal log timelines; detailed logs belong in CI or temporary artifacts.
 
 ## Git and privacy
 
