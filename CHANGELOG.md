@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [2.16.3] - 2026-12-21
+
+### Fixed
+
+- Rune promotional-tip suppression now covers Browse, Hex, and provider upsells, including absent
+  provider state, without changing saved history or breaking toggle-off and Reset Web State.
+
 ## [2.16.2] - 2026-12-20
 
 ### Changed
@@ -1598,7 +1605,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.2...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.3...HEAD
+[2.16.3]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.2...2.16.3
 [2.16.2]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...2.16.2
 [2.16.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...2.16.1
 [2.16.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.15.0...2.16.0

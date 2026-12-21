@@ -8,7 +8,7 @@ Updated 2026-12-22.
 
 | Area | Recorded coverage | Retest |
 |---|---|---|
-| Release `2.16.2` | `check` and `verifyPlugin` passed on IU-253.33813.136, 261.27258.209, 262.13339.17, and 263.9005.84; all Compatible, with no deprecated-API entries. | `rtk ./gradlew check` and `rtk ./gradlew verifyPlugin` |
+| Release `2.16.3` | `check` and `verifyPlugin` passed on IU-253.33813.136, 261.27258.209, 262.13339.17, and 263.9005.84; all Compatible, with no deprecated-API entries. | `rtk ./gradlew check` and `rtk ./gradlew verifyPlugin` |
 | Browser/JVM | Recorded gates passed for Solid 2.5.1, OpenCode 1.19.6, and Rune 2.6.0, 2.6.4, and 2.6.6. | `node scripts/check-browser-contract.mjs /path/to/opencode` |
 | Rune promotions | Browse and Hex native/suppressed visibility, absent-key enumeration, reset, and toggle-off passed on OpenCode 2.6.4 (2026-12-22). | `OPENCODE_RUNE_PROMO_CONTRACT=1 OPENCODE_PROMO_TIP=browse node scripts/check-browser-contract.mjs /path/to/opencode`; repeat with `OPENCODE_PROMO_TIP=hex` |
 | JCEF navigation | Recorded macOS source/diff clicks and manual Windows Solid/Rune tests passed. | `rtk ./gradlew test -Pjcef`; manual [Windows workflow](https://github.com/moritzfl/intellij-opencode-web-panel/blob/main/.github/workflows/windows-click.yml) |
