@@ -273,6 +273,9 @@ try {
       'session.location.cycle' 'mod+alt+l' 'session.branch.choose' 'mod+alt+b'
     )
   fi
+  if [ "$LEVEL" -ge 501 ]; then
+    MARKERS_V2+=('new-session.provider-tip')
+  fi
 fi
 
 marker_present() {

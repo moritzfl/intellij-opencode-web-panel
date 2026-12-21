@@ -60,6 +60,12 @@ test('classifies 2.3.0 session, sidebar, tip and free-limit state', () => {
     { status: 0, output: '', count: '7 0' });
 });
 
+test('classifies 2.5.1 provider tip state', () => {
+  const keys = ['home.servers', 'new-session.provider-tip'];
+  assert.deepEqual(classify(keys.map(key => `p.global(${JSON.stringify(key)})`).join(';')),
+    { status: 0, output: '', count: '2 0' });
+});
+
 test('classifies 1.19.6 major-update prompt state', () => {
   assert.deepEqual(classify('p.global("home.servers");p.global("update.major")'),
     { status: 0, output: '', count: '2 0' });

@@ -25,7 +25,6 @@ const classified = new Set([
   'global:navigation.open-sessions',
   'global:navigation.pins',
   'global:navigation.recent-view',
-  'global:new-session.provider-tip',
   'global:new-session.workspace-tip',
   'global:open.app',
   'global:plugin.servers',
@@ -39,7 +38,8 @@ const classified = new Set([
   'global:sidebar.organize',
   'global:sidebar.recent',
   'global:sidebar.view',
-  // Page-local snoozed view when hidePromotionalTips is on; original history is never written/mirrored.
+  // Page-local snoozed views when hidePromotionalTips is on; original history is never written/mirrored.
+  'global:new-session.provider-tip',
   'global:tips.queue',
   // OpenCode 1.19.6 stores the upgrade prompt's "Later" timestamp on this origin.
   'global:update.major',

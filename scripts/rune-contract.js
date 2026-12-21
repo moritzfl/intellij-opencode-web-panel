@@ -2721,45 +2721,150 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     assert(mirroredSettings.general.locale === 'en' && mirroredSettings.permissions === undefined,
       'Rune settings mirror leaked permissions or lost preferences');
     await mirror.close();
+    step = 'promotions';
     const promo = await context.newPage();
+    const queueKey = 'opencode.global.dat:tips.queue';
+    const providerKey = 'opencode.global.dat:new-session.provider-tip';
+    const savedTips = JSON.stringify({ current: 'browse', shownAt: 123, dismissed: ['hex'], dismissedAt: 456, firstSeen: 789 });
+    const savedProvider = '{"dismissedAt":123}';
+    await promo.addInitScript(({ queueKey, providerKey, savedTips, savedProvider, script }) => {
+      if (sessionStorage.getItem('promo-seeded') !== 'yes') {
+        sessionStorage.setItem('promo-seeded', 'yes');
+        localStorage.setItem(queueKey, savedTips);
+        localStorage.setItem(providerKey, savedProvider);
+        localStorage.setItem('promo-other', 'kept');
+      }
+      if (sessionStorage.getItem('hide-tips-test') === null) sessionStorage.setItem('hide-tips-test', 'on');
+      window.__nativeGet = Storage.prototype.getItem;
+      if (sessionStorage.getItem('hide-tips-test') === 'on') (0, eval)(script);
+    }, { queueKey, providerKey, savedTips, savedProvider, script: snippets.promotions });
     await promo.goto(origin);
     await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-    const savedTips = await promo.evaluate(() => {
-      const key = 'opencode.global.dat:tips.queue';
-      const saved = JSON.stringify({ current: 'browse', shownAt: 123, dismissed: ['hex'], dismissedAt: 456, firstSeen: 789 });
-      localStorage.setItem(key, saved);
-      localStorage.setItem('promo-other', 'kept');
-      window.__nativeGet = Storage.prototype.getItem;
-      return saved;
-    });
-    await promo.evaluate(snippets.promotions);
-    const promoResult = await promo.evaluate(() => {
-      const key = 'opencode.global.dat:tips.queue';
-      const view = JSON.parse(localStorage.getItem(key));
-      const raw = window.__nativeGet.call(localStorage, key);
-      localStorage.setItem(key, '{"current":"hex"}');
-      localStorage.removeItem(key);
-      const after = window.__nativeGet.call(localStorage, key);
-      const other = localStorage.getItem('promo-other');
+    await promo.waitForTimeout(1500);
+    const readPromo = () => promo.evaluate(({ queueKey, providerKey }) => {
+      const paths = [...document.querySelectorAll('[data-rune-a11y] *')].map(element => element._a11yPath || '');
+      const keys = [];
+      for (let index = 0; index < localStorage.length; index++) keys.push(localStorage.key(index));
+      const raw = key => window.__nativeGet.call(localStorage, key);
+      return {
+        installed: window.__opencodeIntellijHidePromotionalTipsInstalled === true,
+        hasProvider: paths.some(path => path.includes('/home-tip-place/home-tip/home-tip-open')),
+        enumeration: keys,
+        queueView: localStorage.getItem(queueKey),
+        providerView: localStorage.getItem(providerKey),
+        queueRaw: raw(queueKey),
+        providerRaw: raw(providerKey),
+        other: raw('promo-other'),
+      };
+    }, { queueKey, providerKey });
+    const suppressed = await readPromo();
+    const queueView = JSON.parse(suppressed.queueView);
+    const providerView = JSON.parse(suppressed.providerView);
+    assert(suppressed.installed && !suppressed.hasProvider,
+      `Rune provider tip remained visible: ${JSON.stringify(suppressed)}`);
+    assert(queueView.current === '' && queueView.shownAt === Number.MAX_SAFE_INTEGER &&
+      queueView.firstSeen === Number.MAX_SAFE_INTEGER && providerView.dismissedAt === Number.MAX_SAFE_INTEGER,
+      `Rune promotional views were incomplete: ${JSON.stringify(suppressed)}`);
+    assert(suppressed.queueRaw === savedTips && suppressed.providerRaw === savedProvider && suppressed.other === 'kept',
+      `Rune promotional suppression changed saved history: ${JSON.stringify(suppressed)}`);
+    const writes = await promo.evaluate(({ queueKey, providerKey }) => {
+      localStorage.setItem(queueKey, '{"current":"hex"}');
+      localStorage.setItem(providerKey, '{"dismissedAt":999}');
+      localStorage.removeItem(queueKey);
+      localStorage.removeItem(providerKey);
+      return {
+        queue: window.__nativeGet.call(localStorage, queueKey),
+        provider: window.__nativeGet.call(localStorage, providerKey),
+      };
+    }, { queueKey, providerKey });
+    assert(writes.queue === savedTips && writes.provider === savedProvider,
+      `Rune setItem/removeItem changed promotional history: ${JSON.stringify(writes)}`);
+    const semantics = await promo.evaluate(({ queueKey, providerKey }) => {
+      const queueView = localStorage.getItem(queueKey);
+      const arrayQueue = localStorage.getItem([queueKey]);
+      localStorage.setItem([providerKey], '{"dismissedAt":999}');
+      const first = localStorage.key(0);
+      let noArgThrew = false;
+      try { localStorage.key(); } catch (_) { noArgThrew = true; }
+      let coercions = 0;
+      const changingKey = { toString() { return ++coercions === 1 ? 'promo-other' : queueKey; } };
+      const ordinary = localStorage.getItem(changingKey);
+      let writeCoercions = 0;
+      const changingWriteKey = { toString() { return ++writeCoercions === 1 ? 'promo-other' : providerKey; } };
+      localStorage.setItem(changingWriteKey, 'kept');
+      let missingValueThrew = false;
+      try { localStorage.setItem(queueKey); } catch (_) { missingValueThrew = true; }
+      let symbolValueThrew = false;
+      try { localStorage.setItem(queueKey, Symbol('invalid')); } catch (_) { symbolValueThrew = true; }
+      return {
+        queueView, arrayQueue, first, noArgThrew, ordinary, coercions, writeCoercions,
+        missingValueThrew, symbolValueThrew,
+        nan: localStorage.key(NaN), infinity: localStorage.key(Infinity),
+        queueRaw: window.__nativeGet.call(localStorage, queueKey),
+        providerRaw: window.__nativeGet.call(localStorage, providerKey),
+      };
+    }, { queueKey, providerKey });
+    assert(semantics.arrayQueue === semantics.queueView && semantics.providerRaw === savedProvider &&
+      semantics.queueRaw === savedTips && semantics.first !== null &&
+      semantics.nan === semantics.first && semantics.infinity === semantics.first && semantics.noArgThrew &&
+      semantics.ordinary === 'kept' && semantics.coercions === 1 && semantics.writeCoercions === 1 &&
+      semantics.missingValueThrew && semantics.symbolValueThrew,
+      `Rune storage coercion/index semantics changed: ${JSON.stringify(semantics)}`);
+    const cleared = await promo.evaluate(({ queueKey, providerKey }) => {
       localStorage.clear();
       return {
-        view, raw, after, other,
-        afterClear: window.__nativeGet.call(localStorage, key),
-        otherAfterClear: window.__nativeGet.call(localStorage, 'promo-other'),
+        queue: window.__nativeGet.call(localStorage, queueKey),
+        provider: window.__nativeGet.call(localStorage, providerKey),
+        other: localStorage.getItem('promo-other'),
       };
-    });
-    assert(promoResult.view.current === '' && promoResult.view.shownAt === Number.MAX_SAFE_INTEGER,
-      'Rune promotional queue was not snoozed');
-    assert(promoResult.raw === savedTips && promoResult.after === savedTips && promoResult.other === 'kept' &&
-      promoResult.afterClear === savedTips && promoResult.otherAfterClear === null,
-      'Rune promotional suppression changed saved history or unrelated storage');
+    }, { queueKey, providerKey });
+    assert(cleared.queue === savedTips && cleared.provider === savedProvider && cleared.other === null,
+      `Rune clear() did not preserve promotional history: ${JSON.stringify(cleared)}`);
+    await promo.evaluate(() => localStorage.setItem('promo-other', 'kept'));
+    await promo.evaluate(() => sessionStorage.setItem('hide-tips-test', 'off'));
     await promo.reload();
     await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-    assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === savedTips,
-      'Rune promotional toggle-off did not restore native storage');
+    await promo.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] *')].some(element =>
+      (element._a11yPath || '').includes('/home-tip-place/home-tip/home-tip-open')), null, { timeout: 15000 });
+    const restored = await readPromo();
+    assert(!restored.installed && restored.hasProvider && restored.queueRaw === savedTips &&
+      restored.providerRaw === savedProvider && restored.other === 'kept',
+      `Rune toggle-off did not restore native state: ${JSON.stringify(restored)}`);
     await promo.evaluate(snippets.clearStorage);
-    assert(await promo.evaluate(() => localStorage.getItem('opencode.global.dat:tips.queue')) === null,
-      'Explicit Reset Web State did not clear saved promotional history');
+    const reset = await promo.evaluate(({ queueKey, providerKey }) => ({
+      queue: window.__nativeGet.call(localStorage, queueKey),
+      provider: window.__nativeGet.call(localStorage, providerKey),
+    }), { queueKey, providerKey });
+    assert(reset.queue === null && reset.provider === null,
+      `Explicit Reset Web State did not clear promotional history: ${JSON.stringify(reset)}`);
+
+    // Default-gate absent-key boot coverage with a native visible control.
+    await promo.evaluate(({ queueKey, providerKey, savedTips }) => {
+      localStorage.setItem(queueKey, savedTips);
+      localStorage.removeItem(providerKey);
+      localStorage.setItem('promo-other', 'kept');
+      sessionStorage.setItem('promo-seeded', 'yes');
+      sessionStorage.setItem('hide-tips-test', 'off');
+    }, { queueKey, providerKey, savedTips });
+    await promo.reload();
+    await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    const absentStarted = Date.now();
+    await promo.waitForFunction(() => [...document.querySelectorAll('[data-rune-a11y] *')].some(element =>
+      (element._a11yPath || '').includes('/home-tip-place/home-tip/home-tip-open')), null, { timeout: 15000 });
+    const absentDelay = Date.now() - absentStarted;
+    const nativeAbsent = await readPromo();
+    assert(!nativeAbsent.installed && nativeAbsent.hasProvider && nativeAbsent.providerRaw === null &&
+      nativeAbsent.queueRaw === savedTips && nativeAbsent.other === 'kept',
+      `Rune native absent-key control was not visible: ${JSON.stringify(nativeAbsent)}`);
+    await promo.evaluate(() => sessionStorage.setItem('hide-tips-test', 'on'));
+    await promo.reload();
+    await promo.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    await promo.waitForTimeout(Math.max(1500, absentDelay + 1500));
+    const absent = await readPromo();
+    assert(absent.installed && !absent.hasProvider && absent.queueRaw === savedTips &&
+      absent.providerRaw === null && absent.other === 'kept' && absent.enumeration.includes(providerKey) &&
+      JSON.parse(absent.providerView).dismissedAt === Number.MAX_SAFE_INTEGER,
+      `Rune absent-key boot suppression failed: ${JSON.stringify(absent)}`);
     await promo.close();
     step = 'permission-owner';
     const ownerContext = await page.context().browser().newContext({

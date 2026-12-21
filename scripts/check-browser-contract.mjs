@@ -2,6 +2,7 @@
 // Provider-free by default, isolated real-server browser regression gate. Requires Node and playwright-cli.
 // Usage: node scripts/check-browser-contract.mjs [/path/to/opencode]
 // Targeted Rune open regressions: OPENCODE_RUNE_OPEN_CONTRACT=1 (skips other gates).
+// Targeted Rune promotions: OPENCODE_RUNE_PROMO_CONTRACT=1 (OPENCODE_PROMO_TIP=browse|hex).
 // Opt-in real provider turn: OPENCODE_RUNE_LIVE_MODEL=provider/model#variant (Rune 2.6+).
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -19,9 +20,15 @@ const cli = process.argv[2] || 'opencode';
 const executable = /[/\\]/.test(cli) ? path.resolve(cli) : cli;
 const liveModel = process.env.OPENCODE_RUNE_LIVE_MODEL?.trim() || '';
 const openContractOnly = process.env.OPENCODE_RUNE_OPEN_CONTRACT === '1';
+const promoContractOnly = process.env.OPENCODE_RUNE_PROMO_CONTRACT === '1';
+const promoTip = process.env.OPENCODE_PROMO_TIP?.trim() || 'browse';
 const evidenceDir = process.env.OPENCODE_LIVE_EVIDENCE_DIR?.trim() || '';
+if (!['browse', 'hex'].includes(promoTip)) throw new Error('OPENCODE_PROMO_TIP must be browse or hex');
 if (liveModel && !liveModel.includes('#')) throw new Error('Live model lane requires provider/model#variant');
 if (liveModel && openContractOnly) throw new Error('Live model and targeted open lanes are mutually exclusive');
+if (promoContractOnly && (liveModel || openContractOnly)) {
+  throw new Error('Promotion, live-model and targeted open lanes are mutually exclusive');
+}
 const base = path.join(tmpdir(), 'opencode');
 await mkdir(base, { recursive: true });
 const root = await realpath(await mkdtemp(path.join(base, 'browser-contract-')));
@@ -219,7 +226,8 @@ try {
   }
   if (liveModel && !rune) throw new Error('Live model lane requires Rune 2.6+');
   if (openContractOnly && !rune) throw new Error('Targeted open lane requires Rune 2.6+');
-  if (!liveModel && !openContractOnly) {
+  if (promoContractOnly && !rune) throw new Error('Promotion lane requires Rune 2.6+');
+  if (!liveModel && !openContractOnly && !promoContractOnly) {
     if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
     process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   }
@@ -227,7 +235,7 @@ try {
   let navigationWorkspace = '';
   let fileSpecialNames = [];
   let fileNestedSpecialName = '';
-  if (rune && !liveModel && !openContractOnly) {
+  if (rune && !liveModel && !openContractOnly && !promoContractOnly) {
     fileWorkspace = path.join(root, 'file-workspace');
     await mkdir(path.join(fileWorkspace, 'toolkit/nested'), { recursive: true });
     await writeFile(path.join(fileWorkspace, 'README.md'), '# File browser\n');
@@ -268,7 +276,7 @@ try {
       await writeFile(path.join(navigationWorkspace, file), 'Changed\n');
     }
   }
-  const suites = [openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
+  const suites = [promoContractOnly ? 'rune-promo' : openContractOnly ? 'rune-open' : liveModel ? 'rune-live-model' : rune ? 'rune' : 'browser'];
   if (identity && !rune) suites.push('solid-review', 'solid-timeline');
   if (!rune) suites.push('solid-compact', 'solid-gestures');
   const helpers = [];
@@ -282,7 +290,7 @@ try {
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
   const args = { origin, serverKey, version, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
-    snippets, stallOrigin, liveModel, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
+    snippets, stallOrigin, liveModel, promoTip, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.
   await stopServer();
@@ -303,7 +311,7 @@ try {
     const scenario = await readFile(path.join(repo, `scripts/${script}-contract.js`), 'utf8');
     const directory = ['rune-navigation', 'rune-references', 'rune-rows', 'rune-timeline'].includes(suite)
       ? navigationWorkspace : workspace;
-    const returnResult = liveModel || openContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
+    const returnResult = liveModel || openContractOnly || promoContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
     const code = `async (page) => { const args = ${JSON.stringify({ ...args, workspace: directory, suite })};
       ${helpers.join('\n')} const result = await (${scenario})(page, args); return ${returnResult}; }`;
     const filename = path.join(root, `${suite}-contract.js`);
@@ -317,7 +325,7 @@ try {
     }
     // The CLI can return exit 0 for a failed browser command. Require the completion marker.
     if (!output.includes('OCWP_BROWSER_CONTRACT_OK')) throw new Error(`${suite}: ${output || 'incomplete scenario'}`);
-    if (liveModel || openContractOnly) process.stdout.write(output);
+    if (liveModel || openContractOnly || promoContractOnly) process.stdout.write(output);
     else console.log(`OK: ${suite} real-page behavior`);
   }
 } catch (error) {

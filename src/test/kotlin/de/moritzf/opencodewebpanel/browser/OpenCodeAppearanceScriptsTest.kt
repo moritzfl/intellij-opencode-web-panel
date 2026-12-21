@@ -96,6 +96,22 @@ class OpenCodeAppearanceScriptsTest {
     }
 
     @Test
+    fun promotionalSuppressionCoversProviderStateAndBootEnumeration() {
+        val script = OpenCodeBrowserSnippets.buildHidePromotionalTipsScript(enabled = true)!!
+
+        assertTrue(script.contains("opencode.global.dat:new-session.provider-tip"))
+        assertTrue(script.contains("firstSeen: Number.MAX_SAFE_INTEGER"))
+        assertTrue(script.contains("descriptors.key"))
+        assertTrue(script.contains("descriptors.length"))
+        assertTrue(script.contains("missingKeys()"))
+        assertTrue(script.contains("views.has(key)"))
+        assertTrue(script.contains("arguments.length === 0"))
+        assertTrue(script.contains("arguments.length < 2"))
+        assertTrue(script.contains("coerce(arguments[1])"))
+        assertTrue(script.contains("index >>> 0"))
+    }
+
+    @Test
     fun buildHideWebsiteButtonScriptUsesDurableHrefSelectors() {
         val script = OpenCodeSolidFrontend.layout.buildHideWebsiteButtonScript(enabled = true)!!
 

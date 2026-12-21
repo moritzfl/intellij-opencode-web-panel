@@ -80,29 +80,72 @@ internal object OpenCodeAppearanceScripts {
               try {
                 const storage = window.localStorage;
                 const prototype = Object.getPrototypeOf(storage);
-                const key = 'opencode.global.dat:tips.queue';
-                // CLI 2.3's selectTip respects the queue cooldown once current is empty.
-                // Give only this document an indefinitely snoozed view, without writing the
-                // user's history or guessing translated toast labels / individual tool ids.
-                const snoozed = JSON.stringify({
-                  current: '', shownAt: Number.MAX_SAFE_INTEGER, dismissed: [], dismissedAt: 0,
-                });
+                // Each surface has its own persisted dismissal state. Give only this document
+                // indefinitely snoozed views without writing history or matching translated labels.
+                // The complete History shape also avoids Rune's firstSeen normalization write.
+                const views = new Map([
+                  ['opencode.global.dat:tips.queue', JSON.stringify({
+                    current: '', shownAt: Number.MAX_SAFE_INTEGER, dismissed: [], dismissedAt: 0,
+                    firstSeen: Number.MAX_SAFE_INTEGER,
+                  })],
+                  ['opencode.global.dat:new-session.provider-tip', JSON.stringify({
+                    dismissedAt: Number.MAX_SAFE_INTEGER,
+                  })],
+                ]);
                 const descriptors = {};
+                const coerce = value => {
+                  if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+                  return String(value);
+                };
                 for (const method of ['getItem', 'setItem', 'removeItem']) {
                   const descriptor = Object.getOwnPropertyDescriptor(prototype, method);
                   if (!descriptor || !descriptor.configurable || typeof descriptor.value !== 'function') return;
                   const previous = descriptor.value;
                   descriptors[method] = Object.assign({}, descriptor, {
                     value: function(name) {
-                      if (this === storage && name === key) {
-                        return method === 'getItem' ? snoozed : undefined;
+                      if (this !== storage) return previous.apply(this, arguments);
+                      // Let native Web Storage reject missing required arguments before any view lookup.
+                      if (method === 'setItem' ? arguments.length < 2 : arguments.length === 0) {
+                        return previous.apply(this, arguments);
                       }
-                      return previous.apply(this, arguments);
+                      // Validate and coerce exactly once, including values for suppressed writes.
+                      const key = coerce(name);
+                      if (method === 'setItem') {
+                        const value = coerce(arguments[1]);
+                        if (views.has(key)) return undefined;
+                        return previous.call(this, key, value);
+                      }
+                      if (views.has(key)) return method === 'getItem' ? views.get(key) : undefined;
+                      return previous.call(this, key);
                     },
                   });
                 }
                 const nativeGetItem = Object.getOwnPropertyDescriptor(prototype, 'getItem').value;
                 const nativeSetItem = Object.getOwnPropertyDescriptor(prototype, 'setItem').value;
+                const keyDescriptor = Object.getOwnPropertyDescriptor(prototype, 'key');
+                const lengthDescriptor = Object.getOwnPropertyDescriptor(prototype, 'length');
+                if (!keyDescriptor || !keyDescriptor.configurable || typeof keyDescriptor.value !== 'function' ||
+                    !lengthDescriptor || !lengthDescriptor.configurable || typeof lengthDescriptor.get !== 'function') return;
+                const previousKey = keyDescriptor.value;
+                const previousLength = lengthDescriptor.get;
+                // Rune hydrates its state cache by enumerating storage at boot. Expose only the
+                // missing synthetic keys after the real keys; never insert them into real storage.
+                const missingKeys = () => [...views.keys()].filter(key => nativeGetItem.call(storage, key) === null);
+                descriptors.key = Object.assign({}, keyDescriptor, {
+                  value: function(index) {
+                    if (this !== storage || arguments.length === 0) return previousKey.apply(this, arguments);
+                    const normalized = index >>> 0;
+                    const rawLength = previousLength.call(this);
+                    if (normalized < rawLength) return previousKey.call(this, normalized);
+                    return missingKeys()[normalized - rawLength] ?? null;
+                  },
+                });
+                descriptors.length = Object.assign({}, lengthDescriptor, {
+                  get: function() {
+                    if (this !== storage) return previousLength.apply(this, arguments);
+                    return previousLength.call(this) + missingKeys().length;
+                  },
+                });
                 const clearDescriptor = Object.getOwnPropertyDescriptor(prototype, 'clear');
                 if (!clearDescriptor || !clearDescriptor.configurable || typeof clearDescriptor.value !== 'function') return;
                 const previousClear = clearDescriptor.value;
@@ -111,15 +154,18 @@ internal object OpenCodeAppearanceScripts {
                     if (this !== storage || window.__opencodeIntellijClearWebState === true) {
                       return previousClear.apply(this, arguments);
                     }
-                    // clear() has no key argument. Preserve the real queue across it instead of
-                    // letting a settings reset erase history the safeguard promised to leave alone.
-                    const saved = nativeGetItem.call(this, key);
+                    // clear() has no key argument. Preserve every real promotional value across it;
+                    // an explicit Reset Web State still bypasses this safeguard and clears everything.
+                    const saved = new Map();
+                    for (const key of views.keys()) saved.set(key, nativeGetItem.call(this, key));
                     const result = previousClear.apply(this, arguments);
-                    if (saved !== null) nativeSetItem.call(this, key, saved);
+                    for (const [key, value] of saved) {
+                      if (value !== null) nativeSetItem.call(this, key, value);
+                    }
                     return result;
                   },
                 });
-                // Block write-back of the synthetic view too. Reloading with the safeguard off
+                // Block write-back of the synthetic views too. Reloading with the safeguard off
                 // restores the original methods and the untouched saved history.
                 Object.defineProperties(prototype, descriptors);
                 window.__opencodeIntellijHidePromotionalTipsInstalled = true;
