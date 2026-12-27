@@ -799,8 +799,9 @@ class OpenCodeServerProtocolTest {
     @Test
     fun parseSessionInfoReadsBareAndEnvelopedSessions() {
         val bare =
-            OpenCodeServerProtocol.parseSessionInfo(
+            OpenCodeSessionApi.parseSessionInfo(
                 """{"id":"ses_1","title":"Fix the build","directory":"/tmp/project"}""",
+                OpenCodeWireProtocol.V1_18,
             )!!
         assertEquals("ses_1", bare.id)
         assertEquals("Fix the build", bare.title)
@@ -808,40 +809,87 @@ class OpenCodeServerProtocolTest {
         assertEquals("/tmp/project", bare.directory)
 
         val enveloped =
-            OpenCodeServerProtocol.parseSessionInfo(
-                """{"data":{"id":"ses_2","title":"Subtask","parentID":"ses_1","location":{"directory":"/private/tmp/other"},"directory":"/tmp/other"}}""",
+            OpenCodeSessionApi.parseSessionInfo(
+                """{"data":{"id":"ses_2","title":"Subtask","parentID":"ses_1","projectID":"project","location":{"directory":"/private/tmp/other"},"directory":"/tmp/other"}}""",
+                OpenCodeWireProtocol.V2_CLI,
             )!!
         assertEquals("Subtask", enveloped.title)
         assertEquals("ses_1", enveloped.parentID)
         assertEquals("/private/tmp/other", enveloped.directory)
 
-        val untitled = OpenCodeServerProtocol.parseSessionInfo("""{"id":"ses_3"}""")!!
+        val untitled =
+            OpenCodeSessionApi.parseSessionInfo(
+                """{"id":"ses_3","directory":"/project"}""",
+                OpenCodeWireProtocol.V1_18_EMBEDDED_V2,
+            )!!
         assertEquals("", untitled.title)
     }
 
     @Test
     fun parseSessionInfoRejectsMalformedResponses() {
-        assertNull(OpenCodeServerProtocol.parseSessionInfo(""))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("not json"))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("[]"))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("{}"))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("""{"title":"Missing id"}"""))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("""{"id":"ses_1","time":false}"""))
-        assertNull(OpenCodeServerProtocol.parseSessionInfo("""{id:"ses_1"}"""))
+        for (body in
+            listOf(
+                "",
+                "not json",
+                "[]",
+                "{}",
+                """{"title":"Missing id","directory":"/project"}""",
+                """{"id":"ses_1","directory":"/project","time":false}""",
+                """{id:"ses_1","directory":"/project"}""",
+            )) {
+            assertNull(body, OpenCodeSessionApi.parseSessionInfo(body, OpenCodeWireProtocol.V1_18))
+        }
+    }
+
+    @Test
+    fun lookupsRequireTheEnvelopeAndOwnerOfTheConnectedProtocol() {
+        val classic = """{"id":"ses_1","directory":"/project","projectID":"project"}"""
+        val cli = """{"id":"ses_1","location":{"directory":"/project"},"projectID":"project"}"""
+        for (field in listOf("id", "projectID", "directory", "location")) {
+            val mixed = """{"$field":"other","data":$cli}"""
+            assertNull(
+                mixed,
+                OpenCodeSessionApi.parseSessionInfo(mixed, OpenCodeWireProtocol.V2_CLI),
+            )
+        }
+        for (protocol in OpenCodeWireProtocol.entries) {
+            for (record in listOf(classic, cli)) {
+                for (body in listOf(record, """{"data":$record}""")) {
+                    val expected =
+                        when (protocol) {
+                            OpenCodeWireProtocol.V1_18,
+                            OpenCodeWireProtocol.V1_18_EMBEDDED_V2 -> body == classic
+                            OpenCodeWireProtocol.V2_CLI -> body != record && record == cli
+                            OpenCodeWireProtocol.UNKNOWN -> false
+                        }
+                    assertEquals(
+                        "$protocol $body",
+                        expected,
+                        OpenCodeSessionApi.parseSessionInfo(body, protocol) != null,
+                    )
+                }
+            }
+        }
     }
 
     @Test
     fun recoveryRecognizesArchivedAndRevertedSessionsOnBothProtocols() {
-        val session = """{"id":"ses_1","time":{"archived":123},"revert":{"messageID":"msg_2"}}"""
-        for (body in listOf(session, """{"data":$session}""")) {
-            val info = checkNotNull(OpenCodeServerProtocol.parseSessionInfo(body))
+        val fields = """"id":"ses_1","time":{"archived":123},"revert":{"messageID":"msg_2"}"""
+        for ((protocol, body) in
+            listOf(
+                OpenCodeWireProtocol.V1_18 to """{$fields,"directory":"/project"}""",
+                OpenCodeWireProtocol.V2_CLI to
+                    """{"data":{$fields,"location":{"directory":"/project"},"projectID":"project"}}""",
+            )) {
+            val info = checkNotNull(OpenCodeSessionApi.parseSessionInfo(body, protocol))
             assertTrue(info.archived)
             assertTrue(info.hasRevert)
         }
         val current =
             checkNotNull(
-                OpenCodeServerProtocol.parseSessionInfo(
-                    """{"id":"ses_2","time":{"archived":null},"revert":null}""",
+                OpenCodeSessionApi.parseSessionInfo(
+                    """{"id":"ses_2","time":{"archived":null},"revert":null,"directory":"/project"}""",
+                    OpenCodeWireProtocol.V1_18,
                 ),
             )
         assertFalse(current.archived)
@@ -851,41 +899,33 @@ class OpenCodeServerProtocolTest {
     @Test
     fun parseSessionChildrenReadsBareAndEnvelopedArrays() {
         val bare =
-            OpenCodeServerProtocol.parseSessionChildren(
-                """[{"id":"ses_child","title":"Subtask","parentID":"ses_1"}]""",
+            OpenCodeSessionApi.parseClassicSessionChildren(
+                """[{"id":"ses_child","title":"Subtask","parentID":"ses_1","directory":"/project"}]""",
             )
         assertEquals(listOf("ses_child"), bare.map { it.id })
         assertEquals(listOf("ses_1"), bare.map { it.parentID })
 
         val enveloped =
-            OpenCodeServerProtocol.parseSessionChildren(
-                """{"data":[{"id":"ses_2","parentID":"ses_1"},{"id":"ses_3","parentID":"ses_1"}]}""",
+            OpenCodeSessionApi.parseClassicSessionChildren(
+                """{"data":[{"id":"ses_2","parentID":"ses_1","directory":"/project"},{"id":"ses_3","parentID":"ses_1","directory":"/project"}]}""",
             )
         assertEquals(listOf("ses_2", "ses_3"), enveloped.map { it.id })
     }
 
     @Test
     fun parseSessionChildrenRejectsMalformedResponses() {
-        assertEquals(
-            emptyList<OpenCodeSessionInfo>(),
-            OpenCodeServerProtocol.parseSessionChildren(""),
-        )
-        assertEquals(
-            emptyList<OpenCodeSessionInfo>(),
-            OpenCodeServerProtocol.parseSessionChildren("not json"),
-        )
-        assertEquals(
-            emptyList<OpenCodeSessionInfo>(),
-            OpenCodeServerProtocol.parseSessionChildren("{}"),
-        )
-        assertEquals(
-            emptyList<OpenCodeSessionInfo>(),
-            OpenCodeServerProtocol.parseSessionChildren("""{"data":{}}"""),
-        )
-        assertEquals(
-            emptyList<OpenCodeSessionInfo>(),
-            OpenCodeServerProtocol.parseSessionChildren("""[{"title":"Missing id"}]"""),
-        )
+        for (body in
+            listOf(
+                "",
+                "not json",
+                "{}",
+                """{"data":{}}""",
+                """[{"title":"Missing id","directory":"/project"}]""",
+                """[{"id":"ses_child","parentID":"ses_1","location":{"directory":"/project"}}]""",
+                """[{"id":"ses_child","parentID":"ses_1","directory":"/other","location":{"directory":"/project"}}]""",
+            )) {
+            assertTrue(body, OpenCodeSessionApi.parseClassicSessionChildren(body).isEmpty())
+        }
     }
 
     @Test
@@ -3745,7 +3785,7 @@ class OpenCodeServerProtocolTest {
             listOf("ses_ok"),
             OpenCodeServerProtocol.parseSessionList(json, 10, 10).map { it.id },
         )
-        assertNull(OpenCodeServerProtocol.parseSessionInfo(entries.first()))
+        assertNull(OpenCodeSessionApi.parseSessionInfo(entries.first(), OpenCodeWireProtocol.V1_18))
     }
 
     @Test
@@ -3838,13 +3878,7 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun parseSessionDirectoryPrefersLocationOverLegacyField() {
-        assertEquals(
-            "/private/tmp/project",
-            OpenCodeServerProtocol.parseSessionDirectory(
-                """{"id":"ses_1","directory":"/tmp/project","location":{"directory":"/private/tmp/project"}}""",
-            ),
-        )
+    fun malformedLocationsAndEnvelopesCannotFallBackToALegacyDirectory() {
         for (location in
             listOf(
                 "null",
@@ -3856,16 +3890,16 @@ class OpenCodeServerProtocolTest {
                 """{"directory":"/invalid\u0000dir"}""",
             )) {
             val session = """{"id":"ses_1","directory":"/stale","location":$location}"""
-            assertNull(OpenCodeServerProtocol.parseSessionDirectory(session))
-            assertNull(OpenCodeServerProtocol.parseSessionInfo(session)?.directory)
+            assertNull(
+                OpenCodeSessionApi.parseSessionInfo(
+                    """{"data":$session}""",
+                    OpenCodeWireProtocol.V2_CLI,
+                ),
+            )
         }
         val malformed = """{"data":null,"id":"ses_1","directory":"/stale"}"""
-        assertNull(OpenCodeServerProtocol.parseSessionInfo(malformed))
-        assertNull(OpenCodeServerProtocol.parseSessionDirectory(malformed))
-        assertEquals(
-            "/legacy",
-            OpenCodeServerProtocol.parseSessionDirectory("""{"directory":"/legacy"}"""),
-        )
+        assertNull(OpenCodeSessionApi.parseSessionInfo(malformed, OpenCodeWireProtocol.V1_18))
+        assertNull(OpenCodeSessionApi.parseSessionInfo(malformed, OpenCodeWireProtocol.V2_CLI))
     }
 
     @Test

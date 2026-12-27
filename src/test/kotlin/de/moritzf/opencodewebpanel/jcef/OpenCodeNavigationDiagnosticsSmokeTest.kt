@@ -2759,13 +2759,6 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         checkNotNull(publicRepo),
                     )
                 }
-                useLog { dialog ->
-                    clickDialogAction(dialog, "Clear Log")
-                    assertFalse(dialogAction(dialog, "Run Analysis").isEnabled)
-                    clickDialogAction(dialog, "Close")
-                }
-                assertTrue(log.snapshot().isEmpty())
-                assertFalse(Files.exists(logFile))
                 if (!sandbox && !sharedService && liveModel == null) {
                     val startAction = OpenCodeRestartServerAction()
                     val startEvent =
@@ -2780,6 +2773,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val stopped = CountDownLatch(1)
                     backend.stopServer { stopped.countDown() }
                     OpenCodeJcefTestHelper.await(stopped, "Stop")
+                    useLog { dialog ->
+                        val entries = dialogField(dialog, "misses") as JList<*>
+                        assertEquals(2, entries.model.size)
+                        assertFalse(dialogAction(dialog, "Run Analysis").isEnabled)
+                        assertTrue(
+                            entries.accessibleContext.accessibleDescription.contains("Connect"),
+                        )
+                        assertTrue(dialogAction(dialog, "Clear Log").isEnabled)
+                        clickDialogAction(dialog, "Close")
+                    }
                     startAction.update(startEvent)
                     assertEquals("Start OpenCode Server", startEvent.presentation.text)
                     val parkedDocument = lifecycle.documentRevision
@@ -2813,6 +2816,24 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                     println("Dedicated Stop, Start and Restart verified")
                 }
+                useLog { dialog ->
+                    assertTrue(dialogAction(dialog, "Run Analysis").isEnabled)
+                    clickDialogAction(dialog, "Clear Log")
+                    assertFalse(dialogAction(dialog, "Run Analysis").isEnabled)
+                    assertFalse(dialogAction(dialog, "Clear Log").isEnabled)
+                    val entries = dialogField(dialog, "misses") as JList<*>
+                    assertEquals(0, entries.model.size)
+                    assertEquals(
+                        "Saved navigation misses",
+                        entries.accessibleContext.accessibleName,
+                    )
+                    assertFalse(
+                        entries.accessibleContext.accessibleDescription.startsWith("Select"),
+                    )
+                    clickDialogAction(dialog, "Close")
+                }
+                assertTrue(log.snapshot().isEmpty())
+                assertFalse(Files.exists(logFile))
                 println(
                     "Navigation diagnostics smoke passed: $runtime, OpenCode ${connection.version}",
                 )

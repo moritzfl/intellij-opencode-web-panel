@@ -258,6 +258,27 @@ class OpenCodePageLifecycleTest {
     }
 
     @Test
+    fun offlineStartupRetriesStopAtTheFirstRequestAndResetOnlyForANewDocument() {
+        val revision = page.documentStarted()
+        assertFalse(page.awaitingFirstEventRequest)
+        page.visible(revision)
+        assertTrue(page.awaitingFirstEventRequest)
+        val first = checkNotNull(page.subscribing(revision, 1))
+        assertFalse(page.awaitingFirstEventRequest)
+        first.response(401, "application/json")
+        first.closed()
+        page.addressChanged()
+        assertFalse(page.awaitingFirstEventRequest)
+        val next = page.documentStarted()
+        assertFalse(page.awaitingFirstEventRequest)
+        page.visible(next)
+        assertNull(page.subscribing(revision, 1))
+        assertTrue(page.awaitingFirstEventRequest)
+        page.willNavigate()
+        assertFalse(page.awaitingFirstEventRequest)
+    }
+
+    @Test
     fun readinessCallbacksReflectTheCurrentDocumentAndStream() {
         val ready = mutableListOf<Boolean>()
         lateinit var lifecycle: OpenCodePageLifecycle

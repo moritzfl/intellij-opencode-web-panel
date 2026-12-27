@@ -203,6 +203,10 @@ MARKERS_V1=(
 # Home rows); the shared session/search rows and 1.18 sidebar `data-session-id` live in COMMON.
 MARKERS_V2=(
   'mod+n'
+  # Solid Router preloads the lazy draft route before the native New session click.
+  'focusin'
+  'modulepreload'
+  '/new-session'
   'composer-editor'
   'session-composer-dock'
   '"data-timeline-part-ids"'

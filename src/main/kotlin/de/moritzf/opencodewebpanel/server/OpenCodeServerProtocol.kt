@@ -2197,7 +2197,7 @@ internal object OpenCodeServerProtocol {
 
     /**
      * Reads one session by ID. CLI 2.x supplies its own Location; only 1.x takes a directory
-     * parameter. Accept a bare session or a `{"data": {...}}` envelope with the requested ID.
+     * parameter. Require the requested ID and the directory field for that protocol.
      */
     fun fetchSessionInfo(
         serverUrl: String,
@@ -2242,12 +2242,6 @@ internal object OpenCodeServerProtocol {
             wireProtocol,
             stillCurrent,
         )
-
-    fun parseSessionInfo(json: String): OpenCodeSessionInfo? =
-        OpenCodeSessionApi.parseSessionInfo(json)
-
-    fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> =
-        OpenCodeSessionApi.parseSessionChildren(json)
 
     // ─── Session diffs (for the "open diff in IDE" feature) ─────────────────────
 
@@ -2518,10 +2512,6 @@ internal object OpenCodeServerProtocol {
         nowMillis: Long,
     ): List<OpenCodeSessionSummary> =
         OpenCodeSessionApi.parseSessionList(json, maxAgeMillis, nowMillis)
-
-    @TestOnly
-    fun parseSessionDirectory(json: String): String? =
-        OpenCodeSessionApi.parseSessionDirectory(json)
 
     /**
      * Fetches the most recent message, or null when the session has no messages. Transport and

@@ -38,6 +38,14 @@ internal object OpenCodeNavigationAnalysis {
             return OpenCodeNavigationAnalysisResult.Failure.UNSUPPORTED_SERVER
         }
         if (!stillCurrent()) return OpenCodeNavigationAnalysisResult.Failure.WORKSPACE_CHANGED
+        if (
+            cli &&
+                (connection.projectID == "global" ||
+                    connection.locationDirectory == null ||
+                    !sameDirectory(connection.locationDirectory, directory))
+        ) {
+            return OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED
+        }
         val root = OpenCodeApiContract.buildServerRootUrl(connection.url)
         val query = "?directory=" + URLEncoder.encode(directory, StandardCharsets.UTF_8)
         if (!cli && !hasDiscontinuedSharing(connection.version)) {
@@ -74,29 +82,23 @@ internal object OpenCodeNavigationAnalysis {
                 TIMEOUT_MILLIS,
                 RESPONSE_LIMIT,
             )
-        val response = (created as? OpenCodeProtocolResult.Success)?.value?.let(::parseJsonObject)
-        val session = if (cli) response?.objectMember("data") else response
-        val sessionID = session?.stringMember("id")?.takeIf(OpenCodeApiContract::isSessionId)
-        val location =
-            if (cli) session?.objectMember("location")?.stringMember("directory")
-            else session?.stringMember("directory")
+        val info =
+            (created as? OpenCodeProtocolResult.Success)?.value?.let {
+                OpenCodeSessionApi.parseSessionInfo(it, connection.wireProtocol) { session ->
+                    session.get(permissionKey) == rules && session.get("share")?.isJsonNull != false
+                }
+            }
         if (
-            session == null ||
-                sessionID == null ||
-                location == null ||
-                !sameDirectory(location, directory) ||
-                (cli &&
-                    connection.projectID != null &&
-                    session.stringMember("projectID") != connection.projectID) ||
-                session.get(permissionKey) != rules ||
-                session.get("share")?.isJsonNull == false ||
-                session.get("parentID")?.isJsonNull == false ||
-                session.stringMember("title") != TITLE
+            info == null ||
+                !OpenCodeSessionApi.verifiedLocation(connection, info, directory, sameDirectory) ||
+                info.parentID != null ||
+                info.title != TITLE
         ) {
             return OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED
         }
         // Never send onto a replacement server/port or after the project changes.
         if (!stillCurrent()) return OpenCodeNavigationAnalysisResult.Failure.WORKSPACE_CHANGED
+        val sessionID = info.id
         val promptBody =
             JsonObject().apply {
                 if (cli) {

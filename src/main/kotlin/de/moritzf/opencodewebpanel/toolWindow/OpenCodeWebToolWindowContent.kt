@@ -29,6 +29,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
+import de.moritzf.opencodewebpanel.browser.shared.DRAFT_ACK_TIMEOUT_MILLIS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
@@ -409,6 +410,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         OpenCodePanelInjections(
             browser,
             serverManager,
+            pageLifecycle,
             scriptScheduler,
             ::openCodeServerDirectory,
             query = { setting ->
@@ -1240,13 +1242,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     override fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean {
         if (isContentDisposed()) return false
         val draft = delivery.batch.draft ?: return false
-        val openFromHome = draft.onHome
         if (!OpenCodeSettingsState.getInstance().enableChatFileDrop || !pageLifecycle.loadSucceeded)
             return false
         val connection = serverManager.getConnection() ?: return false
         if (connection.needsLocation) return false
+        val homeProtocol = connection.wireProtocol.takeIf { draft.onHome }
         val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
-        val ackTimeoutMillis = clipboard.draftAckTimeoutMillis(openFromHome)
         val serverUrl = connection.browserUrl
         val pageUrl = browser.cefBrowser.url ?: return false
         val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
@@ -1302,7 +1303,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     requiredPageUrl = pageUrl,
                     enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,
                     startedAtMillis = draft.startedAtMillis,
-                    validForMillis = minOf(draft.remainingMillis, ackTimeoutMillis),
+                    validForMillis = minOf(draft.remainingMillis, DRAFT_ACK_TIMEOUT_MILLIS),
                     draftDirectory = directory.takeIf { route.sessionID == null },
                     projectRoot =
                         connection.projectRoot?.takeIf {
@@ -1310,7 +1311,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         },
                     invocationId = delivery.batch.invocationID,
                     projectID = connection.projectID,
-                    openFromHome = openFromHome,
+                    homeProtocol = homeProtocol,
                 )
             }
                 .getOrNull()
@@ -1348,7 +1349,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     return@invokeLater
                 }
                 val attemptID = delivery.attemptID
-                addAlarmRequest(openProjectAlarm, ackTimeoutMillis) {
+                addAlarmRequest(openProjectAlarm, DRAFT_ACK_TIMEOUT_MILLIS) {
                     service.handleDraftResult(attemptID, "timeout")
                 }
             }
@@ -2638,6 +2639,31 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             openCodeProjectDirectory(connection),
             connection?.locationDirectory,
         )
+    }
+
+    /** In-memory hints only. The worker rechecks the physical workspace before either POST. */
+    internal fun navigationAnalysisUnavailableReason(directory: String): String? {
+        if (isContentDisposed() || !host.isCurrent(this))
+            return "The panel changed. Reopen Navigation Misses."
+        if (startingNavigationAnalysis) return "A navigation analysis is already starting."
+        val connection =
+            serverManager.getConnection()
+                ?: return "Connect to OpenCode before running an analysis."
+        when (connection.wireProtocol) {
+            OpenCodeWireProtocol.V1_18 -> Unit
+            OpenCodeWireProtocol.V2_CLI -> {
+                if (connection.needsLocation || connection.projectID == "global")
+                    return "Analysis requires a verified OpenCode project."
+            }
+            else -> return "This OpenCode server does not support navigation analysis."
+        }
+        val backend = serverManager.backendId
+        val current =
+            connection.locationDirectory
+                ?: OpenCodeHostPaths.serverDirectory(backend, connection.ownedHostDirectory)
+        val recorded = OpenCodeHostPaths.serverDirectory(backend, directory)
+        return if (OpenCodeHostPaths.sameReportedDirectory(backend, recorded, current)) null
+        else "Select an entry from the current OpenCode working directory."
     }
 
     fun analyzeNavigationMiss(selection: OpenCodeNavigationMiss) {

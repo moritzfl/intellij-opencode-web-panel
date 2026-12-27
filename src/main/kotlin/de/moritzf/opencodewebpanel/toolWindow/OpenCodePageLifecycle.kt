@@ -150,6 +150,10 @@ internal class OpenCodePageLifecycle(
     fun receivesEvents(generation: Long): Boolean =
         browserEvents?.let { it.generation == generation && it.connected } == true
 
+    // Once the first request starts, Rune owns the handshake and all subsequent reconnects.
+    val awaitingFirstEventRequest: Boolean
+        get() = loadSucceeded && browserEvents == null
+
     @Synchronized
     fun documentStarted(): Long {
         locationCheck = null

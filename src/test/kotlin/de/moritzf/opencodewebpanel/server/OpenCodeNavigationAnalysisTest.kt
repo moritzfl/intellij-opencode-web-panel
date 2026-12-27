@@ -101,6 +101,15 @@ class OpenCodeNavigationAnalysisTest {
             listOf(
                 { it.remove("permissions") },
                 { it.objectMember("location")?.addProperty("directory", "/another/workspace") },
+                {
+                    it.remove("location")
+                    it.addProperty("directory", directory)
+                },
+                { it.remove("projectID") },
+                { it.addProperty("projectID", "global") },
+                { it.addProperty("projectID", " global ") },
+                { it.add("time", JsonObject().apply { addProperty("archived", 1) }) },
+                { it.addProperty("parentID", "ses_parent") },
                 { it.addProperty("id", "ses_/invalid") },
                 { it.add("share", JsonObject()) },
             )
@@ -117,10 +126,24 @@ class OpenCodeNavigationAnalysisTest {
 
     @Test
     fun aNewDiagnosticsConversationMustBelongToTheConnectedProject() {
+        withServer(OpenCodeWireProtocol.V2_CLI) { connection, requests ->
+            for (invalid in
+                listOf(
+                    connection.copy(projectID = "global"),
+                    connection.copy(locationDirectory = null),
+                    connection.copy(locationDirectory = "/other"),
+                )) {
+                assertEquals(
+                    OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED,
+                    start(invalid),
+                )
+            }
+            assertEquals(emptyList<Request>(), requests.toList())
+        }
         for (returned in listOf(null, "other", "project")) {
             withServer(
                 OpenCodeWireProtocol.V2_CLI,
-                modify = { if (returned != null) it.addProperty("projectID", returned) },
+                modify = { it.addProperty("projectID", returned) },
             ) { connection, requests ->
                 val result = start(connection.copy(projectID = "project"))
                 if (returned == "project") {
@@ -157,7 +180,10 @@ class OpenCodeNavigationAnalysisTest {
             ) { connection, requests ->
                 val result =
                     OpenCodeServerProtocol.startNavigationAnalysis(
-                        connection.copy(sandboxMounts = listOf(root.toString() to root.toString())),
+                        connection.copy(
+                            locationDirectory = root.toString(),
+                            sandboxMounts = listOf(root.toString() to root.toString()),
+                        ),
                         root.toString(),
                         prompt,
                     ) {
@@ -230,6 +256,7 @@ class OpenCodeNavigationAnalysisTest {
                                     "data",
                                     body!!.apply {
                                         addProperty("id", "ses_diagnostics")
+                                        addProperty("projectID", "project")
                                         modify(this)
                                     },
                                 )
@@ -246,10 +273,12 @@ class OpenCodeNavigationAnalysisTest {
                 OpenCodeServerConnection(
                     "http://127.0.0.1:${server.address.port}",
                     "pw",
-                    "1.18.31",
+                    if (protocol == OpenCodeWireProtocol.V2_CLI) "2.6.7" else "1.18.31",
                     protocol,
                     1L,
                     0L,
+                    locationDirectory =
+                        if (protocol == OpenCodeWireProtocol.V2_CLI) directory else null,
                 ),
                 requests,
             )

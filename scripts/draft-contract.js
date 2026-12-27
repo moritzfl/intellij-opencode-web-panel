@@ -104,7 +104,7 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
     let session = await open();
     await add('draftSnippet', 'retry', { route: tab.url() + '#stale' });
     await add('draftSnippet', 'interrupted', { prepared: 'performance.timeOrigin - 1' });
-    await add('draftSnippet', 'interrupted', { prepared: 'Date.now() - 3001' });
+    await add('draftSnippet', 'interrupted', { prepared: 'Date.now() - 10001' });
     assert(!(await text()).trim(), 'An expired or previous-document attempt edited the draft');
     await tab.evaluate(() => {
       const input = document.createElement('input');
@@ -168,6 +168,9 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
     }, before);
     await add('draftSnippet', 'interrupted', { started });
     assert(await text() === before, 'Late IDE action displaced newer input');
+    // The attempt was prepared in this document but reached the renderer after its edit window.
+    // Only the fresh attempt may collapse the selection and append the snippet.
+    await tab.waitForFunction(() => performance.now() > 3200);
     await field.evaluate(input => {
       if (input.isContentEditable) getSelection().setBaseAndExtent(input.firstChild, 7, input.firstChild, 14);
       else {
@@ -176,8 +179,13 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
         document.dispatchEvent(new Event('selectionchange'));
       }
     });
+    await add('draftSnippet', 'retry', { prepared: 'Date.now() - 3001' });
+    assert(await text() === before && await field.evaluate(input =>
+      (input.isContentEditable ? getSelection().toString() :
+        input.value.slice(input.selectionStart, input.selectionEnd)) === '@sample'),
+    'An expired attempt changed the text or selection');
     await add('draftSnippet', 'accepted');
-    await add('draftSnippet', 'accepted');
+    await add('draftSnippet', 'accepted', { prepared: 'Date.now() - 3001' });
     step = 'consecutive file mentions';
     await add('draftFile', 'accepted');
     await add('draftFile', 'accepted');
@@ -254,7 +262,8 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
     // A new context has no tabs to restore. Exercise the same native Home transition as the IDE.
     if (rune) return;
     const slowHome = version.join('.') === '1.18.0';
-    const modes = slowHome ? ['slow', 'interrupt'] : legacy ? ['normal'] : ['normal', 'create'];
+    const homeAction = legacy ? 'draftHome' : 'draftHomeCli';
+    const modes = slowHome ? ['slow', 'interrupt'] : legacy ? ['normal'] : ['normal', 'create', 'cancel', 'failed'];
     for (const mode of modes) {
       const create = mode === 'create';
       step = create ? 'saved new-worktree default' : `Solid Home and new draft (${mode})`;
@@ -277,12 +286,13 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
         await home.goto(origin);
         await home.locator('main [data-action=home-new-session]').waitFor();
         const settle = () => home.waitForFunction(() => performance.now() - window.__ocwpDraftActivity.changed >= 350);
-        const deliver = async (name, id) => {
+        const deliver = async (name, id, age = 0, started = 'Date.now() + 1') => {
           await home.evaluate(() => { window.__draftResult = null; });
           await home.evaluate(clipboard[name].replaceAll('FIXTURE_URL', home.url())
             .replace("const batchId = '", `const batchId = '${id}-`)
+            .replace('const preparedAt = Date.now();', `const preparedAt = Date.now() - ${age};`)
             .replaceAll('contractProjectID', project?.id ?? '')
-            .replace('const startedAt = 0;', 'const startedAt = Date.now() + 1;'));
+            .replace('const startedAt = 0;', `const startedAt = ${started};`));
           await home.waitForFunction(() => window.__draftResult !== null);
           return home.evaluate(() => window.__draftResult);
         };
@@ -293,7 +303,7 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
             window.__previousTabs = localStorage.getItem(key);
             localStorage.setItem(key, JSON.stringify([{ type: 'draft', draftID: 'restoring' }]));
           });
-          assert(await deliver('draftHome', 'restoring') === 'foreign', 'Home displaced a restoring tab');
+          assert(await deliver(homeAction, 'restoring') === 'foreign', 'Home displaced a restoring tab');
           await home.evaluate(() => {
             const key = 'opencode.window.browser.dat:tabs';
             if (window.__previousTabs == null) localStorage.removeItem(key);
@@ -311,10 +321,53 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
         }, { times: 1 });
         await home.evaluate(() => {
           window.__draftClicks = 0;
+          window.__homeFocus = document.activeElement;
           document.querySelector('main [data-action=home-new-session]')
             .addEventListener('click', () => window.__draftClicks++);
         });
-        const opened = await deliver('draftHome', 'open');
+        if (mode === 'slow') {
+          await home.waitForFunction(() => performance.now() > 3200);
+          assert(await deliver(homeAction, 'open', 3001) === 'retry' &&
+            await home.evaluate(() => window.__draftClicks === 0), 'A late Home attempt clicked New session');
+        }
+        const startedAt = await home.evaluate(() => Date.now());
+        if (!legacy) {
+          // On Solid 2.x the tab save timer can expire before the lazy route commits.
+          // Hold the real module across another attempt, then let the IDE recheck Home.
+          let release;
+          const gate = new Promise(resolve => { release = resolve; });
+          const module = /\/_assets\/route-[^/]+\.js(?:\?|$)/;
+          await home.route(module, async route => {
+            await gate;
+            if (mode === 'failed') return route.abort();
+            await route.continue();
+          }, { times: 1 });
+          try {
+            const [, result] = await Promise.all([
+              home.waitForRequest(module),
+              deliver(homeAction, 'open', 0, startedAt),
+            ]);
+            assert(result === 'retry' && await deliver(homeAction, 'open', 0, startedAt) === 'retry',
+              'Home did not wait for the lazy draft route');
+            assert(await home.evaluate(() => !window.__draftClicks && location.pathname === '/' &&
+              document.activeElement === window.__homeFocus && !document.querySelector('a[hidden][href$="/new-session"]') &&
+              !JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))?.length),
+            'Preloading changed focus, navigation or tabs');
+            if (mode === 'cancel') await home.keyboard.press('Shift');
+          } finally {
+            release();
+          }
+          await home.unrouteAll({ behavior: 'wait' });
+          await home.waitForFunction(() => window.__ocwpDraftActivity.draftAssets.pending === 0);
+          if (mode === 'cancel' || mode === 'failed') {
+            const expected = mode === 'cancel' ? 'interrupted' : 'load-failed';
+            assert(await deliver(homeAction, 'open', 0, startedAt) === expected && !created &&
+              await home.evaluate(() => !window.__draftClicks && location.pathname === '/'),
+            `Home activated after ${mode}`);
+            continue;
+          }
+        }
+        const opened = await deliver(homeAction, 'open', 0, startedAt);
         if (slowHome) await home.unrouteAll({ behavior: 'wait' });
         const outcome = await home.evaluate(result => {
           const id = new URLSearchParams(location.search).get('draftId');

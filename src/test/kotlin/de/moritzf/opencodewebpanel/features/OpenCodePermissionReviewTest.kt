@@ -38,7 +38,16 @@ class OpenCodePermissionReviewTest {
             locationDirectory = identity.directory,
             projectID = "project",
         )
-    private val session = """{"id":"ses_one","directory":"/workspace","projectID":"project"}"""
+    private val classicSession =
+        """{"id":"ses_one","directory":"/workspace","projectID":"project"}"""
+    private val session =
+        """{"id":"ses_one","location":{"directory":"/workspace"},"projectID":"project"}"""
+    private val child =
+        """{"id":"ses_child","parentID":"ses_one","location":{"directory":"/workspace"},"projectID":"project"}"""
+
+    private fun siblings(count: Int) =
+        (1..count).joinToString(",") { child.replace("ses_child", "ses_$it") }
+
     private val pending =
         """{"id":"per_1","sessionID":"ses_one","action":"read","resources":["sample"],"save":["*"]}"""
     @Volatile private var info = session
@@ -61,7 +70,7 @@ class OpenCodePermissionReviewTest {
                     "/api/session/active" -> """{"data":{$active}}"""
                     "/api/session",
                     "/session/ses_one/children" -> childPage(exchange.requestURI.rawQuery.orEmpty())
-                    "/session/ses_one" -> info
+                    "/session/ses_one" -> classicSession
                     "/api/permission/request",
                     "/api/form" ->
                         """{"location":{"directory":"/workspace"},"data":[$permissions]}"""
@@ -155,8 +164,6 @@ class OpenCodePermissionReviewTest {
         val scope = identity.copy(wireProtocol = connection.wireProtocol)
         val ready = alert("session")
         val error = alert("error")
-        val child =
-            """{"id":"ses_child","parentID":"ses_one","location":{"directory":"/workspace"},"projectID":"project"}"""
         children = child
         assertEquals(ready, scope.recheck(ready, connection))
         assertEquals(listOf("GET /api/session/active"), requests)
@@ -169,6 +176,9 @@ class OpenCodePermissionReviewTest {
         children = child.replace("ses_one", "ses_parent")
         assertEquals(ready, scope.recheck(ready, connection))
         children = child.replace("/workspace", "/elsewhere")
+        assertEquals(ready, scope.recheck(ready, connection))
+        children =
+            """{"id":"ses_child","parentID":"ses_one","directory":"/workspace","projectID":"project"}"""
         assertEquals(ready, scope.recheck(ready, connection))
         children = child.replace("\"project\"", "\"another\"")
         assertEquals(ready, scope.recheck(ready, connection))
@@ -187,9 +197,7 @@ class OpenCodePermissionReviewTest {
         val scope = identity.copy(wireProtocol = connection.wireProtocol)
         val ready = alert("session")
         val query = "GET /api/session?directory=%2Fworkspace&parentID=ses_one&limit=50"
-        val child =
-            """{"id":"ses_child","parentID":"ses_one","location":{"directory":"/workspace"},"projectID":"project"}"""
-        val siblings = (1..49).joinToString(",") { child.replace("ses_child", "ses_$it") }
+        val siblings = siblings(49)
         active = """"ses_child":{"type":"running"}"""
         childPage = { params ->
             val last = if ("cursor=" in params) child else child.replace("/workspace", "/elsewhere")
@@ -220,7 +228,7 @@ class OpenCodePermissionReviewTest {
     fun responseReadyBoundsChildLookupsWhenOtherProjectsAreBusy() {
         val scope = identity.copy(wireProtocol = connection.wireProtocol)
         val ready = alert("session")
-        val siblings = (1..50).joinToString(",") { """{"id":"ses_$it","parentID":"ses_one"}""" }
+        val siblings = siblings(50)
         active = """"ses_unrelated":{"type":"running"}"""
         childPage = { """{"data":[$siblings],"cursor":{"next":"page-${requests.size}"}}""" }
         assertEquals(ready, scope.recheck(ready, connection))
@@ -250,7 +258,7 @@ class OpenCodePermissionReviewTest {
     fun childLookupsStopWhenTheServerChangesOrTheReadBudgetExpires() {
         val scope = identity.copy(wireProtocol = connection.wireProtocol)
         active = """"ses_unrelated":{"type":"running"}"""
-        val siblings = (1..50).joinToString(",") { """{"id":"ses_$it","parentID":"ses_one"}""" }
+        val siblings = siblings(50)
         childPage = { """{"data":[$siblings],"cursor":{"next":"page-${requests.size}"}}""" }
         assertNull(scope.recheck(alert("session"), connection) { false })
         assertTrue(requests.isEmpty())
@@ -300,6 +308,22 @@ class OpenCodePermissionReviewTest {
             assertEquals("ses_child", result.single().id)
             assertEquals(listOf("GET /session/ses_one/children?directory=%2Fmy+app"), requests)
         }
+    }
+
+    @Test
+    fun missingProjectIdentityNeverQualifiesAsAGlobalConversation() {
+        val server = connection.copy(projectID = null)
+        val scope = identity.copy(wireProtocol = server.wireProtocol)
+        assertEquals("project", scope.fetchSession(server, "ses_one")?.projectID)
+        info = session.replace("\"project\"", "\"global\"")
+        assertEquals("global", scope.fetchSession(server, "ses_one")?.projectID)
+        assertNull(request(server).review())
+        for (invalid in listOf("null", "0", "\"\"", "\" global\"", "\"project\\u0000id\"")) {
+            info = session.replace("\"project\"", invalid)
+            assertNull(scope.fetchSession(server, "ses_one"))
+            assertNull(request(server).review())
+        }
+        assertTrue(posts().isEmpty())
     }
 
     @Test
@@ -372,6 +396,7 @@ class OpenCodePermissionReviewTest {
         permissions = pending
         for (replacement in
             listOf(
+                classicSession,
                 session.replace("/workspace", "/elsewhere"),
                 session.replace("/workspace", "/workspace/."),
                 session.replace("ses_one", "ses_two"),

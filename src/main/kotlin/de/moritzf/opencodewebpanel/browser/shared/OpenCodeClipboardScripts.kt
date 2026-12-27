@@ -2,8 +2,11 @@ package de.moritzf.opencodewebpanel.browser.shared
 
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.intellij.lang.annotations.Language
 
+// A busy renderer can take longer to answer than it should be allowed to edit the draft.
+internal const val DRAFT_ACK_TIMEOUT_MILLIS = 10_000
 private const val DRAFT_ATTEMPT_MILLIS = 3_000
 
 /**
@@ -14,7 +17,9 @@ private const val DRAFT_ATTEMPT_MILLIS = 3_000
 internal abstract class OpenCodeClipboardScripts {
     @get:Language("JavaScript") protected abstract val composerTarget: String
     @get:Language("JavaScript") protected abstract val appendDraft: String
-    @get:Language("JavaScript") protected open val openDraftFromHome: String? = null
+
+    @Language("JavaScript")
+    protected open fun openDraftFromHome(protocol: OpenCodeWireProtocol): String? = null
 
     /**
      * Defines draftOwner(): return the tab ID, an empty string while restoring, or null on
@@ -28,11 +33,6 @@ internal abstract class OpenCodeClipboardScripts {
     ): String
 
     @get:Language("JavaScript") protected abstract val draftBusy: String
-
-    // Solid can lazy-load a whole page after the native click. Only waiting for navigation
-    // gets the longer deadline; a stalled renderer must never start a late click or insertion.
-    fun draftAckTimeoutMillis(openFromHome: Boolean): Int =
-        if (openFromHome) 10_000 else DRAFT_ATTEMPT_MILLIS
 
     /**
      * A new chat can change projects without changing its URL. Keep only the time of the last
@@ -109,7 +109,7 @@ internal abstract class OpenCodeClipboardScripts {
         projectRoot: String? = null,
         invocationId: String,
         projectID: String? = null,
-        openFromHome: Boolean = false,
+        homeProtocol: OpenCodeWireProtocol? = null,
     ): String? {
         if (!enabled || text.isBlank() || resultCallback == null || validForMillis <= 0) return null
         @Language("JavaScript")
@@ -128,22 +128,25 @@ internal abstract class OpenCodeClipboardScripts {
               // A stalled renderer may receive an attempt after the IDE timed out, or after a
               // reload at the same address. A cold action can predate the page; this attempt cannot.
               const deadline = preparedAt + $validForMillis;
-              const fresh = () => performance.timeOrigin <= preparedAt && Date.now() < deadline;
-              if (!fresh()) return report('interrupted');
+              if (performance.timeOrigin > preparedAt || Date.now() >= deadline) return report('interrupted');
               $composerTarget
               if ($draftBusy) return report('busy');
               const activity = window.__ocwpDraftActivity;
               if (!activity) return report('retry');
               if (activity.last >= startedAt) return report('interrupted');
+              // No click, focus change or edit has occurred. Ask the IDE to recheck the same
+              // destination on a fresh attempt. Never retry a partially completed insertion.
+              const editDeadline = Math.min(deadline, preparedAt + $DRAFT_ATTEMPT_MILLIS);
+              const fresh = () => Date.now() < editDeadline;
+              if (!fresh()) return report('retry');
             """
         // Home only receives the native activation request. No editor contents leave the IDE
         // until the new tab has its own route and the workspace has been checked again.
-        if (openFromHome) {
-            val open = openDraftFromHome ?: return null
+        if (homeProtocol != null) {
+            val open = openDraftFromHome(homeProtocol) ?: return null
             return """
                 (() => {
                   $preamble
-                  if (Date.now() >= preparedAt + $DRAFT_ATTEMPT_MILLIS) return report('interrupted');
                   $open
                 })();
                 """

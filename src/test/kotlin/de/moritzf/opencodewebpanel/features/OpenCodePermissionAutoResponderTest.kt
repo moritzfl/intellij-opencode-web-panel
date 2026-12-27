@@ -70,6 +70,7 @@ class OpenCodePermissionAutoResponderTest {
             listOf(
                 """{"id":"ses_child","parentID":"ses_parent"}""",
                 """{"id":"ses_child","parentID":"ses_parent","directory":"/tmp/other"}""",
+                """{"id":"ses_child","parentID":"ses_parent","location":{"directory":"/tmp/project"}}""",
                 """{"id":"ses_child","parentID":"ses_parent","directory":"/tmp/project","location":{}}""",
                 """{"id":"ses_child","parentID":"ses_parent","directory":"/tmp/other","location":{"directory":"/tmp/project"}}""",
                 """{"id":"ses_other","parentID":"ses_parent","directory":"/tmp/project"}""",

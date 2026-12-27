@@ -47,7 +47,6 @@ internal class OpenCodeNavigationMissesAction :
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        val controller = project.getServiceIfCreated(OpenCodePanelController::class.java) ?: return
         val log = OpenCodeNavigationMissLog.getInstance(project)
         val entries =
             withLogProgress(project, "Reading Navigation Log", log::snapshot)?.getOrElse {
@@ -58,10 +57,8 @@ internal class OpenCodeNavigationMissesAction :
                 )
                 return
             } ?: return
-        OpenCodeNavigationMissesDialog(project, log, entries) { miss ->
-                controller.content()?.analyzeNavigationMiss(miss)
-            }
-            .show()
+        val content = project.getServiceIfCreated(OpenCodePanelController::class.java)?.content()
+        OpenCodeNavigationMissesDialog(project, log, entries, content).show()
     }
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
@@ -71,14 +68,16 @@ private class OpenCodeNavigationMissesDialog(
     private val project: Project,
     private val log: OpenCodeNavigationMissLog,
     entries: List<OpenCodeNavigationMiss>,
-    private val runAnalysis: (OpenCodeNavigationMiss) -> Unit,
+    private val content: OpenCodeWebToolWindowContent?,
 ) : DialogWrapper(project) {
     private val model = CollectionListModel(entries.toMutableList())
+    private val analysisHint = JBLabel()
     private val misses =
         JBList(model).apply {
             selectionMode = ListSelectionModel.SINGLE_SELECTION
             visibleRowCount = 5
             emptyText.text = "No navigation misses recorded"
+            accessibleContext.accessibleName = "Saved navigation misses"
             cellRenderer =
                 object : DefaultListCellRenderer() {
                     override fun getListCellRendererComponent(
@@ -184,12 +183,11 @@ private class OpenCodeNavigationMissesDialog(
 
     override fun doOKAction() {
         val miss = selectedMiss ?: return
-        if (!TrustedProjects.isProjectTrusted(project)) {
-            updateSelection()
-            return
-        }
+        // The panel may have disconnected or been replaced while the log was open.
+        updateSelection()
+        if (!okAction.isEnabled || content == null) return
         super.doOKAction()
-        if (isOK) runAnalysis(miss)
+        if (isOK) content.analyzeNavigationMiss(miss)
     }
 
     override fun createActions(): Array<Action> = arrayOf(clearAction, okAction, cancelAction)
@@ -197,7 +195,7 @@ private class OpenCodeNavigationMissesDialog(
     override fun createLeftSideActions(): Array<Action> = arrayOf(contactAction, publicIssueAction)
 
     override fun createCenterPanel(): JComponent = panel {
-        row { label("Select a saved log entry to investigate in a new OpenCode conversation.") }
+        row { cell(analysisHint) }
         row { cell(JBScrollPane(misses)).align(AlignX.FILL) }
         row { cell(JBScrollPane(details)).align(AlignX.FILL) }
         row {
@@ -228,17 +226,27 @@ private class OpenCodeNavigationMissesDialog(
         val trusted = TrustedProjects.isProjectTrusted(project)
         details.text = miss?.details().orEmpty()
         details.caretPosition = 0
-        repositoryStatus.text =
+        val reason =
             when {
-                miss != null && !trusted ->
-                    "Analysis and repository checks require a trusted project."
-                miss?.publicRepositoryUrl != null ->
-                    "Public project repository added to this entry."
-                else -> ""
+                model.isEmpty && !OpenCodeSettingsState.getInstance().logNavigationMisses ->
+                    "To record new entries, enable Log navigation misses locally under Server → Logs."
+                model.isEmpty ->
+                    "File links and code references that fail to open will appear here."
+                miss == null -> "Select a saved entry to see its details."
+                !trusted -> "Analysis and repository checks require a trusted project."
+                miss.openCodeDirectory == null -> "This entry has no OpenCode working directory."
+                content == null -> "Open the OpenCode panel before running an analysis."
+                else -> content.navigationAnalysisUnavailableReason(miss.openCodeDirectory)
             }
-        val available = trusted && miss?.openCodeDirectory != null
-        repositoryAction.isEnabled = available && miss.publicRepositoryUrl == null
-        setOKActionEnabled(available)
+        analysisHint.text =
+            reason ?: "Run Analysis opens the selected entry in a new OpenCode conversation."
+        misses.accessibleContext.accessibleDescription = analysisHint.text
+        repositoryStatus.text =
+            if (miss?.publicRepositoryUrl != null) "Public project repository added to this entry."
+            else ""
+        repositoryAction.isEnabled =
+            trusted && miss?.openCodeDirectory != null && miss.publicRepositoryUrl == null
+        setOKActionEnabled(reason == null)
         clearAction.isEnabled = !model.isEmpty
     }
 }

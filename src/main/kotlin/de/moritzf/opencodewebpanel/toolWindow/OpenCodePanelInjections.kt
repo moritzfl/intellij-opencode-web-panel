@@ -17,6 +17,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 internal class OpenCodePanelInjections(
     private val browser: JBCefBrowser,
     private val serverManager: OpenCodeServerBackend,
+    private val page: OpenCodePageLifecycle,
     private val scriptScheduler: OpenCodeBrowserScriptScheduler,
     private val openCodeServerDirectory: () -> String?,
     private val query: (OpenCodeUiSetting) -> OpenCodeJsQuery,
@@ -268,8 +269,15 @@ internal class OpenCodePanelInjections(
             },
             frontendSupported = { query(OpenCodeUiSetting.RENDERER_WATCHDOG).isAvailable },
         )
+    private val resumeSharedEventsFeature =
+        InjectedFeature(
+            enabledInSettings = { OpenCodeServerBackend.isSharedService(serverManager.backendId) },
+            buildScript = { frontend.resumeSharedEventsScript },
+            frontendSupported = { page.awaitingFirstEventRequest },
+        )
     val injectedFeatures =
         listOf(
+            resumeSharedEventsFeature,
             diffNavigationFeature,
             fileLinkFeature,
             externalLinkFeature,
@@ -314,6 +322,7 @@ internal class OpenCodePanelInjections(
         if (feature.scheduled) return
         if (!feature.frontendSupported() || !feature.enabledInSettings()) return
 
+        val revision = page.documentRevision
         val serverUrl = serverManager.getBrowserUrl() ?: return
         val script = feature.buildScript() ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
@@ -324,7 +333,8 @@ internal class OpenCodePanelInjections(
         // load cannot slip through, then retain retries for SPA/browser timing resilience.
         browser.cefBrowser.executeJavaScript(script, rootUrl, 0)
         scriptScheduler.schedule(script, rootUrl) {
-            feature.frontendSupported() &&
+            page.documentRevision == revision &&
+                feature.frontendSupported() &&
                 feature.enabledInSettings() &&
                 isBrowserOnOpenCodeServerPage(serverUrl)
         }

@@ -214,12 +214,16 @@ class OpenCodePromptTargetTest {
                 session.copy(projectID = null),
             )) assertEquals(OpenCodeSessionAccess.NONE, target(server).accessTo(invalid))
         val global = target(server.copy(projectID = "global"))
-        val nonGitSession = session.copy(projectID = "global")
-        assertEquals(OpenCodeSessionAccess.DRAFT_ONLY, global.accessTo(nonGitSession))
+        val globalSession = session.copy(projectID = "global")
+        assertEquals(OpenCodeSessionAccess.DRAFT_ONLY, global.accessTo(globalSession))
         assertEquals(
             OpenCodeSessionAccess.NONE,
-            global.accessTo(nonGitSession.copy(directory = app.toString())),
+            global.accessTo(globalSession.copy(directory = app.toString())),
         )
+        val uncached = target(server.copy(projectID = null))
+        assertEquals(OpenCodeSessionAccess.PROMPT, uncached.accessTo(session))
+        assertEquals(OpenCodeSessionAccess.DRAFT_ONLY, uncached.accessTo(globalSession))
+        assertEquals(OpenCodeSessionAccess.NONE, uncached.accessTo(session.copy(projectID = null)))
         val classic = target(connection(null, OpenCodeWireProtocol.V1_18))
         assertEquals(OpenCodeSessionAccess.PROMPT, classic.accessTo(session.copy(projectID = null)))
         assertEquals(OpenCodeSessionAccess.NONE, classic.accessTo(session.copy(archived = true)))
@@ -258,6 +262,9 @@ class OpenCodePromptTargetTest {
         assertNull(resolve(info = session.copy(id = "ses_other")))
         assertNull(resolve(info = session.copy(directory = other)))
         assertNull(resolve(info = session.copy(projectID = "other")))
+        val uncached = connection.copy(projectID = null)
+        assertNull(resolve(server = uncached, info = session.copy(projectID = null)))
+        assertEquals(dir, resolve(server = uncached, info = session.copy(projectID = "global")))
         assertNull(resolve(workspace = other))
         assertNull(resolve(server = connection.copy(locationDirectory = null)))
         assertNull(resolve(server = connection.copy(sandboxShadowedRoots = listOf(root))))

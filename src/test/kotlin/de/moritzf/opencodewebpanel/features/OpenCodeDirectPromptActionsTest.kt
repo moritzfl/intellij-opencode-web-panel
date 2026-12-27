@@ -126,6 +126,11 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             withFileEditor(log) { editor ->
                 assertEquals(setOf("AddSelectionToChat", "ExplainStackTrace"), popup(editor))
             }
+            val webLog =
+                file("web.log", "TypeError: bad input\n    at demo.Widget.run(bundle.js:22)")
+            withFileEditor(webLog) { editor ->
+                assertEquals(setOf("AddSelectionToChat"), popup(editor))
+            }
             withEditor(log, EditorKind.DIFF) { editor -> assertEmpty(popup(editor)) }
             val console = ConsoleViewImpl(project, true)
             Disposer.register(testRootDisposable, console)

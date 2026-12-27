@@ -4,6 +4,7 @@ import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -20,7 +21,7 @@ class OpenCodeClipboardScriptsTest {
             enabled: Boolean = true,
             callback: String? = "window.result = [attemptId, result]",
             directory: String? = null,
-            home: Boolean = false,
+            home: OpenCodeWireProtocol? = null,
             validForMillis: Int = 3_000,
         ) =
             frontend.clipboard.buildAddToDraftScript(
@@ -34,7 +35,7 @@ class OpenCodeClipboardScriptsTest {
                 validForMillis = validForMillis,
                 draftDirectory = directory,
                 invocationId = "action",
-                openFromHome = home,
+                homeProtocol = home,
             )
         for (frontend in listOf(OpenCodeRuneFrontend, OpenCodeSolidFrontend)) {
             assertNull(frontend.clipboard.buildDraftActivityScript(enabled = false))
@@ -58,12 +59,16 @@ class OpenCodeClipboardScriptsTest {
         assertTrue(solid.contains("opencode.window.browser.dat:tabs"))
         assertTrue(solid.contains("new DragEvent"))
         assertFalse(solid.contains("data-rune"))
-        assertNull(build(OpenCodeRuneFrontend, home = true))
-        assertNull(build(OpenCodeSolidFrontend, enabled = false, home = true))
-        val home = build(OpenCodeSolidFrontend, home = true)!!
-        assertTrue(home.contains("home-new-session"))
-        assertFalse(home.contains("file:src/"))
-        assertFalse(home.contains("new ClipboardEvent"))
+        for (protocol in listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V2_CLI)) {
+            assertNull(build(OpenCodeRuneFrontend, home = protocol))
+            assertNull(build(OpenCodeSolidFrontend, enabled = false, home = protocol))
+            val home = build(OpenCodeSolidFrontend, home = protocol)!!
+            assertTrue(home.contains("home-new-session"))
+            assertTrue(home.contains("modulepreload") == (protocol == OpenCodeWireProtocol.V2_CLI))
+            assertFalse(home.contains("file:src/"))
+            assertFalse(home.contains("new ClipboardEvent"))
+            assertFalse(home.contains("setItem("))
+        }
     }
 
     @Test

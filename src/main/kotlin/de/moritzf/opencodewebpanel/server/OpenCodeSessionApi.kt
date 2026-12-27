@@ -130,7 +130,7 @@ internal object OpenCodeSessionApi {
                 followRedirects = false,
             )
         if (body is OpenCodeProtocolResult.Failure) return body
-        val info = parseSessionInfo((body as OpenCodeProtocolResult.Success).value)
+        val info = parseSessionInfo((body as OpenCodeProtocolResult.Success).value, wireProtocol)
         if (info == null || info.id != sessionID)
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         return OpenCodeProtocolResult.Success(info)
@@ -162,8 +162,11 @@ internal object OpenCodeSessionApi {
                 if (!sameDirectory(path, location)) return OpenCodeSessionAccess.NONE
                 if (connection.projectID != null && connection.projectID != info.projectID)
                     return OpenCodeSessionAccess.NONE
-                return if (info.hasProject) OpenCodeSessionAccess.PROMPT
-                else OpenCodeSessionAccess.DRAFT_ONLY
+                return when {
+                    info.hasProject -> OpenCodeSessionAccess.PROMPT
+                    info.projectID == "global" -> OpenCodeSessionAccess.DRAFT_ONLY
+                    else -> OpenCodeSessionAccess.NONE
+                }
             }
         }
     }
@@ -188,7 +191,7 @@ internal object OpenCodeSessionApi {
             val body =
                 httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
                     ?: return@sequence
-            yieldAll(parseSessionChildren(body))
+            yieldAll(parseClassicSessionChildren(body))
             return@sequence
         }
 
@@ -211,7 +214,7 @@ internal object OpenCodeSessionApi {
             val page = parseJsonObject(body) ?: return@sequence
             val children = page.dataArray() ?: return@sequence
             if (children.size() > CHILD_PAGE_LIMIT) return@sequence
-            yieldAll(parseSessionChildren(children))
+            yieldAll(parseSessionChildren(children, wireProtocol))
             // The CLI supplies cursor.next for every nonempty page, even the final short one.
             if (children.size() < CHILD_PAGE_LIMIT) return@sequence
             val cursor = page.objectMember("cursor")?.stringMember("next") ?: return@sequence
@@ -225,21 +228,53 @@ internal object OpenCodeSessionApi {
         return if (root.has("data")) root.objectMember("data") else root
     }
 
-    fun parseSessionInfo(json: String): OpenCodeSessionInfo? =
-        responseObject(json)?.let(::parseSessionInfoObject)
+    /** session.get and session.create share one response shape per protocol. */
+    fun parseSessionInfo(
+        json: String,
+        protocol: OpenCodeWireProtocol,
+        accept: (JsonObject) -> Boolean = { true },
+    ): OpenCodeSessionInfo? {
+        val root = parseJsonObject(json) ?: return null
+        val session =
+            if (usesCliHttpApi(protocol)) {
+                // A session record and a response envelope cannot both own the same response.
+                if (
+                    root.has("id") ||
+                        root.has("projectID") ||
+                        root.has("location") ||
+                        root.has("directory")
+                )
+                    return null
+                root.objectMember("data") ?: return null
+            } else root
+        return parseSessionRecord(session, protocol)?.takeIf { accept(session) }
+    }
 
-    fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> =
-        responseArray(json)?.let(::parseSessionChildren).orEmpty()
+    /** Never substitute a legacy directory for a 2.x Location, or vice versa. */
+    fun parseSessionRecord(
+        session: JsonObject,
+        protocol: OpenCodeWireProtocol,
+    ): OpenCodeSessionInfo? {
+        if (protocol == OpenCodeWireProtocol.UNKNOWN || session.has("data")) return null
+        if (session.has("location") != usesCliHttpApi(protocol)) return null
+        return parseSessionInfoObject(session)?.takeIf { it.directory != null }
+    }
 
-    private fun parseSessionChildren(array: JsonArray): List<OpenCodeSessionInfo> =
-        array.mapNotNull { element ->
-            element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseSessionInfoObject)
-        }
+    fun parseClassicSessionChildren(json: String): List<OpenCodeSessionInfo> =
+        responseArray(json)?.let { parseSessionChildren(it, OpenCodeWireProtocol.V1_18) }.orEmpty()
+
+    private fun parseSessionChildren(
+        array: JsonArray,
+        protocol: OpenCodeWireProtocol,
+    ): List<OpenCodeSessionInfo> = array.mapNotNull { element ->
+        if (!element.isJsonObject) return@mapNotNull null
+        parseSessionRecord(element.asJsonObject, protocol)
+    }
 
     fun isArchived(session: JsonObject?): Boolean =
         session?.objectMember("time")?.get("archived")?.isJsonNull == false
 
-    fun parseSessionInfoObject(session: JsonObject): OpenCodeSessionInfo? {
+    private fun parseSessionInfoObject(session: JsonObject): OpenCodeSessionInfo? {
         val id = session.stringMember("id")?.takeIf(::isSessionId) ?: return null
         val parent = session.stringMember("parentID")?.takeIf(::isSessionId)
         if (session.get("parentID")?.isJsonNull == false && parent == null) return null
@@ -249,7 +284,10 @@ internal object OpenCodeSessionApi {
             parentID = parent,
             id = id,
             directory = sessionDirectory(session),
-            projectID = session.stringMember("projectID")?.takeIf { it.isNotBlank() },
+            projectID =
+                session.stringMember("projectID")?.takeIf {
+                    it.isNotEmpty() && it == it.trim() && it.none(Char::isISOControl)
+                },
             archived = isArchived(session),
             hasRevert = session.get("revert")?.isJsonNull == false,
             interruptedByUser = session.stringMember("outcome") == "interrupted",
@@ -1017,8 +1055,6 @@ internal object OpenCodeSessionApi {
     ): List<OpenCodeSessionSummary> {
         return parseSessionPage(json, maxAgeMillis, nowMillis)?.sessions.orEmpty()
     }
-
-    fun parseSessionDirectory(json: String): String? = responseObject(json)?.let(::sessionDirectory)
 
     private fun sessionDirectory(session: JsonObject): String? {
         // A malformed Location is not permission to use a possibly stale legacy directory.

@@ -78,8 +78,10 @@ class OpenCodeRecoveryScriptsTest {
             OpenCodeSolidFrontend.buildBootScript(origin, isLinux = true, sharedService = true),
         )
         assertNull(OpenCodeRuneFrontend.buildBootScript(origin, isLinux = false))
+        assertNull(OpenCodeSolidFrontend.resumeSharedEventsScript)
         runJavaScript(
             mapOf(
+                "retry" to OpenCodeRuneFrontend.resumeSharedEventsScript,
                 "boot" to
                     OpenCodeRuneFrontend.buildBootScript(
                         origin,
@@ -92,6 +94,7 @@ class OpenCodeRecoveryScriptsTest {
             const network = Object.assign(new EventTarget(), { effectiveType: '4g' });
             const navigator = { onLine: false, connection: network };
             const install = () => eval(scripts.boot);
+            const retry = () => eval(scripts.retry);
             document.querySelector = () => null;
             let wakes = 0;
             window.addEventListener('online', () => wakes++);
@@ -113,8 +116,10 @@ class OpenCodeRecoveryScriptsTest {
             check(0);
             install();
             install();
+            retry();
             check(0);
             fire(document, 'runepresent');
+            retry();
             check(1);
             fire(document, 'runepresent');
             network.rtt = 200;
@@ -142,7 +147,22 @@ class OpenCodeRecoveryScriptsTest {
             location.searchParams.delete('server');
             fire(window, 'offline');
             check(4);
+            // Rune can install its listeners after the first paint and wake.
+            let received = 0;
+            window.addEventListener('online', () => received++);
+            location.searchParams.set('server', 'https://other.invalid');
+            retry();
+            location.searchParams.delete('server');
+            check(4);
+            retry();
+            retry();
+            check(5);
+            assert.equal(received, 1);
             assert.equal(navigator.onLine, false);
+            navigator.onLine = true;
+            retry();
+            check(5);
+            assert.equal(navigator.onLine, true);
             """,
         )
     }

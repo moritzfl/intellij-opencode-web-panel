@@ -474,13 +474,12 @@ internal class OpenCodePermissionAutoResponder(
 
     private fun rememberCreated(event: OpenCodeGlobalEvent, connection: OpenCodeServerConnection) {
         val record = event.properties.objectMember("info") ?: return
-        val info = OpenCodeSessionApi.parseSessionInfoObject(record) ?: return
+        val info = OpenCodeSessionApi.parseSessionRecord(record, connection.wireProtocol) ?: return
         if (
             event.properties.has("sessionID") &&
                 event.properties.stringMember("sessionID") != info.id
         )
             return
-        if (record.has("directory") && record.stringMember("directory") != info.directory) return
         if (!belongsTo(info, info.id, event.directory)) return
         parents[info.id] =
             Parent(info.parentID, connection.generation.takeIf { info.parentID != null })

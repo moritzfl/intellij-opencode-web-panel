@@ -144,6 +144,10 @@ class OpenCodeSessionPromptTest {
             listOf<(JsonObject) -> Unit>(
                 { it.objectMember("location")?.addProperty("directory", "/another/workspace") },
                 { it.remove("location") },
+                {
+                    it.remove("location")
+                    it.addProperty("directory", directory)
+                },
                 { it.addProperty("projectID", "another-project") },
                 { it.addProperty("projectID", "global") },
                 { it.remove("projectID") },
@@ -182,6 +186,10 @@ class OpenCodeSessionPromptTest {
             listOf<(JsonObject) -> Unit>(
                 { it.addProperty("directory", "/another/workspace") },
                 { it.remove("directory") },
+                {
+                    it.addProperty("directory", "/another/workspace")
+                    it.add("location", JsonObject().apply { addProperty("directory", directory) })
+                },
             )) {
             withServer(OpenCodeWireProtocol.V1_18, sessionModifier = modify) { connection, requests
                 ->

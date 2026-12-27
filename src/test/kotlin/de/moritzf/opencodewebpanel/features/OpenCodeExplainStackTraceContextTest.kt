@@ -300,6 +300,29 @@ class OpenCodeExplainStackTraceContextTest {
     }
 
     @Test
+    fun aLineNumberDoesNotMakeAnUnrelatedFileAJvmSource() {
+        for (file in listOf("bundle.js", "Main.kt.js", "Runner.cs", "test.py", "README.md", "")) {
+            val frame = "    at demo.Widget.run($file:22)"
+            assertFalse(frame, isOpenCodeStackFrame(frame))
+            assertTrue(frame, build(frame) is OpenCodeExplanation.Failed)
+            assertTrue(frame, build("TypeError: bad input\n$frame") is OpenCodeExplanation.Failed)
+        }
+        for (file in
+            listOf(
+                "src/App.kt",
+                "Widget.java",
+                "Parser.scala",
+                "app.clj",
+                "Generated",
+                "SourceFile",
+            )) {
+            val frame = "    at demo.Widget.run($file:22)"
+            assertTrue(frame, isOpenCodeStackFrame(frame))
+            assertTrue(readyPrompt(frame).contains(frame))
+        }
+    }
+
+    @Test
     fun recognizesKotlinTestNamesWithSpacesOnlyAtKotlinSourceLocations() {
         val actual = `rejects empty input (after trim)`().stackTrace.first()
         val frame = "\tat $actual"

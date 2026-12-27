@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser.solid
 
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeClipboardScripts
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.intellij.lang.annotations.Language
 
 internal object OpenCodeSolidClipboard : OpenCodeClipboardScripts() {
@@ -20,8 +21,44 @@ internal object OpenCodeSolidClipboard : OpenCodeClipboardScripts() {
         """
             .trimIndent()
 
+    // Solid 2.x can save the old tab list if the lazy route takes longer than its 100 ms
+    // persistence delay. Ask the router to preload it, without focusing or following a link.
+    // A later IDE attempt rechecks Home, user activity and the empty tab list before clicking.
     @Language("JavaScript")
-    override val openDraftFromHome =
+    private val preloadDraft =
+        """
+        if (!activity.draftAssets) {
+          const selector = 'link[rel="modulepreload"], link[rel="stylesheet"]';
+          const before = new Set(document.head.querySelectorAll(selector));
+          const hint = document.createElement('a');
+          hint.hidden = true;
+          hint.href = location.origin + '/new-session';
+          document.body.append(hint);
+          try {
+            // Solid Router also requires button === 0 on its focusin listener.
+            hint.dispatchEvent(new MouseEvent('focusin', {bubbles:true}));
+          } finally { hint.remove(); }
+          const state = activity.draftAssets = {pending: 0};
+          const settled = event => {
+            event.target.removeEventListener('load', settled);
+            event.target.removeEventListener('error', settled);
+            if (event.type === 'error') state.failed = true;
+            state.pending--;
+          };
+          for (const asset of document.head.querySelectorAll(selector)) {
+            if (before.has(asset)) continue;
+            state.pending++;
+            asset.addEventListener('load', settled);
+            asset.addEventListener('error', settled);
+          }
+        }
+        if (activity.draftAssets.failed) return report('load-failed');
+        if (activity.draftAssets.pending) return report('retry');
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    override fun openDraftFromHome(protocol: OpenCodeWireProtocol): String =
         """
         if (location.pathname !== '/' || location.search || location.hash) return report('foreign');
         if (activity.opened === batchId || performance.now() - activity.changed < 350) return report('retry');
@@ -38,13 +75,16 @@ internal object OpenCodeSolidClipboard : OpenCodeClipboardScripts() {
           const tabs = JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs') || '[]');
           if (!Array.isArray(tabs) || tabs.length || !window.navigation) return report('foreign');
         } catch (_) { return report('foreign'); }
+        ${if (protocol == OpenCodeWireProtocol.V2_CLI) preloadDraft else ""}
         // The native action navigates asynchronously. Authorize only the first new tab, and
         // never click a second time if the route does not materialize.
+        if (!fresh()) return report('retry');
         activity.opened = batchId;
         const opened = () => {
           if (location.href === route) return;
           const id = new URLSearchParams(location.search).get('draftId');
-          finishOpen(fresh() && location.pathname === '/new-session' && id && activity.last < startedAt ?
+          // Solid can lazy-load the page after the click. Only waiting gets the longer deadline.
+          finishOpen(Date.now() < deadline && location.pathname === '/new-session' && id && activity.last < startedAt ?
             'opened:' + id : 'foreign');
         };
         const finishOpen = result => {

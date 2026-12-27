@@ -16,6 +16,10 @@ internal interface OpenCodeFrontend {
         sharedService: Boolean = false,
     ): String? = null
 
+    /** Post-load fallback until the document makes its first Shared Service event request. */
+    val resumeSharedEventsScript: String?
+        get() = null
+
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 
     fun buildFileLinkHandlerScript(

@@ -19,8 +19,8 @@ internal class OpenCodeBrowserScriptScheduler(
         { script, url -> browser.cefBrowser.executeJavaScript(script, url, 0) },
     )
 
-    private companion object {
-        private val DEFAULT_DELAYS_MILLIS = listOf(250, 750, 1500, 3000, 5000, 8000, 12000)
+    companion object {
+        val DEFAULT_DELAYS_MILLIS = listOf(250, 750, 1500, 3000, 5000, 8000, 12000)
         private val EARLY_DELAYS_MILLIS = listOf(50, 250, 750, 1500, 3000)
     }
 

@@ -168,14 +168,36 @@ function finish(summary) {
   console.log(`OK: ${operations.length} operations, ${summary}`);
 }
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const absoluteDirectory = value => typeof value === 'string' && !value.includes('\0') &&
+  (posix.isAbsolute(value) || win32.isAbsolute(value));
+const projectId = value => typeof value === 'string' && value.length > 0 &&
+  value === value.trim() && !/\p{Cc}/u.test(value);
+const jsonResponse = operation => operation?.responses?.[200]?.content?.['application/json']?.schema;
 const sessions = load('sessions');
 if (!Array.isArray(sessions?.data) || !object(sessions.cursor) ||
     (sessions.cursor.next != null && typeof sessions.cursor.next !== 'string') ||
     sessions.data.some(row => typeof row?.id !== 'string' || !Number.isInteger(row?.time?.updated) ||
-      typeof (row.location?.directory ?? row.directory) !== 'string')) {
+      (identity ? !absoluteDirectory(row.location?.directory) || !projectId(row.projectID)
+        : !absoluteDirectory(row.location?.directory ?? row.directory)))) {
   failures.push('/api/session envelope or session identity changed');
 }
 if (!identity) {
+  // The classic web client uses bare records, independent of the embedded /api/session list.
+  const session = doc.components?.schemas?.Session;
+  const ref = '#/components/schemas/Session';
+  if (!session?.required?.includes('directory') || session.properties?.directory?.type !== 'string' ||
+      session.properties.location || session.properties.data) {
+    failures.push('Session missing an unambiguous directory');
+  }
+  for (const [path, method] of [['/session', 'post'], ['/session/{sessionID}', 'get']]) {
+    if (jsonResponse(doc.paths?.[path]?.[method])?.$ref !== ref) {
+      failures.push(`${method.toUpperCase()} ${path} missing bare Session response`);
+    }
+  }
+  const children = jsonResponse(doc.paths?.['/session/{sessionID}/children']?.get);
+  if (children?.type !== 'array' || children.items?.$ref !== ref) {
+    failures.push('GET /session/{sessionID}/children missing Session list');
+  }
   const health = load('health');
   if (health?.healthy !== true || typeof health.version !== 'string') failures.push('/global/health root/version shape changed');
   if (!object(status)) failures.push('/session/status root is not object');
@@ -203,14 +225,43 @@ if (!identity) {
   process.exit(0);
 }
 const schemas = doc.components?.schemas;
+// Creation, lookup and child pagination must all identify the same Location and project.
+for (const [path, method] of [['/api/session', 'post'], ['/api/session/{sessionID}', 'get']]) {
+  const result = jsonResponse(doc.paths?.[path]?.[method]);
+  if (!result?.required?.includes('data') || result.properties?.data?.$ref !== '#/components/schemas/Session.Info' ||
+      ['id', 'projectID', 'location', 'directory'].some(key => key in result.properties)) {
+    failures.push(`${method.toUpperCase()} ${path} missing Session.Info response`);
+  }
+}
+const sessionInfo = schemas?.['Session.Info'];
+const requiredString = (schema, key, name) => {
+  const field = schema?.properties?.[key];
+  const type = field?.$ref === `#/components/schemas/${name}` ? schemas?.[name] : field;
+  return schema?.required?.includes(key) && type?.type === 'string';
+};
+if (!requiredString(sessionInfo, 'projectID', 'Project.ID')) {
+  failures.push('Session.Info missing required string projectID');
+}
+const locationRef = sessionInfo?.properties?.location?.$ref;
+const locationName = ['Location.Ref', 'Location.PublicRef'].find(name => locationRef === `#/components/schemas/${name}`);
+if (!sessionInfo?.required?.includes('location') || !locationName ||
+    !requiredString(schemas[locationName], 'directory', 'AbsolutePath')) {
+  failures.push('Session.Info missing required location.directory');
+}
 // session.list filters by directory directly. A Location query can silently return other projects.
 const sessionList = doc.paths?.['/api/session']?.get;
+const list = schemas?.SessionsResponse;
+if (jsonResponse(sessionList)?.$ref !== '#/components/schemas/SessionsResponse' ||
+    !list?.required?.includes('data') || list.properties?.data?.type !== 'array' ||
+    list.properties.data.items?.$ref !== '#/components/schemas/Session.Info') {
+  failures.push('GET /api/session missing Session.Info list');
+}
 for (const name of ['directory', 'parentID', 'limit', 'order', 'cursor']) {
   if (!sessionList?.parameters?.some(param => param.in === 'query' && param.name === name)) {
     failures.push(`GET /api/session missing query parameter ${name}`);
   }
 }
-if (!schemas?.SessionsResponse?.properties?.cursor?.properties?.next) {
+if (!list?.properties?.cursor?.properties?.next) {
   failures.push('GET /api/session missing cursor.next');
 }
 const eventData = doc.paths?.['/api/event']?.get?.responses?.[200]?.content?.['text/event-stream']
@@ -265,10 +316,10 @@ if (rune) {
   }
 }
 const project = load('location')?.project;
-if (shared && (!project?.id || typeof project.canonical !== 'string')) {
+if (shared && (!projectId(project?.id) || typeof project.canonical !== 'string')) {
   failures.push('/api/location did not identify its project and canonical checkout');
 }
-if (typeof directory !== 'string' || directory.includes('\0') || !(posix.isAbsolute(directory) || win32.isAbsolute(directory))) {
+if (!absoluteDirectory(directory)) {
   failures.push('/api/location did not return an absolute directory');
 }
 const active = load('active')?.data;

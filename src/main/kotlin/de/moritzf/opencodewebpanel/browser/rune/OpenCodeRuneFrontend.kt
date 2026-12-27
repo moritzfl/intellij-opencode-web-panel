@@ -76,11 +76,11 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
               const local = () => location.origin === '$origin' && location.pathname === '/' &&
                 !new URLSearchParams(location.search).has('server');
               if (window !== window.top || !local() || window.__ocwpRuneLoopback) return;
-              window.__ocwpRuneLoopback = true;
+              const loopback = window.__ocwpRuneLoopback = {};
               const start = () => {
                 let pending;
                 const resume = () => {
-                  if (pending || navigator.onLine !== false) return;
+                  if (pending || navigator.onLine !== false || !local()) return;
                   pending = window.setTimeout(() => {
                     pending = undefined;
                     if (navigator.onLine === false && local()) window.dispatchEvent(new Event('online'));
@@ -102,6 +102,7 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
                     resume();
                   });
                 }
+                loopback.resume = resume;
                 resume();
               };
               if (document.querySelector('[data-rune-a11y]')) start();
@@ -110,6 +111,10 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
             """
         return script.trimIndent()
     }
+
+    // Rune can paint before its project list arrives and attach its stream listeners later.
+    // A retry only wakes this document's offline client, after the boot guard has run.
+    override val resumeSharedEventsScript = "window.__ocwpRuneLoopback?.resume?.();"
 
     // Rune omits the model in narrow panels and offers no web entry point to add it natively.
     override fun buildResponseModelLabelScript(enabled: Boolean): String? = null

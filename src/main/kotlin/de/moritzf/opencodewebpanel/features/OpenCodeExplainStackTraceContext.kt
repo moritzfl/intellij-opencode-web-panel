@@ -204,15 +204,16 @@ private fun normalizeFrameLocation(raw: String): String? {
             normalized.split('/').any { it == ".." } -> normalized.substringAfterLast('/')
             else -> normalized.trim('/')
         }
-    if (safeFile.isEmpty()) return null
-    if (line != null) return "$safeFile:$line"
-    // Without a line number, a .NET argument list or ordinary prose can look like a JVM frame.
-    // Keep recognizable source names, including the SourceFile marker used by obfuscators.
+    // A line number alone also matches non-JVM traces such as Widget.run(bundle.js:42).
+    // Generated classes can have an extensionless source name or an obfuscated SourceFile.
     val name = safeFile.substringAfterLast('/')
-    return safeFile.takeIf {
-        name == "SourceFile" ||
-            name.substringAfterLast('.', "").lowercase() in JVM_SOURCE_EXTENSIONS
-    }
+    if (
+        name != "SourceFile" &&
+            name.substringAfterLast('.', "").lowercase() !in JVM_SOURCE_EXTENSIONS &&
+            !(line != null && GENERATED_SOURCE.matches(name))
+    )
+        return null
+    return if (line == null) safeFile else "$safeFile:$line"
 }
 
 internal fun isExceptionHeader(line: String): Boolean =
@@ -250,6 +251,7 @@ private fun isWindowsRoot(path: String): Boolean =
 // StackTraceElement prints [loader/][module[@version]/]class.method. An unnamed module
 // after a loader leaves a double slash. Possessive repeats keep deep names off the JVM stack.
 private const val JVM_NAME = """[\p{L}\p{M}\p{N}_$-]++"""
+private val GENERATED_SOURCE = Regex(JVM_NAME)
 private const val JVM_QUALIFIED_NAME = """$JVM_NAME(?:\.$JVM_NAME)*+"""
 private const val JVM_MODULE = """$JVM_QUALIFIED_NAME(?:@[\w.+-]++)?"""
 private const val JVM_PREFIX = """(?:$JVM_QUALIFIED_NAME/(?:$JVM_MODULE)?/|$JVM_MODULE/)?"""

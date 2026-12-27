@@ -1138,6 +1138,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 OpenCodePanelInjections(
                     browser,
                     backend,
+                    page,
                     OpenCodeBrowserScriptScheduler(
                         ProjectManager.getInstance().defaultProject,
                         browser,

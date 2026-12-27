@@ -5,7 +5,7 @@ internal data class OpenCodeSessionInfo(
     val parentID: String?,
     val id: String = "",
     val directory: String? = null,
-    /** A project may be missing or reported as the global sentinel on either protocol. */
+    /** A missing ID is valid on 1.x. Only the literal "global" identifies a global session. */
     val projectID: String? = null,
     val archived: Boolean = false,
     val hasRevert: Boolean = false,

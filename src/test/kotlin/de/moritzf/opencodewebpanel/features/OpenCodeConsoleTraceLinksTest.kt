@@ -97,6 +97,7 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
         val suppressed = "    Suppressed: java.lang.Exception: inner\n    $frame"
         append("$cause\n$suppressed\n")
         append("ordinary output\n$frame\njava.lang.Error: another\n$frame\n")
+        append("TypeError: bad input\n    at demo.Widget.run(bundle.js:22)\n")
         assertEquals(2, editor.links().size)
         assertSame(link, editor.links().first())
         assertEquals(

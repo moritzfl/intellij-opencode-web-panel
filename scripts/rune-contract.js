@@ -182,22 +182,52 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
     const splitBoot = await rune.evaluate(() =>
       JSON.parse(document.querySelector('script#page[type="application/json"]').textContent).split === true);
     const query = 'session=' + encodeURIComponent(id) + '&directory=' + encodeURIComponent(workspace);
-    step = 'offline Shared Service';
+    step = 'offline Shared Service startup';
     const sharedContext = await openContext({ origin: snippets.sharedOrigin });
     try {
       const shared = await sharedContext.newPage();
       // Reproduce a machine with loopback only. Keep the real server reachable, as in JCEF.
       await shared.addInitScript({ content: `
         Object.defineProperty(navigator, 'onLine', { value: false });
+        window.__bootWakes = 0;
+        window.addEventListener('online', () => window.__bootWakes++);
         ${snippets.runeSharedBoot}
       ` });
+      // Force the first paint to precede Rune's stream listeners. The app starts its
+      // event reader only after it has loaded the initial project and session lists.
+      let held = false;
+      await shared.route(snippets.sharedOrigin + '/api/project', async route => {
+        held = await shared.waitForFunction(() => window.__bootWakes > 0, null, { timeout: 15000 })
+          .then(() => true, () => false);
+        await route.continue();
+      }, { times: 1 });
+      const eventRequest = request => request.url() === snippets.sharedOrigin + '/api/event' &&
+        request.method() === 'GET' && request.headers().accept === 'text/event-stream';
       const subscribed = () => shared.waitForResponse(response =>
-        response.url() === snippets.sharedOrigin + '/api/event' && response.status() === 200 &&
-        response.request().headers().accept === 'text/event-stream' &&
+        eventRequest(response.request()) && response.status() === 200 &&
         response.headers()['content-type']?.startsWith('text/event-stream'), { timeout: 30000 });
-      await Promise.all([subscribed(), shared.goto(`${snippets.sharedOrigin}/?${query}`)]);
+      let requested = false;
+      shared.on('request', request => { if (eventRequest(request)) requested = true; });
+      const boot = async () => {
+        await shared.goto(`${snippets.sharedOrigin}/?${query}`);
+        const loaded = Date.now();
+        // Mirror the IDE's post-load schedule, stopping at the first event request.
+        for (const delay of [0, ...snippets.postLoadDelays]) {
+          if (requested) break;
+          const timeout = loaded + delay - Date.now();
+          if (timeout > 0) await shared.waitForRequest(eventRequest, { timeout }).catch(error => {
+            if (error.name !== 'TimeoutError') throw error;
+          });
+          if (!requested) await shared.evaluate(snippets.runeResumeSharedEvents);
+        }
+      };
+      await Promise.all([subscribed(), boot()]);
+      assert(held && await shared.evaluate(() => window.__bootWakes >= 2),
+        'The offline fixture did not exercise a late event listener');
       await shared.locator(`#scroll-${id}`).waitFor({ timeout: 30000 });
+      step = 'offline Shared Service network change';
       await Promise.all([subscribed(), shared.evaluate(() => window.dispatchEvent(new Event('offline')))]);
+      step = 'offline Shared Service visibility change';
       await Promise.all([subscribed(), shared.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
       assert(await shared.evaluate(() => navigator.onLine === false),
         'The panel changed Chromium connectivity for unrelated features');

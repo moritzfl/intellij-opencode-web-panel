@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser
 
 import com.google.gson.GsonBuilder
 import de.moritzf.opencodewebpanel.browser.rune.OpenCodeRuneFrontend
+import de.moritzf.opencodewebpanel.browser.shared.DRAFT_ACK_TIMEOUT_MILLIS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
@@ -64,6 +65,8 @@ object OpenCodeBrowserContractExport {
                     ),
                 "runeLinuxBoot" to OpenCodeRuneFrontend.buildBootScript(origin, isLinux = true),
                 "sharedOrigin" to sharedOrigin,
+                "postLoadDelays" to OpenCodeBrowserScriptScheduler.DEFAULT_DELAYS_MILLIS,
+                "runeResumeSharedEvents" to OpenCodeRuneFrontend.resumeSharedEventsScript,
                 "runeSharedBoot" to
                     OpenCodeRuneFrontend.buildBootScript(
                         sharedOrigin,
@@ -244,7 +247,12 @@ object OpenCodeBrowserContractExport {
                 resultCallback = "window.__dropResult = accepted",
                 requiredPageUrl = url,
             )
-        fun draft(id: String, text: String, project: String? = null, home: Boolean = false) =
+        fun draft(
+            id: String,
+            text: String,
+            project: String? = null,
+            home: OpenCodeWireProtocol? = null,
+        ) =
             clipboard
                 .buildAddToDraftScript(
                     text,
@@ -254,19 +262,20 @@ object OpenCodeBrowserContractExport {
                     "FIXTURE_URL",
                     enabled = true,
                     startedAtMillis = 0,
-                    validForMillis = clipboard.draftAckTimeoutMillis(home),
+                    validForMillis = DRAFT_ACK_TIMEOUT_MILLIS,
                     preparedAtMillis = 0,
                     draftDirectory = project,
                     projectRoot = directory,
                     invocationId = "add-$id",
                     projectID = "contractProjectID",
-                    openFromHome = home,
+                    homeProtocol = home,
                 )
                 // In the IDE an attempt starts when the script is built, not at export time.
                 ?.replace("const preparedAt = 0;", "const preparedAt = Date.now();")
         return mapOf(
             "draftActivity" to clipboard.buildDraftActivityScript(enabled = true),
-            "draftHome" to draft("home", "from IDE", home = true),
+            "draftHome" to draft("home", "from IDE", home = OpenCodeWireProtocol.V1_18),
+            "draftHomeCli" to draft("home", "from IDE", home = OpenCodeWireProtocol.V2_CLI),
             "draftSnippet" to
                 draft("snippet", "src/Main.kt lines 1:\n```kt\nfun main() = Unit\n```"),
             "draftFile" to draft("file", "file:src/Main.kt"),

@@ -104,7 +104,7 @@ internal fun resolveOpenCodePromptTarget(
 
 /**
  * Validate the directory before inserting context, even with workspace warnings disabled. A draft
- * can have no session yet, or belong to a non-Git project with an exact directory. Only the worker
+ * can have no session yet, or belong to a global session with an exact directory. Only the worker
  * handling this delivery holds a connection.
  */
 internal fun verifiedDraftDirectory(

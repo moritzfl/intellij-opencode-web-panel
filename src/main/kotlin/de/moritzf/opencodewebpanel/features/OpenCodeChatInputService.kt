@@ -380,6 +380,11 @@ class OpenCodeChatInputService : Disposable {
                     "The draft or its project changed. Check the selected chat and project, then try again.",
                 )
             "shell" -> cancel(delivery, "Exit shell mode in OpenCode, then add the context again.")
+            "load-failed" ->
+                cancel(
+                    delivery,
+                    "OpenCode could not load New Session. Reload the panel and try again.",
+                )
             "caret" ->
                 cancel(delivery, "Move the caret to the end of the OpenCode draft and try again.")
             "busy" ->
