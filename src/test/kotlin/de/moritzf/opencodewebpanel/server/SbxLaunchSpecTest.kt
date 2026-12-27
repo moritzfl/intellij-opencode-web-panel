@@ -735,6 +735,59 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun aFolderReplacingAnAliasHasItsOwnSettingsAndWorkingDirectory() {
+        val parent = Files.createTempDirectory("ocwp-reused-directory").toRealPath()
+        try {
+            val old = Files.createDirectory(parent.resolve("old"))
+            val selected = parent.resolve("selected")
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(selected, old) }.isSuccess,
+            )
+            val path = selected.toString()
+            writeStampedSpec(old.toString(), "useSandbox: true\nhostPort: 42001")
+            assertEquals(old.toString(), OpenCodeServerProtocol.canonicalOpenCodeDirectory(path))
+            assertEquals(42001, SbxLaunchSpec.load(path)?.hostPort)
+            Files.delete(selected)
+            Files.createDirectory(selected)
+            writeStampedSpec(path, "useSandbox: false\nhostPort: 42002")
+            val actual = checkNotNull(SbxLaunchSpecSnapshot.read(path))
+            assertEquals(path, actual.directory)
+            assertEquals(path, actual.spec?.canonicalDirectory)
+            assertEquals(42002, actual.spec?.hostPort)
+            val workspace = checkNotNull(OpenCodeHostPaths.configuredWorkspace(path))
+            assertEquals(selected, workspace.directory)
+            assertNull(workspace.sandbox)
+            assertEquals(path, OpenCodeServerProtocol.canonicalOpenCodeDirectory(path))
+            assertEquals(42002, SbxLaunchSpec.load(path)?.hostPort)
+        } finally {
+            Files.walk(parent).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+            }
+        }
+    }
+
+    @Test
+    fun aPreviouslyEmptyWorkspaceCannotWriteItsFirstSpecThroughAReplacementLink() {
+        val parent = Files.createTempDirectory("ocwp-replaced-workspace").toRealPath()
+        try {
+            val root = Files.createDirectory(parent.resolve("original"))
+            val other = Files.createDirectory(parent.resolve("other"))
+            val saved = checkNotNull(SbxLaunchSpecSnapshot.read(root.toString()))
+            val proposed = SbxLaunchSpec.defaults(saved.directory)
+            Files.delete(root)
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(root, other) }.isSuccess,
+            )
+            assertNull(SbxLaunchSpec.persist(proposed, saved.inspection))
+            assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(other.toString())))
+        } finally {
+            Files.walk(parent).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+            }
+        }
+    }
+
+    @Test
     fun changingAnAliasInTheSpecCannotRedirectTheProjectOrItsLaunchers() {
         val parent = Files.createTempDirectory("opencode-sbx-alias").toRealPath()
         try {
@@ -777,13 +830,13 @@ class SbxLaunchSpecTest {
                 SbxLaunchSpec.defaults(root.toString())
                     .copy(useSandbox = true, workingDirectory = "./current")
             assertNotNull(SbxLaunchSpec.persist(spec))
-            val loaded = checkNotNull(SbxLaunchSpec.load(root.toString()))
-            assertEquals(app, OpenCodeHostPaths.workingDirectory(root, loaded, emptyList()))
-            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, listOf(selected)))
-            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, listOf(app)))
+            val cwd = checkNotNull(SbxLaunchSpec.load(root.toString())).workingDirectory
+            assertEquals(app, OpenCodeHostPaths.workingDirectory(root, cwd))
+            assertNull(OpenCodeHostPaths.workingDirectory(root, cwd, listOf(selected)))
+            assertNull(OpenCodeHostPaths.workingDirectory(root, cwd, listOf(app)))
             Files.delete(selected)
             Files.createSymbolicLink(selected, parent)
-            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, emptyList()))
+            assertNull(OpenCodeHostPaths.workingDirectory(root, cwd))
         } finally {
             Files.walk(parent).use { paths ->
                 paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)

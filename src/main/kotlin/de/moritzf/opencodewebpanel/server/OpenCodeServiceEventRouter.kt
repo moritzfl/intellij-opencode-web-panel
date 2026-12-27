@@ -65,7 +65,9 @@ internal class OpenCodeServiceEventRouter(
                 "question.asked" -> sessions[id] = event.directory
             }
         }
-        val key = OpenCodeServerProtocol.filesystemPathKey(event.directory) ?: return
+        // The service already reports a Location. Do not look up an alias on each streaming
+        // event: the link could change while that conversation is still open.
+        val key = OpenCodeServerProtocol.directoryKey(event.directory)
         val target = targets()[key] ?: return
         publish().eventReceived(event.copy(backendId = target))
     }

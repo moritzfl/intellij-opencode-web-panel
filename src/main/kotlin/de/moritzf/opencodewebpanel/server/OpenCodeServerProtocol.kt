@@ -19,7 +19,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ln
 import org.jetbrains.annotations.TestOnly
 
@@ -569,6 +568,7 @@ internal object OpenCodeServerProtocol {
     }
 
     fun isSameFilesystemPath(first: String?, second: String?): Boolean {
+        if (first == second) return !first.isNullOrBlank()
         val left = filesystemPathKey(first) ?: return false
         val right = filesystemPathKey(second) ?: return false
         return left == right
@@ -578,54 +578,37 @@ internal object OpenCodeServerProtocol {
      * The directory string OpenCode persists on sessions (`FSUtil.resolve` / `realpath`). The SPA's
      * `session.get` uses exact `===` against this, so the panel must seed `lastProject` /
      * `lastProjectSession.directory` with this spelling — not IntelliJ's raw `basePath` (`/var` vs
-     * `/private/var`, symlink aliases, Windows real casing).
+     * `/private/var`, symlink aliases, Windows real casing). Only the backend registry pins a
+     * selection. Reading a spec or comparing paths must see the current target of a link.
      */
     fun canonicalOpenCodeDirectory(path: String?): String? {
         val raw = path?.takeIf { it.isNotBlank() } ?: return null
-        val resolved =
-            lookupOrCompute(canonicalDirectoryCache, raw) {
-                runCatching { Path.of(raw).toRealPath().toString() }
-                    .recoverCatching { Path.of(raw).toAbsolutePath().normalize().toString() }
-                    .getOrDefault(raw)
-            }
-        if (resolved != raw) canonicalDirectoryCache.putIfAbsent(resolved, resolved)
-        return resolved
+        return runCatching { Path.of(raw).toRealPath().toString() }
+            .recoverCatching { Path.of(raw).toAbsolutePath().normalize().toString() }
+            .getOrDefault(raw)
     }
 
-    private val canonicalDirectoryCache = ConcurrentHashMap<String, String>()
-    private val canonicalPathCache = ConcurrentHashMap<String, String>()
+    private val WINDOWS_ROOT = Regex("""^[A-Za-z]:[\\/]""")
+
+    private fun windowsPath(path: String) =
+        WINDOWS_ROOT.containsMatchIn(path) || path.startsWith("//") || path.startsWith("\\\\")
+
+    /** Already resolved workspace or server Location. Never follow a replacement link here. */
+    fun directoryKey(directory: String): String =
+        if (windowsPath(directory)) directory.replace('\\', '/').trimEnd('/').lowercase(Locale.ROOT)
+        else if (directory == "/") "/" // The empty key belongs to the unbound host backend.
+        else directory.trimEnd('/')
 
     fun filesystemPathKey(path: String?): String? {
         val raw = path?.takeIf { it.isNotBlank() } ?: return null
-        return lookupOrCompute(canonicalPathCache, raw) {
-            // Directory identity is also used to route service events and select a backend.
-            // Only Windows drive and UNC paths allow backslashes in place of separators.
-            if (
-                Regex("""^[A-Za-z]:[\\/]""").containsMatchIn(raw) ||
-                    raw.startsWith("//") ||
-                    raw.startsWith("\\\\")
-            ) {
-                raw.replace('\\', '/').trimEnd('/').lowercase(Locale.ROOT)
-            } else {
-                val resolved = runCatching {
-                    Path.of(raw).toRealPath().toString()
-                }
-                    .getOrDefault(raw)
-                resolved.replace(File.separatorChar, '/').trimEnd('/')
-            }
-        }
-    }
-
-    private fun <K : Any, V : Any> lookupOrCompute(
-        cache: ConcurrentHashMap<K, V>,
-        key: K,
-        compute: () -> V,
-    ): V {
-        cache[key]?.let {
-            return it
-        }
-        val value = compute()
-        return cache.putIfAbsent(key, value) ?: value
+        // Do not contact a network share while comparing a reported directory.
+        if (
+            raw.startsWith("//") ||
+                raw.startsWith("\\\\") ||
+                File.separatorChar != '\\' && WINDOWS_ROOT.containsMatchIn(raw)
+        )
+            return directoryKey(raw)
+        return directoryKey(runCatching { Path.of(raw).toRealPath().toString() }.getOrDefault(raw))
     }
 
     private val QUALIFIED_CLASS = Regex("^(?:[a-zA-Z_][a-zA-Z0-9_]*\\.)+[A-Z][a-zA-Z0-9_]*$")
@@ -988,7 +971,8 @@ internal object OpenCodeServerProtocol {
             directory,
             prompt,
             stillCurrent,
-            ::isSameFilesystemPath,
+            if (connection.sandboxMounts != null) OpenCodeHostPaths::sameGuestDirectory
+            else ::isSameFilesystemPath,
         )
 
     internal fun sendPromptToVerifiedSession(
@@ -1943,7 +1927,7 @@ internal object OpenCodeServerProtocol {
         val location = jsonObject(result) ?: return null
         val resolved =
             location.stringMember("directory")?.takeIf(::isAbsoluteDirectory) ?: return null
-        if (directory != null && !isSameFilesystemPath(resolved, directory)) return null
+        if (directory != null && directoryKey(resolved) != directoryKey(directory)) return null
         val project = location.objectMember("project")
         return ServerLocation(
             resolved,
@@ -2426,7 +2410,7 @@ internal object OpenCodeServerProtocol {
                     wireProtocol,
                 )
             // An unverified active session could belong here. Keep the prior snapshot.
-            isSameFilesystemPath(directory, info?.directory ?: return null)
+            directoryKey(directory) == directoryKey(info?.directory ?: return null)
         }
     }
 

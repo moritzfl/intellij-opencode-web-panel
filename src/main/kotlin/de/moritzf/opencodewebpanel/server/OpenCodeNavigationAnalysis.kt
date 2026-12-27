@@ -85,6 +85,9 @@ internal object OpenCodeNavigationAnalysis {
                 sessionID == null ||
                 location == null ||
                 !sameDirectory(location, directory) ||
+                (cli &&
+                    connection.projectID != null &&
+                    session.stringMember("projectID") != connection.projectID) ||
                 session.get(permissionKey) != rules ||
                 session.get("share")?.isJsonNull == false ||
                 session.get("parentID")?.isJsonNull == false ||

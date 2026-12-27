@@ -41,6 +41,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
+import de.moritzf.opencodewebpanel.features.openCodeDraftWorkspace
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandTestServer
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
@@ -898,6 +899,28 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun commandReviewAndSandboxLaunchMustAgreeOnTheWorkingDirectory() {
+        val root = temp.root.toPath().toRealPath()
+        val app = Files.createDirectories(root.resolve("nested/app"))
+        Files.createDirectory(root.resolve("~"))
+        Files.createFile(root.resolve("file"))
+        val workspace = OpenCodeSettingsWorkspace(root.toString(), root)
+        fun resolved(path: String?) = OpenCodeCommandFolder(workspace, path, true).resolve()
+        assertEquals(root.toString(), resolved(null))
+        assertEquals(app.toString(), resolved("nested\\app"))
+        assertEquals(root.toString(), resolved("nested/.."))
+        assertEquals(app.toString(), resolved("nested/app/../../nested/app"))
+        for (path in
+            listOf("missing/..", "file/..", "~", "C:relative/..", "../", "\\nested\\app")) {
+            assertNull("Unexpected command directory for $path", resolved(path))
+        }
+        if (runCatching { Files.createSymbolicLink(root.resolve("alias"), app) }.isSuccess) {
+            assertEquals(app.toString(), resolved("alias"))
+            assertNull(resolved("alias/.."))
+        }
+    }
+
+    @Test
     fun customCommandsFollowTheSandboxWorkingDirectoryAndDiscardStaleResults() {
         val root = temp.root.toPath().toRealPath()
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))
@@ -907,8 +930,9 @@ class OpenCodeProjectSettingsConfigurableTest {
         val outside = temp.newFolder("outside").toPath()
         val workspace = root.resolve("app")
         Files.createSymbolicLink(workspace.resolve("escape"), outside)
-        assertNull(OpenCodeCommandFolder(workspace.toString(), "escape", true).resolve())
-        assertNull(OpenCodeCommandFolder(workspace.toString(), "../", true).resolve())
+        val selected = OpenCodeSettingsWorkspace(workspace.toString(), workspace)
+        assertNull(OpenCodeCommandFolder(selected, "escape", true).resolve())
+        assertNull(OpenCodeCommandFolder(selected, "../", true).resolve())
         SwingUtilities.invokeAndWait {
             configurable.createComponent()
             val ui = awaitCommands()
@@ -928,6 +952,10 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertEquals("/guest", ui.names.selectedItem)
             assertEquals("Guest", reviewCommand())
             assertTrue(ui.isModified)
+            configurable.chooseFiles = { _, _ -> listOf(workspace) }
+            call("browseWorkingDirectory")
+            assertTrue("Picking the same folder must keep the pending approval", ui.isModified)
+            assertEquals("app", field.text)
             field.text = "../"
             awaitCommands()
             assertFalse(ui.review.isVisible)
@@ -1607,9 +1635,106 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(first.toString())))
                 assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(second.toString())))
                 assertEquals(0, restarts)
+                val commands = Files.createDirectories(second.resolve(".opencode/commands"))
+                Files.writeString(commands.resolve("unrelated.md"), "Different project")
+                val ui = awaitCommands()
+                ui.refresh.doClick()
+                awaitCommands()
+                assertFalse("The form still belongs to the first project", ui.review.isVisible)
             }
         } finally {
             Files.deleteIfExists(alias)
+        }
+    }
+
+    @Test
+    fun oneProjectsDirectoryLinkCannotRedirectAnotherProjectOrItsDrafts() {
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val link = first.resolveSibling("previous-link")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(link, first) }.isSuccess,
+        )
+        projectSettings.projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+        projectSettings.openCodeProjectDirectory = link.toString()
+        val original = registry.backendFor(project)
+        assertEquals(first, project.openCodeDraftWorkspace(link.toString(), emptyList())?.root)
+        Files.delete(link)
+        Files.createDirectory(link)
+        val second =
+            object : MockProject(null, disposable.disposable) {
+                override fun getBasePath() = link.toString()
+            }
+        second.registerService(
+            OpenCodeProjectSettingsState::class.java,
+            OpenCodeProjectSettingsState(),
+        )
+        val current = registry.backendFor(second)
+        assertTrue(current !== original)
+        assertSame(original, registry.backendFor(project))
+        assertNull(project.openCodeDraftWorkspace(link.toString(), emptyList()))
+        assertEquals(link, second.openCodeDraftWorkspace(link.toString(), emptyList())?.root)
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            assertTrue(field<JTextArea>("actionsHintLabel").text.contains("Reopen the project"))
+            assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
+        }
+    }
+
+    @Test
+    fun aReloadedProjectUsesTheSameWorkingDirectoryForCommandsAndKitSelection() {
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val second = temp.newFolder("second").toPath().toRealPath()
+        val alias = first.resolveSibling("alias")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, first) }.isSuccess,
+        )
+        projectSettings.projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+        projectSettings.openCodeProjectDirectory = alias.toString()
+        registry.backendFor(project)
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, second)
+        Files.writeString(
+            Files.createDirectories(second.resolve(".opencode/commands")).resolve("new.md"),
+            "Review",
+        )
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            assertEquals("/new", awaitCommands().names.selectedItem)
+            configurable.chooseFiles = { _, start ->
+                assertEquals(second, start)
+                emptyList()
+            }
+            call("addKitFromChooser")
+            call("addMountsFromChooser")
+            call("browseWorkingDirectory")
+            assertFalse(configurable.isModified())
+            assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
+            assertTrue(field<JTextArea>("actionsHintLabel").text.contains(second.toString()))
+            assertEquals("Review", reviewCommand())
+            val approvalOnly =
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertTrue(approvalOnly.messageHtml.toString().contains(second.toString()))
+            assertTrue(
+                "Keep the review while correcting the path",
+                configurable.customCommands.isModified,
+            )
+            field<AbstractButton>("fixedPortRadioButton").isSelected = true
+            field<JTextField>("fixedPortField").text = "49123"
+            val stale = assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertTrue(stale.messageHtml.toString().contains(second.toString()))
+            assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(second.toString())))
+            field<TextFieldWithBrowseButton>("projectDirectoryField").text = second.toString()
+            call("onDirectoryTargetChanged")
+            assertTrue("Only the spelling changed", awaitCommands().isModified)
+            configurable.apply()
+            awaitRestart(1)
+            assertEquals(49123, SbxLaunchSpec.load(second.toString())?.hostPort)
+            assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(first.toString())))
+            val command = OpenCodeCustomCommandSource.read(second.toString(), "new")!!
+            assertTrue(
+                OpenCodeCustomCommandApprovalStore.getInstance()
+                    .isApproved(command.approval(second.toString())!!),
+            )
         }
     }
 
@@ -2215,16 +2340,39 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun editingAKitUsesThePathStillBeingTypedInTheSelectedRow() {
+        val root = temp.root.toPath().toRealPath()
+        val first = Files.createDirectory(root.resolve("first"))
+        Files.writeString(first.resolve("spec.yaml"), "# first")
+        val second = Files.createDirectory(root.resolve("second"))
+        val descriptor = Files.writeString(second.resolve("spec.yml"), "# second")
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            configurable.chooseFiles = { _, _ -> listOf(first) }
+            call("addKitFromChooser")
+            val table = field<TableView<*>>("kitTable")
+            assertTrue(table.editCellAt(0, 0))
+            (table.editorComponent as TextFieldWithBrowseButton).text = "./second"
+            var edited: Path? = null
+            configurable.editKitSpec = {
+                edited = it.path
+                false
+            }
+            call("editSelectedKitSpec")
+            assertEquals(descriptor, edited)
+            assertEquals(listOf("./second"), kitRefs())
+        }
+    }
+
+    @Test
     fun theExtraNetworkKitIsWrittenAndAddedOnlyAfterSave() {
         ApplicationManager.getApplication().invokeAndWait {
             configurable.createComponent()
             val edited = ArrayList<Triple<Path, String?, Boolean>>()
             var accept = false
-            configurable.editKitSpec = { spec, template, adding ->
-                edited += Triple(spec, template, adding)
-                if (accept && !Files.exists(spec)) {
-                    SbxKitSpecFile.write(project, spec, checkNotNull(template), create = true)
-                }
+            configurable.editKitSpec = { spec ->
+                edited += Triple(spec.path, spec.template, spec.adding)
+                if (accept) spec.save(spec.text)
                 accept
             }
             val spec = SbxLaunchSpec.networkKitSpecPath(project.basePath!!)
@@ -2259,7 +2407,7 @@ class OpenCodeProjectSettingsConfigurableTest {
 
             field<TableView<*>>("kitTable").selectionModel.setSelectionInterval(0, 0)
             call("editSelectedKitSpec")
-            assertEquals("Edit spec.yaml opens the selected local kit", 3, edited.size)
+            assertEquals("Edit Kit Descriptor opens the selected local kit", 3, edited.size)
             assertEquals(spec, edited.last().first)
             assertFalse(edited.last().third)
 
@@ -2313,6 +2461,38 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun browsingAReadOnlyMountKeepsItsAccessMode() {
+        val root = temp.root.toPath().toRealPath()
+        val before = Files.createDirectory(root.resolve("before"))
+        val after = Files.createDirectory(root.resolve("after"))
+        val workspace = OpenCodeSettingsWorkspace(root.toString(), root)
+        val chooser =
+            SbxPathChooser(project, workspace) { _, start ->
+                assertEquals(before, start)
+                listOf(after)
+            }
+        assertEquals(listOf("./after:ro"), chooser.hosts("./before:RO", multiple = false))
+    }
+
+    @Test
+    fun selectedFilesCannotTurnIntoOtherKitsOrReadOnlySuffixes() {
+        val root = temp.root.toPath().toRealPath()
+        org.junit.Assume.assumeTrue(root.fileSystem.separator == "/")
+        val workspace = OpenCodeSettingsWorkspace(root.toString(), root)
+        fun chooser(path: Path) = SbxPathChooser(project, workspace) { _, _ -> listOf(path) }
+        val mount = Files.createFile(root.resolve("data:ro"))
+        assertThrows(ConfigurationException::class.java) { chooser(mount).hosts("", true) }
+        for (name in listOf("extra \nkit", "tools ")) {
+            val kit = Files.createDirectory(root.resolve(name))
+            Files.createFile(kit.resolve("spec.yaml"))
+            assertThrows(ConfigurationException::class.java) { chooser(kit).kit("") }
+        }
+        val namedLikeDescriptor = Files.createDirectory(root.resolve("spec.yaml"))
+        Files.createFile(namedLikeDescriptor.resolve("spec.yml"))
+        assertEquals("./spec.yaml", chooser(namedLikeDescriptor).kit(""))
+    }
+
+    @Test
     fun theWorkingDirectoryChooserStartsInTheProjectAndWritesARelativePath() {
         val root = temp.root.toPath().toRealPath()
         val service = Files.createDirectories(root.resolve("services/api"))
@@ -2339,6 +2519,34 @@ class OpenCodeProjectSettingsConfigurableTest {
             call("browseWorkingDirectory")
             assertEquals("./", workdir.text)
             assertEquals("The chooser reopens at the current choice", service, starts.last())
+        }
+    }
+
+    @Test
+    fun theWorkingDirectoryChooserRejectsAnEscapingLinkBeforeApply() {
+        val root = temp.root.toPath().toRealPath()
+        val projectRoot = Files.createDirectory(root.resolve("project"))
+        val other = Files.createDirectory(root.resolve("other"))
+        val outside = projectRoot.resolve("outside")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(outside, other) }.isSuccess,
+        )
+        projectSettings.projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+        projectSettings.openCodeProjectDirectory = projectRoot.toString()
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val field = field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField")
+            field.text = "./outside"
+            configurable.chooseFiles = { descriptor, start ->
+                assertEquals("Never reopen the chooser outside the project", projectRoot, start)
+                val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outside)!!
+                assertThrows(ConfigurationException::class.java) {
+                    descriptor.validateSelectedFiles(arrayOf(file))
+                }
+                emptyList()
+            }
+            call("browseWorkingDirectory")
+            assertEquals("Cancelling keeps the pending text", "./outside", field.text)
         }
     }
 

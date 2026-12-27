@@ -36,6 +36,7 @@ import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
 import de.moritzf.opencodewebpanel.server.SbxSessionStore
 import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -60,7 +61,7 @@ internal class OpenCodeProjectSettingsApplier(
 
     fun read(directory: String?): SbxLaunchSpecSnapshot? {
         if (directory.isNullOrBlank() || buildingSearchIndex()) return null
-        return withProgress("Loading OpenCode Project Settings") {
+        return project.withSettingsProgress("Loading OpenCode Project Settings") {
             SbxLaunchSpecSnapshot.read(directory)
         }
     }
@@ -71,7 +72,7 @@ internal class OpenCodeProjectSettingsApplier(
         destination: SbxLaunchSpecSnapshot,
         saved: OpenCodeProjectSettingsValues,
     ): Prepared =
-        withProgress("Checking OpenCode Project Settings", cancellable = true) {
+        project.withSettingsProgress("Checking OpenCode Project Settings", cancellable = true) {
             prepareOnWorker(values, spec, destination, saved)
         }
 
@@ -88,6 +89,9 @@ internal class OpenCodeProjectSettingsApplier(
                 SbxLaunchSpecSnapshot.read(values.effectiveDirectory) != destination
         )
             throw changed()
+        destination.routingProblem(project, values.effectiveDirectory)?.let {
+            throw ConfigurationException(it)
+        }
         val inspection = destination.inspection
         if (inspection is SbxLaunchSpecInspection.Invalid && inspection.revision == null) {
             throw ConfigurationException(
@@ -104,7 +108,10 @@ internal class OpenCodeProjectSettingsApplier(
             throw ConfigurationException(error.message ?: "Check the sandbox settings.")
         }
         val workingDirectory = runCatching {
-            OpenCodeHostPaths.workingDirectory(Path.of(destination.directory), spec, emptyList())
+            OpenCodeHostPaths.workingDirectory(
+                Path.of(destination.directory),
+                spec.workingDirectory,
+            )
         }
             .getOrNull()
         if (workingDirectory == null) {
@@ -132,14 +139,15 @@ internal class OpenCodeProjectSettingsApplier(
                 )
             }
         val oldDirectory = saved.effectiveDirectory
-        val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+        val registry = OpenCodeServerBackendRegistry.getInstance()
+        val backend = registry.backendFor(project)
         val plan =
             OpenCodeProjectSettingsApplyPlan.build(
                 values = values,
                 spec = spec,
                 baselineSpec = baseline,
                 canonicalOldDirectory =
-                    OpenCodeServerProtocol.canonicalOpenCodeDirectory(oldDirectory) ?: oldDirectory,
+                    registry.pinnedDirectory(project, oldDirectory) ?: oldDirectory,
                 oldUsesSandbox = backend is SbxOpenCodeServerBackend,
                 hasVm = record != null,
                 historyNote = sandboxSessionRetentionSummary(record, spec),
@@ -161,7 +169,7 @@ internal class OpenCodeProjectSettingsApplier(
         val plan = prepared.plan
         val registry = OpenCodeServerBackendRegistry.getInstance()
         val (saved, backend) =
-            withProgress("Saving OpenCode Project Settings") {
+            project.withSettingsProgress("Saving OpenCode Project Settings") {
                 // Confirmation and command approval can keep the form open across external edits.
                 if (
                     prepareOnWorker(plan.values, plan.spec, prepared.destination, prepared.saved) !=
@@ -201,6 +209,11 @@ internal class OpenCodeProjectSettingsApplier(
                 .acknowledgeExposure(plan.spec.canonicalDirectory, prepared.exposure.fingerprint)
         }
         plan.values.saveTo(OpenCodeProjectSettingsState.getInstance(project))
+        registry.rememberSelection(
+            project,
+            checkNotNull(plan.values.effectiveDirectory),
+            saved.directory,
+        )
         val modality = ModalityState.defaultModalityState()
         fun onUi(action: () -> Unit) {
             ApplicationManager.getApplication()
@@ -287,16 +300,45 @@ internal class OpenCodeProjectSettingsApplier(
         ConfigurationException(
             "The OpenCode project directory, settings or sandbox changed. Reset this page and review the current values before applying.",
         )
+}
 
-    private fun <T> withProgress(title: String, cancellable: Boolean = false, action: () -> T): T {
-        if (!ApplicationManager.getApplication().isDispatchThread) return action()
-        return runWithModalProgressBlocking(
-            ModalTaskOwner.project(project),
-            title,
-            if (cancellable) TaskCancellation.cancellable() else TaskCancellation.nonCancellable(),
-        ) {
-            withContext(Dispatchers.IO) { action() }
-        }
+/** The path selected in Settings and the physical folder whose settings the form displays. */
+internal data class OpenCodeSettingsWorkspace(val selected: String, val root: Path) {
+    fun isCurrent() =
+        runCatching { Path.of(selected).toRealPath() }.getOrNull() == root &&
+            Files.isDirectory(root)
+
+    fun checkCurrent() {
+        if (!isCurrent())
+            throw ConfigurationException(
+                "The OpenCode directory changed. Reset this page and check the directory.",
+            )
+    }
+}
+
+/** Only a selection already in use by this project can disagree with the loaded folder. */
+internal fun SbxLaunchSpecSnapshot.routingProblem(project: Project, selected: String?): String? {
+    val pinned = OpenCodeServerBackendRegistry.getInstance().pinnedDirectory(project, selected)
+    if (pinned == null || pinned == directory) return null
+    return if (selected == directory)
+        "The OpenCode directory link changed. Reopen the project to use this folder: $directory"
+    else
+        "The OpenCode directory link changed. Select Custom directory and use this path: $directory"
+}
+
+/** Keep Settings modal while disk work runs off the EDT. Capture form values before calling. */
+internal fun <T> Project.withSettingsProgress(
+    title: String,
+    cancellable: Boolean = false,
+    action: () -> T,
+): T {
+    if (!ApplicationManager.getApplication().isDispatchThread) return action()
+    return runWithModalProgressBlocking(
+        ModalTaskOwner.project(this),
+        title,
+        if (cancellable) TaskCancellation.cancellable() else TaskCancellation.nonCancellable(),
+    ) {
+        withContext(Dispatchers.IO) { action() }
     }
 }
 

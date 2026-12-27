@@ -47,7 +47,7 @@ internal data class SbxLaunchSpecSnapshot(
             val canonical = root.toString()
             return SbxLaunchSpecSnapshot(
                 canonical,
-                SbxLaunchSpec.inspect(canonical, allowCached = false),
+                SbxLaunchSpec.inspectAtRoot(canonical, allowCached = false),
             )
         }
     }
@@ -152,7 +152,7 @@ internal data class SbxLaunchSpec(
     companion object {
         const val SCHEMA_VERSION = 1
         const val CONFIG_DIR_ENV = "OCWP_CONFIG_DIR"
-        private const val MAX_SPEC_BYTES = 1024 * 1024
+        internal const val MAX_SPEC_BYTES = 1024 * 1024
         private const val SPEC_SIZE_ERROR = "The sandbox spec exceeds 1 MiB."
 
         /**
@@ -289,25 +289,7 @@ internal data class SbxLaunchSpec(
             val directory = values["canonicalDirectory"].orEmpty()
             if (directory.isBlank()) return ParseResult(null, "canonicalDirectory is required")
             val workingDirectory = values["workingDirectory"] ?: "./"
-            if (workingDirectory.isBlank()) {
-                return ParseResult(
-                    null,
-                    "workingDirectory must be a relative path inside the workspace",
-                )
-            }
-            val relativeWorkdir =
-                runCatching { Path.of(SbxCli.posixPath(workingDirectory)).normalize() }.getOrNull()
-                    ?: return ParseResult(
-                        null,
-                        "workingDirectory must be a relative path inside the workspace",
-                    )
-            if (
-                relativeWorkdir.isAbsolute ||
-                    workingDirectory.replace('\\', '/').startsWith('/') ||
-                    relativeWorkdir.startsWith("..") ||
-                    Regex("^[A-Za-z]:").containsMatchIn(workingDirectory) ||
-                    workingDirectory.startsWith("~")
-            ) {
+            if (OpenCodeHostPaths.relativeWorkingDirectory(workingDirectory) == null) {
                 return ParseResult(
                     null,
                     "workingDirectory must be a relative path inside the workspace",
@@ -369,9 +351,9 @@ internal data class SbxLaunchSpec(
                 val rawHost = mount["host"].orEmpty()
                 if (rawHost.isBlank())
                     return ParseResult(null, "every extraMounts entry needs a host")
-                val suffixReadOnly =
-                    rawHost.endsWith(":ro", ignoreCase = true) && rawHost.length > 3
-                val host = SbxCli.posixPath(if (suffixReadOnly) rawHost.dropLast(3) else rawHost)
+                val path = SbxCli.withoutReadOnlySuffix(rawHost)
+                val suffixReadOnly = path != rawHost
+                val host = SbxCli.posixPath(path)
                 if (host.isBlank()) return ParseResult(null, "every extraMounts entry needs a host")
                 val readOnly =
                     when (mount["readOnly"]?.trim()?.lowercase(Locale.ROOT)) {
@@ -516,6 +498,14 @@ internal data class SbxLaunchSpec(
             val directory =
                 OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
                     ?: return SbxLaunchSpecInspection.Missing
+            return inspectAtRoot(directory, allowCached)
+        }
+
+        /** Callers with a resolved folder must never switch to a different root mid-read. */
+        internal fun inspectAtRoot(
+            directory: String,
+            allowCached: Boolean,
+        ): SbxLaunchSpecInspection {
             val path =
                 projectSpecCandidates(directory).firstOrNull {
                     !Files.notExists(it, LinkOption.NOFOLLOW_LINKS)
@@ -566,7 +556,7 @@ internal data class SbxLaunchSpec(
                 .formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
 
         // The file can grow or be replaced between inspection, merge and migration cleanup.
-        private fun readSpec(path: Path): String? =
+        internal fun readSpec(path: Path): String? =
             Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)
                 .use { it.readNBytes(MAX_SPEC_BYTES + 1) }
                 .takeIf { it.size <= MAX_SPEC_BYTES }
@@ -607,7 +597,7 @@ internal data class SbxLaunchSpec(
                                 ?: SbxCli.sandboxName(directory),
                     )
                 val workdir = runCatching {
-                    OpenCodeHostPaths.workingDirectory(root, resolved, emptyList())
+                    OpenCodeHostPaths.workingDirectory(root, resolved.workingDirectory)
                 }
                     .getOrNull()
                 if (workdir == null) {
@@ -632,8 +622,10 @@ internal data class SbxLaunchSpec(
             return (inspect(canonicalDirectory) as? SbxLaunchSpecInspection.Valid)?.spec
         }
 
-        fun usesSandbox(canonicalDirectory: String?): Boolean {
-            return when (val result = inspect(canonicalDirectory)) {
+        /** Backend selection uses a previously resolved root, including for the UI preview. */
+        fun usesSandbox(canonicalDirectory: String): Boolean {
+            val preview = ApplicationManager.getApplication()?.isDispatchThread == true
+            return when (val result = inspectAtRoot(canonicalDirectory, preview)) {
                 is SbxLaunchSpecInspection.Valid -> result.spec.useSandbox
                 is SbxLaunchSpecInspection.Invalid -> true
                 SbxLaunchSpecInspection.Missing -> false
@@ -723,22 +715,16 @@ internal data class SbxLaunchSpec(
             writeProjectSpec: Boolean,
             stillCurrent: () -> Boolean = { true },
         ): Path? {
-            val directory =
-                OpenCodeServerProtocol.canonicalOpenCodeDirectory(spec.canonicalDirectory)
-                    ?: return null
+            val directory = spec.canonicalDirectory.takeUnless { it.isBlank() } ?: return null
             if (expected is SbxLaunchSpecInspection.Invalid && expected.revision == null)
                 return null
-            val named =
-                spec.copy(
-                    canonicalDirectory = directory,
-                    name = spec.name.ifBlank { SbxCli.sandboxName(directory) },
-                )
+            val named = spec.copy(name = spec.name.ifBlank { SbxCli.sandboxName(directory) })
             return runCatching {
                 val projectPath = projectSpecPath(directory)
                 fun unchanged() =
-                    Path.of(spec.canonicalDirectory).toRealPath() == Path.of(directory) &&
+                    Path.of(directory).toRealPath() == Path.of(directory) &&
                         !Files.isSymbolicLink(projectPath.parent) &&
-                        inspect(directory, allowCached = false) == expected &&
+                        inspectAtRoot(directory, allowCached = false) == expected &&
                         stillCurrent()
 
                 // Settings, port recovery and Start can run on different workers.
@@ -824,11 +810,11 @@ internal data class SbxLaunchSpec(
                 }
         }
 
-        private inline fun replaceFile(path: Path, text: String, beforeMove: () -> Unit = {}) {
+        internal inline fun replaceFile(path: Path, text: String, beforeMove: (Path) -> Unit = {}) {
             val tmp = Files.createTempFile(path.parent, ".${path.fileName}-", ".tmp")
             try {
                 Files.writeString(tmp, text, StandardCharsets.UTF_8)
-                beforeMove()
+                beforeMove(tmp)
                 try {
                     Files.move(
                         tmp,

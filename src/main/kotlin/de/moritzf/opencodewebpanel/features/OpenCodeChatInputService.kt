@@ -10,7 +10,6 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
-import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import java.io.File
@@ -136,7 +135,7 @@ class OpenCodeChatInputService : Disposable {
         fun prepare(prepare: Draft.(String) -> List<String>): List<String> {
             if (generation != draftGeneration || !project.canAddToOpenCodeChat()) return emptyList()
             val current =
-                OpenCodeHostPaths.configuredWorkspace(
+                project.openCodeDraftWorkspace(
                     workspace,
                     target?.sandboxShadowedRoots.orEmpty(),
                 ) ?: return emptyList()

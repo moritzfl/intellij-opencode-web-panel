@@ -15,7 +15,9 @@ import com.intellij.openapi.wm.ToolWindowManager
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import java.io.File
+import java.nio.file.Path
 
 /**
  * Must match the `toolWindow id` declared in plugin.xml. Other OpenCode plugins register the id
@@ -65,7 +67,17 @@ private fun AnActionEvent.draftWorkspace(): OpenCodeHostPaths.Workspace? {
         }
     if (target == OpenCodeChatInputService.Unavailable) return null
     val hidden = (target as? OpenCodeChatInputService.Target)?.sandboxShadowedRoots.orEmpty()
-    return OpenCodeHostPaths.configuredWorkspace(project.openCodeWorkspaceDirectory(), hidden)
+    return project.openCodeDraftWorkspace(project.openCodeWorkspaceDirectory(), hidden)
+}
+
+/** Even a cold draft cannot follow a link away from the project's existing backend. */
+internal fun Project.openCodeDraftWorkspace(
+    selected: String?,
+    hidden: List<Path>,
+): OpenCodeHostPaths.Workspace? {
+    val current = OpenCodeHostPaths.configuredWorkspace(selected, hidden) ?: return null
+    val pinned = OpenCodeServerBackendRegistry.getInstance().pinnedDirectory(this, selected)
+    return current.takeIf { pinned == null || pinned == it.root.toString() }
 }
 
 /** Insert references for the selected project files, preserving the Project View selection. */

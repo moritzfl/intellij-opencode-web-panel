@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
+import com.intellij.execution.impl.ConsoleViewImpl
+import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -103,6 +105,37 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertTrue(name, shown(explain, editor))
                 }
             }
+        }
+    }
+
+    fun testRegisteredPopupsOfferOneApplicableExplanationAndOneDraftAction() {
+        withProjectFiles { file ->
+            val readme = file("README.md", "```text\n$trace\n```")
+            val log = file("failure.log", trace)
+            fun popup(editor: Editor) = editor.openCodePopupActions().keys
+            withFileEditor(readme) { editor ->
+                val start = editor.document.text.indexOf(trace)
+                editor.selectionModel.setSelection(start, start + trace.length)
+                assertEquals(setOf("AddSelectionToChat"), popup(editor))
+                connectedConversation()
+                assertEquals(setOf("AddSelectionToChat", "ExplainSelection"), popup(editor))
+                editor.selectionModel.removeSelection()
+                assertEquals(setOf("AddFileToChat"), popup(editor))
+            }
+            withFileEditor(log) { editor ->
+                assertEquals(setOf("AddSelectionToChat", "ExplainStackTrace"), popup(editor))
+            }
+            withEditor(log, EditorKind.DIFF) { editor -> assertEmpty(popup(editor)) }
+            val console = ConsoleViewImpl(project, true)
+            Disposer.register(testRootDisposable, console)
+            console.component
+            console.print(trace, ConsoleViewContentType.ERROR_OUTPUT)
+            console.flushDeferredText()
+            val editor = checkNotNull(console.editor)
+            editor.caretModel.moveToOffset(0)
+            assertEquals(setOf("ExplainStackTrace"), popup(editor))
+            editor.selectionModel.setSelection(0, 4)
+            assertEmpty(popup(editor))
         }
     }
 
@@ -780,11 +813,13 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             var displayed: OpenCodePromptTargetSnapshot? = target
             service.setTargetProvider { displayed }
             try {
-                withEditor(markdown) { editor ->
+                withFileEditor(markdown) { editor ->
                     assertFalse(shown(group, editor))
                     assertFalse(shown(tools, editor))
+                    assertFalse("/review…" in editor.openCodePopupActions())
                     store.approve(approval)
                     assertTrue(shown(group, editor))
+                    assertTrue("/review…" in editor.openCodePopupActions())
                     assertFalse(shown(tools, editor))
                     assertFalse(shown(group, editor, kotlin))
                     val child = group.getChildren(event(group, editor, markdown)).single()
@@ -1058,6 +1093,12 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             settings.openCodeProjectDirectory = directory
             app.enableChatFileDrop = drop
         }
+    }
+
+    private fun withFileEditor(file: VirtualFile, test: (Editor) -> Unit) {
+        val editor = project.openCodeTestEditor(file, testRootDisposable)
+        editor.selectionModel.setSelection(0, editor.document.textLength)
+        test(editor)
     }
 
     private fun withEditor(

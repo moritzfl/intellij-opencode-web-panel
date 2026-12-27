@@ -366,6 +366,10 @@ internal object SbxCli {
 
     fun posixPath(path: String): String = portablePathSeparators(path)
 
+    /** Both host cells and project YAML accept sbx's `path:ro` shorthand. */
+    fun withoutReadOnlySuffix(path: String): String =
+        if (path.length > 3 && path.endsWith(":ro", ignoreCase = true)) path.dropLast(3) else path
+
     /**
      * In-guest spelling of a host bind. sbx mounts workspaces at the host path; Windows drives
      * become `/c/...`.
@@ -647,7 +651,9 @@ internal object SbxCli {
 
     /** A chosen descriptor stands for the kit folder that holds it. */
     fun kitPathForChosenFile(chosen: Path): Path =
-        if (chosen.fileName?.toString() in KIT_SPEC_NAMES) chosen.parent ?: chosen else chosen
+        if (chosen.fileName?.toString() in KIT_SPEC_NAMES && Files.isRegularFile(chosen))
+            chosen.parent ?: chosen
+        else chosen
 
     /**
      * How to write a chosen host path into the project spec so it also works for a colleague:

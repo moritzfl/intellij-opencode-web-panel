@@ -7,6 +7,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.serviceContainer.NonInjectable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import java.util.WeakHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 
@@ -22,6 +23,10 @@ internal constructor(
     constructor() : this(OpenCodeSharedServiceConnection())
 
     private val lock = Any()
+
+    private data class Route(val selected: String, val directory: String)
+
+    private val routes = WeakHashMap<Project, Route>()
     private val nativeBackends = linkedMapOf<String, SharedOpenCodeServerManager>()
     private val serviceBackends = linkedMapOf<String, OpenCodeSharedServiceBackend>()
     private val sbxBackends = linkedMapOf<String, SbxOpenCodeServerBackend>()
@@ -63,9 +68,7 @@ internal constructor(
     internal fun deferHostSelection(project: Project, retry: () -> Unit): Boolean {
         val settings = OpenCodeSettingsState.getInstance()
         if (settings.useSharedService != null || project.isDefault) return false
-        val directory =
-            OpenCodeProjectSettingsState.getInstance(project)
-                .effectiveProjectDirectory(project.basePath) ?: return false
+        val directory = directoryFor(project) ?: return false
         if (SbxLaunchSpec.usesSandbox(directory)) return false
         val choice = detectSharedService(settings.executablePath())
         if (choice.isDone) return false
@@ -77,26 +80,51 @@ internal constructor(
 
     fun backendFor(project: Project?): OpenCodeServerBackend {
         if (project == null || project.isDisposed) return nativeBackend()
-        val directory =
-            OpenCodeProjectSettingsState.getInstance(project)
-                .effectiveProjectDirectory(project.basePath)
-        return backendForCanonicalDirectory(directory)
+        return backendForCanonicalDirectory(directoryFor(project))
+    }
+
+    /** A link moving cannot silently redirect an open project or pin the next project to it. */
+    internal fun directoryFor(project: Project): String? {
+        val settings = OpenCodeProjectSettingsState.getInstance(project)
+        while (!project.isDisposed) {
+            val selected = settings.effectiveProjectDirectory(project.basePath) ?: return null
+            val previous = synchronized(lock) { routes[project] }
+            if (previous?.selected == selected) return previous.directory
+            val directory =
+                OpenCodeServerProtocol.canonicalOpenCodeDirectory(selected) ?: return null
+            // A slow mount may outlive Apply. Use the winning route on the next pass.
+            if (selected != settings.effectiveProjectDirectory(project.basePath)) continue
+            synchronized(lock) {
+                if (routes[project] === previous) {
+                    routes[project] = Route(selected, directory)
+                    return directory
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun pinnedDirectory(project: Project, selected: String?): String? =
+        synchronized(lock) { routes[project]?.takeIf { it.selected == selected }?.directory }
+
+    /** Keep the physical folder verified by Apply through its asynchronous restart. */
+    internal fun rememberSelection(project: Project, selected: String, directory: String) {
+        synchronized(lock) { routes[project] = Route(selected, directory) }
     }
 
     fun backendForCanonicalDirectory(canonicalDirectory: String?): OpenCodeServerBackend {
-        val directory = OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
+        val directory = canonicalDirectory?.takeUnless { it.isBlank() }
         if (directory == null) {
             synchronized(lock) {
                 return nativeBackends.getOrPut("") { SharedOpenCodeServerManager("") }
             }
         }
+        val key = OpenCodeServerProtocol.directoryKey(directory)
         if (SbxLaunchSpec.usesSandbox(directory)) {
-            val key = OpenCodeServerProtocol.filesystemPathKey(directory) ?: directory
             synchronized(lock) {
                 return sbxBackends.getOrPut(key) { SbxOpenCodeServerBackend(directory) }
             }
         }
-        val key = OpenCodeServerProtocol.filesystemPathKey(directory) ?: directory
         synchronized(lock) {
             if (usesSharedService()) {
                 return serviceBackends.getOrPut(key) {
@@ -137,6 +165,7 @@ internal constructor(
         val natives: List<SharedOpenCodeServerManager>
         val sandboxes: List<SbxOpenCodeServerBackend>
         synchronized(lock) {
+            routes.clear()
             natives = nativeBackends.values.toList().also { nativeBackends.clear() }
             serviceBackends.clear()
             sandboxes = sbxBackends.values.toList().also { sbxBackends.clear() }

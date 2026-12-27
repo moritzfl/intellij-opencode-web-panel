@@ -1,9 +1,79 @@
 package de.moritzf.opencodewebpanel.server
 
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class OpenCodeServiceEventRouterTest {
+    @Test
+    fun aFormerAliasCannotDeliverEventsToThePreviousLocation() {
+        val root = Files.createTempDirectory("ocwp-event-alias").toRealPath()
+        try {
+            val first = Files.createDirectory(root.resolve("first"))
+            val second = Files.createDirectory(root.resolve("second"))
+            val link = root.resolve("current")
+            assumeTrue(runCatching { Files.createSymbolicLink(link, first) }.isSuccess)
+            val received = mutableListOf<String>()
+            val listener =
+                object : OpenCodeGlobalEventListener {
+                    override fun eventReceived(event: OpenCodeGlobalEvent) {
+                        received += event.backendId
+                    }
+                }
+            val router =
+                OpenCodeServiceEventRouter(
+                    {
+                        mapOf(
+                            OpenCodeServerProtocol.filesystemPathKey(first.toString())!! to "first",
+                        )
+                    },
+                    { link.toString() },
+                    { listener },
+                )
+            val selected = link.toString()
+            assertTrue(
+                OpenCodeHostPaths.sameServerDirectory("native:fixture", selected, first.toString()),
+            )
+            assertFalse(
+                OpenCodeHostPaths.sameServerDirectory(
+                    "service:fixture",
+                    selected,
+                    first.toString(),
+                ),
+            )
+            Files.delete(link)
+            Files.createSymbolicLink(link, second)
+            assertFalse(
+                OpenCodeHostPaths.sameServerDirectory("native:fixture", selected, first.toString()),
+            )
+            assertFalse(
+                OpenCodeHostPaths.sameServerDirectory(
+                    "service:fixture",
+                    selected,
+                    second.toString(),
+                ),
+            )
+            val event =
+                checkNotNull(
+                    OpenCodeGlobalEventStream.parseCliEvent(
+                        """{"id":"evt_1","type":"session.status","data":{"sessionID":"ses_1"}}""",
+                        null,
+                        router::resolveLocation,
+                    ),
+                )
+            router.eventReceived(event)
+            router.eventReceived(event.copy(directory = first.toString()))
+            assertEquals(listOf("first"), received)
+        } finally {
+            Files.walk(root).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+            }
+        }
+    }
+
     @Test
     fun routesOnlyToTheExactDirectoryIncludingTrailingWhitespace() {
         val received = mutableListOf<String>()

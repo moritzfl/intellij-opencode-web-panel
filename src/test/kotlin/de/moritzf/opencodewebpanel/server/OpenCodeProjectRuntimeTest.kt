@@ -17,6 +17,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeRestartServerAction
 import java.io.IOException
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -218,7 +219,10 @@ class OpenCodeProjectRuntimeTest {
                     OpenCodeProjectRuntime(project),
                 )
                 val backend =
-                    OpenCodeSharedServiceBackend(root.resolve(name).toString(), connection)
+                    OpenCodeSharedServiceBackend(
+                        Files.createDirectory(root.resolve(name)).toString(),
+                        connection,
+                    )
                 backend.ensureStarted(project, null, onStarted = {}, onFailed = failed::countDown)
                 return backend
             }
@@ -238,6 +242,65 @@ class OpenCodeProjectRuntimeTest {
                 resume.countDown()
                 connection.dispose()
             }
+        }
+    }
+
+    @Test
+    fun aReadOnlyBindingCannotInheritAnotherPanelsServiceStart() {
+        val settings = OpenCodeSettingsState.getInstance()
+        settings.useSharedService = true
+        settings.autoStartSharedService = false
+        val root = temp.newFolder().toPath().toRealPath()
+        val launches = AtomicInteger()
+        val probing = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val connection =
+            OpenCodeSharedServiceConnection(
+                OpenCodeSharedServiceDiscovery(
+                    root.resolve("state"),
+                    root.resolve("config"),
+                    {
+                        probing.countDown()
+                        check(resume.await(10, TimeUnit.SECONDS))
+                        "2.0.17"
+                    },
+                ) {
+                    launches.incrementAndGet()
+                    throw IOException("Fixture: unavailable executable")
+                },
+            )
+        val backend = OpenCodeSharedServiceBackend(root.toString(), connection)
+        val requester = project()
+        val observer = project()
+        val failed = CountDownLatch(1)
+        try {
+            connection.attach(
+                backend,
+                requester,
+                null,
+                reconnect = false,
+                start = OpenCodeSharedServiceConnection.Start.MANUAL,
+            )
+            assertTrue(probing.await(10, TimeUnit.SECONDS))
+            connection.attach(
+                backend,
+                observer,
+                OpenCodeStartCallback(
+                    { true },
+                    { error("Unexpected connection") },
+                    failed::countDown,
+                ),
+                reconnect = false,
+                start = null,
+            )
+            connection.detach(backend, requester)
+            resume.countDown()
+            assertTrue(failed.await(10, TimeUnit.SECONDS))
+            assertTrue(backend.canStartService)
+            assertEquals(0, launches.get())
+        } finally {
+            resume.countDown()
+            connection.dispose()
         }
     }
 

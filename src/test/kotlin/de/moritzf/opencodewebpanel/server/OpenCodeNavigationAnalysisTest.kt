@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.server
 import com.google.gson.JsonObject
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -111,6 +112,63 @@ class OpenCodeNavigationAnalysisTest {
                 )
                 assertEquals(listOf("/api/session"), requests.map { it.path })
             }
+        }
+    }
+
+    @Test
+    fun aNewDiagnosticsConversationMustBelongToTheConnectedProject() {
+        for (returned in listOf(null, "other", "project")) {
+            withServer(
+                OpenCodeWireProtocol.V2_CLI,
+                modify = { if (returned != null) it.addProperty("projectID", returned) },
+            ) { connection, requests ->
+                val result = start(connection.copy(projectID = "project"))
+                if (returned == "project") {
+                    assertEquals(
+                        OpenCodeNavigationAnalysisResult.Started("ses_diagnostics"),
+                        result,
+                    )
+                    assertEquals(2, requests.size)
+                } else {
+                    assertEquals(
+                        OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED,
+                        result,
+                    )
+                    assertEquals(listOf("/api/session"), requests.map { it.path })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aHostAliasCannotVerifyAnotherGuestLocationForDiagnostics() {
+        org.junit.Assume.assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val root = Files.createTempDirectory("ocwp-navigation-guest").toRealPath()
+        val alias = root.resolve("alias")
+        try {
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(alias, root) }.isSuccess,
+            )
+            withServer(
+                OpenCodeWireProtocol.V2_CLI,
+                modify = {
+                    it.objectMember("location")?.addProperty("directory", alias.toString())
+                },
+            ) { connection, requests ->
+                val result =
+                    OpenCodeServerProtocol.startNavigationAnalysis(
+                        connection.copy(sandboxMounts = listOf(root.toString() to root.toString())),
+                        root.toString(),
+                        prompt,
+                    ) {
+                        true
+                    }
+                assertEquals(OpenCodeNavigationAnalysisResult.Failure.SESSION_NOT_VERIFIED, result)
+                assertEquals(listOf("/api/session"), requests.map { it.path })
+            }
+        } finally {
+            Files.deleteIfExists(alias)
+            Files.delete(root)
         }
     }
 

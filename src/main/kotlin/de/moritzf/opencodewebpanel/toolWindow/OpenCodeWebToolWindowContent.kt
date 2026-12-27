@@ -1754,7 +1754,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (pageLifecycle.loadSucceeded) retryMissingLocation(pageLifecycle.documentRevision)
         if (displayedSession.needsLookup()) retrySessionLookup()
         if (serverManager is OpenCodeSharedServiceBackend && !panelBackendIsStale())
-            serverManager.panelShown()
+            serverManager.panelShown(project)
     }
 
     private fun updateLifecycleIndicator(
@@ -1889,7 +1889,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             NotificationGroupManager.getInstance()
                 .getNotificationGroup(OpenCodeServerProtocol.NOTIFICATION_GROUP_ID) ?: return
         val detail = StringUtil.escapeXmlEntities(reasons.joinToString("; "))
-        val retention = sandboxWorkspaceDirectory()?.let(::sandboxSessionRetentionSummary).orEmpty()
+        val retention =
+            OpenCodeServerBackendRegistry.getInstance()
+                .directoryFor(project)
+                ?.let(::sandboxSessionRetentionSummary)
+                .orEmpty()
         val notification =
             group.createNotification(
                 "Sandbox settings pending",
@@ -2030,6 +2034,22 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
             return
         val connection = serverManager.getConnection() ?: return
+        if (serverManager is OpenCodeSharedServiceBackend && !serverManager.verified(project)) {
+            // Another IDE project can keep this Location running after our own alias moved.
+            if (panelBackendIsStale()) {
+                schedulePanelReplacement()
+                return
+            }
+            clearStaleBrowserPage(OpenCodeServerLifecycleState.FAILED)
+            startupErrorPanel.showFailure(
+                OpenCodeSettingsState.getInstance().executablePath(),
+                failureMessage =
+                    "The OpenCode directory changed. Check the directory in This Project and reconnect.",
+                shared = true,
+            )
+            showCenterCard(ERROR_CARD)
+            return
+        }
         val loaded = loadedServerRootUrl
         if (loaded != null && loadedServerGeneration == connection.generation) {
             if (OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, loaded)) return
@@ -2081,7 +2101,14 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     (failedRouteRevision == null ||
                         pageLifecycle.browserRevision == failedRouteRevision)
             },
-            onHealthy = { reloadOpenCodePageOrLoad() },
+            onHealthy = {
+                if (
+                    serverManager is OpenCodeSharedServiceBackend &&
+                        !serverManager.verified(project)
+                )
+                    reloadContentAfterRecovery(serverManager.getLifecycleState())
+                else reloadOpenCodePageOrLoad()
+            },
         )
     }
 
@@ -2614,8 +2641,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!OpenCodeServerBackend.isNative(serverManager.backendId))
             return connection?.ownedHostDirectory
                 ?: serverManager.getBrowserAuth()?.sandboxPaths?.hostDirectory
-        val raw = sandboxWorkspaceDirectory() ?: return null
-        return OpenCodeServerProtocol.canonicalOpenCodeDirectory(raw) ?: raw
+        return connection?.ownedHostDirectory
+            ?: (serverManager as? OpenCodeSharedServiceBackend)?.directory
+            ?: OpenCodeServerBackendRegistry.getInstance().directoryFor(project)
     }
 
     private fun sandboxWorkspaceDirectory(): String? {
@@ -2650,9 +2678,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         fun stillCurrent(): Boolean =
             !isContentDisposed() &&
                 !project.isDisposed &&
+                TrustedProjects.isProjectTrusted(project) &&
                 connection.sameProcess(serverManager.getConnection()) &&
                 serverManager === OpenCodeServerBackendRegistry.getInstance().backendFor(project) &&
-                OpenCodeServerProtocol.isSameFilesystemPath(directory, openCodeProjectDirectory())
+                OpenCodeHostPaths.connectedWorkspace(
+                        serverManager.backendId,
+                        connection,
+                        sandboxWorkspaceDirectory(),
+                    )
+                    ?.serverDirectory == serverDirectory
 
         startingNavigationAnalysis = true
         val log = OpenCodeNavigationMissLog.getInstance(project)

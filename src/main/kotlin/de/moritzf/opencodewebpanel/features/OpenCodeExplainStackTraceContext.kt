@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.features
 
-import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionPrompt
 import java.nio.file.Path
 
@@ -155,7 +154,6 @@ internal fun resolveOpenCodeStackTraceRedactions(roots: List<String>): List<Stri
                 runCatching { Path.of(root).toAbsolutePath().normalize().toString() }
                     .getOrNull()
                     ?.let(::add)
-                OpenCodeServerProtocol.canonicalOpenCodeDirectory(root)?.let(::add)
                 runCatching { Path.of(root).toRealPath().toString() }.getOrNull()?.let(::add)
             }
         }

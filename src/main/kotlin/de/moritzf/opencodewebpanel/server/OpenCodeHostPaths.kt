@@ -13,20 +13,46 @@ internal object OpenCodeHostPaths {
         val serverDirectory: String = mapDirectory(directory.toString(), sandbox != null)
     }
 
+    /** Preserve ".." for the physical path check, including in unsaved Settings previews. */
+    fun relativeWorkingDirectory(value: String): Path? {
+        if (value.isBlank() || value.startsWith('~') || WINDOWS_DRIVE.containsMatchIn(value))
+            return null
+        val path = runCatching { Path.of(SbxCli.posixPath(value)) }.getOrNull() ?: return null
+        return path.takeUnless { it.root != null || it.normalize().startsWith("..") }
+    }
+
     /** A cached spec can outlive a symlink. Pin serve and its consumers to a visible directory. */
-    fun workingDirectory(root: Path, spec: SbxLaunchSpec?, shadowed: List<Path>): Path? {
-        val requested = spec?.workingDirectoryPath() ?: root
-        val selected = requested.normalize()
+    fun workingDirectory(root: Path, relative: String?, shadowed: List<Path> = emptyList()): Path? {
+        val path = if (relative == null) null else relativeWorkingDirectory(relative) ?: return null
+        val selected = if (path == null) root else root.resolve(path.normalize())
         val real = selected.toRealPath()
         return real.takeIf {
             selected.startsWith(root) &&
                 it.startsWith(root) &&
                 Files.isDirectory(it) &&
-                // A symlink followed by ".." can select a different project in a shell.
-                (requested.none { part -> part.toString() == ".." } ||
-                    requested.toRealPath() == it) &&
+                (path == null || resolvesTo(root, path, it)) &&
                 shadowed.none { hidden -> selected.startsWith(hidden) || it.startsWith(hidden) }
         }
+    }
+
+    // Windows toRealPath collapses ".." before resolving links. Resolve the directory immediately
+    // before each ".." first, as the launcher's physical cd does, and compare the final target.
+    private fun resolvesTo(root: Path, path: Path, expected: Path): Boolean {
+        var current = root
+        var start = 0
+        for ((index, part) in path.withIndex()) {
+            if (part.toString() != "..") continue
+            if (index > start) {
+                current = current.resolve(path.subpath(start, index)).toRealPath()
+                if (!Files.isDirectory(current)) return false
+            }
+            current = current.parent ?: return false
+            start = index + 1
+        }
+        if (start == 0) return true
+        if (start < path.nameCount)
+            current = current.resolve(path.subpath(start, path.nameCount)).toRealPath()
+        return current == expected
     }
 
     /** Resolve the saved working directory off the EDT, even before a panel exists. */
@@ -39,13 +65,14 @@ internal object OpenCodeHostPaths {
             val root = Path.of(workspace).toRealPath()
             val spec =
                 when (
-                    val inspection = SbxLaunchSpec.inspect(root.toString(), allowCached = false)
+                    val inspection =
+                        SbxLaunchSpec.inspectAtRoot(root.toString(), allowCached = false)
                 ) {
                     SbxLaunchSpecInspection.Missing -> null
                     is SbxLaunchSpecInspection.Invalid -> return null
                     is SbxLaunchSpecInspection.Valid -> inspection.spec.takeIf { it.useSandbox }
                 }
-            val cwd = workingDirectory(root, spec, shadowed) ?: return null
+            val cwd = workingDirectory(root, spec?.workingDirectory, shadowed) ?: return null
             Workspace(root, cwd, spec, shadowed)
         }
             .getOrNull()
@@ -84,13 +111,25 @@ internal object OpenCodeHostPaths {
     private fun mapDirectory(directory: String, sandbox: Boolean): String =
         if (sandbox) SbxCli.guestBindPath(directory) else directory
 
-    /** Linux guest paths never inherit host aliases, case folding or Windows separators. */
+    /** Service Locations are already resolved. Guest paths have literal Linux semantics. */
     fun serverDirectoryKey(backendId: String, path: String?): String? =
-        if (OpenCodeServerBackend.isNative(backendId))
-            OpenCodeServerProtocol.filesystemPathKey(path)
-        else path?.takeIf { it.startsWith('/') && '\u0000' !in it }?.trimEnd('/')
+        when {
+            OpenCodeServerBackend.isSharedService(backendId) ->
+                path?.takeIf { it.isNotBlank() }?.let(OpenCodeServerProtocol::directoryKey)
+            OpenCodeServerBackend.isNative(backendId) ->
+                OpenCodeServerProtocol.filesystemPathKey(path)
+            else -> guestDirectoryKey(path)
+        }
+
+    private fun guestDirectoryKey(path: String?) =
+        path?.takeIf { it.startsWith('/') && '\u0000' !in it }?.trimEnd('/')
+
+    fun sameGuestDirectory(first: String, second: String): Boolean =
+        guestDirectoryKey(first)?.let { it == guestDirectoryKey(second) } == true
 
     fun sameServerDirectory(backendId: String, first: String?, second: String?): Boolean {
+        if (first == second && OpenCodeServerBackend.isNative(backendId))
+            return !first.isNullOrBlank()
         val key = serverDirectoryKey(backendId, first) ?: return false
         return key == serverDirectoryKey(backendId, second)
     }
@@ -152,6 +191,7 @@ internal object OpenCodeHostPaths {
         return result
     }
 
+    private val WINDOWS_DRIVE = Regex("^[A-Za-z]:")
     private val WINDOWS_HOST = Regex("^[A-Za-z]:(?:[\\\\/]|$)")
     private val WINDOWS_GUEST = Regex("^/[A-Za-z](?:/|$)")
 

@@ -11,6 +11,7 @@ import com.intellij.openapi.fileTypes.UnknownFileType
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 
 /** Documentation and scripts can contain complete JVM traces, even in a file named *.out. */
 internal fun VirtualFile.isOpenCodeDiagnosticFile(document: Document, text: String): Boolean {
@@ -79,7 +80,11 @@ internal fun explainOpenCodeStackTrace(project: Project, text: String) {
     explainWithOpenCode(project, OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE, { it.message() }) {
         val roots = buildList {
             project.basePath?.let(::add)
-            project.openCodeWorkspaceDirectory()?.let(::add)
+            val selected = project.openCodeWorkspaceDirectory()
+            selected?.let(::add)
+            OpenCodeServerBackendRegistry.getInstance()
+                .pinnedDirectory(project, selected)
+                ?.let(::add)
             runCatching { System.getProperty("user.home") }.getOrNull()?.let(::add)
         }
         buildOpenCodeExplainStackTraceContext(text, resolveOpenCodeStackTraceRedactions(roots))

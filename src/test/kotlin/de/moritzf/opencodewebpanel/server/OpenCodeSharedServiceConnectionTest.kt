@@ -114,16 +114,24 @@ class OpenCodeSharedServiceConnectionTest {
                 healthIntervalMillis = 80,
                 retryWindowMillis = retryWindowMillis,
             )
-        return attach("/workspace")
+        return attach(temp.newFolder("workspace").toPath().toRealPath().toString())
     }
 
     private fun attach(
         path: String,
         callback: OpenCodeStartCallback? = null,
+        selected: String = path,
     ): OpenCodeSharedServiceBackend {
         val backend = OpenCodeSharedServiceBackend(path, connection)
         val project = MockProject(null, disposable.disposable)
-        connection.attach(backend, project, callback, reconnect = false, start = null)
+        connection.attach(
+            backend,
+            project,
+            callback,
+            reconnect = false,
+            start = null,
+            selected = selected,
+        )
         return backend
     }
 
@@ -257,9 +265,266 @@ class OpenCodeSharedServiceConnectionTest {
     }
 
     @Test
+    fun aRetargetedSelectionSkipsTheLocationRequestUntilTheLinkIsRestored() {
+        val root = temp.newFolder("root").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val link = root.resolveSibling("link")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(link, other) }.isSuccess,
+        )
+        val host = connect()
+        await("initial connection") { host.getConnection() != null }
+        val project = attach(root.toString(), selected = link.toString())
+        await("stale selection refused") {
+            project.getLifecycleState() == OpenCodeServerLifecycleState.FAILED
+        }
+        assertNull(project.getConnection())
+        assertEquals(1, locations.get())
+        Files.delete(link)
+        Files.createSymbolicLink(link, root)
+        await("original selection restored") { project.getConnection() != null }
+        assertEquals(root.toString(), project.getConnection()?.locationDirectory)
+        assertEquals(2, locations.get())
+        assertEquals(1, streams.get())
+    }
+
+    @Test
+    fun aStaleSelectionCannotReuseOrRestartAnotherProjectsRunningConnection() {
+        val backend = connect()
+        await("first panel connected") { backend.getConnection() != null }
+        val original = checkNotNull(backend.getConnection())
+        val project = MockProject(null, disposable.disposable)
+        val other = temp.newFolder("other").canonicalPath
+        fun subscribe(selected: String, reconnect: Boolean): Boolean {
+            val result = CompletableFuture<Boolean>()
+            connection.attach(
+                backend,
+                project,
+                OpenCodeStartCallback(
+                    { true },
+                    { result.complete(true) },
+                    { result.complete(false) },
+                ),
+                reconnect,
+                start = null,
+                selected = selected,
+            )
+            return result.get(5, TimeUnit.SECONDS)
+        }
+        assertTrue(subscribe(backend.directory, false))
+        assertFalse(subscribe(other, false))
+        assertFalse(subscribe(other, true))
+        assertSame(original, backend.getConnection())
+        assertTrue(subscribe(backend.directory, false))
+        assertEquals(1, locations.get())
+        assertEquals(1, pairs.get())
+    }
+
+    @Test
+    fun aStalledServiceRechecksTheWaitingProjectBeforeDeliveringSuccess() {
+        val backend = connect()
+        await("initial connection") { backend.getConnection() != null }
+        val original = checkNotNull(backend.getConnection())
+        val link = temp.root.toPath().resolve("link")
+        val root = java.nio.file.Path.of(backend.directory)
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(link, root) }.isSuccess)
+        val project = MockProject(null, disposable.disposable)
+        infoStatus = 503
+        await("service stalled") { backend.state.retrying }
+        val result = CompletableFuture<Boolean>()
+        connection.attach(
+            backend,
+            project,
+            OpenCodeStartCallback({ true }, { result.complete(true) }, { result.complete(false) }),
+            reconnect = false,
+            start = null,
+            selected = link.toString(),
+        )
+        await("project checked") { backend.verified(project) }
+        assertFalse(result.isDone)
+        Files.delete(link)
+        Files.createDirectory(link)
+        infoStatus = 200
+        assertFalse(result.get(5, TimeUnit.SECONDS))
+        assertFalse(backend.verified(project))
+        assertSame(original, backend.getConnection())
+        assertEquals(1, locations.get())
+    }
+
+    @Test
+    fun showingAHiddenPanelRechecksOnlyItsAccessWithoutReconnectingItsSibling() {
+        val backend = connect()
+        await("initial connection") { backend.getConnection() != null }
+        val original = checkNotNull(backend.getConnection())
+        val root = java.nio.file.Path.of(backend.directory)
+        val link = root.resolveSibling("hidden")
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(link, root) }.isSuccess)
+        val project = MockProject(null, disposable.disposable)
+        connection.attach(backend, project, null, false, null, link.toString())
+        await("second project verified") { backend.verified(project) }
+        val changes = java.util.concurrent.LinkedBlockingQueue<Boolean>()
+        ApplicationManager.getApplication()
+            .messageBus
+            .connect(disposable.disposable)
+            .subscribe(
+                OpenCodeServerLifecycleListener.TOPIC,
+                object : OpenCodeServerLifecycleListener {
+                    override fun stateChanged(
+                        state: OpenCodeServerLifecycleState,
+                        backendId: String,
+                    ) {
+                        if (
+                            backendId == backend.backendId &&
+                                state == OpenCodeServerLifecycleState.RUNNING
+                        )
+                            changes.add(backend.verified(project))
+                    }
+                },
+            )
+        for (autoStart in listOf(false, true)) {
+            OpenCodeSettingsState.getInstance().autoStartSharedService = autoStart
+            Files.delete(link)
+            Files.createDirectory(link)
+            backend.panelShown(project)
+            assertEquals(false, changes.poll(5, TimeUnit.SECONDS))
+            Files.delete(link)
+            Files.createSymbolicLink(link, root)
+            backend.panelShown(project)
+            assertEquals(true, changes.poll(5, TimeUnit.SECONDS))
+        }
+        assertSame(original, backend.getConnection())
+        assertEquals(1, locations.get())
+        assertEquals(1, pairs.get())
+    }
+
+    @Test
+    fun aPendingLocationLookupCompletesEachProjectAgainstItsOwnSelection() {
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val link = root.resolveSibling("alias")
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(link, root) }.isSuccess)
+        val first = connect()
+        await("initial connection") { first.getConnection() != null }
+        val backend = OpenCodeSharedServiceBackend(root.toString(), connection)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        onLocation = {
+            entered.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        fun subscribe(project: MockProject, selected: String): CompletableFuture<Boolean> {
+            val result = CompletableFuture<Boolean>()
+            connection.attach(
+                backend,
+                project,
+                OpenCodeStartCallback(
+                    { true },
+                    { result.complete(true) },
+                    { result.complete(false) },
+                ),
+                reconnect = false,
+                start = null,
+                selected = selected,
+            )
+            return result
+        }
+        val direct = MockProject(null, disposable.disposable)
+        val linked = MockProject(null, disposable.disposable)
+        val leaving = MockProject(null, disposable.disposable)
+        try {
+            val current = subscribe(direct, root.toString())
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val moved = subscribe(linked, link.toString())
+            val detached = subscribe(leaving, root.toString())
+            connection.detach(backend, leaving)
+            Files.delete(link)
+            Files.createSymbolicLink(link, other)
+            resume.countDown()
+            assertTrue(current.get(5, TimeUnit.SECONDS))
+            assertFalse(moved.get(5, TimeUnit.SECONDS))
+            assertFalse(detached.get(5, TimeUnit.SECONDS))
+            assertNotNull(backend.getConnection())
+            assertEquals(2, locations.get())
+        } finally {
+            resume.countDown()
+        }
+    }
+
+    @Test
+    fun twoIdeProjectsCanShareOneLocationUntilOnlyTheRetargetedSelectionRemains() {
+        val host = connect()
+        await("initial connection") { host.getConnection() != null }
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val link = root.resolveSibling("alias")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(link, root) }.isSuccess,
+        )
+        val backend = OpenCodeSharedServiceBackend(root.toString(), connection)
+        val direct = MockProject(null, disposable.disposable)
+        val linked = MockProject(null, disposable.disposable)
+        fun attach(project: MockProject, selected: String, reconnect: Boolean = false) =
+            connection.attach(backend, project, null, reconnect, start = null, selected = selected)
+        attach(direct, root.toString())
+        await("direct connection") { backend.getConnection() != null }
+        val original = checkNotNull(backend.getConnection())
+        attach(linked, link.toString())
+        Files.delete(link)
+        Files.createSymbolicLink(link, other)
+        assertSame(original, backend.getConnection())
+        assertNull(
+            OpenCodeHostPaths.connectedWorkspace(backend.backendId, original, link.toString()),
+        )
+        assertEquals(
+            root,
+            OpenCodeHostPaths.connectedWorkspace(backend.backendId, original, root.toString())
+                ?.root,
+        )
+        connection.detach(backend, direct)
+        attach(linked, link.toString(), reconnect = true)
+        await("remaining selection refused") {
+            backend.getLifecycleState() == OpenCodeServerLifecycleState.FAILED
+        }
+        assertNull(backend.getConnection())
+        assertEquals(2, locations.get())
+        attach(direct, root.toString())
+        await("direct connection restored") { backend.getConnection() != null }
+        connection.detach(backend, linked)
+        assertNotNull(backend.getConnection())
+        assertEquals(3, locations.get())
+        assertEquals(1, streams.get())
+        assertEquals(1, pairs.get())
+    }
+
+    @Test
+    fun replacingTheWorkspaceDuringLocationLookupCannotPublishTheOldBinding() {
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val replacement = root.resolveSibling("replacement")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(replacement, other) }.isSuccess,
+        )
+        val host = connect()
+        await("initial connection") { host.getConnection() != null }
+        onLocation = {
+            onLocation = {}
+            Files.delete(root)
+            Files.move(replacement, root)
+        }
+        val project = attach(root.toString())
+        await("project checked") {
+            project.getLifecycleState() != OpenCodeServerLifecycleState.STARTING
+        }
+        assertNull(project.getConnection())
+        assertTrue(project.startFailureMessage().orEmpty().contains("directory"))
+        assertEquals(2, locations.get())
+        assertNotNull(host.getConnection())
+    }
+
+    @Test
     fun oneBusyServiceKeepsBothDocumentsAndOnlyResumesVerifiedCallbacksAfterRecovery() {
         val first = connect()
-        val second = attach("/other")
+        val second = attach(temp.newFolder("other").toPath().toRealPath().toString())
         await("both workspaces and one reader") {
             first.getConnection() != null && second.getConnection() != null && streams.get() == 1
         }
@@ -328,7 +593,7 @@ class OpenCodeSharedServiceConnectionTest {
         val failures = AtomicInteger()
         val other =
             attach(
-                "/other",
+                temp.newFolder("other").toPath().toRealPath().toString(),
                 OpenCodeStartCallback({ true }, started::countDown) { failures.incrementAndGet() },
             )
         await("repeated verification") { probes.get() >= 3 }

@@ -1391,6 +1391,42 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun rootLocationAndUnboundServerHaveDistinctKeys() {
+        assertEquals("/", OpenCodeServerProtocol.directoryKey("/"))
+        assertEquals("", OpenCodeServerProtocol.directoryKey(""))
+    }
+
+    @Test
+    fun aRetargetedAliasCannotBorrowItsOldWorkspaceIdentityOrSandbox() {
+        val root = tempDir("opencode-reassigned-link").toRealPath()
+        try {
+            val first = Files.createDirectory(root.resolve("first")).toString()
+            val link = root.resolve("link")
+            assumeTrue(
+                runCatching { Files.createSymbolicLink(link, Path.of(first)) }.isSuccess,
+            )
+            val selected = link.toString()
+            assertTrue(OpenCodeServerProtocol.isSameFilesystemPath(selected, first))
+            val records = SbxSandboxRecordStore()
+            records.save(first, SbxSandboxRecord("id-1", "first", "opencode", first))
+            records.acknowledgeExposure(first, "reviewed")
+            Files.delete(link)
+            Files.createDirectory(link)
+            assertFalse(OpenCodeServerProtocol.isSameFilesystemPath(selected, first))
+            assertNull(records.recordFor(selected))
+            assertFalse(records.isExposureAcknowledged(selected, "reviewed"))
+            // A pinned path that later becomes a link to another workspace cannot adopt its VM.
+            Files.delete(link)
+            Files.createSymbolicLink(link, Path.of(first))
+            assertNull(records.recordFor(selected))
+            assertFalse(records.isExposureAcknowledged(selected, "reviewed"))
+            assertEquals("id-1", records.recordFor(first)?.sandboxId)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun canonicalOpenCodeDirectoryResolvesSymlinkAliases() {
         val root = tempDir("opencode-canonical-dir")
         try {
@@ -1408,7 +1444,7 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun canonicalOpenCodeDirectoryCachesResolvedAndIdentitySpellings() {
+    fun canonicalOpenCodeDirectoryReturnsTheSamePathForResolvedAndIdentitySpellings() {
         val root = tempDir("opencode-canonical-cache")
         try {
             val first = OpenCodeServerProtocol.canonicalOpenCodeDirectory(root.toString())

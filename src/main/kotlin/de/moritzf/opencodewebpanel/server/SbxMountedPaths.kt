@@ -43,7 +43,7 @@ internal class SbxMountedPaths(
         requireNotNull(
                 OpenCodeHostPaths.workingDirectory(
                     Path.of(spec.canonicalDirectory),
-                    spec,
+                    spec.workingDirectory,
                     shadowedRoots,
                 ),
             ) {

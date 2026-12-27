@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.intellij.openapi.project.Project
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection.Start
 import java.net.URI
@@ -13,7 +14,7 @@ internal class OpenCodeSharedServiceBackend(
     val directory: String,
     private val service: OpenCodeSharedServiceConnection,
 ) : OpenCodeServerBackend {
-    val key = requireNotNull(OpenCodeServerProtocol.filesystemPathKey(directory))
+    val key = OpenCodeServerProtocol.directoryKey(directory)
     private val fingerprint =
         java.util.HexFormat.of()
             .formatHex(
@@ -47,6 +48,7 @@ internal class OpenCodeSharedServiceBackend(
         connect(
             project,
             OpenCodeStartCallback(callbackActive, onStarted, onFailed),
+            selected = projectBasePath,
             start =
                 Start.PANEL.takeIf { OpenCodeSettingsState.getInstance().autoStartSharedService },
         )
@@ -61,29 +63,38 @@ internal class OpenCodeSharedServiceBackend(
         connect(
             project,
             OpenCodeStartCallback(callbackActive, onStarted, onFailed),
+            selected = projectBasePath,
             reconnect = true,
         )
 
     fun startService(project: Project) {
-        if (canStartService) connect(project, start = Start.MANUAL)
+        if (canStartService)
+            connect(
+                project,
+                selected =
+                    OpenCodeProjectSettingsState.getInstance(project)
+                        .effectiveProjectDirectory(project.basePath),
+                start = Start.MANUAL,
+            )
     }
 
-    fun panelShown() {
-        if (OpenCodeSettingsState.getInstance().autoStartSharedService) service.panelShown(this)
-    }
+    fun panelShown(project: Project) = service.panelShown(this, project)
 
     private fun connect(
         project: Project,
         callback: OpenCodeStartCallback? = null,
+        selected: String?,
         reconnect: Boolean = false,
         start: Start? = null,
     ) {
         if (project.isDisposed) return
         OpenCodeProjectRuntime.getInstance(project).bindService(this)
-        service.attach(this, project, callback, reconnect, start)
+        service.attach(this, project, callback, reconnect, start, selected ?: directory)
     }
 
     fun release(project: Project) = service.detach(this, project)
+
+    fun verified(project: Project) = service.verified(this, project)
 
     override fun stopServer(onStopped: () -> Unit) {
         service.detach(this)

@@ -26,7 +26,6 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.vfs.LocalFileSystem
-import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.CollectionComboBoxModel
 import com.intellij.ui.ColorUtil
 import com.intellij.ui.DocumentAdapter
@@ -67,7 +66,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
-import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxInstalledVmStatus
@@ -90,6 +88,7 @@ import java.awt.event.HierarchyEvent
 import java.awt.event.ItemEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletionStage
 import javax.swing.ButtonGroup
 import javax.swing.JButton
@@ -166,8 +165,8 @@ private constructor(
         OpenCodeCustomCommandSettings(project) {
             val sandbox = sbxRuntimeRadioButton.isSelected
             OpenCodeCommandFolder(
-                effectiveDirectory(),
-                if (sandbox) sbxWorkingDirectoryField.text.ifBlank { "./" } else null,
+                formWorkspace(),
+                if (sandbox) workingDirectory() else null,
                 supported = !sandbox || sbxOpenCodeV2RadioButton.isSelected,
                 shareHostConfig = sandbox && sbxShareHostConfigCheckBox.isSelected,
             )
@@ -306,38 +305,16 @@ private constructor(
         JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     /** Tests replace these: they cannot show a chooser or a dialog. */
     internal var chooseFiles: (FileChooserDescriptor, Path?) -> List<Path> = ::chooseWithIde
-    internal var editKitSpec: (Path, String?, Boolean) -> Boolean = { spec, template, adding ->
-        panel?.let { parent ->
-            // Reading the file can fail (not UTF-8, removed meanwhile): say so, do not throw.
-            runCatching {
-                SbxKitSpecDialog(
-                        project,
-                        parent,
-                        spec,
-                        portablePath(spec).removePrefix("./"),
-                        template,
-                        adding,
-                    )
-                    .showAndGet()
-            }
-                .getOrElse { error ->
-                    Messages.showErrorDialog(
-                        parent,
-                        "${SbxCli.posixPath(spec.toString())}: " +
-                            (error.message ?: error.javaClass.simpleName),
-                        "Cannot Edit Kit",
-                    )
-                    false
-                }
-        } ?: false
+    internal var editKitSpec: (SbxKitSpecFile) -> Boolean = { spec ->
+        panel?.let { SbxKitSpecDialog(it, spec).showAndGet() } ?: false
     }
     private val hostPathEditor =
         SbxBrowsePathCellEditor("~/folder, /path or \${NAME:-fallback}/path") { current ->
-            chooseHostPaths(current, multiple = false).firstOrNull()
+            withWorkspace { chooser(it).hosts(current, multiple = false).firstOrNull() }
         }
     private val kitPathEditor =
         SbxBrowsePathCellEditor("docker.io/org/kit:tag, git+https://… or a local kit") { current ->
-            chooseKit(current)
+            withWorkspace { chooser(it).kit(current) }
         }
     private val extraMountTableModel =
         ListTableModel<ExtraMountRow>(
@@ -392,7 +369,7 @@ private constructor(
     }
     private val hostPathRenderer =
         SbxPathCellRenderer(
-            state = { text, table -> hostPathChecks.state(text, workspaceDirectory(), table) },
+            state = { text, table -> hostPathChecks.state(text, loadedSpec?.directory, table) },
             icon = { _, state ->
                 if (state?.file == true) AllIcons.FileTypes.Any_type else AllIcons.Nodes.Folder
             },
@@ -409,7 +386,7 @@ private constructor(
     }
     private val kitRenderer =
         SbxPathCellRenderer(
-            state = { text, table -> kitChecks.state(text, workspaceDirectory(), table) },
+            state = { text, table -> kitChecks.state(text, loadedSpec?.directory, table) },
             icon = { text, _ ->
                 when (SbxCli.kitSource(text)) {
                     SbxCli.KitSource.LOCAL ->
@@ -422,7 +399,7 @@ private constructor(
         )
 
     private fun hostPathIsFile(raw: String, workspace: String): Boolean = runCatching {
-        val text = withoutReadOnlySuffix(raw)
+        val text = SbxCli.withoutReadOnlySuffix(raw)
         val host =
             SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
                 .single()
@@ -431,14 +408,8 @@ private constructor(
     }
         .getOrDefault(false)
 
-    /** sbx's `path:ro` spelling in the host cell, in any case, like [currentSpec] reads it. */
-    private fun withoutReadOnlySuffix(text: String): String {
-        return if (text.endsWith(":ro", ignoreCase = true) && text.length > 3) text.dropLast(3)
-        else text
-    }
-
     private fun hostPathProblem(raw: String?, workspace: String): String? {
-        val text = withoutReadOnlySuffix(raw.orEmpty())
+        val text = SbxCli.withoutReadOnlySuffix(raw.orEmpty())
         if (text.isEmpty()) return null
         val host = runCatching {
             SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
@@ -528,7 +499,7 @@ private constructor(
     private val editKitSpecAction =
         object :
             DumbAwareAction(
-                "Edit spec.yaml",
+                "Edit Kit Descriptor…",
                 "Edit the selected local kit's descriptor",
                 AllIcons.Actions.Edit,
             ) {
@@ -536,7 +507,7 @@ private constructor(
 
             override fun update(event: AnActionEvent) {
                 // No disk access here: toolbars update often. A missing file is reported on click.
-                val ref = kitTable.selectedObject?.ref.orEmpty()
+                val ref = selectedKitRef().orEmpty()
                 event.presentation.isEnabled =
                     SbxCli.isLocalKitRef(ref) && !ref.endsWith(".zip", ignoreCase = true)
             }
@@ -854,6 +825,9 @@ private constructor(
         if (hydrating) throw ConfigurationException("Wait for the project settings to load.")
         // Local approvals alone must never create a sandbox spec or restart the server.
         if (customCommands.isModified && !formDiffersFromSavedSettings()) {
+            loadedSpec?.routingProblem(project, effectiveDirectory())?.let {
+                throw ConfigurationException(it)
+            }
             customCommands.prepare().invoke()
             isModified()
             return
@@ -869,7 +843,7 @@ private constructor(
         // Enter in the directory field can apply before focus-lost loaded the new directory's
         // spec. Never write the previous directory's form into another project's YAML: load the
         // destination first; the confirmation below still lists the switch.
-        if (!sameDirectory(effectiveDirectory(), loadedSpecDirectory)) {
+        if (effectiveDirectory() != loadedSpecDirectory) {
             onDirectoryTargetChanged()
             // Replacing an invalid spec needs the user to have seen the values that replace it.
             if (loadedSpec?.inspection is SbxLaunchSpecInspection.Invalid) {
@@ -1378,19 +1352,25 @@ private constructor(
         } ?: settings.effectiveProjectDirectory(project.basePath)
     }
 
-    private fun loadDestination(directory: String?) {
+    private fun loadDestination(directory: String?, keepSameFolder: Boolean = false) {
         val destination = applier.read(directory)
         loadedSpecDirectory = directory
+        // Another spelling of the same folder must not discard unsaved form edits.
+        if (keepSameFolder && destination != null && destination.directory == loadedSpec?.directory)
+            return
         loadedSpec = destination
         loadSpecIntoUi(destination?.spec)
         showSpecStatus(destination?.inspection ?: SbxLaunchSpecInspection.Missing)
     }
 
+    private fun workingDirectory() =
+        SbxCli.posixPath(sbxWorkingDirectoryField.textField.text).ifBlank { "./" }
+
     private fun currentSpec(): SbxLaunchSpec? {
         val canonical = loadedSpec?.directory ?: return null
         return SbxLaunchSpec(
             canonicalDirectory = canonical,
-            workingDirectory = SbxCli.posixPath(sbxWorkingDirectoryField.text).ifBlank { "./" },
+            workingDirectory = workingDirectory(),
             name = SbxCli.sandboxName(canonical),
             memory = SbxCli.sanitizeMemory(sbxMemoryField.text),
             cpus = SbxCli.sanitizeCpus(cpusText()),
@@ -1399,15 +1379,12 @@ private constructor(
                 extraMountRows()
                     .filter { it.hostPath.isNotBlank() }
                     .map {
-                        // sbx's `path:ro` spelling typed into the host cell means read-only.
-                        val suffix =
-                            it.hostPath.endsWith(":ro", ignoreCase = true) && it.hostPath.length > 3
-                        val host =
-                            SbxCli.posixPath(if (suffix) it.hostPath.dropLast(3) else it.hostPath)
+                        val path = SbxCli.withoutReadOnlySuffix(it.hostPath)
+                        val host = SbxCli.posixPath(path)
                         SbxExtraMount(
                             host,
                             SbxCli.posixPath(it.sandboxPath.ifBlank { host }),
-                            it.readOnly || suffix,
+                            it.readOnly || path != it.hostPath,
                         )
                     }
                     .distinct(),
@@ -1528,9 +1505,43 @@ private constructor(
         kitTableModel.items = kits.map { KitRow(it) }
     }
 
-    /** The spec's project root, spelled like the saved spec spells it. */
-    private fun workspaceDirectory(): String? =
-        effectiveDirectory()?.let { OpenCodeServerProtocol.canonicalOpenCodeDirectory(it) ?: it }
+    private fun formWorkspace(): OpenCodeSettingsWorkspace? {
+        val directory = loadedSpec?.directory ?: return null
+        val selected = loadedSpecDirectory?.takeIf { it == effectiveDirectory() } ?: return null
+        return OpenCodeSettingsWorkspace(selected, Path.of(directory))
+    }
+
+    private fun chooser(workspace: OpenCodeSettingsWorkspace) =
+        SbxPathChooser(project, workspace, chooseFiles)
+
+    private fun <T> withWorkspace(action: (OpenCodeSettingsWorkspace) -> T): T? {
+        val parent = panel ?: return null
+        onDirectoryTargetChanged()
+        val workspace = formWorkspace()
+        if (workspace == null) {
+            Messages.showWarningDialog(
+                parent,
+                "Choose an existing OpenCode directory first.",
+                "OpenCode Directory Not Found",
+            )
+            return null
+        }
+        return try {
+            val result = action(workspace)
+            result.takeIf {
+                panel === parent && !project.isDisposed && formWorkspace() == workspace
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Messages.showWarningDialog(
+                parent,
+                error.message ?: "Check the selected path and try again.",
+                "Cannot Use Sandbox Path",
+            )
+            null
+        }
+    }
 
     private fun chooseWithIde(descriptor: FileChooserDescriptor, startAt: Path?): List<Path> {
         // Looking the start folder up also shows the chooser what was just written to disk.
@@ -1543,42 +1554,8 @@ private constructor(
         }
     }
 
-    /** Project-relative inside the project, `~` under home: the spec is shared with the team. */
-    private fun portablePath(path: Path): String =
-        SbxCli.portableHostPath(
-            path.toString(),
-            workspaceDirectory(),
-            realPath = runCatching { path.toRealPath().toString() }.getOrNull(),
-        )
-
-    private fun chooseHostPaths(current: String, multiple: Boolean): List<String> {
-        val workspace = workspaceDirectory()
-        val start =
-            current
-                .takeIf { it.isNotBlank() && workspace != null }
-                ?.let { text ->
-                    runCatching {
-                        SbxCli.resolveExtraMounts(
-                                listOf(SbxExtraMount(text, "", false)),
-                                workspace!!,
-                            )
-                            .single()
-                            .hostPath
-                    }
-                        .getOrNull()
-                }
-                ?.let { runCatching { Path.of(it) }.getOrNull() }
-        val descriptor =
-            FileChooserDescriptor(true, true, true, true, false, multiple)
-                .withTitle(if (multiple) "Select Files or Folders to Mount" else "Select Host Path")
-                .withDescription("Files and folders the sandbox may use besides the project.")
-                .withShowHiddenFiles(true)
-                .apply { isForcedToUseIdeaFileChooser = true }
-        return chooseFiles(descriptor, start ?: workspace?.let(Path::of)).map(::portablePath)
-    }
-
     private fun addMountsFromChooser() {
-        val chosen = chooseHostPaths("", multiple = true)
+        val chosen = withWorkspace { chooser(it).hosts("", multiple = true) } ?: return
         if (chosen.isEmpty()) return
         if (extraMountTable.isEditing) extraMountTable.cellEditor?.stopCellEditing()
         hostPathChecks.clear()
@@ -1595,43 +1572,8 @@ private constructor(
         selectRow(extraMountTable, last)
     }
 
-    /** A kit folder, its descriptor (which stands for the folder), or a kit ZIP file. */
-    private fun kitChooserDescriptor(): FileChooserDescriptor =
-        object : FileChooserDescriptor(true, true, true, true, false, false) {
-                override fun validateSelectedFiles(files: Array<VirtualFile>) {
-                    files.forEach { file ->
-                        val kit = SbxCli.kitPathForChosenFile(file.toNioPath())
-                        val usable =
-                            if (Files.isDirectory(kit)) SbxCli.localKitSpecFile(kit) != null
-                            else SbxCli.isKitArchive(kit)
-                        if (!usable) {
-                            throw ConfigurationException(
-                                "${file.name} is not a kit. Choose a kit folder, its spec.yaml or " +
-                                    "spec.yml, or a kit ZIP file.",
-                            )
-                        }
-                    }
-                }
-            }
-            .withTitle("Select Kit")
-            .withDescription("Choose a kit folder, its spec.yaml or spec.yml, or a kit ZIP file.")
-            .withShowHiddenFiles(true)
-            .apply { isForcedToUseIdeaFileChooser = true }
-
-    /** The reference for a chosen kit, or null when the chooser was cancelled. */
-    private fun chooseKit(current: String): String? {
-        val workspace = workspaceDirectory()
-        val start = workspace?.let { root ->
-            SbxCli.localKitPath(current, root)?.takeIf { current.isNotBlank() }
-                ?: SbxLaunchSpec.projectControlDir(root).takeIf { Files.isDirectory(it) }
-                ?: runCatching { Path.of(root) }.getOrNull()
-        }
-        val chosen = chooseFiles(kitChooserDescriptor(), start).firstOrNull() ?: return null
-        return portablePath(SbxCli.kitPathForChosenFile(chosen))
-    }
-
     private fun addKitFromChooser() {
-        val ref = chooseKit("") ?: return
+        val ref = withWorkspace { chooser(it).kit("") } ?: return
         selectOrAddKit(ref)
     }
 
@@ -1651,84 +1593,40 @@ private constructor(
      * adds the kit to the form, so Cancel leaves both alone.
      */
     private fun addNetworkKit() {
-        val workspace =
-            workspaceDirectory()
-                ?: run {
-                    Messages.showWarningDialog(
-                        panel ?: kitTable,
-                        "Set an OpenCode project directory first.",
-                        "OpenCode Project Directory Not Found",
-                    )
-                    return
-                }
-        // Either descriptor name counts: a template beside spec.yml would take its place.
-        val target = SbxLaunchSpec.networkKitSpecPath(workspace)
-        val existing = SbxCli.localKitSpecFile(target.parent)
-        if (!editKitSpec(existing ?: target, SbxCli.networkKitTemplateYaml(), true)) return
-        if (existing == null) SbxLaunchSpec.refreshIdeFiles(workspace)
+        val added = withWorkspace { workspace ->
+            val folder = SbxLaunchSpec.networkKitSpecPath(workspace.root.toString()).parent
+            editKitSpec(SbxKitSpecFile(project, workspace, folder, adding = true))
+        }
+        if (added != true) return
         selectOrAddKit(SbxCli.networkKitRef())
     }
 
+    private fun selectedKitRef(): String? {
+        val row = kitTable.selectedRow
+        if (row < 0 || kitTable.selectedRowCount != 1) return null
+        val value =
+            if (row == kitTable.editingRow) kitTable.cellEditor?.cellEditorValue as? String
+            else kitTable.selectedObject?.ref
+        return SbxCli.parseLineList(value).singleOrNull()
+    }
+
     private fun editSelectedKitSpec() {
-        val ref = kitTable.selectedObject?.ref ?: return
-        val workspace = workspaceDirectory() ?: return
-        val kit = SbxCli.localKitPath(ref, workspace) ?: return
-        val spec =
-            SbxCli.localKitSpecFile(kit)
-                ?: run {
-                    Messages.showWarningDialog(
-                        panel ?: kitTable,
-                        SbxCli.localKitProblem(ref, workspace) ?: "This kit has no spec.yaml.",
-                        "Cannot Edit Kit",
-                    )
-                    return
-                }
-        val network = SbxCli.posixPath(ref) == SbxCli.networkKitRef()
-        if (!editKitSpec(spec, if (network) SbxCli.networkKitTemplateYaml() else null, false))
-            return
+        if (kitTable.cellEditor?.stopCellEditing() == false) return
+        val ref = selectedKitRef() ?: return
+        val saved = withWorkspace { workspace ->
+            if (ref != selectedKitRef()) return@withWorkspace false
+            val directory = workspace.root.toString()
+            val kit = SbxCli.localKitPath(ref, directory) ?: return@withWorkspace false
+            editKitSpec(SbxKitSpecFile(project, workspace, kit))
+        }
+        if (saved != true) return
         kitChecks.clear()
         kitTable.repaint()
     }
 
     private fun browseWorkingDirectory() {
-        val workspace = workspaceDirectory() ?: return
-        val root = runCatching { Path.of(workspace) }.getOrNull() ?: return
-        val current =
-            runCatching {
-                root.resolve(sbxWorkingDirectoryField.text.ifBlank { "./" }).normalize()
-            }
-                .getOrNull()
-                ?.takeIf { it.startsWith(root) && Files.isDirectory(it) } ?: root
-        val descriptor =
-            FileChooserDescriptorFactory.createSingleFolderDescriptor()
-                .withTitle("Select Working Directory")
-                .withDescription(
-                    "A folder inside the OpenCode directory. OpenCode starts there; the whole " +
-                        "project stays mounted.",
-                )
-                .withShowHiddenFiles(true)
-                .apply { isForcedToUseIdeaFileChooser = true }
-        // Only the project is offered: a working directory outside it cannot be used.
-        runCatching { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root) }
-            .getOrNull()
-            ?.let { descriptor.withRoots(it).withTreeRootVisible(true) }
-        val chosen = chooseFiles(descriptor, current).firstOrNull() ?: return
-        val relative =
-            SbxCli.portableHostPath(
-                chosen.toString(),
-                workspace,
-                home = "",
-                realPath = runCatching { chosen.toRealPath().toString() }.getOrNull(),
-            )
-        if (!relative.startsWith("./")) {
-            Messages.showWarningDialog(
-                panel ?: sbxWorkingDirectoryField,
-                "Choose a folder inside $workspace.",
-                "Working Directory Outside the Project",
-            )
-            return
-        }
-        sbxWorkingDirectoryField.text = relative
+        val relative = withWorkspace { chooser(it).workingDirectory(workingDirectory()) } ?: return
+        if (relative != workingDirectory()) sbxWorkingDirectoryField.text = relative
     }
 
     private fun addAction(text: String, icon: javax.swing.Icon, run: () -> Unit): AnAction =
@@ -1826,8 +1724,11 @@ private constructor(
             OpenCodeProjectSettingsState.getInstance(project)
                 .effectiveProjectDirectory(project.basePath)
         val state = backend.getLifecycleState()
-        val differentDirectory = !sameDirectory(directory, effectiveDirectory())
-        val switching = sandbox != sandboxBackend || differentDirectory
+        val differentDirectory = directory != effectiveDirectory()
+        val routingProblem =
+            if (differentDirectory || directory != loadedSpecDirectory) null
+            else loadedSpec?.routingProblem(project, directory)
+        val switching = sandbox != sandboxBackend || differentDirectory || routingProblem != null
         val invalid = loadedSpec?.inspection is SbxLaunchSpecInspection.Invalid
         val managedSandbox =
             sandbox && !switching && !conflict && loadedSpec?.spec?.useSandbox == true
@@ -1840,6 +1741,7 @@ private constructor(
         actionsHintLabel.isVisible = pending
         actionsHintLabel.text =
             when {
+                routingProblem != null -> routingProblem
                 differentDirectory -> "Apply the new OpenCode directory to see its server controls."
                 invalid -> "Fix the sandbox spec before using the server controls."
                 switching -> "Apply to switch to ${if (sandbox) "Docker Sandbox" else "Host CLI"}."
@@ -1866,7 +1768,8 @@ private constructor(
         sbxOpenCodeImageHint.isVisible = pinnable
         if (pinnable) loadOpenCodeImageTags()
         val record =
-            directory
+            loadedSpec
+                ?.directory
                 ?.takeIf { managedSandbox }
                 ?.let { SbxSandboxRecordStore.getInstance().recordFor(it) }
         val spec = if (managedSandbox) loadedSpec?.spec else null
@@ -2000,21 +1903,13 @@ private constructor(
         )
     }
 
-    /** Canonical comparison: a trailing slash or symlinked spelling is the same project. */
-    private fun sameDirectory(a: String?, b: String?): Boolean {
-        if (a == b) return true
-        if (a == null || b == null) return false
-        return (OpenCodeServerProtocol.canonicalOpenCodeDirectory(a) ?: a) ==
-            (OpenCodeServerProtocol.canonicalOpenCodeDirectory(b) ?: b)
-    }
-
     private fun onDirectoryTargetChanged() {
         if (hydrating) return
         val next = effectiveDirectory()
-        if (sameDirectory(next, loadedSpecDirectory)) return
+        if (next == loadedSpecDirectory) return
         hydrating = true
         try {
-            loadDestination(next)
+            loadDestination(next, keepSameFolder = true)
         } finally {
             hydrating = false
         }

@@ -3,17 +3,12 @@ package de.moritzf.opencodewebpanel.settings
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
-import com.intellij.platform.ide.progress.ModalTaskOwner
-import com.intellij.platform.ide.progress.TaskCancellation
-import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpecSnapshot
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 private const val SANDBOX_CHANGED =
     "The project settings or sandbox changed. Review Docker Sandbox in This Project and try again."
@@ -27,16 +22,10 @@ internal fun requestOpenCodeSandboxAction(
 ) {
     if (project.isDisposed) return
     fun read() =
-        runWithModalProgressBlocking(
-            ModalTaskOwner.project(project),
-            "Checking Docker Sandbox",
-            TaskCancellation.cancellable(),
-        ) {
-            withContext(Dispatchers.IO) {
-                if (OpenCodeServerBackendRegistry.getInstance().backendFor(project) === backend)
-                    backend.managementTarget(project)
-                else null
-            }
+        project.withSettingsProgress("Checking Docker Sandbox", cancellable = true) {
+            if (OpenCodeServerBackendRegistry.getInstance().backendFor(project) === backend)
+                backend.managementTarget(project)
+            else null
         }
     val target = read()
     if (project.isDisposed) return

@@ -46,7 +46,7 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
     }
 
     fun recordFor(canonicalDirectory: String): SbxSandboxRecord? {
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         return synchronized(lock) { records[key]?.toRecord() }
     }
 
@@ -60,12 +60,12 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
 
     fun isExposureAcknowledged(canonicalDirectory: String, fingerprint: String): Boolean {
         if (fingerprint.isBlank()) return true
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         return synchronized(lock) { acknowledgedExposure[key] == fingerprint }
     }
 
     fun acknowledgeExposure(canonicalDirectory: String, fingerprint: String) {
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         synchronized(lock) {
             if (fingerprint.isBlank()) acknowledgedExposure.remove(key)
             else acknowledgedExposure[key] = fingerprint
@@ -73,7 +73,7 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
     }
 
     fun save(canonicalDirectory: String, record: SbxSandboxRecord) {
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         synchronized(lock) { records[key] = SbxSandboxRecordBean.from(record) }
     }
 
@@ -83,7 +83,7 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
         expected: SbxSandboxRecord?,
         replacement: SbxSandboxRecord?,
     ): Boolean {
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         synchronized(lock) {
             if (records[key]?.toRecord() != expected) return false
             // Two projects can finish verifying the same unowned VM at the same time.
@@ -101,7 +101,7 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
     }
 
     fun remove(canonicalDirectory: String) {
-        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        val key = OpenCodeServerProtocol.directoryKey(canonicalDirectory)
         synchronized(lock) { records.remove(key) }
     }
 

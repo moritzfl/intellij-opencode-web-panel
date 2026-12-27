@@ -13,18 +13,17 @@ import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.Notification
 import com.intellij.notification.Notifications
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionGroup
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
-import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.DataKey
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
@@ -50,16 +49,16 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
-import de.moritzf.opencodewebpanel.features.OpenCodeContextCustomCommandActionGroup
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
-import de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
 import de.moritzf.opencodewebpanel.features.OpenCodeTraceLink
+import de.moritzf.opencodewebpanel.features.openCodePopupActions
+import de.moritzf.opencodewebpanel.features.openCodeTestEditor
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandApi
@@ -1410,7 +1409,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             })()""",
                         ),
                     )
-                    addEditorDraft(project, workspace, browser, draftWarnings)
+                    addEditorDraft(project, workspace, browser, draftWarnings, projectFixtures)
                     assertEquals(originalId, currentTarget())
                     assertEquals("Adding context submitted the draft", before, messageCount())
                     assertTrue("Unexpected draft warnings: $draftWarnings", draftWarnings.isEmpty())
@@ -1723,67 +1722,43 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                     workspace.resolve("README.md").toFile(),
                                 ),
                         )
-                    val group =
-                        checkNotNull(
-                            ActionManager.getInstance()
-                                .getAction("OpenCodeWebPanel.ContextCustomCommands")
-                                as? OpenCodeContextCustomCommandActionGroup,
-                        )
-                    val toolsAction =
-                        checkNotNull(
-                            ActionManager.getInstance()
-                                .getAction("OpenCodeWebPanel.RunCustomCommand"),
-                        )
+                    val actions = ActionManager.getInstance()
+                    val toolsMenu = actions.getAction("ToolsMenu") as ActionGroup
+                    val projectContext =
+                        SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project).build()
+                    fun toolsCommand() =
+                        openCodePopupActions(toolsMenu, projectContext, ActionPlaces.MAIN_MENU)[
+                            "RunCustomCommand"]
                     // The file watcher can publish command.updated after the first menu opens.
                     // Wait for each real popup to become ready; never retry the action itself.
                     fun approvedAction(
                         place: String,
-                        context: DataContext,
-                    ): Pair<AnAction, AnActionEvent> {
-                        fun event(action: AnAction, where: String = place) =
-                            AnActionEvent.createEvent(
-                                action,
-                                context,
-                                null,
-                                where,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        var result: Pair<AnAction, AnActionEvent>? = null
+                        menu: () -> Map<String, () -> Unit>,
+                    ): () -> Unit {
+                        var result: (() -> Unit)? = null
                         await("approved command in $place after edit and restore") {
                             app.invokeAndWait {
-                                val popup = event(group)
-                                group.update(popup)
-                                if (!popup.presentation.isEnabledAndVisible) return@invokeAndWait
-                                val tools = event(toolsAction, ActionPlaces.MAIN_MENU)
-                                toolsAction.update(tools)
-                                if (!tools.presentation.isEnabledAndVisible) return@invokeAndWait
-                                val children = group.getChildren(popup)
-                                if (children.isEmpty()) return@invokeAndWait
-                                val action = children.single()
-                                assertEquals("/$projectCommandName…", action.templateText)
-                                result = action to event(action)
+                                if (toolsCommand() == null) return@invokeAndWait
+                                val popup = menu()
+                                val commands = popup.keys.filter { it.startsWith('/') }
+                                if (commands.isEmpty()) return@invokeAndWait
+                                assertEquals(listOf("/$projectCommandName…"), commands)
+                                result = popup.getValue(commands.single())
                             }
                             result != null
                         }
                         return checkNotNull(result)
                     }
                     val cancelledArguments = AtomicReference<String>()
-                    lateinit var editorContext: DataContext
+                    lateinit var markdown: Editor
                     app.invokeAndWait {
-                        val fileManager = FileEditorManager.getInstance(project)
-                        fileManager.openFile(markdownFile, true)
-                        val editor = checkNotNull(fileManager.selectedTextEditor)
-                        editor.selectionModel.setSelection(0, editor.document.textLength)
-                        editorContext =
-                            SimpleDataContext.builder()
-                                .add(CommonDataKeys.PROJECT, project)
-                                .add(CommonDataKeys.VIRTUAL_FILE, markdownFile)
-                                .add(CommonDataKeys.EDITOR, editor)
-                                .build()
+                        markdown = project.openCodeTestEditor(markdownFile, projectFixtures)
+                        markdown.selectionModel.setSelection(0, markdown.document.textLength)
                     }
-                    val (editorCommand, editorEvent) =
-                        approvedAction(ActionPlaces.EDITOR_POPUP, editorContext)
+                    val editorCommand =
+                        approvedAction(ActionPlaces.EDITOR_POPUP) {
+                            markdown.openCodePopupActions()
+                        }
                     app.invokeAndWait {
                         UiInterceptors.register(
                             object :
@@ -1800,30 +1775,27 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 }
                             },
                         )
-                        editorCommand.actionPerformed(editorEvent)
+                        editorCommand()
                     }
                     await("Markdown command confirmation") { cancelledArguments.get() != null }
                     assertEquals(markdownSample, cancelledArguments.get())
                     assertEquals(before, messages())
                     val (commitSelectionKey, commitSelection) =
                         vcsSelection("abc123def456", workspaceRoot)
-                    app.invokeAndWait {
-                        val vcsPopup =
-                            ActionManager.getInstance().getAction("Vcs.Log.ContextMenu")
-                                as ActionGroup
-                        assertTrue(
-                            "VCS Log popup contains the registered command group",
-                            group in vcsPopup.getChildren(null),
-                        )
-                    }
-                    val (commandAction, commandEvent) =
-                        approvedAction(
-                            "Vcs.Log.ContextMenu",
-                            SimpleDataContext.builder()
-                                .add(CommonDataKeys.PROJECT, project)
-                                .add(commitSelectionKey, commitSelection)
-                                .build(),
-                        )
+                    val vcsPlace = "Vcs.Log.ContextMenu"
+                    val vcsContext =
+                        SimpleDataContext.builder()
+                            .add(CommonDataKeys.PROJECT, project)
+                            .add(commitSelectionKey, commitSelection)
+                            .build()
+                    val commandAction =
+                        approvedAction(vcsPlace) {
+                            openCodePopupActions(
+                                actions.getAction(vcsPlace) as ActionGroup,
+                                vcsContext,
+                                vcsPlace,
+                            )
+                        }
                     val commandArguments = AtomicReference<String>()
                     UiInterceptors.register(
                         object :
@@ -1839,7 +1811,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             }
                         },
                     )
-                    app.invokeAndWait { commandAction.actionPerformed(commandEvent) }
+                    app.invokeAndWait { commandAction() }
                     await("approved custom command dialog opened") {
                         commandArguments.get() != null
                     }
@@ -1901,20 +1873,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 }
                             },
                         )
-                        app.invokeAndWait {
-                            toolsAction.actionPerformed(
-                                AnActionEvent.createEvent(
-                                    toolsAction,
-                                    SimpleDataContext.builder()
-                                        .add(CommonDataKeys.PROJECT, project)
-                                        .build(),
-                                    null,
-                                    ActionPlaces.MAIN_MENU,
-                                    ActionUiKind.NONE,
-                                    null,
-                                ),
-                            )
-                        }
+                        app.invokeAndWait { checkNotNull(toolsCommand()).invoke() }
                         await("/$name replied in the original conversation") {
                             messages().contains(reply) && currentTarget() == originalId
                         }
@@ -1951,7 +1910,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 if (withExplainSelection) {
                     assertTrue("Explain Selection smoke uses the fixture model", liveModel == null)
                     val selectedCode = "fun main() = Unit"
-                    explainFromEditor(project, workspace, selectedCode)
+                    explainFromEditor(project, workspace, selectedCode, projectFixtures)
                     val explainedPrompt =
                         awaitExplanation(
                             "Explain Selection",
@@ -1997,52 +1956,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             console.flushDeferredText()
                             val editor = checkNotNull(console.editor)
                             editor.selectionModel.setSelection(0, editor.document.textLength)
-                            val editorContext = (editor as EditorEx).dataContext
-                            val projectContext =
-                                SimpleDataContext.getSimpleContext(
-                                    CommonDataKeys.PROJECT,
-                                    project,
-                                    editorContext,
-                                )
-                            val dataContext =
-                                SimpleDataContext.getSimpleContext(
-                                    CommonDataKeys.EDITOR,
-                                    editor,
-                                    projectContext,
-                                )
-                            assertTrue(CommonDataKeys.PROJECT.getData(dataContext) === project)
-                            assertTrue(CommonDataKeys.EDITOR.getData(dataContext) != null)
-                            val group =
-                                checkNotNull(
-                                    ActionManager.getInstance().getAction("ConsoleView.PopupMenu"),
-                                )
-                                    as ActionGroup
-                            val groupEvent =
-                                AnActionEvent.createEvent(
-                                    group,
-                                    dataContext,
-                                    null,
-                                    ActionPlaces.UNKNOWN,
-                                    ActionUiKind.NONE,
-                                    null,
-                                )
-                            val explainAction =
-                                group
-                                    .getChildren(groupEvent)
-                                    .filterIsInstance<OpenCodeExplainStackTraceAction>()
-                                    .single()
-                            val explainEvent =
-                                AnActionEvent.createEvent(
-                                    explainAction,
-                                    dataContext,
-                                    null,
-                                    ActionPlaces.UNKNOWN,
-                                    ActionUiKind.NONE,
-                                    null,
-                                )
-                            explainAction.update(explainEvent)
-                            assertTrue(explainEvent.presentation.isEnabledAndVisible)
-                            explainAction.actionPerformed(explainEvent)
+                            val popup = editor.openCodePopupActions()
+                            assertEquals(setOf("ExplainStackTrace"), popup.keys)
+                            popup.getValue("ExplainStackTrace").invoke()
                         }
                     val explainedPrompt =
                         awaitExplanation(
@@ -2551,7 +2467,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     }
 
     /** Select identical frames in documentation and a log, then send only the Kotlin selection. */
-    private fun explainFromEditor(project: Project, workspace: Path, selectedCode: String) {
+    private fun explainFromEditor(
+        project: Project,
+        workspace: Path,
+        selectedCode: String,
+        parent: Disposable,
+    ) {
         VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
         val files =
             listOf("README.md", "failure.log", "src/Main.kt").map {
@@ -2561,39 +2482,17 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 )
             }
         ApplicationManager.getApplication().invokeAndWait {
-            val manager = FileEditorManager.getInstance(project)
             for (file in files) {
-                manager.openFile(file, true)
-                val editor = checkNotNull(manager.selectedTextEditor)
+                val editor = project.openCodeTestEditor(file, parent)
                 val selection = if (file.name == "Main.kt") selectedCode else EXAMPLE_TRACE
                 val start = editor.document.text.indexOf(selection)
                 assertTrue(file.name, start >= 0)
                 editor.selectionModel.setSelection(start, start + selection.length)
-                val context =
-                    SimpleDataContext.builder()
-                        .add(CommonDataKeys.PROJECT, project)
-                        .add(CommonDataKeys.EDITOR, editor)
-                        .add(CommonDataKeys.VIRTUAL_FILE, file)
-                        .build()
-                fun checkAction(id: String, visible: Boolean, invoke: Boolean = false) {
-                    val action =
-                        checkNotNull(ActionManager.getInstance().getAction("OpenCodeWebPanel.$id"))
-                    val event =
-                        AnActionEvent.createEvent(
-                            action,
-                            context,
-                            null,
-                            ActionPlaces.EDITOR_POPUP,
-                            ActionUiKind.NONE,
-                            null,
-                        )
-                    action.update(event)
-                    assertEquals("$id in ${file.name}", visible, event.presentation.isVisible)
-                    if (visible) assertTrue("$id in ${file.name}", event.presentation.isEnabled)
-                    if (invoke) action.actionPerformed(event)
-                }
-                checkAction("ExplainStackTrace", file.name == "failure.log")
-                checkAction("ExplainSelection", file.name != "failure.log", file.name == "Main.kt")
+                val popup = editor.openCodePopupActions()
+                val explain =
+                    if (file.name == "failure.log") "ExplainStackTrace" else "ExplainSelection"
+                assertEquals(file.name, setOf("AddSelectionToChat", explain), popup.keys)
+                if (file.name == "Main.kt") popup.getValue(explain).invoke()
             }
         }
     }
@@ -2603,6 +2502,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         workspace: Path,
         browser: JBCefBrowser,
         warnings: Collection<String>,
+        parent: Disposable,
     ) {
         VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
         fun source(name: String) =
@@ -2615,35 +2515,23 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val chat = OpenCodeChatInputService.getInstance(project)
         var invokedAt = 0L
         ApplicationManager.getApplication().invokeAndWait {
-            val manager = FileEditorManager.getInstance(project)
-            manager.openFile(main, true)
-            val editor = checkNotNull(manager.selectedTextEditor)
-            fun add(id: String, place: String, vararg files: VirtualFile) {
-                val action =
-                    checkNotNull(ActionManager.getInstance().getAction("OpenCodeWebPanel.$id"))
-                val context =
-                    SimpleDataContext.builder()
-                        .add(CommonDataKeys.PROJECT, project)
-                        .add(CommonDataKeys.EDITOR, editor)
-                        .add(CommonDataKeys.VIRTUAL_FILE, files.first())
-                        .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, arrayOf(*files))
-                        .build()
-                action.actionPerformed(
-                    AnActionEvent.createEvent(
-                        action,
-                        context,
-                        null,
-                        place,
-                        ActionUiKind.NONE,
-                        null,
-                    ),
-                )
-            }
+            val editor = project.openCodeTestEditor(main, parent)
             editor.selectionModel.setSelection(0, "fun main() = Unit".length)
-            invokedAt = System.currentTimeMillis()
-            add("AddSelectionToChat", ActionPlaces.EDITOR_POPUP, main)
+            val selection = editor.openCodePopupActions().getValue("AddSelectionToChat")
             // Project View owns its selection regardless of which editor is still active.
-            add("AddFileToChat", ActionPlaces.PROJECT_VIEW_POPUP, other, spaced)
+            val context =
+                SimpleDataContext.builder()
+                    .add(CommonDataKeys.PROJECT, project)
+                    .add(CommonDataKeys.EDITOR, editor)
+                    .add(CommonDataKeys.VIRTUAL_FILE, other)
+                    .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, arrayOf(other, spaced))
+                    .build()
+            val menu = ActionManager.getInstance().getAction("ProjectViewPopupMenu") as ActionGroup
+            val files = openCodePopupActions(menu, context, ActionPlaces.PROJECT_VIEW_POPUP)
+            assertEquals(setOf("AddFileToChat"), files.keys)
+            invokedAt = System.currentTimeMillis()
+            selection()
+            files.getValue("AddFileToChat").invoke()
             editor.selectionModel.removeSelection()
         }
         val state =

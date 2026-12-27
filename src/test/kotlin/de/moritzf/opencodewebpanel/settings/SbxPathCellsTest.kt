@@ -7,9 +7,12 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.ui.EditorTextField
+import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.nio.file.Files
+import java.nio.file.Path
 import javax.swing.Action
 import javax.swing.JPanel
 import javax.swing.JTable
@@ -18,6 +21,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.ClassRule
 import org.junit.Rule
@@ -30,6 +34,20 @@ class SbxPathCellsTest {
     }
 
     @get:Rule val temp = TemporaryFolder()
+
+    private val root
+        get() = temp.root.toPath().toRealPath()
+
+    private val networkSpec
+        get() = SbxLaunchSpec.networkKitSpecPath(root.toString())
+
+    private fun open(spec: Path, adding: Boolean = false, selected: Path = root) =
+        SbxKitSpecFile(
+            ProjectManager.getInstance().defaultProject,
+            OpenCodeSettingsWorkspace(selected.toString(), root),
+            spec.parent,
+            adding,
+        )
 
     @Test
     fun oneClickSelectsARowAndADoubleClickOrTypingEditsIt() {
@@ -95,17 +113,18 @@ class SbxPathCellsTest {
 
     @Test
     fun aKitDescriptorIsReadAndSavedLikeAnEditorWould() {
-        val spec = temp.newFolder("kit").toPath().resolve("spec.yaml")
+        val spec = temp.newFolder("kit").toPath().toRealPath().resolve("spec.yaml")
         Files.writeString(spec, "schemaVersion: \"3\"\r\nkind: mixin\r\n")
-        assertEquals("schemaVersion: \"3\"\nkind: mixin\n", SbxKitSpecFile.read(spec))
-        SbxKitSpecFile.write(null, spec, "schemaVersion: \"3\"\nkind: mixin\n# edited\n")
+        val file = open(spec)
+        assertEquals("schemaVersion: \"3\"\nkind: mixin\n", file.text)
+        file.save("schemaVersion: \"3\"\nkind: mixin\n# edited\n")
         assertEquals(
             "A file with Windows line ends keeps them",
             "schemaVersion: \"3\"\r\nkind: mixin\r\n# edited\r\n",
             Files.readString(spec),
         )
-        val unix = spec.resolveSibling("spec.yml")
-        SbxKitSpecFile.write(null, unix, "kind: mixin\n")
+        val unix = Files.createFile(temp.newFolder("other").toPath().resolve("spec.yml"))
+        open(unix).save("kind: mixin\n")
         assertEquals("kind: mixin\n", Files.readString(unix))
     }
 
@@ -119,19 +138,55 @@ class SbxPathCellsTest {
             val document = documents.getDocument(file)!!
             // A saved tab can be older than the disk: the disk wins.
             Files.writeString(spec, "schemaVersion: \"3\"\n# from a terminal\n")
-            assertEquals("schemaVersion: \"3\"\n# from a terminal\n", SbxKitSpecFile.read(spec))
+            assertEquals("schemaVersion: \"3\"\n# from a terminal\n", open(spec).text)
             file.refresh(false, false)
 
             WriteCommandAction.runWriteCommandAction(null) {
                 document.setText("schemaVersion: \"3\"\n# typed in a tab\n")
             }
             assertTrue(documents.isDocumentUnsaved(document))
-            assertEquals("schemaVersion: \"3\"\n# typed in a tab\n", SbxKitSpecFile.read(spec))
-
-            SbxKitSpecFile.write(null, spec, "schemaVersion: \"3\"\n# saved in Settings\n")
+            val edit = open(spec)
+            assertEquals("schemaVersion: \"3\"\n# typed in a tab\n", edit.text)
+            WriteCommandAction.runWriteCommandAction(null) {
+                document.setText("schemaVersion: \"3\"\n# another edit\n")
+            }
+            assertThrows(IllegalStateException::class.java) { edit.save("# stale\n") }
+            assertEquals("schemaVersion: \"3\"\n# another edit\n", document.text)
+            assertEquals("schemaVersion: \"3\"\n# from a terminal\n", Files.readString(spec))
+            open(spec).save("schemaVersion: \"3\"\n# saved in Settings\n")
             assertEquals("schemaVersion: \"3\"\n# saved in Settings\n", document.text)
             assertFalse(documents.isDocumentUnsaved(document))
             assertEquals("schemaVersion: \"3\"\n# saved in Settings\n", Files.readString(spec))
+        }
+    }
+
+    @Test
+    fun aNewOrOversizedEditorDraftCannotBeReplacedBySettings() {
+        val spec = temp.newFolder("live-kit").toPath().toRealPath().resolve("spec.yml")
+        val raw = "schemaVersion: \"3\"\r\n"
+        Files.writeString(spec, raw)
+        ApplicationManager.getApplication().invokeAndWait {
+            val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(spec)!!
+            val documents = FileDocumentManager.getInstance()
+            val document = documents.getDocument(file)!!
+            val opened = open(spec)
+            try {
+                WriteCommandAction.runWriteCommandAction(null) {
+                    document.setText("# added in a tab\n")
+                }
+                assertThrows(IllegalStateException::class.java) { opened.save("# stale\n") }
+                assertEquals(raw, Files.readString(spec))
+                assertEquals("# added in a tab\n", document.text)
+                open(spec).save("# edited in Settings  \n")
+                assertEquals("# edited in Settings  \r\n", Files.readString(spec))
+                WriteCommandAction.runWriteCommandAction(null) {
+                    document.setText("á".repeat(512 * 1024) + "\n")
+                }
+                assertThrows(IllegalStateException::class.java) { open(spec) }
+                assertTrue(documents.isDocumentUnsaved(document))
+            } finally {
+                documents.reloadFromDisk(document)
+            }
         }
     }
 
@@ -147,18 +202,10 @@ class SbxPathCellsTest {
 
     @Test
     fun addingFromTheTemplateOnlyWritesOnSaveAndDoesNotReplaceAnExistingKit() {
-        val spec = temp.root.toPath().resolve("network-kit/spec.yaml")
-        val template = "schemaVersion: \"3\"\nkind: mixin\n"
-        SwingUtilities.invokeAndWait {
-            fun dialog() =
-                SbxKitSpecDialog(
-                    ProjectManager.getInstance().defaultProject,
-                    JPanel(),
-                    spec,
-                    "network-kit/spec.yaml",
-                    template,
-                    adding = true,
-                )
+        val spec = networkSpec
+        val template = SbxCli.networkKitTemplateYaml()
+        ApplicationManager.getApplication().invokeAndWait {
+            fun dialog() = SbxKitSpecDialog(JPanel(), open(spec, adding = true))
             dialog().doCancelAction()
             assertFalse(Files.exists(spec.parent))
             val pending = dialog()
@@ -179,26 +226,126 @@ class SbxPathCellsTest {
     }
 
     @Test
+    fun changingAnExistingKitWhileTheDialogIsOpenKeepsBothEdits() {
+        val spec = temp.newFolder("kit").toPath().toRealPath().resolve("spec.yaml")
+        val original = "schemaVersion: \"3\"\n# original\n"
+        val external = "schemaVersion: \"3\"\n# external\n"
+        val edited = "schemaVersion: \"3\"\n# unsaved\n"
+        Files.writeString(spec, original)
+        val stamp = Files.getLastModifiedTime(spec)
+        ApplicationManager.getApplication().invokeAndWait {
+            val dialog = SbxKitSpecDialog(JPanel(), open(spec))
+            try {
+                val field = dialog.preferredFocusedComponent as EditorTextField
+                field.text = edited
+                Files.writeString(spec, external)
+                Files.setLastModifiedTime(spec, stamp)
+                dialog.performOKAction()
+                assertFalse("A conflicting save must leave the dialog open", dialog.isOK)
+                assertEquals(edited, field.text)
+                assertEquals(external, Files.readString(spec))
+                val conflict = dialog.performValidateAll().single()
+                assertTrue(conflict.message.contains("reopen the kit"))
+                assertTrue(conflict.okEnabled)
+                field.text = "schemaVersion: \"2\"\n"
+                assertTrue(dialog.performValidateAll().single().warning)
+                field.text = edited
+                assertTrue(dialog.performValidateAll().isEmpty())
+            } finally {
+                if (!dialog.isOK) dialog.doCancelAction()
+            }
+        }
+    }
+
+    @Test
+    fun savingANetworkKitNeverFollowsAReplacedDirectory() {
+        val spec = networkSpec
+        Files.createDirectories(spec.parent.parent)
+        val other = Files.createDirectory(root.resolve("other"))
+        val link = root.resolve("link")
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(link, other) }.isSuccess)
+        ApplicationManager.getApplication().invokeAndWait {
+            val dialog = SbxKitSpecDialog(JPanel(), open(spec, adding = true))
+            try {
+                Files.move(link, spec.parent)
+                dialog.performOKAction()
+                assertFalse(Files.exists(other.resolve("spec.yaml")))
+                assertFalse(dialog.isOK)
+            } finally {
+                if (!dialog.isOK) dialog.doCancelAction()
+            }
+        }
+    }
+
+    @Test
+    fun changedKitLocationOrDescriptorCannotReceiveAStaleEdit() {
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val second = temp.newFolder("second").toPath().toRealPath()
+        val original = "schemaVersion: \"3\"\n"
+        val spec = Files.writeString(first.resolve("spec.yml"), original)
+        val other = Files.writeString(second.resolve("spec.yml"), original)
+        val alias = root.resolve("kit")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, first) }.isSuccess,
+        )
+        val edit = open(alias.resolve("spec.yml"))
+        assertEquals(spec, edit.path)
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, second)
+        assertThrows(IllegalStateException::class.java) { edit.save("# stale") }
+        val alternate = open(spec)
+        val preferred = Files.writeString(first.resolve("spec.yaml"), original)
+        assertThrows(IllegalStateException::class.java) { alternate.save("# stale") }
+        val replaced = open(preferred)
+        Files.delete(preferred)
+        Files.createSymbolicLink(preferred, other)
+        assertThrows(IllegalStateException::class.java) { replaced.save("# stale") }
+        assertEquals(original, Files.readString(spec))
+        assertEquals(original, Files.readString(other))
+    }
+
+    @Test
+    fun aWorkspaceLinkCannotRetargetAnOpenKitDialog() {
+        val spec = networkSpec
+        val alias = root.resolve("workspace")
+        val other = Files.createDirectory(root.resolve("other"))
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(alias, root) }.isSuccess)
+        try {
+            val edit = open(spec, adding = true, selected = alias)
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, other)
+            assertThrows(com.intellij.openapi.options.ConfigurationException::class.java) {
+                edit.save("# stale")
+            }
+            assertFalse(Files.exists(spec.parent))
+            assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(other.toString())))
+        } finally {
+            Files.deleteIfExists(alias)
+        }
+    }
+
+    @Test
+    fun kitEditorBoundsUtf8InputAndOutput() {
+        val spec = temp.newFolder("kit").toPath().resolve("spec.yaml")
+        val tooLarge = "á".repeat(512 * 1024) + "\n"
+        Files.writeString(spec, tooLarge)
+        assertThrows(IllegalStateException::class.java) { open(spec) }
+        Files.writeString(spec, "# original")
+        val file = open(spec)
+        assertThrows(IllegalStateException::class.java) { file.save(tooLarge) }
+        assertEquals("# original", Files.readString(spec))
+    }
+
+    @Test
     fun theKitDialogSavesItsTextAndCanRestoreTheTemplate() {
-        val spec = temp.newFolder("network-kit").toPath().resolve("spec.yaml")
+        val spec = networkSpec
+        Files.createDirectories(spec.parent)
         Files.writeString(spec, "schemaVersion: \"3\"\n# - example.com\n")
-        SwingUtilities.invokeAndWait {
-            val dialog =
-                SbxKitSpecDialog(
-                    ProjectManager.getInstance().defaultProject,
-                    JPanel(),
-                    spec,
-                    "network-kit/spec.yaml",
-                    template = "schemaVersion: \"3\"\n# template\n",
-                )
-            val editor =
-                SbxKitSpecDialog::class
-                    .java
-                    .getDeclaredField("editor")
-                    .apply { isAccessible = true }
-                    .get(dialog) as EditorTextField
+        ApplicationManager.getApplication().invokeAndWait {
+            val dialog = SbxKitSpecDialog(JPanel(), open(spec))
+            val editor = dialog.preferredFocusedComponent as EditorTextField
             assertEquals("schemaVersion: \"3\"\n# - example.com\n", editor.text)
-            assertEquals("Edit Kit: network-kit", dialog.title)
+            assertEquals("Edit Kit: ${SbxCli.NETWORK_KIT_DIR}", dialog.title)
             val restore =
                 SbxKitSpecDialog::class
                     .java
@@ -208,7 +355,7 @@ class SbxPathCellsTest {
             (restore.single() as Action).actionPerformed(
                 java.awt.event.ActionEvent(editor, java.awt.event.ActionEvent.ACTION_PERFORMED, ""),
             )
-            assertEquals("schemaVersion: \"3\"\n# template\n", editor.text)
+            assertEquals(SbxCli.networkKitTemplateYaml(), editor.text)
             assertEquals(
                 "Nothing is written before Save",
                 "schemaVersion: \"3\"\n# - example.com\n",

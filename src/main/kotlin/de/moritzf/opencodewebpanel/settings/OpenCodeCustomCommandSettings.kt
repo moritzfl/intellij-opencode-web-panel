@@ -27,15 +27,13 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.preview
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
-import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
 import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import java.awt.Font
-import java.nio.file.Files
-import java.nio.file.Path
 import javax.swing.Action
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JComponent
@@ -45,20 +43,14 @@ import javax.swing.event.PopupMenuListener
 
 /** Snapshot of just the fields that determine where OpenCode looks for project commands. */
 internal data class OpenCodeCommandFolder(
-    val workspace: String?,
+    val workspace: OpenCodeSettingsWorkspace?,
     val sandboxCwd: String?,
     val supported: Boolean,
     val shareHostConfig: Boolean = false,
 ) {
     fun resolve(): String? = runCatching {
-        val root = Path.of(workspace?.takeIf { it.isNotBlank() } ?: return null).toRealPath()
-        val relative = Path.of(SbxCli.posixPath(sandboxCwd.orEmpty())).normalize()
-        if (relative.isAbsolute || relative.startsWith("..")) return null
-        root
-            .resolve(relative)
-            .toRealPath()
-            .takeIf { it.startsWith(root) && Files.isDirectory(it) }
-            ?.toString()
+        val root = workspace?.takeIf { it.isCurrent() }?.root ?: return null
+        OpenCodeHostPaths.workingDirectory(root, sandboxCwd)?.toString()
     }
         .getOrNull()
 }
@@ -94,12 +86,12 @@ internal class OpenCodeCustomCommandSettings(
 
     private fun OpenCodeCommandFolder.connected(directory: String): OpenCodeCommandSources? =
         catalog.current()?.takeIf {
-            it.directory.toString() == directory &&
+            workspace?.isCurrent() == true &&
+                it.directory.toString() == directory &&
                 ((sandboxCwd == null && it.sandboxWorkspace == null) ||
                     (sandboxCwd != null &&
                         it.sandboxWorkspace != null &&
-                        it.sandboxWorkspace ==
-                            runCatching { Path.of(workspace!!).toRealPath() }.getOrNull() &&
+                        it.sandboxWorkspace == workspace.root &&
                         (shareHostConfig || it.globalConfig == null)))
         }
 
@@ -171,7 +163,17 @@ internal class OpenCodeCustomCommandSettings(
     }
 
     fun updateFolder() {
-        if (folder == currentFolder()) return
+        val next = currentFolder()
+        val previous = folder
+        if (previous == next) return
+        // An equivalent spelling still needs its own freshness checks, but the reviews belong
+        // to the same physical folder. Refresh revalidates the source and connection as usual.
+        if (
+            next.workspace != null &&
+                previous?.workspace?.root == next.workspace.root &&
+                previous.copy(workspace = next.workspace) == next
+        )
+            return reload()
         val warning =
             if (isModified) "The working directory or runtime changed. Review approvals again."
             else null
