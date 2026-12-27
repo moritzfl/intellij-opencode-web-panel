@@ -91,27 +91,27 @@ internal object SbxOpencodeConfigOverlay {
         return "$scheme://${userInfo}host.docker.internal$port$path$query$fragment"
     }
 
-    /**
-     * The host global config as OpenCode sees it: `config.json`, then `opencode.json`, then
-     * `opencode.jsonc`, deep-merged with later files winning (OpenCode's own load order).
-     */
+    /** Preserve the sandbox overlay's deep merge of readable documents. */
     internal fun readHostConfig(
         jsonPath: Path = hostConfigPath(),
         jsoncPath: Path = hostConfigJsoncPath(),
         legacyPath: Path = hostLegacyConfigPath(),
-    ): String? {
-        var merged: JsonObject? = null
-        for (path in listOf(legacyPath, jsonPath, jsoncPath)) {
-            if (!Files.isRegularFile(path)) continue
+    ): String? =
+        readHostConfigFiles(legacyPath, jsonPath, jsoncPath)
+            .mapNotNull(::parseObject)
+            .reduceOrNull(::deepMerge)
+            ?.toString()
+
+    /** Keep file boundaries: OpenCode 2.x replaces named MCP servers across documents. */
+    internal fun readHostConfigFiles(vararg paths: Path): List<String?> = buildList {
+        for (path in paths) {
+            if (Files.notExists(path)) continue
             val text =
-                runCatching { Files.readString(path) }
-                    .getOrNull()
-                    ?.trim()
-                    ?.takeIf { it.isNotEmpty() } ?: continue
-            val parsed = parseObject(text) ?: continue
-            merged = merged?.let { deepMerge(it, parsed) } ?: parsed
+                if (Files.isRegularFile(path)) runCatching { Files.readString(path) }.getOrNull()
+                else null
+            // Null marks an unreadable file so setup diagnostics cannot report a partial match.
+            if (text == null || text.isNotBlank()) add(text)
         }
-        return merged?.toString()
     }
 
     private fun deepMerge(target: JsonObject, source: JsonObject): JsonObject {

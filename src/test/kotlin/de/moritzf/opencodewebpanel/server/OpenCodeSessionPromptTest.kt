@@ -167,12 +167,14 @@ class OpenCodeSessionPromptTest {
             )
             assertEquals(emptyList<Request>(), requests.toList())
         }
-        withServer(OpenCodeWireProtocol.V2_CLI, promptStatus = 409) { connection, requests ->
-            assertEquals(
-                OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED,
-                start(connection),
-            )
-            assertEquals(listOf("GET", "POST"), requests.map { it.method })
+        for (status in listOf(409, null)) {
+            withServer(OpenCodeWireProtocol.V2_CLI, promptStatus = status) { connection, requests ->
+                assertEquals(
+                    OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED,
+                    start(connection),
+                )
+                assertEquals(listOf("GET", "POST"), requests.map { it.method })
+            }
         }
         withServer(
             OpenCodeWireProtocol.UNKNOWN,
@@ -204,7 +206,7 @@ class OpenCodeSessionPromptTest {
 
     private fun withServer(
         protocol: OpenCodeWireProtocol,
-        promptStatus: Int = 204,
+        promptStatus: Int? = 204,
         connectionModifier: (OpenCodeServerConnection) -> OpenCodeServerConnection = { it },
         sessionModifier: (JsonObject) -> Unit = {},
         test: (OpenCodeServerConnection, List<Request>) -> Unit,
@@ -225,7 +227,7 @@ class OpenCodeSessionPromptTest {
                     body,
                 )
             if (exchange.requestMethod == "POST") {
-                exchange.sendResponseHeaders(promptStatus, -1)
+                if (promptStatus != null) exchange.sendResponseHeaders(promptStatus, -1)
                 exchange.close()
                 return@createContext
             }

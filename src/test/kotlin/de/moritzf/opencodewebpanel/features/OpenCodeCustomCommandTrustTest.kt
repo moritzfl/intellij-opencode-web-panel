@@ -20,25 +20,21 @@ import org.junit.rules.TemporaryFolder
 class OpenCodeCustomCommandTrustTest {
     @get:Rule val temp = TemporaryFolder()
 
-    class FakeHash(private val value: String) {
-        fun asString(): String = value
-    }
-
-    class FakeCommit(private val value: String) {
-        fun getHash() = FakeHash(value)
-    }
-
-    class FakeVcsSelection(private val values: List<String>) {
-        fun getCommits() = values.map(::FakeCommit)
-    }
-
     @Test
-    fun vcsHistoryArgumentsUseOnlySelectedCommitHashes() {
+    fun vcsHistoryArgumentsRequireValidHashesFromOneMatchingRepository() {
+        val root = temp.newFolder("repo")
+        Files.createDirectory(root.toPath().resolve(".git"))
+        val subdirectory = Files.createDirectory(root.toPath().resolve("app")).toString()
+        val other = temp.newFolder("other").path
+        val commits = listOf(root.path to "abc123", root.path to "def456")
         assertEquals(
             "abc123 def456",
-            vcsCustomCommandArguments(FakeVcsSelection(listOf("abc123", "def456"))),
+            vcsCustomCommandArguments(commits, subdirectory),
         )
-        assertNull(vcsCustomCommandArguments(FakeVcsSelection(emptyList())))
+        assertNull(vcsCustomCommandArguments(emptyList(), root.path))
+        assertNull(vcsCustomCommandArguments(commits, other))
+        assertNull(vcsCustomCommandArguments(commits + (other to "abc123"), root.path))
+        assertNull(vcsCustomCommandArguments(commits + (root.path to "bad hash"), root.path))
     }
 
     @Test
@@ -49,13 +45,17 @@ class OpenCodeCustomCommandTrustTest {
         Files.writeString(commands.resolve("ignored.txt"), "ignored")
         Files.createSymbolicLink(commands.resolve("linked.md"), commands.resolve("safe.md"))
         Files.writeString(commands.resolve("large.md"), "x".repeat(64 * 1024 + 1))
+        Files.writeString(commands.resolve("a".repeat(129) + ".md"), "Too long to run")
+        Files.writeString(commands.resolve("blank.md"), " \n")
+        Files.write(commands.resolve("binary.md"), byteArrayOf(0xc3.toByte(), 0x28))
 
         val found = OpenCodeCustomCommandSource.discover(root.toString())
 
         assertEquals(listOf("safe"), found.map { it.name })
+        assertEquals(64, found.single().fingerprint.length)
         assertEquals(
-            OpenCodeCustomCommandSource.fingerprint("Explain $1"),
-            found.single().fingerprint,
+            OpenCodeCustomCommandSource.read(root.toString(), "safe")!!.preview(),
+            found.single(),
         )
         assertNull(OpenCodeCustomCommandSource.read(root.toString(), "../safe"))
         assertNull(OpenCodeCustomCommandSource.read(temp.newFolder("missing").path, "safe"))
@@ -116,19 +116,17 @@ class OpenCodeCustomCommandTrustTest {
     }
 
     @Test
-    fun previewIsHashOnlyAndReportsApprovalStatus() {
+    fun discoveryKeepsOnlyNameFingerprintAndMenuPlacement() {
         val root = temp.root.toPath().toRealPath()
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))
         Files.writeString(commands.resolve("safe.md"), "SAFE SOURCE")
         val command = OpenCodeCustomCommandSource.read(root.toString(), "safe")!!
-        val store = OpenCodeCustomCommandApprovalStore()
-        val preview = command.preview(root.toString()) { store.isApproved(it) }!!
+        val preview = OpenCodeCustomCommandSource.discover(root.toString()).single()
 
+        assertEquals(command.preview(), preview)
         assertEquals("safe", preview.name)
         assertEquals(command.fingerprint, preview.fingerprint)
-        assertFalse(preview.approved)
-        store.approve(command.approval(root.toString())!!)
-        assertTrue(command.preview(root.toString()) { store.isApproved(it) }!!.approved)
+        assertFalse(preview.toString().contains("SAFE SOURCE"))
     }
 
     @Test
@@ -157,6 +155,8 @@ class OpenCodeCustomCommandTrustTest {
 
         store.approve(approval)
         assertTrue(store.isApproved(approval))
+        assertEquals(listOf(approval), store.approvedAt(approval.locationKey))
+        assertTrue(store.approvedAt("c".repeat(64)).isEmpty())
         val snapshot = store.state
         assertEquals(mapOf(approval.key to approval.fingerprint), snapshot.approvals)
         assertFalse(store.isApproved(approval.copy(fingerprint = "b".repeat(64))))

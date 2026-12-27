@@ -101,6 +101,24 @@ internal object OpenCodeSessionApi {
         return parseSessionInfo(body)?.takeIf { it.id == sessionID }
     }
 
+    /** Direct prompts and commands must target the displayed project and working directory. */
+    fun verifiedLocation(
+        connection: OpenCodeServerConnection,
+        info: OpenCodeSessionInfo?,
+        directory: String,
+        sameDirectory: (String, String) -> Boolean,
+    ): Boolean {
+        val sessionDirectory = info?.directory?.takeIf { it.isNotBlank() } ?: return false
+        if (!sameDirectory(sessionDirectory, directory)) return false
+        if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI)
+            return connection.wireProtocol == OpenCodeWireProtocol.V1_18 ||
+                connection.wireProtocol == OpenCodeWireProtocol.V1_18_EMBEDDED_V2
+        val location = connection.locationDirectory ?: return false
+        if (!sameDirectory(sessionDirectory, location)) return false
+        val projectID = info.projectID?.takeIf { it.isNotBlank() && it != "global" } ?: return false
+        return connection.projectID == null || projectID == connection.projectID
+    }
+
     fun fetchSessionChildren(
         serverUrl: String,
         basicAuthHeader: String,

@@ -87,7 +87,7 @@ class SharedOpenCodeServerManager(
     private var authServerUrl: String? = null
     private var authServerPassword: String? = null
     private var serverVersion: String? = null
-    private var locationDirectory: String? = null
+    private var location: OpenCodeServerProtocol.ServerLocation? = null
     private val warnings = OpenCodeBackendWarnings()
     private var wireProtocol = OpenCodeWireProtocol.UNKNOWN
     private var serverGeneration = 0L
@@ -299,7 +299,9 @@ class SharedOpenCodeServerManager(
                 wireProtocol,
                 serverGeneration,
                 serverGenerationStartedAtMillis,
-                locationDirectory,
+                location?.directory,
+                location?.projectID,
+                location?.projectRoot,
             )
         }
 
@@ -344,7 +346,7 @@ class SharedOpenCodeServerManager(
             if (target.sameProcess(getConnection())) {
                 serverVersion = resolved.version
                 wireProtocol = resolved.wireProtocol
-                locationDirectory = resolved.locationDirectory
+                location = resolved.location
             }
         }
     }
@@ -446,7 +448,7 @@ class SharedOpenCodeServerManager(
         serverUrl = null
         serverPassword = null
         serverVersion = null
-        locationDirectory = null
+        location = null
         wireProtocol = OpenCodeWireProtocol.UNKNOWN
         consecutiveStartFailures = 0
         nextStartAllowedAtMillis = 0L
@@ -1079,7 +1081,7 @@ class SharedOpenCodeServerManager(
                 serverUrl = null
                 serverPassword = null
                 serverVersion = null
-                locationDirectory = null
+                location = null
                 wireProtocol = OpenCodeWireProtocol.UNKNOWN
                 detached
             }
@@ -1158,7 +1160,7 @@ class SharedOpenCodeServerManager(
             serverUrl = null
             serverPassword = null
             serverVersion = null
-            locationDirectory = null
+            location = null
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
             serverProcessDescendants = emptyList()
         }

@@ -9,6 +9,8 @@ import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerWaitResult
 import de.moritzf.opencodewebpanel.server.IntellijMcpTestRuntime
 import de.moritzf.opencodewebpanel.server.IntellijMcpTransport
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetup
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import java.io.BufferedReader
 import java.net.HttpURLConnection
@@ -39,6 +41,13 @@ class IntellijMcpTransportLiveTest {
             IntellijMcpTransport.STREAMABLE_HTTP,
             status.transportFor(SbxOpenCodeVersion.V2),
         )
+        val setup =
+            OpenCodeHostMcpSetup.evaluate(
+                status,
+                listOf("""{"mcp":{"servers":{"idea":{"type":"remote","url":"$url"}}}}"""),
+            )
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("2.6.7").entry)
+        assertEquals(url, setup.forHostVersion("1.18.0").endpoint)
         verifyStreamableHttp(url!!)
     }
 
@@ -49,6 +58,13 @@ class IntellijMcpTransportLiveTest {
         assumeTrue("SSE endpoint is unavailable on this IDE", url != null)
         assertEquals(IntellijMcpTransport.SSE, status.transportFor(SbxOpenCodeVersion.V1))
         assertEquals(null, status.transportFor(SbxOpenCodeVersion.V2))
+        val setup =
+            OpenCodeHostMcpSetup.evaluate(
+                status,
+                listOf("""{"mcp":{"idea":{"type":"remote","url":"$url"}}}"""),
+            )
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("1.18.0").entry)
+        assertEquals(null, setup.forHostVersion("2.6.7").endpoint)
         verifyLegacySse(url!!)
     }
 

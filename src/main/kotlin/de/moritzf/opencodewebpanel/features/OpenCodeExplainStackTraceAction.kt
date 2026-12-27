@@ -4,33 +4,69 @@ import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.vfs.VirtualFile
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 
-/** Explains an explicitly selected JVM stack trace in the verified displayed conversation. */
-internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
-    private val kind = OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE
+/** Documentation and source examples should never offer a runtime diagnostic action. */
+internal fun VirtualFile.isOpenCodeDiagnosticFile(text: String): Boolean =
+    when (extension?.lowercase()) {
+        "log",
+        "out",
+        "err",
+        "trace",
+        "stacktrace",
+        "dump" -> true
+        "txt",
+        null ->
+            !nameWithoutExtension.equals("readme", ignoreCase = true) &&
+                text.lineSequence().any(::isOpenCodeStackFrame)
+        else -> false
+    }
 
+internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        fun notify(message: String) = notifyOpenCodeDirectPrompt(project, kind, message)
-        if (!TrustedProjects.isProjectTrusted(project)) {
-            notify("${kind.actionName} requires a trusted IDE project. Nothing was sent.")
-            return
+        val text = traceContext(e) ?: return
+        explainOpenCodeStackTrace(project, text)
+    }
+
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabledAndVisible =
+            e.project?.let(TrustedProjects::isProjectTrusted) == true &&
+                traceContext(e)?.let {
+                    buildOpenCodeExplainStackTraceContext(it) is OpenCodeExplanation.Ready
+                } == true
+    }
+
+    private fun traceContext(e: AnActionEvent): String? {
+        val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
+        if (editor.isDisposed || editor.project != e.project) return null
+        // The console popup and Find Action are keyboard alternatives to the painted link.
+        // Never fall back to the caret when a selection is invalid or too large.
+        if (editor.editorKind == EditorKind.CONSOLE && !editor.selectionModel.hasSelection()) {
+            if (editor.caretModel.caretCount != 1) return null
+            val document = editor.document
+            if (document.lineCount < 2) return null
+            val line = document.getLineNumber(editor.caretModel.offset)
+            return document.openCodeTraceAt(document.getLineEndOffset(line))
         }
-        val editor = e.getData(CommonDataKeys.EDITOR) ?: return
-        val selection = editor.selectionModel
-        val selectionLength = selection.selectionEnd - selection.selectionStart
-        if (selectionLength > OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS) {
-            notify(OpenCodeExplainStackTraceContextError.SELECTION_TOO_LARGE.message())
-            return
-        }
-        if (selectionLength <= 0) {
-            notify(OpenCodeExplainStackTraceContextError.EMPTY_SELECTION.message())
-            return
-        }
-        val selectedText = selection.selectedText
+        val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS) ?: return null
+        if (
+            editor.editorKind != EditorKind.CONSOLE &&
+                e.openCodeEditorFile(editor)?.isOpenCodeDiagnosticFile(text) != true
+        )
+            return null
+        return text
+    }
+
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+}
+
+internal fun explainOpenCodeStackTrace(project: Project, text: String) {
+    explainWithOpenCode(project, OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE, { it.message() }) {
         val roots = buildList {
             project.basePath?.let(::add)
             OpenCodeProjectSettingsState.getInstance(project)
@@ -38,71 +74,24 @@ internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
                 ?.let(::add)
             runCatching { System.getProperty("user.home") }.getOrNull()?.let(::add)
         }
-        val service = OpenCodeDirectPromptService.getInstance(project)
-        val target = service.captureTarget()
-        if (target == null) {
-            activateOpenCodePanel(project)
-            notify(
-                "The conversation target is unavailable or changed. Open the current project conversation and try again. No prompt was sent.",
-            )
-            return
-        }
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val result =
-                buildOpenCodeExplainStackTraceContext(
-                    selectedText,
-                    resolveOpenCodeStackTraceRedactions(roots),
-                )
-            ApplicationManager.getApplication().invokeLater {
-                if (project.isDisposed) return@invokeLater
-                when (result) {
-                    is OpenCodeExplainStackTraceContextResult.Ready -> {
-                        val accepted =
-                            service.send(
-                                OpenCodeDirectPromptRequest(result.context.prompt, kind, target),
-                            )
-                        activateOpenCodePanel(project)
-                        if (!accepted) {
-                            notify(
-                                "The conversation target is unavailable or changed. Open the current project conversation and try again. No prompt was sent.",
-                            )
-                        }
-                    }
-                    is OpenCodeExplainStackTraceContextResult.Failed ->
-                        notify(result.error.message())
-                }
-            }
-        }
+        buildOpenCodeExplainStackTraceContext(text, resolveOpenCodeStackTraceRedactions(roots))
     }
-
-    override fun update(e: AnActionEvent) {
-        e.presentation.isEnabledAndVisible =
-            e.project != null &&
-                e.getData(CommonDataKeys.EDITOR)?.let {
-                    hasSelectionForDirectPrompt(
-                        it,
-                        OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS,
-                    )
-                } == true
-    }
-
-    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
-
-    private fun OpenCodeExplainStackTraceContextError.message(): String =
-        when (this) {
-            OpenCodeExplainStackTraceContextError.EMPTY_SELECTION ->
-                "Select a JVM stack trace to explain. Nothing was sent."
-            OpenCodeExplainStackTraceContextError.SELECTION_TOO_LARGE ->
-                "The stack trace exceeds $OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS characters. Select a smaller region; nothing was sent."
-            OpenCodeExplainStackTraceContextError.LINE_TOO_LONG ->
-                "A stack trace line exceeds 4,000 characters. Select a smaller region; nothing was sent."
-            OpenCodeExplainStackTraceContextError.NO_STACK_FRAMES ->
-                "No JVM stack frames were found in the selection. Nothing was sent."
-            OpenCodeExplainStackTraceContextError.TOO_MANY_FRAMES ->
-                "The stack trace exceeds 80 frames. Select the relevant frames; nothing was sent."
-            OpenCodeExplainStackTraceContextError.INVALID_STACK_TRACE ->
-                "The selected stack trace has an unsupported format. Nothing was sent."
-            OpenCodeExplainStackTraceContextError.PROMPT_TOO_LARGE ->
-                "The normalized stack trace exceeds the prompt limit. Select fewer frames; nothing was sent."
-        }
 }
+
+private fun OpenCodeExplainStackTraceContextError.message(): String =
+    when (this) {
+        OpenCodeExplainStackTraceContextError.EMPTY_SELECTION ->
+            "Select a JVM stack trace to explain. Nothing was sent."
+        OpenCodeExplainStackTraceContextError.SELECTION_TOO_LARGE ->
+            "The stack trace exceeds $OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS characters. Select a smaller region; nothing was sent."
+        OpenCodeExplainStackTraceContextError.LINE_TOO_LONG ->
+            "A stack trace line exceeds 4,000 characters. Select a smaller region; nothing was sent."
+        OpenCodeExplainStackTraceContextError.NO_STACK_FRAMES ->
+            "No JVM stack frames were found in the selection. Nothing was sent."
+        OpenCodeExplainStackTraceContextError.TOO_MANY_FRAMES ->
+            "The stack trace exceeds 80 frames. Select the relevant frames; nothing was sent."
+        OpenCodeExplainStackTraceContextError.INVALID_STACK_TRACE ->
+            "The stack trace has an unsupported format. Nothing was sent."
+        OpenCodeExplainStackTraceContextError.PROMPT_TOO_LARGE ->
+            "The normalized stack trace exceeds the prompt limit. Select fewer frames; nothing was sent."
+    }

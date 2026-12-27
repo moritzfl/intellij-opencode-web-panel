@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.ide.trustedProjects.TrustedProjectsLocator
 import com.intellij.mock.MockProject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
@@ -8,15 +9,19 @@ import com.intellij.openapi.fileChooser.PathChooserDialog
 import com.intellij.openapi.fileChooser.impl.FileChooserFactoryImpl
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
+import com.intellij.testFramework.ExtensionTestUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
+import com.intellij.ui.UiInterceptors
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.table.TableView
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
@@ -28,6 +33,9 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
+import de.moritzf.opencodewebpanel.server.OpenCodeCommandTestServer
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
@@ -42,8 +50,8 @@ import java.awt.event.ActionEvent
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.AbstractButton
-import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JTextArea
 import javax.swing.JTextField
 import javax.swing.SwingUtilities
 import org.junit.After
@@ -72,6 +80,7 @@ class OpenCodeProjectSettingsConfigurableTest {
     private val projectSettings =
         OpenCodeProjectSettingsState().apply { portImportedFromApplication = true }
     private val registry = OpenCodeServerBackendRegistry()
+    @Volatile private var commandServer: OpenCodeCommandTestServer? = null
     private lateinit var project: MockProject
     private lateinit var configurable: OpenCodeProjectSettingsConfigurable
     private var restarts = 0
@@ -80,7 +89,18 @@ class OpenCodeProjectSettingsConfigurableTest {
     @Before
     fun setUp() {
         val app = ApplicationManager.getApplication()
+        // MockProject has no Gradle or Maven services for the IDE's project root locators.
+        ExtensionTestUtil.maskExtensions(
+            TrustedProjectsLocator.EP_NAME,
+            emptyList(),
+            disposable.disposable,
+        )
         app.replaceService(OpenCodeSettingsState::class.java, appSettings, disposable.disposable)
+        app.replaceService(
+            OpenCodeCustomCommandApprovalStore::class.java,
+            OpenCodeCustomCommandApprovalStore(),
+            disposable.disposable,
+        )
         app.replaceService(
             OpenCodeServerBackendRegistry::class.java,
             registry,
@@ -96,7 +116,10 @@ class OpenCodeProjectSettingsConfigurableTest {
                 override fun getBasePath(): String = temp.root.toPath().toRealPath().toString()
             }
         project.registerService(OpenCodeProjectSettingsState::class.java, projectSettings)
-        val runtime = OpenCodeProjectRuntime(project)
+        val runtime =
+            OpenCodeProjectRuntime(project, { checkNotNull(commandServer).global }) {
+                commandServer?.backend ?: registry.backendFor(project)
+            }
         project.registerService(OpenCodeProjectRuntime::class.java, runtime)
         runtime.bindPanelRestart(disposable.disposable) {
             restarts++
@@ -126,6 +149,41 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun commandReviewAndRevocationStaySeparateAtNarrowWidths() {
+        val directory = temp.root.toPath().toRealPath().toString()
+        val name = "a".repeat(OpenCodeCustomCommandSource.MAX_NAME_CHARS)
+        val commands = Files.createDirectories(Path.of(directory).resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("$name.md"), "Review the changes")
+        val command = OpenCodeCustomCommandSource.read(directory, name)!!
+        OpenCodeCustomCommandApprovalStore.getInstance().approve(command.approval(directory)!!)
+        ApplicationManager.getApplication().invokeAndWait {
+            val panel = configurable.createComponent()
+            val ui = awaitCommands()
+            assertTrue(ui.review.isVisible && ui.revoke.isVisible)
+            assertTrue(ui.status.detail.text.contains("/$name"))
+            for (width in listOf(820, 550)) {
+                panel.setSize(width, panel.preferredSize.height)
+                layoutTree(panel)
+                val review =
+                    SwingUtilities.convertRectangle(ui.review.parent, ui.review.bounds, panel)
+                val revoke =
+                    SwingUtilities.convertRectangle(ui.revoke.parent, ui.revoke.bounds, panel)
+                assertTrue(ui.names.width > 0 && review.width > 0 && revoke.width > 0)
+                assertFalse(review.intersects(revoke))
+                assertTrue(revoke.maxX <= width)
+            }
+        }
+    }
+
+    private fun layoutTree(component: java.awt.Container) {
+        component.doLayout()
+        component.components
+            .filterIsInstance<java.awt.Container>()
+            .filter { it.isVisible }
+            .forEach(::layoutTree)
+    }
+
+    @Test
     fun expandedSandboxFormDoesNotGrowOnRepeatedLayout() {
         SwingUtilities.invokeAndWait {
             val panel = configurable.createComponent()
@@ -133,13 +191,6 @@ class OpenCodeProjectSettingsConfigurableTest {
             field<com.intellij.ui.dsl.builder.CollapsibleRow>("resourcesGroup").expanded = true
             configurable.isModified()
             val viewport = javax.swing.JViewport().apply { view = panel }
-            fun layoutTree(component: java.awt.Container) {
-                component.doLayout()
-                component.components
-                    .filterIsInstance<java.awt.Container>()
-                    .filter { it.isVisible }
-                    .forEach(::layoutTree)
-            }
             for (width in listOf(940, 760, 600)) {
                 viewport.setSize(width, 600)
                 val widths =
@@ -159,13 +210,20 @@ class OpenCodeProjectSettingsConfigurableTest {
         SwingUtilities.invokeAndWait {
             val command =
                 ApprovedCustomCommand(
-                    "review",
-                    "a".repeat(64),
                     OpenCodeCustomCommandApproval("b".repeat(64), "review", "a".repeat(64)),
+                    "editor",
+                    OpenCodeCommandOrigin(Path.of("review.md"), false),
                 )
-            val dialog = OpenCodeRunCustomCommandDialog(project, listOf(command))
+            val text = "val a = 1\n\tval b = 2\n\n// third line\n"
+            val dialog = OpenCodeRunCustomCommandDialog(project, listOf(command), text)
             try {
                 assertTrue(dialog.isModal)
+                assertEquals(text, dialog.arguments())
+                assertEquals(command, dialog.selected())
+                val field = dialog.preferredFocusedComponent as javax.swing.JTextArea
+                assertEquals("Arguments", field.accessibleContext.accessibleName)
+                field.append("next line\nfinal line")
+                assertEquals(text + "next line\nfinal line", dialog.arguments())
             } finally {
                 dialog.disposeIfNeeded()
             }
@@ -173,36 +231,469 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
-    fun customCommandPreviewShowsHashPlacementAndApprovesExplicitly() {
+    fun customCommandsReviewOnlyTheDisplayedRevisionAndDeferChangesUntilApply() {
         val root = temp.root.toPath().toRealPath()
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))
-        Files.writeString(commands.resolve("review.md"), "PRIVATE SOURCE $1")
-        SwingUtilities.invokeAndWait {
+        val source = "PRIVATE SOURCE $1\n\n<example>\n"
+        Files.writeString(commands.resolve("review.md"), source)
+        Files.writeString(commands.resolve("another.md"), "Unrelated")
+        Files.writeString(commands.resolve("hidden.md"), "Hidden")
+        Files.writeString(commands.resolve("hidden.ocwp.json"), """{"hidden":true}""")
+        Files.writeString(commands.resolve("unused.md"), "Unused")
+        Files.writeString(commands.resolve("unused.ocwp.json"), """{"contexts":[]}""")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        val approval =
+            OpenCodeCustomCommandSource.read(root.toString(), "review")!!.approval(
+                root.toString(),
+            )!!
+        ApplicationManager.getApplication().invokeAndWait {
             val panel = configurable.createComponent()
-            field<JButton>("customCommandApproveButton").isEnabled = true
+            val ui = awaitCommands()
+            assertEquals(2, ui.names.itemCount)
+            assertTrue(SwingUtilities.isDescendingFrom(ui.review, panel))
+            assertEquals("0 of 2 approved for IDE menus", ui.status.summary.text)
+            ui.names.selectedItem = "/review"
+            val detail = ui.status.detail.text
+            assertTrue(detail.contains("/review") && detail.contains(approval.fingerprint.take(12)))
+            assertTrue(detail.contains("Tools, Editor, VCS Log"))
+            assertFalse(detail.contains("PRIVATE SOURCE"))
+            assertFalse(ui.revoke.isVisible)
+            assertFalse(configurable.isModified())
+            assertEquals(source, reviewCommand(DialogWrapper.CANCEL_EXIT_CODE))
+            assertFalse(configurable.isModified())
+            assertEquals(source, reviewCommand())
+            assertTrue(configurable.isModified())
+            assertTrue(ui.revoke.isVisible)
+            assertEquals("Undo Approval", ui.revoke.text)
+            ui.revoke.doClick()
+            assertFalse(configurable.isModified())
+            assertFalse(ui.revoke.isVisible)
+            assertEquals(source, reviewCommand())
+            assertFalse(store.isApproved(approval))
             configurable.reset()
-            val status =
-                field<de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine>("customCommandStatus")
-            assertEquals("1 of 1 project commands need approval", status.summary.text)
-            val label = status.detail
-            assertTrue(label.text.contains("review"))
-            assertTrue(label.text.contains("·") && label.text.contains("…"))
-            assertTrue(label.text.contains("IDE: everywhere"))
-            assertFalse(label.text.contains("PRIVATE SOURCE"))
+            awaitCommands()
+            assertFalse(configurable.isModified())
+            assertFalse(ui.revoke.isVisible)
+            assertEquals(source, reviewCommand())
+            Files.writeString(commands.resolve("new.md"), "New command")
+            configurable.apply()
+            awaitCommands()
+            assertEquals(listOf(approval), store.approvedAt(approval.locationKey))
+            assertFalse(configurable.isModified())
+            assertEquals("1 of 3 approved for IDE menus", ui.status.summary.text)
+            assertFalse(Files.exists(root.resolve("opencode-sbx")))
+            assertEquals(0, restarts)
+            assertEquals(0, reloads)
+            assertEquals("Revoke Approval", ui.revoke.text)
+            ui.revoke.doClick()
+            assertTrue(store.isApproved(approval))
+            assertTrue(configurable.isModified())
+            assertEquals("Undo Revocation", ui.revoke.text)
+            ui.revoke.doClick()
+            assertFalse(configurable.isModified())
+            ui.revoke.doClick()
+            configurable.reset()
+            awaitCommands()
+            assertTrue(ui.revoke.isVisible)
+            Files.delete(commands.resolve("review.md"))
+            ui.refresh.doClick()
+            awaitCommands()
+            assertFalse(ui.review.isVisible)
+            assertTrue(ui.revoke.isVisible)
+            ui.revoke.doClick()
+            configurable.apply()
+            awaitCommands()
+            assertFalse(store.isApproved(approval))
+            assertEquals(2, ui.names.itemCount)
+        }
+    }
 
-            field<JButton>("customCommandApproveButton").doClick()
-            assertEquals("All project commands are approved", status.summary.text)
-            val command = OpenCodeCustomCommandSource.read(root.toString(), "review")!!
-            val approval = command.approval(root.toString())!!
-            assertTrue(OpenCodeCustomCommandApprovalStore.getInstance().isApproved(approval))
-            assertFalse(field<JButton>("customCommandApproveButton").isEnabled)
-            assertTrue(
-                SwingUtilities.isDescendingFrom(
-                    field<JButton>("customCommandApproveButton"),
-                    panel,
-                ),
+    @Test
+    fun connectedCommandsUseTheRegistryThroughStartupAndRecheckGlobalOverridesWhenApplying() {
+        val directory = temp.root.toPath().toRealPath()
+        val local = directory.resolve(".opencode")
+        val commands = Files.createDirectories(local.resolve("commands"))
+        Files.writeString(commands.resolve("unregistered.md"), "Unregistered")
+        OpenCodeCommandTestServer(directory).use { server ->
+            val global = Files.createDirectories(server.global.resolve("commands/team"))
+            Files.writeString(global.resolve("audit.md"), "Global revision")
+            server.config =
+                com.google.gson.JsonArray().apply {
+                    add(server.folder(server.global))
+                    add(server.document(local.resolve("opencode.jsonc"), "json", "JSON revision"))
+                    add(server.folder(local))
+                }
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            server.beforeGet = { path ->
+                if (path == "/api/command") {
+                    server.registry =
+                        when (calls.incrementAndGet()) {
+                            1 -> emptyMap()
+                            2 -> mapOf("init" to "built-in")
+                            else ->
+                                mapOf("init" to "built-in", "team/audit" to null, "json" to null)
+                        }
+                }
+            }
+            commandServer = server
+            ApplicationManager.getApplication().invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                assertEquals(2, ui.names.itemCount)
+                assertTrue(calls.get() >= 3)
+                ui.names.selectedItem = "/team/audit"
+                assertTrue(ui.status.detail.text.contains("Global"))
+                assertFalse(ui.status.detail.text.contains("Global revision"))
+                assertEquals("Global revision", reviewCommand())
+                // Identical text at a different origin must still invalidate pending approval.
+                Files.writeString(
+                    Files.createDirectories(commands.resolve("team")).resolve("audit.md"),
+                    "Global revision",
+                )
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                awaitCommands()
+                assertTrue(ui.status.detail.text.contains("Project"))
+                assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                ui.names.selectedItem = "/json"
+                val source = reviewCommand()
+                assertTrue(source.contains("JSON revision"))
+                assertFalse(source.contains("private configuration"))
+                server.connection = server.connection.copy(generation = 2)
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                awaitCommands()
+                assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                assertEquals(source, reviewCommand())
+                configurable.apply()
+                awaitCommands()
+                assertTrue(ui.revoke.isVisible)
+                assertEquals(0, restarts)
+                assertEquals(0, reloads)
+                assertFalse(Files.exists(directory.resolve("opencode-sbx")))
+            }
+        }
+    }
+
+    @Test
+    fun connectedCommandsRecoverMissingApprovalsAndRefreshAfterReviewAndReconnect() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        for (name in listOf("review", "more", "third")) Files.writeString(
+            commands.resolve("$name.md"),
+            "Use $name",
+        )
+        val command = OpenCodeCustomCommandSource.read(directory.toString(), "review")!!
+        OpenCodeCustomCommandApprovalStore.getInstance()
+            .approve(command.approval(directory.toString())!!)
+        OpenCodeCommandTestServer(directory).use { server ->
+            commandServer = server
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            server.beforeGet = { path ->
+                if (path == "/api/command") {
+                    when (reads.incrementAndGet()) {
+                        1 -> server.registry = mapOf("more" to null)
+                        2 -> server.registry = mapOf("more" to null, "review" to null)
+                    }
+                }
+            }
+            val app = ApplicationManager.getApplication()
+            app.invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "partially loaded registry with an existing approval",
+                    { ui.status.summary.text == "1 of 2 approved for IDE menus" },
+                    5,
+                )
+                ui.names.selectedItem = "/more"
+                val events = app.messageBus.syncPublisher(OpenCodeGlobalEventListener.TOPIC)
+                assertEquals(
+                    "Use more",
+                    reviewCommand(DialogWrapper.CANCEL_EXIT_CODE) {
+                        server.registry = server.registry + ("third" to null)
+                        events.eventReceived(
+                            OpenCodeGlobalEvent(
+                                directory.toString(),
+                                "command.updated",
+                                "id",
+                                com.google.gson.JsonObject(),
+                            ),
+                        )
+                        com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+                    },
+                )
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "command added during review",
+                    { ui.names.itemCount == 3 },
+                    5,
+                )
+                assertEquals("/more", ui.names.selectedItem)
+                assertFalse(ui.isModified)
+                server.registry = server.registry - "third"
+                events.connected(server.backendId)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "reconnected registry",
+                    { ui.names.itemCount == 2 },
+                    5,
+                )
+                assertEquals("/more", ui.names.selectedItem)
+            }
+        }
+    }
+
+    @Test
+    fun backgroundRefreshKeepsTheChooserAndHonorsSelectionMadeDuringTheRead() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        for (name in listOf("first", "second", "third")) {
+            Files.writeString(commands.resolve("$name.md"), "Use $name")
+        }
+        OpenCodeCommandTestServer(directory).use { server ->
+            commandServer = server
+            server.registry = mapOf("first" to null, "second" to null)
+            val app = ApplicationManager.getApplication()
+            app.invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                val started = java.util.concurrent.CountDownLatch(1)
+                val resume = java.util.concurrent.CountDownLatch(1)
+                server.beforeGet = { path ->
+                    if (path == "/api/config") {
+                        started.countDown()
+                        resume.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+                server.registry = server.registry + ("third" to null)
+                try {
+                    app.messageBus
+                        .syncPublisher(OpenCodeGlobalEventListener.TOPIC)
+                        .connected(server.backendId)
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "connected refresh",
+                        { started.count == 0L },
+                        5,
+                    )
+                    assertTrue(ui.names.isVisible && ui.review.isVisible)
+                    ui.names.selectedItem = "/second"
+                } finally {
+                    resume.countDown()
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "new command",
+                    { ui.names.itemCount == 3 },
+                    5,
+                )
+                assertEquals("/second", ui.names.selectedItem)
+                assertEquals("Use second", reviewCommand())
+                assertTrue(ui.isModified)
+                server.registry = server.registry - "third"
+                app.messageBus
+                    .syncPublisher(OpenCodeGlobalEventListener.TOPIC)
+                    .connected(server.backendId)
+                com.intellij.util.ui.UIUtil.dispatchAllInvocationEvents()
+                ui.revoke.doClick()
+                assertFalse(ui.isModified)
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "removed command",
+                    { ui.names.itemCount == 2 },
+                    5,
+                )
+                assertEquals("/second", ui.names.selectedItem)
+            }
+        }
+    }
+
+    @Test
+    fun unverifiableConnectionNeverFallsBackToLocalCommandsOrSavesOfflineApprovals() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "Offline")
+        OpenCodeCommandTestServer(directory).use { server ->
+            server.connection =
+                server.connection.copy(locationDirectory = directory.parent.toString())
+            ApplicationManager.getApplication().invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                assertEquals("Offline", reviewCommand())
+                commandServer = server
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                awaitCommands()
+                assertTrue(ui.status.summary.text.contains("Could not load"))
+                assertFalse(ui.names.isVisible || ui.review.isVisible)
+                assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                assertTrue(server.requests.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun commandEventsRespectLocationAndFailedDiscoveryStillAllowsRevokingApprovals() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "Review")
+        Files.writeString(commands.resolve("other.md"), "Second")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        val command = OpenCodeCustomCommandSource.read(directory.toString(), "review")!!
+        store.approve(command.approval(directory.toString())!!)
+        OpenCodeCommandTestServer(directory).use { server ->
+            commandServer = server
+            val app = ApplicationManager.getApplication()
+            fun fire(location: String, type: String) {
+                app.messageBus
+                    .syncPublisher(OpenCodeGlobalEventListener.TOPIC)
+                    .eventReceived(
+                        OpenCodeGlobalEvent(location, type, "id", com.google.gson.JsonObject()),
+                    )
+            }
+            app.invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                assertEquals(1, ui.names.itemCount)
+                assertTrue(ui.revoke.isVisible)
+                server.registry = mapOf("review" to null, "other" to null)
+                fire(directory.parent.toString(), "command.updated")
+                assertEquals(1, ui.names.itemCount)
+                fire(directory.toString(), "command.updated")
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "registered command update",
+                    { ui.names.itemCount == 2 },
+                    5,
+                )
+                assertEquals("/review", ui.names.selectedItem)
+                server.unavailable = true
+                fire(directory.toString(), "config.updated")
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "config unavailable",
+                    { ui.status.summary.text.contains("Could not load") },
+                    5,
+                )
+                assertFalse(ui.review.isVisible)
+                assertTrue(ui.revoke.isVisible)
+                assertEquals(1, ui.names.itemCount)
+                ui.revoke.doClick()
+                configurable.apply()
+                awaitCommands()
+                assertFalse(store.hasApprovals())
+                assertFalse(ui.names.isVisible)
+            }
+        }
+    }
+
+    @Test
+    fun changedSourceOrPlacementRequiresFreshReview() {
+        val commands = Files.createDirectories(temp.root.toPath().resolve(".opencode/commands"))
+        val file = Files.writeString(commands.resolve("audit.md"), "First revision")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val ui = awaitCommands()
+            Files.writeString(file, "Second revision")
+            ui.review.doClick()
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Stale preview must refresh without opening a dialog",
+                { ui.status.summary.text.contains("changed") },
+                5,
+            )
+            assertFalse(configurable.isModified())
+            assertEquals("Second revision", reviewCommand())
+            Files.writeString(file, "Third revision")
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            awaitCommands()
+            assertFalse(store.hasApprovals())
+            assertEquals("Third revision", reviewCommand())
+            Files.writeString(commands.resolve("audit.ocwp.json"), """{"contexts":["tools"]}""")
+            ui.refresh.doClick()
+            awaitCommands()
+            assertFalse(configurable.isModified())
+            assertTrue(ui.status.summary.text.contains("changed"))
+            assertEquals("Third revision", reviewCommand())
+            Files.writeString(commands.resolve("audit.ocwp.json"), """{"hidden":true}""")
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            awaitCommands()
+            assertFalse(store.hasApprovals())
+            assertFalse(ui.names.isVisible || ui.review.isVisible || ui.revoke.isVisible)
+            assertTrue(ui.status.summary.text.contains("No commands"))
+        }
+    }
+
+    @Test
+    fun customCommandsFollowTheSandboxWorkingDirectoryAndDiscardStaleResults() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        val nested = Files.createDirectories(root.resolve("app/.opencode/commands"))
+        Files.writeString(commands.resolve("host.md"), "Host")
+        Files.writeString(nested.resolve("guest.md"), "Guest")
+        val outside = temp.newFolder("outside").toPath()
+        val workspace = root.resolve("app")
+        Files.createSymbolicLink(workspace.resolve("escape"), outside)
+        assertNull(OpenCodeCommandFolder(workspace.toString(), "escape", true).resolve())
+        assertNull(OpenCodeCommandFolder(workspace.toString(), "../", true).resolve())
+        SwingUtilities.invokeAndWait {
+            configurable.createComponent()
+            val ui = awaitCommands()
+            assertEquals("/host", ui.names.selectedItem)
+            assertEquals("Host", reviewCommand())
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            field<AbstractButton>("sbxOpenCodeV1RadioButton").isSelected = true
+            awaitCommands()
+            assertTrue(ui.status.summary.text.contains("OpenCode 2.x"))
+            assertFalse(ui.review.isVisible)
+            assertFalse(ui.isModified)
+            field<AbstractButton>("sbxOpenCodeV2RadioButton").isSelected = true
+            val field = field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField")
+            field.text = "missing"
+            field.text = "app"
+            awaitCommands()
+            assertEquals("/guest", ui.names.selectedItem)
+            assertEquals("Guest", reviewCommand())
+            assertTrue(ui.isModified)
+            field.text = "../"
+            awaitCommands()
+            assertFalse(ui.review.isVisible)
+            assertFalse(ui.isModified)
+            assertTrue(ui.status.summary.text.contains("working directory"))
+            field.text = "app"
+            field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
+            awaitCommands()
+            assertEquals("/host", ui.names.selectedItem)
+            assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+        }
+    }
+
+    private fun awaitCommands(): OpenCodeCustomCommandSettings =
+        configurable.customCommands.also { ui ->
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for command preview",
+                { ui.refresh.isEnabled },
+                5,
             )
         }
+
+    private fun reviewCommand(
+        exit: Int = DialogWrapper.OK_EXIT_CODE,
+        duringReview: () -> Unit = {},
+    ): String {
+        var source: String? = null
+        UiInterceptors.register(
+            object :
+                UiInterceptors.UiInterceptor<OpenCodeCommandReviewDialog>(
+                    OpenCodeCommandReviewDialog::class.java,
+                ) {
+                override fun doIntercept(dialog: OpenCodeCommandReviewDialog) {
+                    val text = dialog.preferredFocusedComponent as JTextArea
+                    assertFalse(text.isEditable)
+                    source = text.text
+                    duringReview()
+                    dialog.close(exit)
+                }
+            },
+        )
+        configurable.customCommands.review.doClick()
+        PlatformTestUtil.waitWithEventsDispatching(
+            "Waiting for command source",
+            { source != null },
+            5,
+        )
+        return checkNotNull(source)
     }
 
     @Test

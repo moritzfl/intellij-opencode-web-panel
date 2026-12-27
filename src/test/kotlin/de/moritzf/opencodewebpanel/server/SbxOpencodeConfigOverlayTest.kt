@@ -274,7 +274,7 @@ class SbxOpencodeConfigOverlayTest {
                 root.resolve("config.json"),
                 """{"mcp":{"legacy":{"type":"remote","url":"http://localhost:2222/mcp"}}}""",
             )
-            // OpenCode merges config.json, opencode.json, opencode.jsonc; later files win.
+            // The sandbox overlay merges all three files; later files win.
             val merged =
                 SbxOpencodeConfigOverlay.buildContent(
                     shareHostConfig = true,
@@ -289,6 +289,35 @@ class SbxOpencodeConfigOverlayTest {
             assertTrue(merged!!.contains("host.docker.internal:9999"))
             assertTrue(merged.contains("host.docker.internal:2222"))
             assertFalse(merged.contains(":1111"))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun setupCanDetectAnIncompleteGlobalConfigWithoutChangingTheSandboxOverlay() {
+        val root = java.nio.file.Files.createTempDirectory("opencode-overlay-partial")
+        try {
+            val valid =
+                """{"mcp":{"idea":{"type":"remote","url":"http://localhost:1234/stream"}}}"""
+            val json = java.nio.file.Files.writeString(root.resolve("opencode.json"), valid)
+            val jsonc =
+                java.nio.file.Files.writeString(root.resolve("opencode.jsonc"), """{"mcp":""")
+            val missing = root.resolve("missing")
+            val merged = SbxOpencodeConfigOverlay.readHostConfig(json, jsonc, missing)
+            assertEquals(valid, merged)
+            val files = SbxOpencodeConfigOverlay.readHostConfigFiles(missing, json, jsonc)
+            assertEquals(listOf(valid, """{"mcp":"""), files)
+            val status =
+                IntellijMcpServerStartupStatus(
+                    IntellijMcpServerStartupState.ENABLED,
+                    "running",
+                    streamUrl = "http://localhost:1234/stream",
+                )
+            assertEquals(
+                OpenCodeHostMcpEntryState.INVALID,
+                OpenCodeHostMcpSetup.evaluate(status, files).entry,
+            )
         } finally {
             root.toFile().deleteRecursively()
         }

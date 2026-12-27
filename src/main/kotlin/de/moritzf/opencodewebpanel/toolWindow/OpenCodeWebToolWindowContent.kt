@@ -249,7 +249,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             this,
         )
     private val requestHandler =
-        OpenCodeBrowserRequestHandler(serverManager, ideNavigation, ::recoverFromRendererCrash)
+        OpenCodeBrowserRequestHandler(
+            serverManager,
+            ideNavigation,
+            pageLifecycle,
+            ::recoverFromRendererCrash,
+        )
     private val interruptedSessionRecovery =
         OpenCodeInterruptedSessionRecovery(project, serverManager, ::openCodeServerDirectory)
     private val permissionAutoResponder =
@@ -767,8 +772,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 OpenCodeGlobalEventListener.TOPIC,
                 object : OpenCodeGlobalEventListener {
                     override fun connected(backendId: String) {
-                        if (backendId == serverManager.backendId)
+                        if (backendId == serverManager.backendId) {
+                            refreshCommandMenus()
                             recheckDisplayedSession(invalidateNavigation = true)
+                        }
                     }
 
                     override fun sessionInvalidated(backendId: String, sessionID: String) {
@@ -781,6 +788,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
                         if (event.backendId != serverManager.backendId) return
+                        if (
+                            event.changesCommands &&
+                                event.directory == serverManager.getConnection()?.locationDirectory
+                        )
+                            refreshCommandMenus()
                         if (
                             !serverManager.ownsProcess &&
                                 event.type == "session.status" &&
@@ -1234,6 +1246,18 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return true
     }
 
+    /** Rune keeps the session query parameter while its full-page Settings cover the chat. */
+    private fun promptSessionId(connection: OpenCodeServerConnection): String? {
+        if (
+            OpenCodeServerProtocol.isRuneWebUi(connection.version) &&
+                !pageLifecycle.receivesEvents(connection.generation)
+        )
+            return null
+        val url = currentPageUrl()
+        if (OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), url)) return null
+        return OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url)
+    }
+
     override fun captureDirectPromptTarget(
         panelGeneration: Long,
     ): OpenCodePromptTargetSnapshot? {
@@ -1245,10 +1269,19 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             return null
         }
         val connection = serverManager.getConnection() ?: return null
-        val sessionID =
-            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
-                ?: return null
+        val sessionID = promptSessionId(connection) ?: return null
         if (displayedSession.displayedSessionID != sessionID) return null
+        val resolved = nativeAutoAcceptSession
+        if (resolved != null && resolved.isCurrent(connection, currentPageUrl())) {
+            val info = resolved.info
+            if (
+                info.projectID == "global" ||
+                    connection.projectID != null && info.projectID != connection.projectID ||
+                    connection.locationDirectory != null &&
+                        info.directory != connection.locationDirectory
+            )
+                return null
+        }
         return OpenCodePromptTargetSnapshot(
             panelGeneration,
             serverManager.backendId,
@@ -1271,8 +1304,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             )
             return true
         }
-        val currentSessionID =
-            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
+        val currentSessionID = promptSessionId(connection)
         if (currentSessionID == null) {
             notify(
                 "Open a conversation for this project in OpenCode Web Panel, then try again. No prompt was sent.",
@@ -1343,11 +1375,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             val currentBackend =
                                 OpenCodeServerBackendRegistry.getInstance().backendFor(project)
                             if (serverManager !== currentBackend) return false
-                            val currentSessionID =
-                                OpenCodeServerProtocol.sessionIdForPage(
-                                    connection.browserUrl,
-                                    currentPageUrl(),
-                                )
+                            val currentSessionID = promptSessionId(connection)
                             return displayedSession.displayedSessionID == sessionID &&
                                 currentSessionID == sessionID &&
                                 target.isCurrent(
@@ -1412,6 +1440,17 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return true
     }
 
+    private fun refreshCommandMenus() {
+        if (
+            isContentDisposed() ||
+                project.isDisposed ||
+                serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI ||
+                !OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals()
+        )
+            return
+        OpenCodeProjectRuntime.getInstance(project).commands.warm(invalidate = true)
+    }
+
     override fun sendCustomCommand(request: OpenCodeCustomCommandRequest): Boolean {
         val expected = request.target
         fun notify(message: String, type: NotificationType = NotificationType.WARNING) =
@@ -1424,8 +1463,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             )
             return true
         }
-        val currentSessionID =
-            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
+        val currentSessionID = promptSessionId(connection)
         if (currentSessionID == null) {
             notify(
                 "Open a conversation for this project in OpenCode Web Panel, then try again. No command was sent.",
@@ -1474,7 +1512,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             expected.sessionID,
                             hostDirectory,
                         )
-                    if (target == null) {
+                    val catalog = OpenCodeProjectRuntime.getInstance(project).commands
+                    val sources = catalog.current()
+                    if (target == null || sources == null) {
                         OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED
                     } else {
                         fun stillCurrent(): Boolean {
@@ -1489,12 +1529,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             }
                             val currentBackend =
                                 OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-                            if (serverManager !== currentBackend) return false
-                            val sessionID =
-                                OpenCodeServerProtocol.sessionIdForPage(
-                                    connection.browserUrl,
-                                    currentPageUrl(),
-                                )
+                            if (serverManager !== currentBackend || sources != catalog.current())
+                                return false
+                            val sessionID = promptSessionId(connection)
                             return displayedSession.displayedSessionID == expected.sessionID &&
                                 sessionID == expected.sessionID &&
                                 target.isCurrent(
@@ -1507,10 +1544,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         }
                         OpenCodeCustomCommandService.send(
                             target,
-                            request.commandName,
+                            request.command,
                             request.arguments,
-                            request.approval,
                             OpenCodeCustomCommandApprovalStore.getInstance(),
+                            sources,
                             ::stillCurrent,
                         )
                     }
@@ -1541,15 +1578,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         )
                     OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED ->
                         notify(
-                            "The local command changed after approval. Review and approve it again in OpenCode Web Panel project settings. Nothing was sent.",
+                            "OpenCode could not verify the approved definition. Refresh commands in This Project and review the current revision. Nothing was sent.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED ->
                         notify(
-                            "The command is not approved for its current local revision. Approve it in project settings. Nothing was sent.",
+                            "This command revision needs approval in project settings. Nothing was sent.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED ->
                         notify(
-                            "Project trust, the local command, or the conversation target changed. Nothing was sent; try again.",
+                            "Project trust, the command, or the conversation target changed. Nothing was sent; try again.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST ->
                         notify("The command request was invalid. Nothing was sent.")
@@ -2916,6 +2953,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (changed) nativeAutoAcceptState = false
         if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
             if (sessionID == null) refreshNativeAutoAcceptState()
+            else if (changed && OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                OpenCodeProjectRuntime.getInstance(project).commands.warm()
         } else {
             sessionID?.let(permissionAutoResponder::prepareSession)
         }

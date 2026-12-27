@@ -41,6 +41,22 @@ if [ "$PROTOCOL" = "v2" ]; then
   curl -fsu "$AUTH" "$BASE_URL/openapi.json" -o "$WORKDIR/doc.json"
   LOCATION="location%5Bdirectory%5D=$ENCODED_DIRECTORY"
   curl -fsu "$AUTH" "$BASE_URL/api/location?$LOCATION" -o "$WORKDIR/location.json"
+  # Config documents can contain secrets. Check the envelope in memory and retain no content.
+  curl -fsu "$AUTH" "$BASE_URL/api/config?$LOCATION" | node -e '
+    let data;
+    try { data = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
+    if (!Array.isArray(data) || data.some(entry => {
+      if (entry?.type === "directory") return typeof entry.path !== "string";
+      if (entry?.type !== "document" || !entry.info || typeof entry.info !== "object") return true;
+      const commands = entry.info.commands;
+      return commands !== undefined && (!commands || typeof commands !== "object" || Array.isArray(commands) ||
+        Object.values(commands).some(command => typeof command?.template !== "string"));
+    })) {
+      console.error("FAIL: /api/config entry shape changed");
+      process.exit(1);
+    }
+  '
+  curl -fsu "$AUTH" "$BASE_URL/api/command?$LOCATION" -o "$WORKDIR/command.json"
   curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
   curl -fsu "$AUTH" "$BASE_URL/api/permission/request?$LOCATION" -o "$WORKDIR/permission.json"
   FORM_PATH="$(node -e '
@@ -106,6 +122,9 @@ const operations = !identity ? [
     ['/auth/connect/{code}', 'get', 'server.connect'],
   ] : []),
   ['/api/location', 'get', legacyForm ? 'v2.location.get' : 'location.get'],
+  ['/api/config', 'get', legacyForm ? 'v2.config.get' : 'config.get'],
+  ['/api/command', 'get', legacyForm ? 'v2.command.list' : 'command.list'],
+  ['/api/session/{sessionID}/command', 'post', legacyForm ? 'v2.session.command' : 'session.command'],
   ['/api/event', 'get'],
   ['/api/session', 'get'],
   ['/api/session', 'post'],
@@ -205,6 +224,12 @@ if (!Number.isInteger(status?.pid) || typeof status?.version !== 'string') {
   failures.push(`${identity} shape changed`);
 }
 const directory = load('location')?.directory;
+const commands = load('command');
+if (commands.location?.directory !== directory || !Array.isArray(commands.data) ||
+    commands.data.some(entry => typeof entry?.name !== 'string' ||
+      (entry.description !== undefined && typeof entry.description !== 'string'))) {
+  failures.push('/api/command Location or registry shape changed');
+}
 const vcs = load('vcs');
 const branch = vcs.data?.branch;
 if (vcs.location?.directory !== directory || !branch || typeof branch !== 'object' ||
@@ -239,5 +264,5 @@ for (const [name, path] of [
     failures.push(`${path} Location or data envelope changed`);
   }
 }
-finish(`${rune ? 8 : 7} live response roots; OpenCode ${status.version}`);
+finish(`${rune ? 10 : 9} live response roots; OpenCode ${status.version}`);
 JS

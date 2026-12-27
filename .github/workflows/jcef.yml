@@ -55,15 +55,24 @@ jobs:
           node scripts/check-browser-contract.mjs
       - name: Exercise real JCEF callbacks, navigation, and recovery
         run: |
-          tests=()
+          # Keep sandbox and live-provider tests opt-in. These sessions use the local fixture model.
+          tests=(--tests '*OpenCodeNavigationDiagnosticsSmokeTest.explains*InVerifiedPanelSession')
           if [[ '${{ matrix.version }}' != '1.x' ]]; then
-            tests+=(--tests '*OpenCodeSharedServiceLiveTest')
+            tests+=(
+              --tests '*OpenCodeSharedServiceLiveTest'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.explains*InSharedServiceSession'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.executesApprovedProjectCommandAfterSafetyPreflight'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.executesApprovedProjectCommandInSharedServiceSession'
+            )
           fi
           if [[ '${{ matrix.version }}' == '2.5.1-solid' ]]; then
             tests+=(--tests '*OpenCodeSolidNavigationLiveTest')
           fi
           if [[ '${{ matrix.version }}' == '2.x-rune' ]]; then
-            tests+=(--tests '*OpenCodeRuneSettingsLiveTest')
+            tests+=(
+              --tests '*OpenCodeRuneSettingsLiveTest'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.waitsForRuneEventSubscriptionBeforeOfferingTheConversation'
+            )
           else
             tests+=(
               --tests '*OpenCodeJcefLiveRuntimeSwitchTest.firstDocumentDeliversRendererHeartbeatsWithoutReload'
@@ -83,8 +92,9 @@ jobs:
           import { readFileSync } from 'node:fs';
           const version = '${{ matrix.version }}';
           const suites = version === '2.x-rune'
-            ? { OpenCodeRuneSettingsLiveTest: 2 }
+            ? { OpenCodeRuneSettingsLiveTest: 3 }
             : { OpenCodeJcefLiveRuntimeSwitchTest: 6 };
+          suites.OpenCodeNavigationDiagnosticsSmokeTest = version === '1.x' ? 3 : version === '2.x-rune' ? 9 : 8;
           if (version !== '1.x') suites.OpenCodeSharedServiceLiveTest = 1;
           if (version === '2.5.1-solid') suites.OpenCodeSolidNavigationLiveTest = 1;
           for (const [name, tests] of Object.entries(suites)) {

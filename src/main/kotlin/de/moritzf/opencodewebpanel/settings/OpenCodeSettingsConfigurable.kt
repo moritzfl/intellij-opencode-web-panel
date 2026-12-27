@@ -81,6 +81,13 @@ internal constructor(
     private var panel: JComponent? = null
     private val hostMcpStatus = OpenCodeStatusLine()
     private var hostMcpSetup: OpenCodeHostMcpSetupStatus? = null
+    internal var hostMcpVersion: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            showHostMcpSetup()
+        }
+
     private val hostMcpSetupGeneration = AtomicLong(0)
     private val copyHostMcpEndpointLink = ActionLink("Copy endpoint") { copyHostMcpEndpoint() }
     private val refreshHostMcpSetupLink = ActionLink("Refresh status") { refreshHostMcpSetup() }
@@ -548,7 +555,7 @@ internal constructor(
                             link("Open MCP URL Sync") {
                                 panel?.let { OpenCodeCompanionLinks.openMcpUrlSync(it) }
                             }
-                        } else {
+                        } else if (companion == OpenCodeCompanionLinks.Availability.NOT_INSTALLED) {
                             link("About LLM Subscription Usage") {
                                 OpenCodeCompanionLinks.openMarketplace()
                             }
@@ -569,7 +576,7 @@ internal constructor(
                 row {
                         cell(waitForIntellijMcpServerCheckBox)
                             .comment(
-                                "Wait briefly so OpenCode can find the tools when IntelliJ MCP is enabled.",
+                                "Wait up to 30 seconds if the MCP server is enabled and still starting.",
                                 MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
@@ -810,16 +817,17 @@ internal constructor(
         hostMcpSetup = null
         hostMcpStatus.show(OpenCodeStatusDot.ATTENTION, "Checking IntelliJ MCP setup…")
         copyHostMcpEndpointLink.isVisible = false
+        copyHostMcpEndpointLink.isEnabled = false
         refreshHostMcpSetupLink.isEnabled = false
         app.executeOnPooledThread {
             val setup = runCatching {
                 hostMcpSetupProvider()
             }
-                .getOrElse { error ->
+                .getOrElse {
                     OpenCodeHostMcpSetupStatus(
                         IntellijMcpServerStartupStatus(
                             IntellijMcpServerStartupState.UNAVAILABLE,
-                            "Could not read IntelliJ MCP setup: ${error.message ?: error.javaClass.simpleName}",
+                            "Could not read IntelliJ MCP setup",
                         ),
                         OpenCodeHostMcpEntryState.MISSING,
                         null,
@@ -830,10 +838,7 @@ internal constructor(
                     if (generation != hostMcpSetupGeneration.get() || panel == null)
                         return@invokeLater
                     hostMcpSetup = setup
-                    val view = hostMcpSetupView(setup)
-                    hostMcpStatus.show(view.dot, view.summary, view.detail)
-                    copyHostMcpEndpointLink.isVisible = setup.endpoint != null
-                    copyHostMcpEndpointLink.isEnabled = setup.endpoint != null
+                    showHostMcpSetup()
                     refreshHostMcpSetupLink.isEnabled = true
                 },
                 ModalityState.any(),
@@ -841,8 +846,18 @@ internal constructor(
         }
     }
 
+    private fun showHostMcpSetup() {
+        val setup = hostMcpSetup?.forHostVersion(hostMcpVersion) ?: return
+        val view = hostMcpSetupView(setup)
+        hostMcpStatus.show(view.dot, view.summary, view.detail)
+        copyHostMcpEndpointFeedbackTimer.stop()
+        copyHostMcpEndpointLink.text = "Copy endpoint"
+        copyHostMcpEndpointLink.isVisible = setup.endpoint != null
+        copyHostMcpEndpointLink.isEnabled = setup.endpoint != null
+    }
+
     private fun copyHostMcpEndpoint() {
-        val endpoint = hostMcpSetup?.endpoint ?: return
+        val endpoint = hostMcpSetup?.forHostVersion(hostMcpVersion)?.endpoint ?: return
         CopyPasteManager.getInstance().setContents(StringSelection(endpoint))
         copyHostMcpEndpointLink.text = "Copied"
         copyHostMcpEndpointFeedbackTimer.restart()
@@ -1038,6 +1053,7 @@ internal constructor(
         hostMcpSetupGeneration.incrementAndGet()
         copyHostMcpEndpointFeedbackTimer.stop()
         hostMcpSetup = null
+        hostMcpVersion = null
     }
 
     /**
@@ -1227,6 +1243,7 @@ internal constructor(
             add(noProxyRadioButton)
         }
         autoBinaryRadioButton.addItemListener { event ->
+            hostMcpVersion = null
             // Back to Auto detect: drop an untouched prefill so the form is unmodified again.
             if (event.stateChange == ItemEvent.SELECTED && !resetting) {
                 if (prefilledOpenCodePath != null && binaryPath() == prefilledOpenCodePath) {
@@ -1238,6 +1255,7 @@ internal constructor(
             scheduleExecutableProbe()
         }
         customBinaryRadioButton.addItemListener { event ->
+            hostMcpVersion = null
             // Choosing a custom path starts from what auto detection found.
             if (event.stateChange == ItemEvent.SELECTED && !resetting && binaryPath().isEmpty()) {
                 detectedOpenCodePath?.let {
@@ -1275,6 +1293,7 @@ internal constructor(
             field.document.addDocumentListener(
                 object : DocumentAdapter() {
                     override fun textChanged(e: DocumentEvent) {
+                        if (field === binaryPathField.textField) hostMcpVersion = null
                         if (field.isFocusOwner) {
                             // A pending timer must not launch a partially typed path. Ignore any
                             // older check, even if the user later types the original path again.
@@ -1494,6 +1513,7 @@ internal constructor(
                     if (generation != probeGeneration.get() || panel == null) return@invokeLater
                     detectedOpenCodePath = autoOpenCode
                     detectedSbxPath = autoSbx
+                    hostMcpVersion = openCode.version
                     showStatus(
                         binaryStatus,
                         openCodeExecutableStatus(openCode, customOpenCode, openCodeEntered),

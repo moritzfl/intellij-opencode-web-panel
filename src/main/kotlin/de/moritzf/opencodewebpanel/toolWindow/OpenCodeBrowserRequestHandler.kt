@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.toolWindow
 import com.intellij.openapi.diagnostic.thisLogger
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.cef.browser.CefBrowser
@@ -14,10 +15,13 @@ import org.cef.handler.CefResourceRequestHandler
 import org.cef.handler.CefResourceRequestHandlerAdapter
 import org.cef.misc.BoolRef
 import org.cef.network.CefRequest
+import org.cef.network.CefResponse
+import org.cef.network.CefURLRequest
 
 internal class OpenCodeBrowserRequestHandler(
     private val serverManager: OpenCodeServerBackend,
     private val ideNavigation: OpenCodeIdeNavigation,
+    private val page: OpenCodePageLifecycle,
     private val onRenderProcessCrash: () -> Unit = {},
 ) : CefRequestHandlerAdapter() {
     private val resourceRequestHandler =
@@ -104,7 +108,48 @@ internal class OpenCodeBrowserRequestHandler(
         requestInitiator: String?,
         disableDefaultHandling: BoolRef?,
     ): CefResourceRequestHandler {
-        return resourceRequestHandler
+        val revision = page.documentRevision
+        val url = request?.url ?: return resourceRequestHandler
+        if (isNavigation || isDownload || !url.endsWith(OpenCodeApiContract.CLI_EVENT_PATH))
+            return resourceRequestHandler
+        val connection = serverManager.getConnection() ?: return resourceRequestHandler
+        val origin = OpenCodeServerProtocol.buildServerRootUrl(connection.browserUrl)
+        if (
+            !OpenCodeServerProtocol.isRuneWebUi(connection.version) ||
+                url != origin + OpenCodeServerProtocol.eventPath(connection.wireProtocol) ||
+                requestInitiator != origin ||
+                request.method != "GET" ||
+                !request.getHeaderByName("Accept").equals("text/event-stream", ignoreCase = true) ||
+                frame?.isMain != true
+        )
+            return resourceRequestHandler
+
+        // Observe the page's actual response headers without reading its stream or changing fetch.
+        val subscription =
+            page.subscribing(revision, connection.generation) ?: return resourceRequestHandler
+        return object : CefResourceRequestHandler by resourceRequestHandler {
+            override fun onResourceResponse(
+                browser: CefBrowser?,
+                frame: CefFrame?,
+                request: CefRequest?,
+                response: CefResponse?,
+            ): Boolean {
+                if (request?.url == url && response != null)
+                    subscription.response(response.status, response.mimeType)
+                return false
+            }
+
+            override fun onResourceLoadComplete(
+                browser: CefBrowser?,
+                frame: CefFrame?,
+                request: CefRequest?,
+                response: CefResponse?,
+                status: CefURLRequest.Status?,
+                receivedContentLength: Long,
+            ) {
+                subscription.closed()
+            }
+        }
     }
 
     override fun getAuthCredentials(
@@ -158,6 +203,7 @@ internal class OpenCodeBrowserRequestHandler(
         errorCode: Int,
         errorMsg: String?,
     ) {
+        page.willNavigate()
         onRenderProcessCrash()
     }
 }

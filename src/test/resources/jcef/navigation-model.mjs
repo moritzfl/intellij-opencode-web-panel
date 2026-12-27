@@ -45,9 +45,15 @@ const server = createServer(async (request, response) => {
       ? "Stack trace explained: Main.kt:42"
       : latestContent.includes("Explain the selected code")
         ? "Selection explained: fun main() = Unit"
-        : latestContent.includes("Render navigation fixture")
-        ? fixture
-        : "Navigation fixture";
+        : latestContent.includes("CUSTOM COMMAND FIXTURE") && latestContent.includes("\\nsecond argument")
+          ? "Custom command completed"
+          : latestContent.includes("GLOBAL COMMAND FIXTURE")
+            ? "Global command completed"
+            : latestContent.includes("JSON COMMAND FIXTURE")
+              ? "Config command completed"
+              : latestContent.includes("Render navigation fixture")
+                ? fixture
+                : "Navigation fixture";
   const message = search
     ? { role: "assistant", content: null, tool_calls: [call] }
     : { role: "assistant", content };

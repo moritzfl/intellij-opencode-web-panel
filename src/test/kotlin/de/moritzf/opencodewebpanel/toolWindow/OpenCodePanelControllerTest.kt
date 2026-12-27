@@ -4,7 +4,9 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
+import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptKind
@@ -122,6 +124,12 @@ class OpenCodePanelControllerTest {
         lateinit var stale: OpenCodePromptTargetSnapshot
         lateinit var controller: OpenCodePanelController
         val approval = OpenCodeCustomCommandApproval("a".repeat(64), "review", "b".repeat(64))
+        val command =
+            ApprovedCustomCommand(
+                approval,
+                "tools",
+                OpenCodeCommandOrigin(java.nio.file.Path.of("review.md"), false),
+            )
         onEdt {
             controller = OpenCodePanelController(project) { candidates.removeFirst() }
             controller.ensurePanel()
@@ -129,7 +137,7 @@ class OpenCodePanelControllerTest {
             stale = service.captureTarget()!!
             assertTrue(
                 service.sendCustomCommand(
-                    OpenCodeCustomCommandRequest("review", "HEAD", approval, stale),
+                    OpenCodeCustomCommandRequest(command, "HEAD", stale),
                 ),
             )
             assertEquals(listOf("review"), first.commands)
@@ -138,20 +146,20 @@ class OpenCodePanelControllerTest {
         onEdt {
             assertFalse(
                 service.sendCustomCommand(
-                    OpenCodeCustomCommandRequest("stale", "HEAD", approval, stale),
+                    OpenCodeCustomCommandRequest(command, "HEAD", stale),
                 ),
             )
             val current = service.captureTarget()!!
             assertTrue(
                 service.sendCustomCommand(
-                    OpenCodeCustomCommandRequest("review", "HEAD", approval, current),
+                    OpenCodeCustomCommandRequest(command, "HEAD", current),
                 ),
             )
             assertEquals(listOf("review"), next.commands)
             Disposer.dispose(controller)
             assertFalse(
                 service.sendCustomCommand(
-                    OpenCodeCustomCommandRequest("not-queued", "HEAD", approval, stale),
+                    OpenCodeCustomCommandRequest(command, "HEAD", stale),
                 ),
             )
         }

@@ -42,8 +42,9 @@ See the [user guide](docs/user-guide.md) for runtime choices, detailed settings,
 
 - **Navigate in the IDE:** click a file or code reference to open the editor, a change to open the diff viewer, or a folder to reveal it in Project View. Hold **Alt**, **Ctrl** or **Cmd** while clicking to use OpenCode’s own preview or folder expansion. Web links open in your system browser.
 - **Add context to chat:** drag or paste files into chat as `@relative/path` references, or use the editor and project-view context menus to add files or a selection.
-- **Explain a selection:** right-click code in a local project file and choose **Explain Selection with OpenCode**. Open the project's conversation in the panel first; the prompt goes only to that verified conversation and Location. Selections over 50,000 characters are rejected rather than truncated. The prompt asks OpenCode not to edit files, run shell commands, or change configuration.
-- **Explain a stack trace:** select a JVM stack trace in an editor or console and choose **Explain Stack Trace with OpenCode**. Only contiguous trace blocks are sent; unrelated console output is excluded, absolute frame paths are stripped, and credential-like lines are fully redacted. Traces over 50,000 characters or 80 frames are rejected. The same verified-conversation rules apply, and the prompt asks for no edits or shell commands.
+- **Explain a selection:** right-click selected code or documentation in a local project file and choose **Explain Selection with OpenCode**. Open the project's conversation in the panel first; the prompt goes only to that verified conversation and Location. Selections over 50,000 characters are rejected rather than truncated. The prompt asks OpenCode not to edit files, run shell commands, or change configuration.
+- **Explain a stack trace:** click **Explain with OpenCode** beside a JVM exception in the console. To ask about just a few frames, select them in a console, log, or plain-text trace and choose **Explain Stack Trace with OpenCode**. The plugin excludes unrelated output, strips absolute frame paths, and redacts common credential assignments. The same verified-conversation rules apply.
+- **Run an OpenCode command:** connect to OpenCode 2.x, then review and approve a project or global command under **Settings → Tools → OpenCode Web Panel → This Project → Custom Commands**. Open a conversation in that project and use **Tools → Run OpenCode Custom Command…** or the [editor and VCS Log menus](docs/user-guide.md#custom-commands).
 - **Move the live panel:** choose **Move to Editor** or **Move to Tool Window**. The current session, draft, and browser state stay intact.
 - **Respond from the IDE:** OpenCode notifications can appear as IDE notifications, including Allow/Deny actions for permission requests. The tool-window icon shows agent activity.
 - **Adjust the panel:** open **Settings → Tools → OpenCode Web Panel**. Panel actions and shortcuts are remappable under **Settings → Keymap → OpenCode**.
@@ -51,7 +52,9 @@ See the [user guide](docs/user-guide.md) for runtime choices, detailed settings,
 
 ## Companion plugin: LLM Subscription Usage
 
-[LLM Subscription Usage](https://plugins.jetbrains.com/plugin/30690-openai-usage-quota) provides subscription/quota MCP tools and synchronizes existing IntelliJ MCP URLs when the port changes (IDE build 261+). It does not create missing OpenCode server entries. Web Panel remains responsible for embedded sessions, navigation, and sandbox MCP provisioning and exposure. When the companion is installed, **Settings → Tools → OpenCode Web Panel → Server → Startup and Logs** shows whether the current endpoint appears in readable global OpenCode config, offers copy/refresh actions, and links directly to its **MCP URL Sync** tab.
+**Settings → Tools → OpenCode Web Panel → Server → IntelliJ MCP** checks the running IDE endpoint against enabled entries in the global OpenCode configuration. Copy a compatible endpoint or refresh the status there. See [MCP setup](docs/user-guide.md#intellij-mcp) for the initial connection.
+
+[LLM Subscription Usage](https://plugins.jetbrains.com/plugin/30690-openai-usage-quota) is optional. It provides subscription tools and can update existing IntelliJ MCP URLs when the port changes (IDE build 261+). When installed, **Open MCP URL Sync** opens its settings. Web Panel handles sandbox MCP access separately.
 
 ## Quick troubleshooting
 

@@ -43,7 +43,7 @@ Solid (through **2.5.1**) and Rune (**2.6+**) are both supported. This is mainta
 
 ## Compatibility CI
 
-The **OpenCode compatibility** GitHub Actions workflow runs every Monday and supports manual runs. Its three matrix lanes install the latest stable OpenCode 1.x, Solid 2.5.1, and the latest Rune 2.x release. Every lane checks DOM markers, API contracts, real-browser behavior, and its applicable JCEF callbacks; the XML validator rejects skipped, missing, failed, or error results in every expected suite. Classic covers six runtime-switch tests, Solid adds Shared Service and Solid navigation to six runtime-switch tests, and Rune covers Shared Service plus both Rune settings/navigation tests. Installed versions are logged on each run.
+The **OpenCode compatibility** GitHub Actions workflow runs every Monday and supports manual runs. It installs the latest stable OpenCode 1.x, Solid 2.5.1, and the latest Rune 2.x release. Each lane runs the applicable browser and wire checks, then tests selection, stack trace, and inline console explanations in JCEF with a local fixture model. Both 2.x lanes also cover Shared Service and approved command execution. Classic and Solid exercise runtime switching. Rune checks settings, click navigation, Project View focus, and delivery when the event stream starts late. The XML validator rejects skipped, missing, or failed tests in each expected suite.
 
 This workflow is manual/scheduled only; push and pull-request builds do not run these live lanes. Ordinary `check` stays headless; run `./gradlew test -Pjcef` locally with a display and OpenCode installed. Use `-PlocalIdePath="/path/to/IntelliJ IDEA"` to test an installed IDE/JCEF version.
 
@@ -71,6 +71,11 @@ This is the detailed reference linked from `AGENTS.md`. The production builders,
 - One worker verifies the registered loopback service for all attached projects. Only panel open (when enabled) or explicit Start can authorize a cold launch. Health checks, Reconnect and retries are passive. Recheck registration, owner and service policy each time.
 - For the same service, `/api/info` timeouts, I/O failures and HTTP 408, 429 or 5xx keep the verified client token, reader, generation and document for about a minute. Retry after 2 seconds, 4 seconds and then every 8 seconds. Two misses show a status strip. A pending page recovery requires a successful probe and a still-current page.
 - Expiry unloads the shared client and keeps checking until Disconnect or project disposal. A changed owner, invalid configuration or failed authentication invalidates the old connection immediately. Re-pair an unchanged service only on HTTP 401/403. No retry may restart the service or reload other Locations.
+
+### Custom commands
+
+- `OpenCodeProjectRuntime.commands` reads `/api/command` for the connected 2.x Location and resolves registered names against `/api/config` in reverse source order. The registry supplies names and descriptions, without a revision or path. Read only the selected JSON definition or a bounded Markdown file under a known host root. Unknown higher-priority sources, symlinks, mismatched descriptions and shadowed mounts prevent approval. Only offline settings list local project files.
+- The project catalog caches menu metadata, never command text, complete config or credentials. Refresh approved names asynchronously on connection and registry changes, with bounded startup retries. Settings, confirmation and dispatch read live definitions. Bind approvals to the working directory, name, scope, path and definition. Recheck menu placement, approval, project trust and the displayed session before a single non-replayed POST. OpenCode executes by name; the checks cannot pin a server-side revision.
 
 ### Sandbox and launcher
 

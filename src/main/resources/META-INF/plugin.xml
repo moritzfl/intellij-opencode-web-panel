@@ -23,6 +23,7 @@
         <projectConfigurable id="opencode.web.panel.project.settings" parentId="opencode.web.panel.settings" nonDefaultProject="true" displayName="This Project" instance="de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable"/>
         <applicationService serviceImplementation="de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry"/>
         <notificationGroup id="OpenCode Web Panel" displayType="BALLOON"/>
+        <editorFactoryListener implementation="de.moritzf.opencodewebpanel.features.OpenCodeConsoleEditorListener"/>
         <!-- Opt in to the JetBrains Marketplace error handler so uncaught exceptions and IDE
              freezes attributed to this plugin are reported to the plugin page. -->
         <errorHandler implementation="com.intellij.diagnostic.JetBrainsMarketplaceErrorReportSubmitter"/>
@@ -38,7 +39,7 @@
             <action id="OpenCodeWebPanel.RunCustomCommand"
                     class="de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandAction"
                     text="Run OpenCode Custom Command…"
-                    description="Run an approved project command in the current OpenCode conversation">
+                    description="Run a command approved for this project in the current OpenCode conversation">
                 <add-to-group group-id="ToolsMenu" anchor="last"/>
             </action>
             <action id="OpenCodeWebPanel.NewSession"
@@ -228,14 +229,14 @@
         <action id="OpenCodeWebPanel.ExplainSelection"
                 class="de.moritzf.opencodewebpanel.features.OpenCodeExplainSelectionAction"
                 text="Explain Selection with OpenCode"
-                description="Send the selected code to the current project conversation for a read-only explanation"
+                description="Ask OpenCode to explain the selection in the current project conversation without making changes"
                 icon="/icons/opencode.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>
         <action id="OpenCodeWebPanel.ExplainStackTrace"
                 class="de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction"
                 text="Explain Stack Trace with OpenCode"
-                description="Send the selected JVM stack trace to the current project conversation for a read-only explanation"
+                description="Ask OpenCode to explain the selected JVM trace or console exception at the caret in the current project conversation"
                 icon="/icons/opencode.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
             <add-to-group group-id="ConsoleView.PopupMenu" anchor="last"/>
@@ -247,5 +248,12 @@
                 icon="/icons/opencode.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>
+        <group id="OpenCodeWebPanel.ContextCustomCommands"
+               class="de.moritzf.opencodewebpanel.features.OpenCodeContextCustomCommandActionGroup"
+               text="OpenCode Custom Commands"
+               popup="true"
+               icon="/icons/opencode.svg">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </group>
     </actions>
 </idea-plugin>

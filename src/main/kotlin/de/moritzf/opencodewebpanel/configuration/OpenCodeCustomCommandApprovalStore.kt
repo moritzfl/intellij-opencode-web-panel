@@ -49,6 +49,22 @@ internal class OpenCodeCustomCommandApprovalStore :
     fun isApproved(approval: OpenCodeCustomCommandApproval): Boolean =
         synchronized(lock) { approvals[approval.key] == approval.fingerprint }
 
+    fun hasApprovals(): Boolean = synchronized(lock) { approvals.isNotEmpty() }
+
+    /** Menu updates only need to read files for commands already approved in this directory. */
+    fun approvedAt(locationKey: String): List<OpenCodeCustomCommandApproval> =
+        synchronized(lock) {
+            val prefix = "$locationKey:"
+            approvals
+                .mapNotNull { (key, fingerprint) ->
+                    if (!key.startsWith(prefix)) return@mapNotNull null
+                    val name = key.removePrefix(prefix)
+                    if (!OpenCodeCustomCommandSource.validName(name)) return@mapNotNull null
+                    OpenCodeCustomCommandApproval(locationKey, name, fingerprint)
+                }
+                .sortedBy { it.name }
+        }
+
     fun approve(approval: OpenCodeCustomCommandApproval) {
         synchronized(lock) { approvals[approval.key] = approval.fingerprint }
     }
@@ -123,16 +139,13 @@ internal class OpenCodeCustomCommandAuditEventBean {
         timestampMillis > 0 &&
             locationKey.length == 64 &&
             locationKey.all { it in '0'..'9' || it in 'a'..'f' } &&
-            NAME.matches(name) &&
-            name.length <= 128 &&
+            OpenCodeCustomCommandSource.validName(name) &&
             (fingerprint.isEmpty() ||
                 (fingerprint.length == 64 &&
                     fingerprint.all { it in '0'..'9' || it in 'a'..'f' })) &&
             runCatching { OpenCodeCustomCommandAuditOutcome.valueOf(outcome) }.isSuccess
 
     companion object {
-        private val NAME = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
-
         fun from(
             approval: OpenCodeCustomCommandApproval?,
             locationKey: String,

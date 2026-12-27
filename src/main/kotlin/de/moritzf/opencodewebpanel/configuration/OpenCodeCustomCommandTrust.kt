@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.configuration
 import com.google.gson.JsonParser
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
@@ -12,6 +13,8 @@ internal object OpenCodeCustomCommandContext {
     const val EDITOR = "editor"
     const val EDITOR_MARKDOWN = "editor-markdown"
     const val VCS_HISTORY = "vcs-history"
+
+    val all = setOf(TOOLS, EDITOR, EDITOR_MARKDOWN, VCS_HISTORY)
 }
 
 internal data class OpenCodeCustomCommandPresentation(
@@ -20,22 +23,37 @@ internal data class OpenCodeCustomCommandPresentation(
     val hidden: Boolean = false,
 ) {
     fun visibleIn(context: String): Boolean =
-        !hidden && (contexts == null || "*" in contexts || context in contexts)
+        !hidden &&
+            context in OpenCodeCustomCommandContext.all &&
+            (contexts == null || "*" in contexts || context in contexts)
+}
+
+/** In-memory review location. Only a hash binding the definition to this origin is persisted. */
+internal data class OpenCodeCommandOrigin(val path: Path, val global: Boolean) {
+    val markdown: Boolean
+        get() = path.fileName.toString().endsWith(".md")
+
+    override fun toString(): String = if (global) "Global" else "Project"
 }
 
 internal data class OpenCodeCustomCommand(
     val name: String,
-    val sourcePath: Path,
+    val origin: OpenCodeCommandOrigin,
     val source: String,
     val fingerprint: String,
     val presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
-)
+) {
+    val sourcePath: Path
+        get() = origin.path
+
+    override fun toString(): String = "OpenCodeCustomCommand(name=$name, origin=$origin)"
+}
 
 internal data class OpenCodeCustomCommandPreview(
     val name: String,
     val fingerprint: String,
-    val approved: Boolean,
     val presentation: OpenCodeCustomCommandPresentation,
+    val origin: OpenCodeCommandOrigin,
 )
 
 internal data class OpenCodeCustomCommandApproval(
@@ -56,15 +74,24 @@ internal data class OpenCodeCustomCommandAuditEvent(
 )
 
 internal object OpenCodeCustomCommandSource {
+    const val MAX_NAME_CHARS = 128
     private const val MAX_SOURCE_BYTES = 64 * 1024
     private const val MAX_PRESENTATION_BYTES = 16 * 1024
-    private val NAME = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
+    private val SEGMENT = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
 
-    fun discover(projectDirectory: String): List<OpenCodeCustomCommand> {
+    fun validName(name: String): Boolean =
+        name.length in 1..MAX_NAME_CHARS && name.split('/').all(SEGMENT::matches)
+
+    /** Offline settings only. Connected discovery starts with the Location's command registry. */
+    fun discover(projectDirectory: String): List<OpenCodeCustomCommandPreview> {
         val root =
             runCatching { Path.of(projectDirectory).toRealPath() }.getOrNull() ?: return emptyList()
         val commands = root.resolve(".opencode/commands")
-        if (!Files.isDirectory(commands)) return emptyList()
+        if (
+            !Files.isDirectory(commands) ||
+                runCatching { commands.toRealPath() }.getOrNull() != commands
+        )
+            return emptyList()
         return runCatching {
                 Files.list(commands).use { files ->
                     files
@@ -73,7 +100,10 @@ internal object OpenCodeCustomCommandSource {
                                 !Files.isSymbolicLink(path) &&
                                 path.fileName.toString().endsWith(".md")
                         }
-                        .map { read(root, commands, it) }
+                        .map {
+                            read(root.toString(), it.fileName.toString().removeSuffix(".md"))
+                                ?.preview()
+                        }
                         .toList()
                         .filterNotNull()
                         .sortedBy { it.name }
@@ -83,47 +113,65 @@ internal object OpenCodeCustomCommandSource {
     }
 
     fun read(projectDirectory: String, name: String): OpenCodeCustomCommand? {
-        if (!NAME.matches(name)) return null
+        if (!validName(name)) return null
         val root = runCatching { Path.of(projectDirectory).toRealPath() }.getOrNull() ?: return null
-        val commands = root.resolve(".opencode/commands")
-        return read(root, commands, commands.resolve("$name.md"))
+        val origin = OpenCodeCommandOrigin(root.resolve(".opencode/commands/$name.md"), false)
+        return readMarkdown(name, origin)
     }
-
-    fun fingerprint(source: String): String = sha256(source.toByteArray(StandardCharsets.UTF_8))
 
     fun locationKey(directory: String): String? = runCatching {
         Path.of(directory).toRealPath().toString()
     }
-        .map { path -> sha256(path.replace('\\', '/')) }
+        .map { path -> sha256(path.replace(java.io.File.separatorChar, '/')) }
         .getOrNull()
 
-    private fun read(root: Path, commands: Path, sourcePath: Path): OpenCodeCustomCommand? {
-        val realRoot = runCatching { root.toRealPath() }.getOrNull() ?: return null
-        val realCommands = runCatching { commands.toRealPath() }.getOrNull() ?: return null
-        if (commands != realCommands || realCommands.parent?.parent != realRoot) return null
-        val name = sourcePath.fileName.toString().removeSuffix(".md")
-        if (
-            !NAME.matches(name) ||
-                !Files.isRegularFile(sourcePath) ||
-                Files.isSymbolicLink(sourcePath)
-        ) {
-            return null
-        }
+    fun readMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
+        val sourcePath = origin.path
+        if (!validName(name) || !sourcePath.endsWith("$name.md")) return null
+        // Check the whole path, including .opencode, command(s), and each nested directory.
         val real = runCatching { sourcePath.toRealPath() }.getOrNull() ?: return null
-        if (!real.startsWith(realCommands)) return null
+        if (
+            real.toString() != sourcePath.toString() ||
+                !Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)
+        )
+            return null
         val bytes =
             runCatching {
-                Files.newInputStream(real).use { stream -> stream.readNBytes(MAX_SOURCE_BYTES + 1) }
+                Files.newInputStream(real, LinkOption.NOFOLLOW_LINKS).use { stream ->
+                    stream.readNBytes(MAX_SOURCE_BYTES + 1)
+                }
             }
                 .getOrNull() ?: return null
         if (bytes.size > MAX_SOURCE_BYTES) return null
-        val source = String(bytes, StandardCharsets.UTF_8)
+        val source =
+            runCatching { bytes.decodeToString(throwOnInvalidSequence = true) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() && '\u0000' !in it } ?: return null
+        val sibling = real.fileName.toString().removeSuffix(".md") + ".ocwp.json"
+        return definition(name, origin, source, readPresentation(real.resolveSibling(sibling)))
+    }
+
+    fun definition(
+        name: String,
+        origin: OpenCodeCommandOrigin,
+        source: String,
+        presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
+    ): OpenCodeCustomCommand? {
+        if (
+            !validName(name) ||
+                source.isBlank() ||
+                '\u0000' in source ||
+                source.toByteArray(StandardCharsets.UTF_8).size > MAX_SOURCE_BYTES
+        )
+            return null
+        // The same text arriving from a project override must never inherit global approval.
+        val path = origin.path.toString().replace(java.io.File.separatorChar, '/')
         return OpenCodeCustomCommand(
             name,
-            real,
+            origin,
             source,
-            sha256(bytes),
-            readPresentation(sourcePath.resolveSibling("$name.ocwp.json")),
+            sha256("${origin.global}\u0000$path\u0000$source"),
+            presentation,
         )
     }
 
@@ -133,14 +181,18 @@ internal object OpenCodeCustomCommandSource {
         if (!Files.isRegularFile(path)) return OpenCodeCustomCommandPresentation(hidden = true)
         val bytes =
             runCatching {
-                Files.newInputStream(path).use { it.readNBytes(MAX_PRESENTATION_BYTES + 1) }
+                Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use {
+                    it.readNBytes(MAX_PRESENTATION_BYTES + 1)
+                }
             }
                 .getOrNull() ?: return OpenCodeCustomCommandPresentation(hidden = true)
         if (bytes.size > MAX_PRESENTATION_BYTES) {
             return OpenCodeCustomCommandPresentation(hidden = true)
         }
         val root =
-            runCatching { JsonParser.parseString(String(bytes, StandardCharsets.UTF_8)) }
+            runCatching {
+                JsonParser.parseString(bytes.decodeToString(throwOnInvalidSequence = true))
+            }
                 .getOrNull()
                 ?.takeIf { it.isJsonObject }
                 ?.asJsonObject ?: return OpenCodeCustomCommandPresentation(hidden = true)
@@ -180,10 +232,5 @@ internal fun OpenCodeCustomCommand.approval(
         OpenCodeCustomCommandApproval(it, name, fingerprint)
     }
 
-internal fun OpenCodeCustomCommand.preview(
-    projectDirectory: String,
-    approved: (OpenCodeCustomCommandApproval) -> Boolean,
-): OpenCodeCustomCommandPreview? {
-    val approval = approval(projectDirectory) ?: return null
-    return OpenCodeCustomCommandPreview(name, fingerprint, approved(approval), presentation)
-}
+internal fun OpenCodeCustomCommand.preview() =
+    OpenCodeCustomCommandPreview(name, fingerprint, presentation, origin)

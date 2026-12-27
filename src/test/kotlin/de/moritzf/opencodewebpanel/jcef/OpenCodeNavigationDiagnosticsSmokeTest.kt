@@ -35,6 +35,7 @@ import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.UiInterceptors
 import com.intellij.ui.jcef.JBCefBrowser
+import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
@@ -42,13 +43,16 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeContextCustomCommandActionGroup
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodeExplainSelectionAction
 import de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
+import de.moritzf.opencodewebpanel.features.OpenCodeTraceLink
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
 import de.moritzf.opencodewebpanel.server.IntellijMcpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
@@ -63,10 +67,14 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
+import de.moritzf.opencodewebpanel.server.SbxOpencodeConfigOverlay
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
+import de.moritzf.opencodewebpanel.settings.OpenCodeCommandReviewDialog
+import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeNavigationMissesAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
@@ -74,9 +82,12 @@ import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeRestartServerAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import de.moritzf.opencodewebpanel.toolWindow.openCodeGearActions
+import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Container
+import java.awt.Dimension
 import java.awt.event.ActionEvent
+import java.awt.event.MouseEvent
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
 import java.net.ServerSocket
@@ -153,8 +164,33 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     }
 
     @Test
+    fun explainsInlineConsoleTraceInVerifiedPanelSession() {
+        smoke(sandbox = false, withExplainStackTrace = true, inlineTrace = true)
+    }
+
+    @Test
+    fun explainsInlineConsoleTraceInSharedServiceSession() {
+        smoke(
+            sandbox = false,
+            sharedService = true,
+            withExplainStackTrace = true,
+            inlineTrace = true,
+        )
+    }
+
+    @Test
     fun explainsSelectionInSharedServiceSession() {
         smoke(sandbox = false, sharedService = true, withExplainSelection = true)
+    }
+
+    @Test
+    fun waitsForRuneEventSubscriptionBeforeOfferingTheConversation() {
+        smoke(
+            sandbox = false,
+            sharedService = true,
+            withExplainSelection = true,
+            delayRuneEvents = true,
+        )
     }
 
     @Test
@@ -203,6 +239,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     }
 
     @Test
+    fun executesApprovedGlobalCommandsFromReadOnlySandboxMount() {
+        assumeTrue(
+            "Opt in to a disposable sandbox with -PsbxJcef",
+            System.getProperty("openCode.sbxJcefTests") == "true",
+        )
+        val home = Path.of(checkNotNull(System.getProperty("openCode.sbxFixtureHome")))
+        val config = SbxOpencodeConfigOverlay.hostConfigDir()
+        check(home.fileName.toString().startsWith("sbx-xdg-") && config == home.resolve("opencode"))
+        // Never populate or mount an existing OpenCode directory.
+        Files.createDirectory(config)
+        smoke(sandbox = true, withApprovedCommand = true, sharedFixtureConfig = config)
+    }
+
+    @Test
     fun runsNavigationDiagnosticsInDisposableDockerSandbox() {
         assumeTrue(
             "Opt in to a disposable sandbox with -PsbxJcef",
@@ -228,7 +278,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         intellijMcp: Boolean = false,
         withExplainSelection: Boolean = false,
         withExplainStackTrace: Boolean = false,
+        inlineTrace: Boolean = false,
         withApprovedCommand: Boolean = false,
+        sharedFixtureConfig: Path? = null,
+        delayRuneEvents: Boolean = false,
     ) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val app = ApplicationManager.getApplication()
@@ -258,6 +311,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 "Shared Service smoke is an isolated fixture-model host lane"
             }
             val version = OpenCodeExecutableProbes.openCode(checkNotNull(cli)).version
+            if (delayRuneEvents)
+                assumeTrue("Requires Rune", OpenCodeServerProtocol.isRuneWebUi(version))
             assumeTrue(
                 "Shared Service requires OpenCode 2.x from ${OpenCodeSharedServiceDiscovery.MINIMUM_VERSION}",
                 OpenCodeSharedServiceDiscovery.supportsPairing(version),
@@ -339,6 +394,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             openCodeImage = sandboxImage,
                             workingDirectory = "./app",
                             enableIntellijMcp = intellijMcp,
+                            shareHostOpencodeConfig = sharedFixtureConfig != null,
                             protectSandboxFiles = false,
                             persistSandboxSessions = false,
                         ),
@@ -367,6 +423,27 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 "$relative:${index + 1}"
             }
+        val markdownSample = "Fixture text\nSecond line\n"
+        val globalSample = "GLOBAL COMMAND FIXTURE\n"
+        var fixtureGlobal: Path? = null
+        fun addGlobalCommands(config: Path) {
+            if (!withApprovedCommand) return
+            fixtureGlobal = config.toAbsolutePath().normalize()
+            val commands = Files.createDirectories(config.resolve("commands"))
+            Files.writeString(commands.resolve("approved.md"), "Shadowed by the project")
+            Files.writeString(
+                Files.createDirectories(commands.resolve("team")).resolve("global.md"),
+                globalSample,
+            )
+            Files.writeString(
+                commands.resolve("team/global.ocwp.json"),
+                """{"contexts":["tools"]}""",
+            )
+            Files.writeString(
+                config.resolve("opencode.jsonc"),
+                """{"commands":{"from-config":{"template":"JSON COMMAND FIXTURE"}}}""",
+            )
+        }
         if (liveModel == null) {
             Files.createDirectories(workspace.resolve("src"))
             Files.writeString(workspace.resolve("src/Main.kt"), "fun main() = Unit\n")
@@ -381,7 +458,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     commands.resolve("approved.ocwp.json"),
                     """{"contexts":["tools","editor-markdown","vcs-history"]}""",
                 )
-                Files.writeString(workspace.resolve("README.md"), "Fixture text\n")
+                Files.writeString(workspace.resolve("README.md"), markdownSample)
             }
         }
 
@@ -544,6 +621,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
         }
         try {
+            if (sharedFixtureConfig != null) {
+                check(sandbox && withApprovedCommand)
+                addGlobalCommands(sharedFixtureConfig)
+                val spec = checkNotNull(SbxLaunchSpec.load(root.toString()))
+                val exposure = SbxExposure.of(spec, root.toString())
+                val path = SbxCli.posixPath(sharedFixtureConfig.toString())
+                assertEquals(listOf("Host OpenCode config shared read-only: $path"), exposure.items)
+                SbxSandboxRecordStore.getInstance()
+                    .acknowledgeExposure(root.toString(), exposure.fingerprint)
+            }
             val settings =
                 OpenCodeSettingsState().apply {
                     useSharedService = sharedService
@@ -568,6 +655,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 serviceConfig.parent.resolve("opencode.json"),
                                 config,
                             )
+                            addGlobalCommands(serviceConfig.parent)
                             val discovery =
                                 OpenCodeSharedServiceDiscovery(
                                     registration,
@@ -605,6 +693,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                         liveModel != null,
                                         disableProjectConfig = !withApprovedCommand,
                                     )
+                                    .also {
+                                        addGlobalCommands(
+                                            it.parent.resolve("XDG_CONFIG_HOME/opencode"),
+                                        )
+                                    }
                                     .toString()
                         }
                     }
@@ -651,6 +744,17 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
             projects.openProject(ide, OpenProjectTask.build().withProject(project))
             val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+            fixtureGlobal
+                ?.takeUnless { sandbox }
+                ?.let { config ->
+                    // The CLI runs with an isolated XDG_CONFIG_HOME. Never consult real user
+                    // commands.
+                    project.replaceService(
+                        OpenCodeProjectRuntime::class.java,
+                        OpenCodeProjectRuntime(project, { config }) { backend },
+                        disposable.disposable,
+                    )
+                }
             var frame: JFrame? = null
             try {
                 val controller = OpenCodePanelController.getInstance(project)
@@ -789,6 +893,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         error,
                     )
                 }
+                if (delayRuneEvents) holdRuneEvents(browser)
                 app.invokeAndWait {
                     OpenCodeWebToolWindowContent::class
                         .java
@@ -800,11 +905,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         .apply { isAccessible = true }
                         .invoke(content, connection, originalId)
                 }
+                val directAction =
+                    withExplainSelection || withExplainStackTrace || withApprovedCommand
                 val documentReady =
-                    if (withExplainSelection || withExplainStackTrace || withApprovedCommand) {
-                        "!!document.querySelector('[data-component=markdown], canvas[data-rune-canvas]')"
-                    } else {
-                        "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled"
+                    when {
+                        !directAction ->
+                            "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled"
+                        OpenCodeServerProtocol.isRuneWebUi(connection.version) ->
+                            "!!document.getElementById('scroll-$originalId') && !!document.querySelector('#composer')"
+                        else -> "!!document.querySelector('[data-component=markdown]')"
                     }
                 await("live Markdown and navigation handlers") {
                     lifecycle.loadSucceeded &&
@@ -812,30 +921,72 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             originalId &&
                         js(browser, documentReady) == "true"
                 }
-                if (withApprovedCommand) {
-                    val locationQuery =
-                        "?location[directory]=${URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)}"
-                    val reloaded =
-                        URI(connection.url + "/api/location/reload$locationQuery")
-                            .toURL()
-                            .openConnection() as HttpURLConnection
-                    try {
-                        reloaded.requestMethod = "POST"
-                        reloaded.setFixedLengthStreamingMode(0)
-                        reloaded.doOutput = true
-                        reloaded.setRequestProperty(
-                            "Authorization",
-                            OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
-                        )
-                        assertEquals(204, reloaded.responseCode)
-                    } finally {
-                        reloaded.disconnect()
+                fun currentTarget(): String? {
+                    var target: String? = null
+                    app.invokeAndWait {
+                        target =
+                            OpenCodeDirectPromptService.getInstance(project)
+                                .captureTarget()
+                                ?.sessionID
                     }
-                    await("approved command registered after Location reload") {
-                        api(connection, "/api/command$locationQuery")
-                            .asJsonObject
-                            .getAsJsonArray("data")
-                            .any { it.asJsonObject.get("name")?.asString == "approved" }
+                    return target
+                }
+                if (delayRuneEvents) {
+                    await("history visible before Rune subscribes") {
+                        js(
+                            browser,
+                            "!!window.__releaseEvents && document.body.innerText.includes('Existing file')",
+                        ) == "true"
+                    }
+                    assertNull(
+                        "A fast reply could be lost before the event subscription",
+                        currentTarget(),
+                    )
+                    js(browser, "void fetch('/api/event').then(r => { window.__probe = r; })")
+                    await("unrelated fetch to the same URL") {
+                        js(browser, "!!window.__probe") == "true"
+                    }
+                    assertNull("Only Rune's subscription counts", currentTarget())
+                    js(browser, "void window.__probe.body.cancel()")
+                    js(browser, "window.__releaseEvents()")
+                }
+                if (directAction)
+                    await("original conversation ready for IDE actions") {
+                        currentTarget() == originalId
+                    }
+                fun awaitRendered(action: String, reply: String) {
+                    try {
+                        await("$action response rendered in the production panel") {
+                            js(
+                                browser,
+                                "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
+                                    ".some(el => el.textContent.includes('$reply'))",
+                            ) == "true"
+                        }
+                    } catch (error: AssertionError) {
+                        throw AssertionError(
+                            "${error.message}; showing=${browser.component.isShowing} " +
+                                "size=${browser.component.size} current=${currentTarget() == originalId} page=" +
+                                js(
+                                    browser,
+                                    "JSON.stringify({visibility: document.visibilityState, focus: document.hasFocus(), " +
+                                        "composer: !!document.querySelector('#composer'), " +
+                                        "transcript: !!document.getElementById('scroll-$originalId'), " +
+                                        "initialReply: document.body.innerText.includes('Existing file')})",
+                                ),
+                            error,
+                        )
+                    }
+                }
+                if (withApprovedCommand) {
+                    val catalog = OpenCodeProjectRuntime.getInstance(project).commands
+                    val sources = checkNotNull(catalog.current())
+                    if (sandbox) {
+                        assertEquals(
+                            sharedFixtureConfig?.toString(),
+                            connection.sandboxSharedConfig,
+                        )
+                        assertEquals(sharedFixtureConfig, sources.globalConfig)
                     }
                     val source =
                         checkNotNull(
@@ -843,7 +994,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         )
                     val approval = checkNotNull(source.approval(workspace.toString()))
                     val approvalStore = OpenCodeCustomCommandApprovalStore.getInstance()
-                    approvalStore.approve(approval)
+                    reviewFixtureCommand(project, "approved", source.source, global = false)
+                    assertTrue(approvalStore.isApproved(approval))
+                    val selected = ApprovedCustomCommand(approval, "tools", source.origin)
                     val target =
                         checkNotNull(
                             resolveOpenCodePromptTarget(
@@ -870,10 +1023,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
                             OpenCodeCustomCommandService.send(
                                 target,
-                                "approved",
+                                selected,
                                 sensitiveArguments,
-                                approval,
                                 approvalStore,
+                                sources,
                                 stillCurrent = { true },
                             ),
                         )
@@ -887,10 +1040,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
                         OpenCodeCustomCommandService.send(
                             target,
-                            "approved",
+                            selected,
                             sensitiveArguments,
-                            approval,
                             approvalStore,
+                            sources,
                             stillCurrent = { ++preflightChecks == 1 },
                         ),
                     )
@@ -906,6 +1059,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "approved",
                             sensitiveArguments,
                             stillCurrent = { true },
+                            verifySource = { error("Unexpected source check") },
                         ) { first, second ->
                             first == second
                         },
@@ -922,6 +1076,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "approved",
                             sensitiveArguments,
                             stillCurrent = { ++transportChecks == 1 },
+                            verifySource = { error("Unexpected source check") },
                         ) { first, second ->
                             first == second
                         },
@@ -948,32 +1103,77 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 .getAction("OpenCodeWebPanel.ContextCustomCommands")
                                 as? OpenCodeContextCustomCommandActionGroup,
                         )
-                    checkNotNull(
-                        ActionManager.getInstance().getAction("OpenCodeWebPanel.RunCustomCommand"),
-                    )
+                    val toolsAction =
+                        checkNotNull(
+                            ActionManager.getInstance()
+                                .getAction("OpenCodeWebPanel.RunCustomCommand"),
+                        )
+                    val cancelledArguments = AtomicReference<String>()
+                    await("approved command available after edit and restore") {
+                        catalog.forMenu(backend.backendId, connection)["approved"]?.fingerprint ==
+                            approval.fingerprint
+                    }
                     app.invokeAndWait {
+                        val fileManager = FileEditorManager.getInstance(project)
+                        fileManager.openFile(markdownFile, true)
+                        val editor = checkNotNull(fileManager.selectedTextEditor)
+                        editor.selectionModel.setSelection(0, editor.document.textLength)
                         val editorEvent =
                             AnActionEvent.createEvent(
                                 group,
                                 SimpleDataContext.builder()
                                     .add(CommonDataKeys.PROJECT, project)
                                     .add(CommonDataKeys.VIRTUAL_FILE, markdownFile)
+                                    .add(CommonDataKeys.EDITOR, editor)
                                     .build(),
                                 null,
                                 ActionPlaces.EDITOR_POPUP,
                                 ActionUiKind.NONE,
                                 null,
                             )
-                        assertEquals(
-                            listOf("OpenCode: /approved"),
-                            group.getChildren(editorEvent).map { it.templateText },
+                        val toolsEvent =
+                            AnActionEvent.createEvent(
+                                toolsAction,
+                                editorEvent.dataContext,
+                                null,
+                                ActionPlaces.MAIN_MENU,
+                                ActionUiKind.NONE,
+                                null,
+                            )
+                        toolsAction.update(toolsEvent)
+                        assertTrue(toolsEvent.presentation.isEnabledAndVisible)
+                        group.update(editorEvent)
+                        assertTrue(editorEvent.presentation.isEnabledAndVisible)
+                        val editorCommand = group.getChildren(editorEvent).single()
+                        assertEquals("/approved…", editorCommand.templateText)
+                        UiInterceptors.register(
+                            object :
+                                UiInterceptors.UiInterceptor<OpenCodeRunCustomCommandDialog>(
+                                    OpenCodeRunCustomCommandDialog::class.java,
+                                ) {
+                                override fun doIntercept(dialog: OpenCodeRunCustomCommandDialog) {
+                                    cancelledArguments.set(dialog.arguments())
+                                    dialog.close(DialogWrapper.CANCEL_EXIT_CODE)
+                                }
+                            },
                         )
+                        editorCommand.actionPerformed(editorEvent)
                     }
+                    await("Markdown command confirmation") { cancelledArguments.get() != null }
+                    assertEquals(markdownSample, cancelledArguments.get())
+                    assertEquals(before, messages())
                     val (commitSelectionKey, commitSelection) =
                         vcsSelection("abc123def456", workspaceRoot)
                     lateinit var commandAction: com.intellij.openapi.actionSystem.AnAction
                     lateinit var commandEvent: AnActionEvent
                     app.invokeAndWait {
+                        val vcsPopup =
+                            ActionManager.getInstance().getAction("Vcs.Log.ContextMenu")
+                                as ActionGroup
+                        assertTrue(
+                            "VCS Log popup contains the registered command group",
+                            group in vcsPopup.getChildren(null),
+                        )
                         val groupEvent =
                             AnActionEvent.createEvent(
                                 group,
@@ -987,7 +1187,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 null,
                             )
                         commandAction = group.getChildren(groupEvent).single()
-                        assertEquals("OpenCode: /approved", commandAction.templateText)
+                        assertEquals("/approved…", commandAction.templateText)
                         commandEvent =
                             AnActionEvent.createEvent(
                                 commandAction,
@@ -998,27 +1198,32 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 null,
                             )
                     }
-                    var commandDialogOpened = false
+                    val commandArguments = AtomicReference<String>()
                     UiInterceptors.register(
                         object :
-                            UiInterceptors.UiInterceptor<DialogWrapper>(
-                                DialogWrapper::class.java,
+                            UiInterceptors.UiInterceptor<OpenCodeRunCustomCommandDialog>(
+                                OpenCodeRunCustomCommandDialog::class.java,
                             ) {
-                            override fun doIntercept(dialog: DialogWrapper) {
-                                if (dialog is OpenCodeRunCustomCommandDialog) {
-                                    commandDialogOpened = true
-                                    assertEquals("abc123def456", dialog.arguments())
-                                    dialog.setArguments(sensitiveArguments)
-                                    dialog.close(DialogWrapper.OK_EXIT_CODE)
-                                }
+                            override fun doIntercept(dialog: OpenCodeRunCustomCommandDialog) {
+                                commandArguments.set(dialog.arguments())
+                                (dialog.preferredFocusedComponent as JTextArea).text =
+                                    "$sensitiveArguments\nsecond argument"
+                                dialog.close(DialogWrapper.OK_EXIT_CODE)
                             }
                         },
                     )
                     app.invokeAndWait { commandAction.actionPerformed(commandEvent) }
-                    await("approved custom command dialog opened") { commandDialogOpened }
-                    await("approved custom command added to original conversation") {
-                        messages() != before
+                    await("approved custom command dialog opened") {
+                        commandArguments.get() != null
                     }
+                    assertEquals("abc123def456", commandArguments.get())
+                    await("approved custom command replied in original conversation") {
+                        messages().contains("Custom command completed") &&
+                            OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
+                                originalId
+                    }
+                    assertEquals(1, Regex("Custom command completed").findAll(messages()).count())
+                    awaitRendered("Custom command", "Custom command completed")
 
                     val audit = approvalStore.audit.takeLast(3)
                     assertEquals(
@@ -1042,6 +1247,59 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertFalse(auditText.contains(source.source))
                     assertFalse(auditText.contains(connection.url))
                     assertTrue(audit.all { it.locationKey.length == 64 })
+                    fun runGlobal(name: String, sourceText: String, count: Int, reply: String) {
+                        reviewFixtureCommand(project, name, sourceText, global = true)
+                        UiInterceptors.register(
+                            object :
+                                UiInterceptors.UiInterceptor<OpenCodeRunCustomCommandDialog>(
+                                    OpenCodeRunCustomCommandDialog::class.java,
+                                ) {
+                                override fun doIntercept(dialog: OpenCodeRunCustomCommandDialog) {
+                                    val chooser =
+                                        dialog.preferredFocusedComponent as javax.swing.JComboBox<*>
+                                    assertEquals(count, chooser.itemCount)
+                                    chooser.selectedIndex =
+                                        (0 until count).single {
+                                            chooser.getItemAt(it).toString().startsWith("/$name · ")
+                                        }
+                                    assertEquals(name, dialog.selected()?.approval?.name)
+                                    assertTrue(dialog.selected()!!.origin.global)
+                                    dialog.close(DialogWrapper.OK_EXIT_CODE)
+                                }
+                            },
+                        )
+                        app.invokeAndWait {
+                            toolsAction.actionPerformed(
+                                AnActionEvent.createEvent(
+                                    toolsAction,
+                                    SimpleDataContext.builder()
+                                        .add(CommonDataKeys.PROJECT, project)
+                                        .build(),
+                                    null,
+                                    ActionPlaces.MAIN_MENU,
+                                    ActionUiKind.NONE,
+                                    null,
+                                ),
+                            )
+                        }
+                        await("/$name replied in the original conversation") {
+                            messages().contains(reply) && currentTarget() == originalId
+                        }
+                        assertEquals(1, Regex.escape(reply).toRegex().findAll(messages()).count())
+                        awaitRendered("/$name", reply)
+                        assertEquals(name, approvalStore.audit.last().name)
+                        assertEquals("SENT", approvalStore.audit.last().outcome)
+                    }
+                    if (fixtureGlobal != null) {
+                        runGlobal("team/global", globalSample, 2, "Global command completed")
+                        val json = checkNotNull(sources.read("from-config"))
+                        assertTrue(json.origin.global)
+                        assertEquals(
+                            """{"template":"JSON COMMAND FIXTURE"}""",
+                            JsonParser.parseString(json.source).toString(),
+                        )
+                        runGlobal("from-config", json.source, 3, "Config command completed")
+                    }
                     println(
                         "Approved custom command execution smoke passed: OpenCode ${connection.version}",
                     )
@@ -1105,26 +1363,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         if (v2) sessions.asJsonObject.getAsJsonArray("data").size()
                         else sessions.asJsonArray.size(),
                     )
-                    try {
-                        await("Explain Selection response rendered in the production panel") {
-                            js(
-                                browser,
-                                "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
-                                    ".some(el => el.textContent.includes('Selection explained: fun main() = Unit'))",
-                            ) == "true"
-                        }
-                    } catch (error: AssertionError) {
-                        throw AssertionError(
-                            "${error.message}; showing=${browser.component.isShowing} " +
-                                "size=${browser.component.size} page=" +
-                                js(
-                                    browser,
-                                    "JSON.stringify({url: location.href, visibility: document.visibilityState, " +
-                                        "focus: document.hasFocus(), text: document.body.innerText.slice(-600)})",
-                                ),
-                            error,
-                        )
-                    }
+                    awaitRendered("Explain Selection", "Selection explained: fun main() = Unit")
                     println("Explain Selection smoke passed: OpenCode ${connection.version}")
                     if (!withExplainStackTrace) return
                 }
@@ -1143,59 +1382,68 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             .trimIndent()
                     val console = ConsoleViewImpl(project, true)
                     Disposer.register(disposable.disposable, console)
-                    app.invokeAndWait {
-                        console.component
-                        console.print(trace, ConsoleViewContentType.NORMAL_OUTPUT)
-                        console.flushDeferredText()
-                        val editor = checkNotNull(console.editor)
-                        editor.selectionModel.setSelection(0, editor.document.textLength)
-                        val editorContext = (editor as EditorEx).dataContext
-                        val projectContext =
-                            SimpleDataContext.getSimpleContext(
-                                CommonDataKeys.PROJECT,
-                                project,
-                                editorContext,
-                            )
-                        val dataContext =
-                            SimpleDataContext.getSimpleContext(
-                                CommonDataKeys.EDITOR,
-                                editor,
-                                projectContext,
-                            )
-                        assertTrue(CommonDataKeys.PROJECT.getData(dataContext) === project)
-                        assertTrue(CommonDataKeys.EDITOR.getData(dataContext) != null)
-                        val group =
-                            checkNotNull(
-                                ActionManager.getInstance().getAction("ConsoleView.PopupMenu"),
-                            )
-                                as ActionGroup
-                        val groupEvent =
-                            AnActionEvent.createEvent(
-                                group,
-                                dataContext,
-                                null,
-                                ActionPlaces.UNKNOWN,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        val explainAction =
-                            group
-                                .getChildren(groupEvent)
-                                .filterIsInstance<OpenCodeExplainStackTraceAction>()
-                                .single()
-                        val explainEvent =
-                            AnActionEvent.createEvent(
-                                explainAction,
-                                dataContext,
-                                null,
-                                ActionPlaces.UNKNOWN,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        explainAction.update(explainEvent)
-                        assertTrue(explainEvent.presentation.isEnabledAndVisible)
-                        explainAction.actionPerformed(explainEvent)
-                    }
+                    if (inlineTrace) {
+                        clickInlineTrace(
+                            checkNotNull(frame),
+                            console,
+                            trace
+                                .substringAfter("\"main\" ")
+                                .replace("failed for $workspace/src/Main.kt ", ""),
+                        )
+                    } else
+                        app.invokeAndWait {
+                            console.component
+                            console.print(trace, ConsoleViewContentType.NORMAL_OUTPUT)
+                            console.flushDeferredText()
+                            val editor = checkNotNull(console.editor)
+                            editor.selectionModel.setSelection(0, editor.document.textLength)
+                            val editorContext = (editor as EditorEx).dataContext
+                            val projectContext =
+                                SimpleDataContext.getSimpleContext(
+                                    CommonDataKeys.PROJECT,
+                                    project,
+                                    editorContext,
+                                )
+                            val dataContext =
+                                SimpleDataContext.getSimpleContext(
+                                    CommonDataKeys.EDITOR,
+                                    editor,
+                                    projectContext,
+                                )
+                            assertTrue(CommonDataKeys.PROJECT.getData(dataContext) === project)
+                            assertTrue(CommonDataKeys.EDITOR.getData(dataContext) != null)
+                            val group =
+                                checkNotNull(
+                                    ActionManager.getInstance().getAction("ConsoleView.PopupMenu"),
+                                )
+                                    as ActionGroup
+                            val groupEvent =
+                                AnActionEvent.createEvent(
+                                    group,
+                                    dataContext,
+                                    null,
+                                    ActionPlaces.UNKNOWN,
+                                    ActionUiKind.NONE,
+                                    null,
+                                )
+                            val explainAction =
+                                group
+                                    .getChildren(groupEvent)
+                                    .filterIsInstance<OpenCodeExplainStackTraceAction>()
+                                    .single()
+                            val explainEvent =
+                                AnActionEvent.createEvent(
+                                    explainAction,
+                                    dataContext,
+                                    null,
+                                    ActionPlaces.UNKNOWN,
+                                    ActionUiKind.NONE,
+                                    null,
+                                )
+                            explainAction.update(explainEvent)
+                            assertTrue(explainEvent.presentation.isEnabledAndVisible)
+                            explainAction.actionPerformed(explainEvent)
+                        }
                     await("Explain Stack Trace reached the original session") {
                         val messages =
                             api(connection, "$base/$originalId/message" + if (v2) "" else query)
@@ -1210,6 +1458,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val explainedPrompt =
                         directPromptText(explainedMessages, "Explain this JVM stack trace")
                     assertTrue("Submitted stack trace prompt missing", explainedPrompt.isNotBlank())
+                    assertTrue(explainedPrompt.contains("Main.run(Main.kt:42)"))
+                    assertTrue(explainedPrompt.contains("Main.main(Main.kt:10)"))
+                    assertFalse(explainedPrompt.contains("Other.kt"))
+                    assertFalse(explainedPrompt.contains("unrelated log"))
                     assertFalse(
                         "Project path leaked: $explainedPrompt",
                         explainedPrompt.contains(workspace.toString()),
@@ -1234,14 +1486,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         if (v2) sessions.asJsonObject.getAsJsonArray("data").size()
                         else sessions.asJsonArray.size(),
                     )
-                    await("Explain Stack Trace response rendered in the production panel") {
-                        js(
-                            browser,
-                            "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
-                                ".some(el => el.textContent.includes('Stack trace explained: Main.kt:42'))",
-                        ) == "true"
-                    }
-                    println("Explain Stack Trace smoke passed: OpenCode ${connection.version}")
+                    awaitRendered("Explain Stack Trace", "Stack trace explained: Main.kt:42")
+                    println(
+                        "Explain Stack Trace smoke passed: OpenCode ${connection.version}, inline=$inlineTrace",
+                    )
                     return
                 }
                 val log = OpenCodeNavigationMissLog.getInstance(project)
@@ -1538,6 +1786,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 if (!it.waitFor(3, TimeUnit.SECONDS)) it.destroyForcibly()
             }
             if (sbx != null) {
+                if (sharedFixtureConfig != null)
+                    SbxSandboxRecordStore.getInstance().acknowledgeExposure(root.toString(), "")
                 val owned = SbxSandboxRecordStore.getInstance().recordFor(root.toString())
                 val existing = sandboxInventory(sbx, root).singleOrNull { it.name == name }
                 if (existing != null) {
@@ -1559,6 +1809,143 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val cleanupFailure = AssertionError(cleanupFailures.joinToString("; "))
                 val primary = primaryFailure
                 if (primary != null) primary.addSuppressed(cleanupFailure) else throw cleanupFailure
+            }
+        }
+    }
+
+    private fun reviewFixtureCommand(
+        project: Project,
+        name: String,
+        source: String,
+        global: Boolean,
+    ) {
+        val app = ApplicationManager.getApplication()
+        lateinit var settings: OpenCodeProjectSettingsConfigurable
+        app.invokeAndWait {
+            settings = OpenCodeProjectSettingsConfigurable(project)
+            settings.createComponent()
+        }
+        try {
+            await("project command discovery") {
+                var ready = false
+                app.invokeAndWait { ready = settings.customCommands.refresh.isEnabled }
+                ready
+            }
+            val displayed = AtomicReference<String>()
+            app.invokeAndWait {
+                val commands = settings.customCommands
+                commands.names.selectedItem = "/$name"
+                assertEquals(commands.status.summary.text, "/$name", commands.names.selectedItem)
+                assertFalse(commands.status.detail.text.contains("Offline"))
+                assertTrue(
+                    commands.status.detail.text.contains(if (global) "Global" else "Project"),
+                )
+                assertTrue(commands.review.isVisible)
+                assertFalse(commands.revoke.isVisible)
+                assertFalse(settings.isModified)
+                UiInterceptors.register(
+                    object :
+                        UiInterceptors.UiInterceptor<OpenCodeCommandReviewDialog>(
+                            OpenCodeCommandReviewDialog::class.java,
+                        ) {
+                        override fun doIntercept(dialog: OpenCodeCommandReviewDialog) {
+                            displayed.set((dialog.preferredFocusedComponent as JTextArea).text)
+                            dialog.close(DialogWrapper.OK_EXIT_CODE)
+                        }
+                    },
+                )
+                commands.review.doClick()
+            }
+            await("local command review") { displayed.get() != null }
+            assertEquals(source, displayed.get())
+            app.invokeAndWait {
+                assertTrue(settings.isModified)
+                settings.apply()
+                assertFalse(settings.isModified)
+            }
+        } finally {
+            app.invokeAndWait { settings.disposeUIResources() }
+        }
+    }
+
+    private fun clickInlineTrace(frame: JFrame, console: ConsoleViewImpl, trace: String) {
+        val app = ApplicationManager.getApplication()
+        val other = "java.lang.IllegalArgumentException: other\n    at app.Other.run(Other.kt:9)\n"
+        val output = "unrelated log\n$other$trace\n$other"
+        app.invokeAndWait {
+            console.component.preferredSize = Dimension(820, 240)
+            frame.add(console.component, BorderLayout.SOUTH)
+            frame.validate()
+            console.print(output, ConsoleViewContentType.ERROR_OUTPUT)
+            console.flushDeferredText()
+        }
+        await("inline actions for three JVM exceptions") {
+            var ready = false
+            app.invokeAndWait {
+                val editor = checkNotNull(console.editor)
+                ready =
+                    editor.inlayModel
+                        .getAfterLineEndElementsInRange(
+                            0,
+                            editor.document.textLength,
+                            OpenCodeTraceLink::class.java,
+                        )
+                        .size == 3
+            }
+            ready
+        }
+        app.invokeAndWait {
+            val editor = checkNotNull(console.editor)
+            val component = editor.contentComponent
+            assertTrue(component.isShowing)
+            assertEquals(output, editor.document.text)
+            assertFalse(editor.selectionModel.hasSelection())
+            val offset = editor.document.getLineEndOffset(3)
+            val link =
+                editor.inlayModel
+                    .getAfterLineEndElementsInRange(offset, offset, OpenCodeTraceLink::class.java)
+                    .single()
+            val bounds = checkNotNull(link.bounds)
+            val x = bounds.centerX.toInt()
+            val y = bounds.centerY.toInt()
+            assertTrue(
+                "Inline link bounds $bounds, console ${component.visibleRect}",
+                component.visibleRect.contains(x, y),
+            )
+            component.dispatchEvent(
+                MouseEvent(
+                    component,
+                    MouseEvent.MOUSE_MOVED,
+                    System.currentTimeMillis(),
+                    0,
+                    x,
+                    y,
+                    0,
+                    false,
+                ),
+            )
+            assertTrue(link.renderer.hovered)
+            for (id in
+                listOf(
+                    MouseEvent.MOUSE_PRESSED,
+                    MouseEvent.MOUSE_RELEASED,
+                    MouseEvent.MOUSE_CLICKED,
+                )) {
+                val modifiers =
+                    if (id == MouseEvent.MOUSE_PRESSED) MouseEvent.BUTTON1_DOWN_MASK else 0
+                component.dispatchEvent(
+                    MouseEvent(
+                        component,
+                        id,
+                        System.currentTimeMillis(),
+                        modifiers,
+                        x,
+                        y,
+                        1,
+                        false,
+                        MouseEvent.BUTTON1,
+                    ),
+                )
             }
         }
     }
@@ -1870,6 +2257,34 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val action = dialogAction(dialog, label)
         assertTrue("$label enabled", action.isEnabled)
         action.actionPerformed(ActionEvent(dialog, ActionEvent.ACTION_PERFORMED, label))
+    }
+
+    /** Delay only the fixture page's first subscription. The real server supplies all responses. */
+    private fun holdRuneEvents(browser: JBCefBrowser) {
+        val source =
+            """
+            (() => {
+              const fetch = window.fetch;
+              window.fetch = async function(input, ...rest) {
+                if (new URL(input.url || input, location.href).pathname === '/api/event') {
+                  window.fetch = fetch;
+                  await new Promise(resolve => { window.__releaseEvents = resolve; });
+                }
+                return fetch.call(this, input, ...rest);
+              };
+            })();
+            """
+                .trimIndent()
+        val devTools = checkNotNull(browser.cefBrowser.devToolsClient)
+        devTools.executeDevToolsMethod("Page.enable").get(5, TimeUnit.SECONDS)
+        val response =
+            devTools
+                .executeDevToolsMethod(
+                    OpenCodeDocumentStartInjector.ADD_METHOD,
+                    OpenCodeDocumentStartInjector.sourcePayload(source),
+                )
+                .get(5, TimeUnit.SECONDS)
+        checkNotNull(OpenCodeDocumentStartInjector.parseIdentifier(response))
     }
 
     private fun await(label: String, condition: () -> Boolean) =

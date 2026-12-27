@@ -6,6 +6,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.serviceContainer.NonInjectable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 
 /** Project commands shared by settings and panel actions, including projects without a browser. */
@@ -14,14 +15,21 @@ internal class OpenCodeProjectRuntime
 @NonInjectable
 internal constructor(
     private val project: Project,
+    globalConfig: () -> Path = {
+        System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
+            Path.of(it).toAbsolutePath().normalize()
+        } ?: SbxOpencodeConfigOverlay.hostConfigDir()
+    },
     private val backend: () -> OpenCodeServerBackend,
 ) : Disposable {
     constructor(
         project: Project,
     ) : this(
         project,
-        { OpenCodeServerBackendRegistry.getInstance().backendFor(project) },
+        backend = { OpenCodeServerBackendRegistry.getInstance().backendFor(project) },
     )
+
+    val commands by lazy { OpenCodeCommandCatalog(project, this, globalConfig, backend) }
 
     private val panelRestart = AtomicReference<(() -> Boolean)?>(null)
     private var serviceBinding: OpenCodeSharedServiceBackend? = null

@@ -224,6 +224,23 @@ class OpenCodeExplainStackTraceContextTest {
     }
 
     @Test
+    fun onlyJvmFramesEnableAnalysisIncludingSelectionsStartingAtACause() {
+        for (text in
+            listOf(
+                "at some point (yesterday)",
+                "at run(index.js:2:7)",
+                "at example.run(index.js:2:7)",
+                "at Example.run(Example.java:15)extra",
+            )) {
+            assertTrue(text, build(text) is OpenCodeExplanation.Failed)
+        }
+        val cause =
+            "Caused by: java.io.IOException: failed\n    at app//example.File.read(File.kt:27)"
+        assertTrue(readyPrompt(cause).contains(cause))
+        assertTrue(readyPrompt("    at a.B.<init>(B.java:2)").contains("a.B.<init>"))
+    }
+
+    @Test
     fun invalidFrameLineNumbersFailClosed() {
         for (location in
             listOf(
@@ -247,7 +264,7 @@ class OpenCodeExplainStackTraceContextTest {
             "java.lang.RuntimeException: x\n" +
                 List(count) { "    at a.B(A.kt:${it + 1})" }.joinToString("\n")
         }
-        assertTrue(build(frames(80)) is OpenCodeExplainStackTraceContextResult.Ready)
+        assertTrue(build(frames(80)) is OpenCodeExplanation.Ready)
         assertEquals(
             OpenCodeExplainStackTraceContextError.TOO_MANY_FRAMES,
             build(frames(81)).error(),
@@ -278,12 +295,12 @@ class OpenCodeExplainStackTraceContextTest {
 
     private fun readyPrompt(selectedText: String, redactions: List<String> = emptyList()): String {
         val result = build(selectedText, redactions)
-        assertTrue(result is OpenCodeExplainStackTraceContextResult.Ready)
-        return (result as OpenCodeExplainStackTraceContextResult.Ready).context.prompt
+        assertTrue(result is OpenCodeExplanation.Ready)
+        return (result as OpenCodeExplanation.Ready).prompt
     }
 
-    private fun OpenCodeExplainStackTraceContextResult.error() =
-        (this as OpenCodeExplainStackTraceContextResult.Failed).error
+    private fun OpenCodeExplanation<OpenCodeExplainStackTraceContextError>.error() =
+        (this as OpenCodeExplanation.Failed).error
 
     private fun createLink(link: Path, target: Path): Boolean =
         try {

@@ -6,7 +6,7 @@ import java.nio.file.Path
 
 internal const val OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS = 50_000
 private const val MAX_STACK_TRACE_FRAMES = 80
-private const val MAX_STACK_TRACE_LINE_CHARS = 4_000
+internal const val MAX_STACK_TRACE_LINE_CHARS = 4_000
 private const val REDACTED_CREDENTIAL = "[REDACTED:known:f6db5f5c1e76]"
 
 internal enum class OpenCodeExplainStackTraceContextError {
@@ -19,34 +19,24 @@ internal enum class OpenCodeExplainStackTraceContextError {
     PROMPT_TOO_LARGE,
 }
 
-internal data class OpenCodeExplainStackTraceContext(val prompt: String)
-
-internal sealed interface OpenCodeExplainStackTraceContextResult {
-    data class Ready(val context: OpenCodeExplainStackTraceContext) :
-        OpenCodeExplainStackTraceContextResult
-
-    data class Failed(val error: OpenCodeExplainStackTraceContextError) :
-        OpenCodeExplainStackTraceContextResult
-}
-
 /** Normalizes contiguous JVM trace blocks; unrelated console output is not included. */
 internal fun buildOpenCodeExplainStackTraceContext(
     selectedText: String?,
     redactions: List<String> = emptyList(),
-): OpenCodeExplainStackTraceContextResult {
+): OpenCodeExplanation<OpenCodeExplainStackTraceContextError> {
     val selection =
         selectedText?.takeIf { it.isNotBlank() }
-            ?: return OpenCodeExplainStackTraceContextResult.Failed(
+            ?: return OpenCodeExplanation.Failed(
                 OpenCodeExplainStackTraceContextError.EMPTY_SELECTION,
             )
     if (selection.length > OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS) {
-        return OpenCodeExplainStackTraceContextResult.Failed(
+        return OpenCodeExplanation.Failed(
             OpenCodeExplainStackTraceContextError.SELECTION_TOO_LARGE,
         )
     }
     val lines = selection.replace("\r\n", "\n").replace('\r', '\n').split('\n')
     if (lines.any { it.length > MAX_STACK_TRACE_LINE_CHARS }) {
-        return OpenCodeExplainStackTraceContextResult.Failed(
+        return OpenCodeExplanation.Failed(
             OpenCodeExplainStackTraceContextError.LINE_TOO_LONG,
         )
     }
@@ -88,7 +78,7 @@ internal fun buildOpenCodeExplainStackTraceContext(
                 currentFrames++
                 totalFrames++
                 if (totalFrames > MAX_STACK_TRACE_FRAMES) {
-                    return OpenCodeExplainStackTraceContextResult.Failed(
+                    return OpenCodeExplanation.Failed(
                         OpenCodeExplainStackTraceContextError.TOO_MANY_FRAMES,
                     )
                 }
@@ -102,6 +92,10 @@ internal fun buildOpenCodeExplainStackTraceContext(
                 val block = currentBlock
                 if (block != null && currentFrames > 0) {
                     block += sanitizeTraceText(trimmed, redactions)
+                } else if (
+                    firstSignificant && isExceptionHeader(trimmed.substringAfter(':').trimStart())
+                ) {
+                    currentBlock = mutableListOf(sanitizeTraceText(trimmed, redactions))
                 } else {
                     finishBlock()
                 }
@@ -120,7 +114,7 @@ internal fun buildOpenCodeExplainStackTraceContext(
     }
     finishBlock()
     if (totalFrames == 0) {
-        return OpenCodeExplainStackTraceContextResult.Failed(
+        return OpenCodeExplanation.Failed(
             OpenCodeExplainStackTraceContextError.NO_STACK_FRAMES,
         )
     }
@@ -141,13 +135,11 @@ internal fun buildOpenCodeExplainStackTraceContext(
         append(fence)
     }
     if (prompt.length > OpenCodeSessionPrompt.MAX_PROMPT_CHARS) {
-        return OpenCodeExplainStackTraceContextResult.Failed(
+        return OpenCodeExplanation.Failed(
             OpenCodeExplainStackTraceContextError.PROMPT_TOO_LARGE,
         )
     }
-    return OpenCodeExplainStackTraceContextResult.Ready(
-        OpenCodeExplainStackTraceContext(prompt),
-    )
+    return OpenCodeExplanation.Ready(prompt)
 }
 
 /** Resolve root aliases on a worker, never on EDT. Raw and current real paths are both retained. */
@@ -167,9 +159,13 @@ internal fun resolveOpenCodeStackTraceRedactions(roots: List<String>): List<Stri
         .distinct()
 
 private fun invalidTrace() =
-    OpenCodeExplainStackTraceContextResult.Failed(
+    OpenCodeExplanation.Failed(
         OpenCodeExplainStackTraceContextError.INVALID_STACK_TRACE,
     )
+
+internal fun isOpenCodeStackFrame(line: String): Boolean =
+    line.length <= MAX_STACK_TRACE_LINE_CHARS &&
+        STACK_FRAME.matchEntire(line)?.let { normalizeFrameLocation(it.groupValues[2]) } != null
 
 private fun normalizeFrameLocation(raw: String): String? {
     val location = raw.trim()
@@ -191,18 +187,28 @@ private fun normalizeFrameLocation(raw: String): String? {
         }
     }
     val normalized = file.replace('\\', '/')
+    // Drop the Windows drive for validation. A second coordinate (line:column) isn't a JVM frame.
+    val windows = WINDOWS_ABSOLUTE.containsMatchIn(normalized)
+    if (normalized.indexOf(':', if (windows) 2 else 0) >= 0) return null
     val safeFile =
         when {
-            normalized.startsWith('/') || WINDOWS_ABSOLUTE.containsMatchIn(normalized) ->
-                normalized.substringAfterLast('/')
+            normalized.startsWith('/') || windows -> normalized.substringAfterLast('/')
             normalized.split('/').any { it == ".." } -> normalized.substringAfterLast('/')
             else -> normalized.trim('/')
         }
     return safeFile.takeIf { it.isNotEmpty() }?.let { it + (line?.let { ":$it" } ?: "") }
 }
 
-private fun isExceptionHeader(line: String): Boolean =
+internal fun isExceptionHeader(line: String): Boolean =
     EXCEPTION_HEADER.matches(line) || QUALIFIED_EXCEPTION_HEADER.matches(line)
+
+internal fun isOpenCodeTraceContinuation(line: String): Boolean {
+    val trimmed = line.trim()
+    return isOpenCodeStackFrame(line) ||
+        ELIDED_FRAMES.matches(trimmed) ||
+        ((trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:")) &&
+            isExceptionHeader(trimmed.substringAfter(':').trimStart()))
+}
 
 private fun sanitizeTraceText(value: String, redactions: List<String>): String {
     val sanitized = openCodeSingleLineMetadata(value.trim())
@@ -233,7 +239,8 @@ private fun rootVariants(root: String): Set<String> =
 private fun isWindowsRoot(path: String): Boolean =
     WINDOWS_DRIVE.containsMatchIn(path) || path.startsWith("\\\\") || path.startsWith("//")
 
-private val STACK_FRAME = Regex("^\\s*at\\s+(.+?)\\(([^()]*)\\).*$")
+// Require a qualified JVM method, including module/class-loader prefixes and constructors.
+private val STACK_FRAME = Regex("""^\s*at\s+([^\s()]+[.][^\s().]+)\(([^()]*)\)(?:\s+.*)?$""")
 private val FRAME_LINE = Regex("^(.*):([+-]?\\d+)$")
 private val WINDOWS_ABSOLUTE = Regex("^[A-Za-z]:/")
 private val WINDOWS_DRIVE = Regex("^[A-Za-z]:")
@@ -241,7 +248,7 @@ private val ELIDED_FRAMES = Regex("^\\.\\.\\.\\s+\\d+\\s+more$")
 private val EXCEPTION_HEADER =
     Regex("^(?:Exception in thread \"[^\"]+\"\\s+)?[\\w.$]*(?:Exception|Error|Throwable)(?::.*)?$")
 private val QUALIFIED_EXCEPTION_HEADER =
-    Regex("^[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)+:(?:\\s.*)?$")
+    Regex("^[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)++:(?:\\s.*)?$")
 private val CREDENTIAL_ASSIGNMENT =
     Regex(
         "(?i)(?:password|passwd|token|secret|credentials?|api[-_]?key|authorization)(?:\\\\|[\"']|\\s)*[:=]",

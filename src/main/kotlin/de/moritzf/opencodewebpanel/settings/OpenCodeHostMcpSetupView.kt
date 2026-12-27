@@ -13,34 +13,73 @@ internal data class HostMcpSetupView(
 
 internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupView {
     val server = setup.server
-    if (server.state != IntellijMcpServerStartupState.ENABLED) {
+    when (server.state) {
+        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED ->
+            return HostMcpSetupView(
+                OpenCodeStatusDot.INACTIVE,
+                server.message,
+                "Search Settings for MCP Server to enable it, then refresh.",
+            )
+        IntellijMcpServerStartupState.ENABLED_NOT_RUNNING ->
+            return HostMcpSetupView(
+                OpenCodeStatusDot.ATTENTION,
+                "IntelliJ MCP is enabled but not running",
+                "Refresh after the server starts.",
+            )
+        IntellijMcpServerStartupState.UNAVAILABLE ->
+            return HostMcpSetupView(
+                OpenCodeStatusDot.ATTENTION,
+                "Cannot check IntelliJ MCP setup",
+                "Check the MCP Server plugin and refresh.",
+            )
+        IntellijMcpServerStartupState.ENABLED -> Unit
+    }
+    val endpoint = setup.endpoint
+    if (endpoint == null && setup.entry != OpenCodeHostMcpEntryState.SSE_ONLY) {
         return HostMcpSetupView(
-            if (server.state == IntellijMcpServerStartupState.ENABLED_NOT_RUNNING)
-                OpenCodeStatusDot.ATTENTION
-            else OpenCodeStatusDot.INACTIVE,
-            "${server.message}. Enable or start IntelliJ MCP, then refresh.",
+            OpenCodeStatusDot.ATTENTION,
+            "Running without a usable loopback endpoint",
         )
     }
-    val endpoint =
-        setup.endpoint ?: return HostMcpSetupView(OpenCodeStatusDot.ATTENTION, server.message)
+    fun attention(summary: String, hint: String) =
+        HostMcpSetupView(OpenCodeStatusDot.ATTENTION, summary, "$endpoint\n$hint")
     return when (setup.entry) {
         OpenCodeHostMcpEntryState.CURRENT ->
             HostMcpSetupView(
                 OpenCodeStatusDot.OK,
-                "Running and matches readable global OpenCode config",
+                "Running. The endpoint matches an enabled global OpenCode entry.",
                 endpoint,
             )
+        OpenCodeHostMcpEntryState.DISABLED ->
+            attention(
+                "Running. The matching global OpenCode entry is disabled.",
+                "Enable the entry in OpenCode to use IntelliJ tools.",
+            )
         OpenCodeHostMcpEntryState.STALE ->
-            HostMcpSetupView(
-                OpenCodeStatusDot.ATTENTION,
-                "Running, but readable global OpenCode config has no matching endpoint",
-                "$endpoint\nCopy it or use companion URL sync.",
+            attention(
+                "Running. The global OpenCode config has no matching endpoint.",
+                "Check the URL in the IntelliJ MCP entry.",
             )
         OpenCodeHostMcpEntryState.MISSING ->
+            attention(
+                "Running. The global OpenCode config has no loopback endpoint.",
+                "To use IntelliJ tools, add this URL as a remote MCP server in OpenCode.",
+            )
+        OpenCodeHostMcpEntryState.INVALID ->
+            attention(
+                "Running. Cannot verify the global OpenCode config.",
+                "Check the JSON and MCP entries, then refresh.",
+            )
+        OpenCodeHostMcpEntryState.V2_CONFIG ->
+            attention(
+                "Running. The global MCP config uses the OpenCode 2.x format.",
+                "Use the 1.x format for this executable or select a compatible version.",
+            )
+        OpenCodeHostMcpEntryState.SSE_ONLY ->
             HostMcpSetupView(
                 OpenCodeStatusDot.ATTENTION,
-                "Running, but no loopback endpoint was found in readable global OpenCode config",
-                "$endpoint\nCopy it or add an entry.",
+                "This IDE only offers legacy SSE",
+                "OpenCode 2.x requires Streamable HTTP (IDE 261+). For SSE, select OpenCode 1.18 or later in the 1.x series.",
             )
     }
 }

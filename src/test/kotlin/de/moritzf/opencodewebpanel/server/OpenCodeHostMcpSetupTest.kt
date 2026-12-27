@@ -1,61 +1,183 @@
 package de.moritzf.opencodewebpanel.server
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class OpenCodeHostMcpSetupTest {
+    private val url = "http://127.0.0.1:64342/stream"
+    private val server = status(stream = url)
+    private val remote = """{"type":"remote","url":"http://localhost:64342/stream"}"""
+
     @Test
-    fun parsesLegacyAndNativeLoopbackEndpoints() {
-        val endpoints =
-            OpenCodeHostMcpSetup.parseLoopbackEndpoints(
+    fun matchesEnabledRemoteEntriesInLegacyAndNativeJsonc() {
+        for (config in
+            listOf(
+                """{"mcp":{"legacy":$remote}}""",
+                """{"mcp":{"other":{"enabled":false},"legacy":$remote}}""",
+                """{"mcp":{"servers":$remote,"timeout":{"type":"local","command":["server"]}}}""",
+                """{"mcp":{"servers":{"idea":$remote},"legacy":$remote}}""",
+                """{"mcp":{"timeout":2000,"servers":{"idea":$remote}}}""",
+                """{"mcp":{"timeout":{"startup":2000},"servers":{"idea":$remote}}}""",
                 """
                 {
-                  // Legacy and V2 entries can coexist during migration.
+                  // Global JSONC settings
                   "mcp": {
-                    "legacy": { "type": "remote", "url": "http://localhost:64342/sse" },
                     "servers": {
-                      "idea": { "type": "remote", "url": "http://127.0.0.1:64342/stream" },
+                      "idea": $remote,
                       "external": { "type": "remote", "url": "https://example.com/mcp" }
                     },
                   }
                 }
                 """
                     .trimIndent(),
-            )
-
-        assertEquals(
-            setOf(
-                OpenCodeMcpEndpoint("http", 64342, "/sse"),
-                OpenCodeMcpEndpoint("http", 64342, "/stream"),
-            ),
-            endpoints,
-        )
+            )) {
+            val result = OpenCodeHostMcpSetup.evaluate(server, listOf(config))
+            assertEquals(OpenCodeHostMcpEntryState.CURRENT, result.entry)
+            assertEquals(url, result.endpoint)
+        }
     }
 
     @Test
-    fun evaluatesCurrentStaleAndMissingEntries() {
-        val server = status(stream = "http://127.0.0.1:64342/stream")
-        val current =
-            OpenCodeHostMcpSetup.evaluate(
-                server,
-                """{"mcp":{"servers":{"idea":{"url":"http://localhost:64342/stream"}}}}""",
-            )
-        assertEquals(OpenCodeHostMcpEntryState.CURRENT, current.entry)
+    fun distinguishesDisabledEntriesFromStaleAndMissingEndpoints() {
+        val disabled = """{"type":"remote","url":"$url","disabled":true}"""
+        for (json in
+            listOf(
+                """{"mcp":{"servers":{"idea":$disabled}}}""",
+                """{"mcp":{"idea":{"type":"remote","url":"$url","enabled":false}}}""",
+            )) {
+            val result = OpenCodeHostMcpSetup.evaluate(server, listOf(json))
+            assertEquals(OpenCodeHostMcpEntryState.DISABLED, result.entry)
+            assertEquals(url, result.endpoint)
+        }
+        val both = """{"mcp":{"servers":{"inactive":$disabled,"active":$remote}}}"""
+        assertEquals(
+            OpenCodeHostMcpEntryState.CURRENT,
+            OpenCodeHostMcpSetup.evaluate(server, listOf(both)).entry,
+        )
 
         val stale =
             OpenCodeHostMcpSetup.evaluate(
                 server,
-                """{"mcp":{"servers":{"idea":{"url":"http://localhost:9999/stream"}}}}""",
+                listOf(
+                    """{"mcp":{"servers":{"idea":{"type":"remote","url":"http://localhost:9999/stream"}}}}""",
+                ),
             )
         assertEquals(OpenCodeHostMcpEntryState.STALE, stale.entry)
 
         val missing =
             OpenCodeHostMcpSetup.evaluate(
                 server,
-                """{"mcp":{"servers":{"external":{"url":"https://example.com/mcp"}}}}""",
+                listOf(
+                    """{"mcp":{"servers":{"external":{"type":"remote","url":"https://example.com/mcp"}}}}""",
+                ),
             )
         assertEquals(OpenCodeHostMcpEntryState.MISSING, missing.entry)
+    }
+
+    @Test
+    fun serverPrecedenceFollowsTheHostVersionAndDocumentOrder() {
+        val disabled = """{"type":"remote","url":"$url","disabled":true}"""
+        val legacy = """{"mcp":{"idea":$remote}}"""
+        val native = """{"mcp":{"servers":{"idea":$disabled}}}"""
+        val both = """{"mcp":{"servers":{"idea":$disabled},"idea":$remote}}"""
+        fun setup(vararg files: String) = OpenCodeHostMcpSetup.evaluate(server, files.toList())
+        assertEquals(OpenCodeHostMcpEntryState.DISABLED, setup(both).entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup(both).forHostVersion("1.19.6").entry)
+        assertEquals(OpenCodeHostMcpEntryState.DISABLED, setup(legacy, native).entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup(native, legacy).entry)
+        val replacement = """{"mcp":{"servers":{"idea":$remote}}}"""
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup(native, replacement).entry)
+        val override = setup(legacy, """{"mcp":{"idea":{"enabled":false}}}""")
+        assertEquals(OpenCodeHostMcpEntryState.DISABLED, override.forHostVersion("1.18.0").entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, override.forHostVersion("2.6.7").entry)
+        val incomplete = OpenCodeHostMcpSetup.evaluate(server, listOf(legacy, null))
+        assertEquals(OpenCodeHostMcpEntryState.INVALID, incomplete.forHostVersion("1.19.6").entry)
+        assertEquals(OpenCodeHostMcpEntryState.INVALID, incomplete.forHostVersion("2.6.7").entry)
+    }
+
+    @Test
+    fun onlyOneXReadsConfigJsonAndCarriesForwardFlatEnabledFlags() {
+        val legacy = """{"mcp":{"idea":{"type":"remote","url":"$url","enabled":false}}}"""
+        val old = OpenCodeHostMcpSetup.evaluate(server, emptyList(), listOf(legacy))
+        val flat = listOf("""{"mcp":{"idea":$remote}}""")
+        val both = OpenCodeHostMcpSetup.evaluate(server, flat, listOf(legacy))
+        val broken = OpenCodeHostMcpSetup.evaluate(server, flat, listOf(null))
+        for (version in listOf("1.18.0", "1.19.6")) {
+            assertEquals(OpenCodeHostMcpEntryState.DISABLED, old.forHostVersion(version).entry)
+            assertEquals(OpenCodeHostMcpEntryState.DISABLED, both.forHostVersion(version).entry)
+            assertEquals(OpenCodeHostMcpEntryState.INVALID, broken.forHostVersion(version).entry)
+        }
+        assertEquals(OpenCodeHostMcpEntryState.MISSING, old.forHostVersion("2.0.17").entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, both.forHostVersion("2.5.1").entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, broken.forHostVersion("2.6.7").entry)
+    }
+
+    @Test
+    fun laterOneXReadsNestedServersAndStructuredTimeouts() {
+        val disabled = """{"type":"remote","url":"$url","disabled":true}"""
+        val config = """{"mcp":{"timeout":{"startup":2000},"servers":{"idea":$disabled}}}"""
+        val setup = OpenCodeHostMcpSetup.evaluate(server, listOf(config))
+        assertEquals(OpenCodeHostMcpEntryState.V2_CONFIG, setup.forHostVersion("1.18.23").entry)
+        assertEquals(OpenCodeHostMcpEntryState.DISABLED, setup.forHostVersion("1.18.24").entry)
+        assertEquals(OpenCodeHostMcpEntryState.DISABLED, setup.forHostVersion("1.19.6").entry)
+        val numeric =
+            OpenCodeHostMcpSetup.evaluate(
+                server,
+                listOf("""{"mcp":{"timeout":2000,"idea":$remote}}"""),
+            )
+        assertEquals(OpenCodeHostMcpEntryState.V2_CONFIG, numeric.forHostVersion("1.19.6").entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, numeric.forHostVersion("2.6.7").entry)
+    }
+
+    @Test
+    fun malformedContainersAndEntriesNeverMatchOrExposeConfigText() {
+        for (config in
+            listOf(
+                "not json",
+                "[]",
+                """{"mcp":false}""",
+                """{"mcp":null}""",
+                """{"mcp":{"servers":[]}}""",
+                """{"mcp":{"servers":null}}""",
+                """{"mcp":{"servers":{"idea":{"url":"$url"}}}}""",
+                """{"mcp":{"servers":{"idea":{"type":"local","url":"$url"}}}}""",
+                """{"mcp":{"servers":{"idea":{"type":"remote","url":123}}}}""",
+                """{"mcp":{"servers":{"idea":$remote,"bad":false}}}""",
+                """{"mcp":{"servers":{"bad":false,"idea":$remote}}}""",
+                """{"mcp":{"servers":{"idea":{"type":"remote","url":"$url","enabled":false}}}}""",
+                """{"mcp":{"idea":{"type":"remote","url":"$url","disabled":true}}}""",
+                """{"mcp":{"servers":{"idea":{"type":"remote","url":"$url","disabled":"false"}}}}""",
+                """{"mcp":{"idea":{"type":"remote","url":"$url","enabled":null}}}""",
+            )) {
+            val result = OpenCodeHostMcpSetup.evaluate(server, listOf(config))
+            assertEquals(config, OpenCodeHostMcpEntryState.INVALID, result.entry)
+            assertEquals(url, result.endpoint)
+        }
+    }
+
+    @Test
+    fun onlyKnownLegacyCliCanUseAnSseOnlyIde() {
+        val sse = "http://127.0.0.1:64342/sse"
+        val setup =
+            OpenCodeHostMcpSetup.evaluate(
+                status(),
+                listOf("""{"mcp":{"idea":{"type":"remote","url":"$sse"}}}"""),
+            )
+        for (version in listOf("2.0.17", "2.6.7", null, "unknown", "1.17.9")) {
+            assertNull(setup.forHostVersion(version).endpoint)
+            assertEquals(OpenCodeHostMcpEntryState.SSE_ONLY, setup.forHostVersion(version).entry)
+        }
+        assertEquals(sse, setup.forHostVersion("1.18.0").endpoint)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("1.19.6").entry)
+        val native =
+            OpenCodeHostMcpSetup.evaluate(
+                server,
+                listOf("""{"mcp":{"servers":{"idea":$remote}}}"""),
+            )
+        assertEquals(OpenCodeHostMcpEntryState.V2_CONFIG, native.forHostVersion("1.18.0").entry)
+        assertEquals(OpenCodeHostMcpEntryState.CURRENT, native.forHostVersion("1.19.6").entry)
+        assertEquals(url, native.forHostVersion("2.0.17").endpoint)
     }
 
     @Test
@@ -68,7 +190,23 @@ class OpenCodeHostMcpSetupTest {
             OpenCodeMcpEndpoint("http", 8080, "/stream"),
             OpenCodeHostMcpSetup.parseEndpoint("http://[::1]:8080/stream"),
         )
-        assertTrue(OpenCodeHostMcpSetup.parseLoopbackEndpoints("not json").isEmpty())
+        assertEquals(
+            OpenCodeHostMcpSetup.parseEndpoint(url),
+            OpenCodeHostMcpSetup.parseEndpoint("http://LOCALHOST:64342/stream"),
+        )
+        for (bad in
+            listOf(
+                "https://example.com/stream",
+                "http://127.0.0.1:0/stream",
+                "http://localhost:65536/stream",
+                "http://user@localhost:64342/stream",
+                "$url?token=example",
+                "$url#fragment",
+                "http://localhost:64342//stream",
+            )) {
+            assertNull(bad, OpenCodeHostMcpSetup.parseEndpoint(bad))
+            assertNull(OpenCodeHostMcpSetup.evaluate(status(stream = bad), emptyList()).endpoint)
+        }
     }
 
     private fun status(stream: String? = null, sse: String? = "http://127.0.0.1:64342/sse") =

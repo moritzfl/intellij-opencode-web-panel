@@ -6,6 +6,8 @@ import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorKind
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
@@ -15,6 +17,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import java.io.File
+import java.nio.file.Path
 
 /**
  * Must match the `toolWindow id` declared in plugin.xml. Other OpenCode plugins register the id
@@ -25,6 +28,42 @@ internal const val OPEN_CODE_TOOL_WINDOW_ID = "OpenCodeWebPanel"
 /** Stripe title until the panel names its runtime; the id is not shown to users. */
 internal const val OPEN_CODE_TOOL_WINDOW_TITLE = "OpenCode"
 
+/** Reject unrelated data-context files, diff/preview panes, and embedded input fields. */
+internal fun AnActionEvent.openCodeEditorFile(editor: Editor): VirtualFile? {
+    if (
+        editor.isDisposed ||
+            editor.project != project ||
+            editor.isOneLineMode ||
+            (editor.editorKind != EditorKind.MAIN_EDITOR && editor.editorKind != EditorKind.UNTYPED)
+    )
+        return null
+    val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return null
+    if (!file.isValid || !file.isInLocalFileSystem || file.isDirectory) return null
+    val contextFile = getData(CommonDataKeys.VIRTUAL_FILE)
+    return file.takeIf { contextFile == null || contextFile == file }
+}
+
+internal fun Editor.boundedSelection(limit: Int): String? {
+    val selection = selectionModel
+    if (
+        !selection.hasSelection() ||
+            selection.selectionEnd - selection.selectionStart !in 1..limit ||
+            caretModel.caretCount != 1
+    )
+        return null
+    return selection.selectedText?.takeIf { it.isNotBlank() }
+}
+
+/** A symlink under the workspace can point to an unrelated file. Check before direct submission. */
+internal fun openCodeProjectFileReference(file: File, directory: String?): String? {
+    if (directory.isNullOrBlank()) return null
+    return runCatching {
+        val reference = OpenCodeServerProtocol.localFileDropText(file, directory) ?: return null
+        reference.takeIf { file.toPath().toRealPath().startsWith(Path.of(directory).toRealPath()) }
+    }
+        .getOrNull()
+}
+
 /**
  * Adds the selected project files to the OpenCode chat as `@path` references, using the same
  * text-drop mechanism as drag-and-drop and paste.
@@ -32,6 +71,11 @@ internal const val OPEN_CODE_TOOL_WINDOW_TITLE = "OpenCode"
 internal class OpenCodeAddFileToChatAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (
+            !OpenCodeSettingsState.getInstance().enableChatFileDrop ||
+                !TrustedProjects.isProjectTrusted(project)
+        )
+            return
         val texts = fileReferenceTexts(e, project)
         if (texts.isEmpty()) return
         sendToOpenCodeChat(project, texts)
@@ -41,12 +85,16 @@ internal class OpenCodeAddFileToChatAction : DumbAwareAction() {
         val project = e.project
         // Only yield to the add-selection action inside the editor popup itself; other menus
         // (project view, editor tabs) should offer the file action even while text is selected.
-        val yieldsToSelectionAction =
-            e.place == ActionPlaces.EDITOR_POPUP &&
-                e.getData(CommonDataKeys.EDITOR)?.selectionModel?.hasSelection() == true
+        val editor = e.getData(CommonDataKeys.EDITOR)
+        val applicable =
+            e.place != ActionPlaces.EDITOR_POPUP ||
+                (editor != null &&
+                    !editor.selectionModel.hasSelection() &&
+                    e.openCodeEditorFile(editor) != null)
         e.presentation.isEnabledAndVisible =
             project != null &&
-                !yieldsToSelectionAction &&
+                applicable &&
+                TrustedProjects.isProjectTrusted(project) &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
                 fileReferenceTexts(e, project).isNotEmpty()
     }
@@ -74,23 +122,37 @@ internal class OpenCodeAddFileToChatAction : DumbAwareAction() {
 internal class OpenCodeAddSelectionToChatAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
+        if (
+            !OpenCodeSettingsState.getInstance().enableChatFileDrop ||
+                !TrustedProjects.isProjectTrusted(project)
+        )
+            return
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
-        val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
+        val file = e.openCodeEditorFile(editor) ?: return
         val texts = selectionTexts(project, editor, file)
         if (texts.isEmpty()) return
         sendToOpenCodeChat(project, texts)
     }
 
     override fun update(e: AnActionEvent) {
+        val editor = e.getData(CommonDataKeys.EDITOR)
         e.presentation.isEnabledAndVisible =
-            e.project != null &&
+            e.project?.let(TrustedProjects::isProjectTrusted) == true &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
-                e.getData(CommonDataKeys.EDITOR)?.selectionModel?.hasSelection() == true
+                editor != null &&
+                editor.selectionModel.hasSelection() &&
+                e.openCodeEditorFile(editor) != null &&
+                editor.document.charsSequence
+                    .subSequence(
+                        editor.selectionModel.selectionStart,
+                        editor.selectionModel.selectionEnd,
+                    )
+                    .isNotBlank()
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
-    private fun selectionTexts(project: Project, editor: Editor, file: VirtualFile?): List<String> {
+    private fun selectionTexts(project: Project, editor: Editor, file: VirtualFile): List<String> {
         val selection = editor.selectionModel
         val selectedText = selection.selectedText?.takeIf { it.isNotBlank() } ?: return emptyList()
         val document = editor.document
@@ -100,29 +162,28 @@ internal class OpenCodeAddSelectionToChatAction : DumbAwareAction() {
                 (selection.selectionEnd - 1).coerceAtLeast(selection.selectionStart),
             ) + 1
         val projectDirectory = openCodeProjectDirectory(project)
-        val localFile = file?.takeIf { it.isInLocalFileSystem }?.let { File(it.path) }
-        val reference = localFile?.let {
-            OpenCodeServerProtocol.localFileDropText(it, projectDirectory)
-        }
-        val displayedPath = reference?.removePrefix("file:") ?: file?.name ?: "selection"
-        val fenceLanguage = file?.extension.orEmpty()
+        val reference = OpenCodeServerProtocol.localFileDropText(File(file.path), projectDirectory)
+        val displayedPath = reference?.removePrefix("file:") ?: file.name
+        val fence = openCodeCodeFence(selectedText)
         val snippet = buildString {
             if (reference != null) {
                 append(reference)
                 append('\n')
             }
-            append(displayedPath)
+            append(openCodeSingleLineMetadata(displayedPath))
             append(" lines ")
             append(startLine)
             if (endLine != startLine) {
                 append('-')
                 append(endLine)
             }
-            append(":\n```")
-            append(fenceLanguage)
+            append(":\n")
+            append(fence)
+            append(openCodeFenceLanguage(file.extension))
             append('\n')
             append(selectedText)
-            append("\n```")
+            if (!selectedText.endsWith('\n')) append('\n')
+            append(fence)
         }
         return listOf(snippet)
     }
@@ -134,95 +195,37 @@ internal class OpenCodeAddSelectionToChatAction : DumbAwareAction() {
 internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        if (!TrustedProjects.isProjectTrusted(project)) {
-            notifyOpenCodeDirectPrompt(
-                project,
-                OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                "Explain Selection requires a trusted IDE project. Nothing was sent.",
-            )
-            return
-        }
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
         val selection = editor.selectionModel
-        val selectionLength = selection.selectionEnd - selection.selectionStart
-        if (selectionLength > OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) {
-            notifyOpenCodeDirectPrompt(
-                project,
-                OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                OpenCodeExplainSelectionContextError.SELECTION_TOO_LARGE.message(),
-            )
-            return
-        }
-        if (selectionLength <= 0) {
-            notifyOpenCodeDirectPrompt(
-                project,
-                OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                OpenCodeExplainSelectionContextError.EMPTY_SELECTION.message(),
-            )
-            return
-        }
+        val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return
+        val file = e.openCodeEditorFile(editor) ?: return
+        if (file.isOpenCodeDiagnosticFile(text)) return
+        val path = File(file.path)
+        val extension = file.extension
         val document = editor.document
         val startLine = document.getLineNumber(selection.selectionStart) + 1
-        val endLine =
-            document.getLineNumber(
-                (selection.selectionEnd - 1).coerceAtLeast(selection.selectionStart),
-            ) + 1
-        val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        val projectDirectory = openCodeProjectDirectory(project)
-        val reference =
-            file
-                ?.takeIf { it.isInLocalFileSystem }
-                ?.let { File(it.path) }
-                ?.let { OpenCodeServerProtocol.localFileDropText(it, projectDirectory) }
-        when (
-            val result =
-                buildOpenCodeExplainSelectionContext(
-                    selection.selectedText,
-                    reference,
-                    startLine,
-                    endLine,
-                    file?.extension,
-                )
-        ) {
-            is OpenCodeExplainSelectionContextResult.Ready -> {
-                val service = OpenCodeDirectPromptService.getInstance(project)
-                val target = service.captureTarget()
-                val accepted =
-                    target != null &&
-                        service.send(
-                            OpenCodeDirectPromptRequest(
-                                result.context.prompt,
-                                OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                                target,
-                            ),
-                        )
-                activateOpenCodePanel(project)
-                if (!accepted) {
-                    notifyOpenCodeDirectPrompt(
-                        project,
-                        OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                        "The conversation target is unavailable or changed. Open the current project conversation and try again. No prompt was sent.",
-                    )
-                }
-            }
-            is OpenCodeExplainSelectionContextResult.Failed ->
-                notifyOpenCodeDirectPrompt(
-                    project,
-                    OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
-                    result.error.message(),
-                )
+        val endLine = document.getLineNumber(selection.selectionEnd - 1) + 1
+        explainWithOpenCode(project, OpenCodeDirectPromptKind.EXPLAIN_SELECTION, { it.message() }) {
+            val reference = openCodeProjectFileReference(path, openCodeProjectDirectory(project))
+            buildOpenCodeExplainSelectionContext(text, reference, startLine, endLine, extension)
         }
     }
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabledAndVisible =
-            e.project != null &&
-                e.getData(CommonDataKeys.EDITOR)?.let {
-                    hasSelectionForDirectPrompt(
-                        it,
-                        OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS,
-                    )
-                } == true
+        e.presentation.isEnabledAndVisible = isApplicable(e)
+    }
+
+    private fun isApplicable(e: AnActionEvent): Boolean {
+        val project = e.project ?: return false
+        if (!TrustedProjects.isProjectTrusted(project)) return false
+        val editor = e.getData(CommonDataKeys.EDITOR) ?: return false
+        val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return false
+        val file = e.openCodeEditorFile(editor) ?: return false
+        if (file.isOpenCodeDiagnosticFile(text)) return false
+        return openCodeProjectFileReference(
+            File(file.path),
+            openCodeProjectDirectory(project),
+        ) != null
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -242,15 +245,6 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
             OpenCodeExplainSelectionContextError.PROMPT_TOO_LARGE ->
                 "The selection and its safe formatting exceed the prompt limit. Select a smaller region; nothing was sent."
         }
-}
-
-/** Oversized selections stay actionable for feedback, but their text is never read here. */
-internal fun hasSelectionForDirectPrompt(editor: Editor, maxChars: Int): Boolean {
-    val selection = editor.selectionModel
-    val length = selection.selectionEnd - selection.selectionStart
-    return selection.hasSelection() &&
-        length > 0 &&
-        (length > maxChars || selection.selectedText?.isNotBlank() == true)
 }
 
 internal fun openCodeProjectDirectory(project: Project): String? {

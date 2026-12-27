@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.browser.solid
 import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -28,7 +29,8 @@ internal object OpenCodeSolidStorage : OpenCodeStorageScripts() {
             connection.browserUrl,
             selectLegacyProject = !usesProjectIds,
             backendId = backendId.takeIf { cli },
-            sharedProjectID = connection.projectID,
+            sharedProjectID =
+                connection.projectID.takeIf { OpenCodeServerBackend.isSharedService(backendId) },
             sharedProjectRoot = connection.projectRoot,
         )
     }

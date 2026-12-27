@@ -85,7 +85,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         assertTrue(registration.contains("group-id=\"EditorPopupMenu\""))
         assertTrue(
             registration.contains(
-                "Send the selected code to the current project conversation for a read-only explanation",
+                "Ask OpenCode to explain the selection in the current project conversation without making changes",
             ),
         )
     }
@@ -108,7 +108,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         assertTrue(registration.contains("group-id=\"ConsoleView.PopupMenu\""))
         assertTrue(
             registration.contains(
-                "Send the selected JVM stack trace to the current project conversation for a read-only explanation",
+                "Ask OpenCode to explain the selected JVM trace or console exception at the caret in the current project conversation",
             ),
         )
     }

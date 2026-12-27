@@ -892,6 +892,15 @@ internal object SbxCli {
         return workspaces.any { OpenCodeServerProtocol.isSameFilesystemPath(it, path) }
     }
 
+    /** A requested share alone is insufficient, especially on adopted or older VMs. */
+    fun hasReadOnlyWorkspace(workspaces: List<String>, path: String): Boolean {
+        val attached =
+            workspaces.singleOrNull {
+                OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(it), path)
+            } ?: return false
+        return workspaceIsReadOnly(attached)
+    }
+
     fun persistMountIsAttached(workspaces: List<String>, persistMount: SbxExtraMount): Boolean {
         return workspaceContains(workspaces, persistMount.hostPath)
     }

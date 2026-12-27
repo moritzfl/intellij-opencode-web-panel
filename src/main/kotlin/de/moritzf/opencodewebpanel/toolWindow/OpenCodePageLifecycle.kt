@@ -2,7 +2,8 @@ package de.moritzf.opencodewebpanel.toolWindow
 
 /**
  * Page-load transitions, independent of CEF, alarms and Swing presentation. UI transitions run on
- * the EDT; document/address callbacks only update the volatile revisions and load acknowledgement.
+ * the EDT; CEF callbacks update the volatile revisions, load acknowledgement and event
+ * subscription.
  */
 internal class OpenCodePageLifecycle(
     private val nowMillis: () -> Long = System::currentTimeMillis,
@@ -39,8 +40,43 @@ internal class OpenCodePageLifecycle(
     var browserRevision = 0L
         private set
 
+    // Rune can finish its initial history read before it subscribes to new messages. The JVM's
+    // own event reader cannot tell us whether this particular browser will receive a fast reply.
+    @Volatile private var browserEvents: EventSubscription? = null
+
+    class EventSubscription(val generation: Long) {
+        private var closed = false
+
+        @Volatile
+        var connected = false
+            private set
+
+        @Synchronized
+        fun response(status: Int, mimeType: String?) {
+            if (closed) return
+            connected = status == 200 && mimeType.equals("text/event-stream", ignoreCase = true)
+        }
+
+        @Synchronized
+        fun closed() {
+            closed = true
+            connected = false
+        }
+    }
+
+    /** A late response or close only affects its own request, even after a same-URL reload. */
+    @Synchronized
+    fun subscribing(revision: Long, generation: Long): EventSubscription? {
+        if (revision != documentRevision) return null
+        return EventSubscription(generation).also { browserEvents = it }
+    }
+
+    fun receivesEvents(generation: Long): Boolean =
+        browserEvents?.let { it.generation == generation && it.connected } == true
+
     @Synchronized
     fun documentStarted(): Long {
+        browserEvents = null
         documentRevision++
         browserRevision++
         loadSucceeded = false
@@ -84,6 +120,7 @@ internal class OpenCodePageLifecycle(
     @Synchronized
     fun reset() {
         // Queued CEF completions must not acknowledge a document from before Stop/Reset.
+        browserEvents = null
         documentRevision++
         browserRevision++
         invalidatePendingLoad()
@@ -104,6 +141,7 @@ internal class OpenCodePageLifecycle(
     }
 
     fun willNavigate() {
+        browserEvents = null
         loadSucceeded = false
     }
 

@@ -185,10 +185,12 @@ internal object OpenCodeHttpTransport {
                 if (body == null) {
                     connection.setFixedLengthStreamingMode(0)
                 } else {
+                    // A buffered HttpURLConnection can replay a POST when the response is lost.
+                    // Stream the exact UTF-8 bytes once, even when the outcome is uncertain.
+                    val bytes = body.toByteArray(StandardCharsets.UTF_8)
+                    connection.setFixedLengthStreamingMode(bytes.size)
                     connection.setRequestProperty("Content-Type", "application/json")
-                    connection.outputStream.use {
-                        it.write(body.toByteArray(StandardCharsets.UTF_8))
-                    }
+                    connection.outputStream.use { it.write(bytes) }
                 }
                 val status = connection.responseCode
                 if (status in 200..299) {

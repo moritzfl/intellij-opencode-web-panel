@@ -135,7 +135,9 @@ internal class SbxOpenCodeServerBackend(
     private var authServerUrl: String? = null
     private var authServerPassword: String? = null
     private var serverVersion: String? = null
-    private var locationDirectory: String? = null
+    private var location: OpenCodeServerProtocol.ServerLocation? = null
+    private var sharedConfigDirectory: String? = null
+    private var shadowedRoots: List<Path> = emptyList()
     private val warnings = OpenCodeBackendWarnings()
     private var wireProtocol = OpenCodeWireProtocol.UNKNOWN
     private var serverGeneration = 0L
@@ -470,7 +472,11 @@ internal class SbxOpenCodeServerBackend(
                 wireProtocol,
                 serverGeneration,
                 serverGenerationStartedAtMillis,
-                locationDirectory,
+                location?.directory,
+                location?.projectID,
+                location?.projectRoot,
+                sandboxSharedConfig = sharedConfigDirectory,
+                sandboxShadowedRoots = shadowedRoots,
             )
         }
 
@@ -1312,9 +1318,22 @@ internal class SbxOpenCodeServerBackend(
                 ?.let { current ->
                     recordStore().save(canonicalDirectory, current.copy(hostPort = desiredHostPort))
                 }
+            val hidden =
+                OpenCodeHostPaths.shadowedRoots(
+                    SbxCli.guestToHostPathMappings(canonicalDirectory, extraMounts),
+                )
+            val sharedRoot =
+                sharedConfigMount
+                    ?.takeIf {
+                        it in extraMounts &&
+                            SbxCli.hasReadOnlyWorkspace(listedWorkspaces, it.hostPath)
+                    }
+                    ?.hostPath
             synchronized(lock) {
                 if (startId != startSequence) return
                 serverUrl = healthyUrl
+                sharedConfigDirectory = sharedRoot
+                shadowedRoots = hidden
                 rememberBrowserAuth(url = healthyUrl)
             }
             refreshServerConnection()
@@ -1892,7 +1911,7 @@ internal class SbxOpenCodeServerBackend(
             if (target.sameProcess(getConnection())) {
                 serverVersion = resolved.version
                 wireProtocol = resolved.wireProtocol
-                locationDirectory = resolved.locationDirectory
+                location = resolved.location
             }
         }
     }
@@ -1919,7 +1938,9 @@ internal class SbxOpenCodeServerBackend(
             serverUrl = null
             serverPassword = null
             serverVersion = null
-            locationDirectory = null
+            location = null
+            sharedConfigDirectory = null
+            shadowedRoots = emptyList()
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
         }
         if (!url.isNullOrBlank() && !password.isNullOrBlank()) {

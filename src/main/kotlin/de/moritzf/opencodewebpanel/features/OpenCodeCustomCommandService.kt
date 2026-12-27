@@ -1,10 +1,11 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandAuditOutcome
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
-import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommandResult
 
@@ -30,14 +31,22 @@ internal sealed interface OpenCodeCustomCommandSendResult {
 internal object OpenCodeCustomCommandService {
     fun send(
         target: OpenCodePromptTarget,
-        commandName: String,
+        command: ApprovedCustomCommand,
         arguments: String,
-        approval: OpenCodeCustomCommandApproval,
         approvals: OpenCodeCustomCommandApprovalStore,
+        sources: OpenCodeCommandSources,
         stillCurrent: () -> Boolean,
     ): OpenCodeCustomCommandSendResult {
-        val locationKey = OpenCodeCustomCommandSource.locationKey(target.hostIdentity.toString())
-        if (!stillCurrent()) {
+        val approval = command.approval
+        val commandName = approval.name
+        val directory = target.hostIdentity.toString()
+        val locationKey = OpenCodeCustomCommandSource.locationKey(directory)
+        if (
+            !stillCurrent() ||
+                target.backendId != sources.backendId ||
+                target.connection != sources.connection ||
+                target.hostIdentity != sources.directory
+        ) {
             return failure(
                 approvals,
                 locationKey,
@@ -48,8 +57,8 @@ internal object OpenCodeCustomCommandService {
         }
         if (
             locationKey == null ||
-                commandName.isBlank() ||
-                commandName.length > MAX_AUDIT_NAME_CHARS ||
+                approval.locationKey != locationKey ||
+                !OpenCodeCustomCommandSource.validName(commandName) ||
                 arguments.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS
         ) {
             return failure(
@@ -60,73 +69,51 @@ internal object OpenCodeCustomCommandService {
                 OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST,
             )
         }
-        val source = OpenCodeCustomCommandSource.read(target.hostIdentity.toString(), commandName)
-        if (source == null) {
-            return failure(
-                approvals,
-                locationKey,
-                commandName,
-                approval,
-                OpenCodeCustomCommandSendResult.Failure.NOT_DISCOVERED,
-            )
-        }
-        val currentApproval = source.approval(target.hostIdentity.toString())
-        if (
-            currentApproval == null ||
-                approval.locationKey != locationKey ||
-                approval.name != commandName
-        ) {
-            return failure(
-                approvals,
-                locationKey,
-                commandName,
-                null,
-                OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST,
-            )
-        }
-        if (approval.fingerprint != currentApproval.fingerprint) {
-            return failure(
-                approvals,
-                locationKey,
-                commandName,
-                currentApproval,
-                OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
-            )
-        }
-        if (!approvals.isApproved(currentApproval)) {
-            return failure(
-                approvals,
-                locationKey,
-                commandName,
-                currentApproval,
-                OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED,
-            )
-        }
-        if (!stillCurrent()) {
-            return failure(
-                approvals,
-                locationKey,
-                commandName,
-                currentApproval,
-                OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
-            )
+        fun verifySource(source: OpenCodeCustomCommand?): OpenCodeSessionCommandResult.Failure? {
+            return when {
+                source?.origin != command.origin || source.fingerprint != approval.fingerprint ->
+                    OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED
+                !source.presentation.visibleIn(command.context) ->
+                    OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+                !approvals.isApproved(approval) ->
+                    OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
+                else -> null
+            }
         }
 
+        // An edited Markdown file or a revoked approval needs no server round trip. JSON
+        // definitions come from the server and are checked with the effective source order.
+        val preflight =
+            when {
+                !approvals.isApproved(approval) ->
+                    OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
+                command.origin.markdown ->
+                    verifySource(
+                        OpenCodeCustomCommandSource.readMarkdown(commandName, command.origin),
+                    )
+                else -> null
+            }
         val result =
-            OpenCodeSessionCommand.send(
-                target.connection,
-                target.sessionID,
-                target.directory,
-                commandName,
-                arguments,
-                stillCurrent,
-                target::sameDirectory,
-            )
+            preflight
+                ?: OpenCodeSessionCommand.send(
+                    target.connection,
+                    target.sessionID,
+                    target.directory,
+                    commandName,
+                    arguments,
+                    stillCurrent,
+                    { description ->
+                        if (!approvals.isApproved(approval))
+                            OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
+                        else verifySource(sources.readRegistered(commandName, description))
+                    },
+                    target::sameDirectory,
+                )
         val outcome =
             when (result) {
                 OpenCodeSessionCommandResult.Sent -> {
                     approvals.recordAudit(
-                        currentApproval,
+                        approval,
                         locationKey,
                         commandName,
                         OpenCodeCustomCommandAuditOutcome.SENT,
@@ -140,6 +127,10 @@ internal object OpenCodeCustomCommandService {
                     OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER
                 OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED ->
                     OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED
+                OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED ->
+                    OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED
+                OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED ->
+                    OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED
                 OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED ->
                     OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED
                 OpenCodeSessionCommandResult.Failure.COMMAND_NOT_REGISTERED ->
@@ -147,7 +138,7 @@ internal object OpenCodeCustomCommandService {
                 OpenCodeSessionCommandResult.Failure.PROMPT_NOT_CONFIRMED ->
                     OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED
             }
-        return failure(approvals, locationKey, commandName, currentApproval, outcome)
+        return failure(approvals, locationKey, commandName, approval, outcome)
     }
 
     private fun failure(
@@ -157,7 +148,7 @@ internal object OpenCodeCustomCommandService {
         approval: OpenCodeCustomCommandApproval?,
         result: OpenCodeCustomCommandSendResult.Failure,
     ): OpenCodeCustomCommandSendResult.Failure {
-        if (locationKey != null && commandName.length <= MAX_AUDIT_NAME_CHARS) {
+        if (locationKey != null && OpenCodeCustomCommandSource.validName(commandName)) {
             approvals.recordAudit(
                 approval,
                 locationKey,
@@ -167,6 +158,4 @@ internal object OpenCodeCustomCommandService {
         }
         return result
     }
-
-    private const val MAX_AUDIT_NAME_CHARS = 128
 }

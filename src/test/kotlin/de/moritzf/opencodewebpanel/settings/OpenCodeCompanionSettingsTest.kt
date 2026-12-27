@@ -19,6 +19,8 @@ import javax.swing.JLabel
 import javax.swing.SwingUtilities
 import javax.swing.text.JTextComponent
 import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.ClassRule
@@ -71,7 +73,66 @@ class OpenCodeCompanionSettingsTest {
 
         assertTrue(texts(root).any { it.contains("IDE build 261 or newer") })
         assertTrue(texts(root).any { it.contains("Core panel features remain available") })
+        assertFalse(links(root).any { it.text == "About LLM Subscription Usage" })
     }
+
+    @Test
+    fun sseCopyRequiresACompatibleProbeAndTracksExecutableChanges() = SwingUtilities.invokeAndWait {
+        val loads = AtomicInteger(0)
+        val root =
+            open(Availability.UNSUPPORTED_IDE) {
+                loads.incrementAndGet()
+                fakeHostSetup(OpenCodeHostMcpEntryState.CURRENT, stream = null)
+            }
+        val copy = links(root).single { it.text == "Copy endpoint" }
+        PlatformTestUtil.waitWithEventsDispatching(
+            "Expected legacy SSE guidance",
+            { texts(root).any { it.contains("only offers legacy SSE") } },
+            5,
+        )
+        assertFalse(copy.isVisible || copy.isEnabled)
+        configurable!!.hostMcpVersion = "1.18.0"
+        assertTrue(copy.isVisible && copy.isEnabled)
+        assertTrue(texts(root).any { it.endsWith("/sse") })
+        configurable!!.hostMcpVersion = "2.6.7"
+        assertFalse(copy.isVisible || copy.isEnabled)
+        assertFalse(texts(root).any { it.contains("/sse") })
+        configurable!!.hostMcpVersion = "1.19.6"
+        assertTrue(copy.isVisible && copy.isEnabled)
+        components(root)
+            .filterIsInstance<javax.swing.JRadioButton>()
+            .first { it.text == "Custom path" }
+            .doClick(0)
+        assertFalse(copy.isVisible || copy.isEnabled)
+        assertEquals(1, loads.get())
+    }
+
+    @Test
+    fun versionMayArriveBeforeMcpStatusAndInspectionFailuresStayPrivate() =
+        SwingUtilities.invokeAndWait {
+            val loads = AtomicInteger(0)
+            val root =
+                open(Availability.UNSUPPORTED_IDE) {
+                    if (loads.incrementAndGet() == 1)
+                        fakeHostSetup(OpenCodeHostMcpEntryState.CURRENT, stream = null)
+                    else error("sensitive config content")
+                }
+            configurable!!.hostMcpVersion = "1.19.6"
+            val copy = links(root).single { it.text == "Copy endpoint" }
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Expected compatible endpoint",
+                { copy.isVisible && texts(root).any { it.endsWith("/sse") } },
+                5,
+            )
+            links(root).single { it.text == "Refresh status" }.doClick(0)
+            assertFalse(copy.isVisible || copy.isEnabled)
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Expected setup error",
+                { texts(root).any { it.contains("Cannot check IntelliJ MCP") } },
+                5,
+            )
+            assertFalse(texts(root).any { it.contains("sensitive config") || it.contains("/sse") })
+        }
 
     @Test
     fun hostSetupLoadsInBackgroundAndRefreshesOnDemand() = SwingUtilities.invokeAndWait {
@@ -108,15 +169,19 @@ class OpenCodeCompanionSettingsTest {
         return configurable!!.createComponent()
     }
 
-    private fun fakeHostSetup(entry: OpenCodeHostMcpEntryState) =
+    private fun fakeHostSetup(
+        entry: OpenCodeHostMcpEntryState,
+        stream: String? = "http://127.0.0.1:64342/stream",
+    ) =
         OpenCodeHostMcpSetupStatus(
             IntellijMcpServerStartupStatus(
                 IntellijMcpServerStartupState.ENABLED,
                 "running",
                 sseUrl = "http://127.0.0.1:64342/sse",
+                streamUrl = stream,
             ),
             entry,
-            "http://127.0.0.1:64342/sse",
+            stream ?: "http://127.0.0.1:64342/sse",
         )
 
     private fun links(root: Component) =

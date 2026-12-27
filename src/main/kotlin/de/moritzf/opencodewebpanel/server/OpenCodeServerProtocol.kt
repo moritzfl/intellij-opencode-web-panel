@@ -1832,18 +1832,17 @@ internal object OpenCodeServerProtocol {
         val auth = buildBasicAuthHeader(connection.password)
         val version = fetchServerVersion(connection.url, auth)
         val protocol = detectWireProtocol(connection.url, auth)
+        val location =
+            if (protocol == OpenCodeWireProtocol.V2_CLI) fetchLocation(connection.url, auth)
+            else null
         return connection.copy(
             version = version,
             wireProtocol = protocol,
-            locationDirectory =
-                if (protocol == OpenCodeWireProtocol.V2_CLI) {
-                    fetchServerLocationDirectory(connection.url, auth)
-                } else null,
+            locationDirectory = location?.directory,
+            projectID = location?.projectID,
+            projectRoot = location?.projectRoot,
         )
     }
-
-    fun fetchServerLocationDirectory(serverUrl: String, basicAuthHeader: String): String? =
-        fetchLocation(serverUrl, basicAuthHeader)?.directory
 
     internal data class ServerLocation(
         val directory: String,

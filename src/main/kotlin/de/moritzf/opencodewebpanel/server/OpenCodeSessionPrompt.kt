@@ -60,7 +60,7 @@ internal object OpenCodeSessionPrompt {
                 wireProtocol = connection.wireProtocol,
             )
         if (!stillCurrent()) return OpenCodeSessionPromptResult.Failure.WORKSPACE_CHANGED
-        if (!verifiedLocation(connection, info, directory, cli, sameDirectory)) {
+        if (!OpenCodeSessionApi.verifiedLocation(connection, info, directory, sameDirectory)) {
             return OpenCodeSessionPromptResult.Failure.SESSION_NOT_VERIFIED
         }
         // A route, Location, project, or server generation change invalidates the captured target.
@@ -100,21 +100,5 @@ internal object OpenCodeSessionPrompt {
         } else {
             OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED
         }
-    }
-
-    private fun verifiedLocation(
-        connection: OpenCodeServerConnection,
-        info: OpenCodeSessionInfo?,
-        directory: String,
-        cli: Boolean,
-        sameDirectory: (String, String) -> Boolean,
-    ): Boolean {
-        val sessionDirectory = info?.directory?.takeIf { it.isNotBlank() } ?: return false
-        if (!sameDirectory(sessionDirectory, directory)) return false
-        if (!cli) return true
-        val connectionDirectory = connection.locationDirectory ?: return false
-        if (!sameDirectory(sessionDirectory, connectionDirectory)) return false
-        val projectID = info.projectID?.takeIf { it.isNotBlank() && it != "global" } ?: return false
-        return connection.projectID.isNullOrBlank() || info.projectID == connection.projectID
     }
 }

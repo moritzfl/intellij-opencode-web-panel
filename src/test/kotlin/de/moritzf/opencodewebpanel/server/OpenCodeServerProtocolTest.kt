@@ -2979,7 +2979,7 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun fetchServerLocationReadsOnlyTheAuthenticatedDefaultWorkingDirectory() {
+    fun fetchServerLocationReadsTheAuthenticatedWorkingDirectoryAndItsProject() {
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader("location-test")
         val body = """{"directory":"/project/app","project":{"id":"test","canonical":"/project"}}"""
         withSingleRequestHttpServer(
@@ -2988,8 +2988,8 @@ class OpenCodeServerProtocolTest {
             expectedAuthorization = auth,
         ) { url ->
             assertEquals(
-                "/project/app",
-                OpenCodeServerProtocol.fetchServerLocationDirectory(url, auth),
+                OpenCodeServerProtocol.ServerLocation("/project/app", "test", "/project"),
+                OpenCodeServerProtocol.fetchLocation(url, auth),
             )
         }
         listOf("<!doctype html>", """{"directory":"relative"}""", """{"directory":5}""").forEach {
@@ -2999,8 +2999,36 @@ class OpenCodeServerProtocolTest {
                 expectedRequestLine = "GET /api/location HTTP/1.1",
                 expectedAuthorization = auth,
             ) { url ->
-                assertNull(OpenCodeServerProtocol.fetchServerLocationDirectory(url, auth))
+                assertNull(OpenCodeServerProtocol.fetchLocation(url, auth))
             }
+        }
+    }
+
+    @Test
+    fun ownedProbesRetainTheExactLocationAndItsProjectForPersonalCommands() {
+        withCliDualStackHttpServer(
+            locationBody =
+                """{"directory":"/repo/app","project":{"id":"fixture","canonical":"/repo"}}""",
+        ) { url ->
+            val original =
+                OpenCodeServerConnection(
+                    url,
+                    "fixture",
+                    null,
+                    OpenCodeWireProtocol.UNKNOWN,
+                    1,
+                    0,
+                    sandboxSharedConfig = "/config",
+                    sandboxShadowedRoots = listOf(java.nio.file.Path.of("/repo/hidden")),
+                )
+            val result = OpenCodeServerProtocol.probeServerConnection(original)
+            assertEquals(OpenCodeWireProtocol.V2_CLI, result.wireProtocol)
+            assertEquals(
+                OpenCodeServerProtocol.ServerLocation("/repo/app", "fixture", "/repo"),
+                result.location,
+            )
+            assertEquals(original.sandboxSharedConfig, result.sandboxSharedConfig)
+            assertEquals(original.sandboxShadowedRoots, result.sandboxShadowedRoots)
         }
     }
 
@@ -3200,10 +3228,18 @@ class OpenCodeServerProtocolTest {
             """{"version":"2.0.5","pid":47000,"urls":["http://127.0.0.1:18732"]}""",
         identityStatus: Int = 200,
         apiHealthBody: String? = null,
+        locationBody: String? = null,
         block: (String) -> Unit,
     ) {
         val html = "<!doctype html><html lang=\"en\"><title>OpenCode</title></html>"
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        if (locationBody != null)
+            server.createContext("/api/location") { exchange ->
+                val bytes = locationBody.toByteArray()
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
         server.createContext("/global/health") { exchange ->
             val bytes = html.toByteArray()
             exchange.responseHeaders.add("Content-Type", "text/html")

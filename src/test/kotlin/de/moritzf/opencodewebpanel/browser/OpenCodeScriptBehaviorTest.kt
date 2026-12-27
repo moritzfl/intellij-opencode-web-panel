@@ -6,7 +6,9 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** Executes policy-level JS. Actual DOM/SPA integration remains in the real-server browser gate. */
@@ -801,6 +803,31 @@ class OpenCodeScriptBehaviorTest {
         assertNull(
             OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript("native:project", null),
         )
+    }
+
+    @Test
+    fun ownedProjectIdentityDoesNotEnableSolidSharedDraftSeeding() {
+        val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "fixture",
+                "2.5.1",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+                "/repo/app",
+                "testProjectID",
+                "/repo",
+            )
+        fun seed(backend: String) =
+            checkNotNull(
+                OpenCodeBrowserSnippets.frontend("2.5.1")
+                    .storage
+                    .buildProjectSeed(connection, backend, "/repo/app"),
+            )
+        assertTrue(seed("service:project").contains("testProjectID"))
+        assertFalse(seed("native:project").contains("testProjectID"))
+        assertFalse(seed("sbx:project").contains("testProjectID"))
     }
 
     @Test

@@ -287,6 +287,19 @@ class SbxCliTest {
     }
 
     @Test
+    fun sharedCommandsNeedOneReadOnlyWorkspaceInTheRunningSandbox() {
+        val root = "/home/user/.config/opencode"
+        assertTrue(SbxCli.hasReadOnlyWorkspace(listOf("/workspace", "$root:ro"), root))
+        assertTrue(
+            SbxCli.hasReadOnlyWorkspace(listOf("C:/Users/me/config:ro"), "C:\\Users\\me\\config"),
+        )
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("/workspace", root), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", root), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root/sub:ro"), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(emptyList(), root))
+    }
+
+    @Test
     fun guestToHostPathMappingsCoverExtraMountsPersistAndWindowsBinds() {
         val mappings =
             SbxCli.guestToHostPathMappings(

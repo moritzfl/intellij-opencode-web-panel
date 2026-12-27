@@ -14,7 +14,16 @@ data class OpenCodeServerConnection(
     val projectID: String? = null,
     val projectRoot: String? = null,
     val browserUrl: String = url,
+    /** Host directory actually mounted for this serve, independently of pending YAML edits. */
+    val sandboxSharedConfig: String? = null,
+    /** Host trees hidden by guest mounts at startup. Never infer them from later YAML edits. */
+    val sandboxShadowedRoots: List<java.nio.file.Path> = emptyList(),
 ) {
+    internal val location: OpenCodeServerProtocol.ServerLocation?
+        get() = locationDirectory?.let {
+            OpenCodeServerProtocol.ServerLocation(it, projectID, projectRoot)
+        }
+
     fun sameProcess(other: OpenCodeServerConnection?): Boolean =
         other != null &&
             url == other.url &&

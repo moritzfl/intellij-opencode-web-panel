@@ -11,6 +11,52 @@ class OpenCodePageLifecycleTest {
     private val page = OpenCodePageLifecycle { now }
 
     @Test
+    fun browserMustSubscribeBeforeItCanReceiveExternalReplies() {
+        val revision = page.documentStarted()
+        page.visible()
+        assertFalse(page.receivesEvents(1))
+        val first = checkNotNull(page.subscribing(revision, 1))
+        assertFalse(page.receivesEvents(1))
+        first.response(401, "text/event-stream")
+        assertFalse(page.receivesEvents(1))
+        first.response(200, "text/html")
+        assertFalse(page.receivesEvents(1))
+        first.response(200, "text/event-stream")
+        assertTrue(page.receivesEvents(1))
+        page.addressChanged()
+        assertTrue(page.receivesEvents(1))
+        assertFalse(page.receivesEvents(2))
+        val reconnect = checkNotNull(page.subscribing(revision, 1))
+        assertFalse(page.receivesEvents(1))
+        reconnect.response(200, "text/event-stream")
+        first.closed()
+        assertTrue(page.receivesEvents(1))
+        reconnect.closed()
+        assertFalse(page.receivesEvents(1))
+        reconnect.response(200, "text/event-stream")
+        assertFalse(page.receivesEvents(1))
+    }
+
+    @Test
+    fun previousDocumentsCannotAcknowledgeAReplacementOrRestart() {
+        val revision = page.documentStarted()
+        val old = checkNotNull(page.subscribing(revision, 1))
+        val next = page.documentStarted()
+        old.response(200, "text/event-stream")
+        assertFalse(page.receivesEvents(1))
+        val current = checkNotNull(page.subscribing(next, 1))
+        current.response(200, "text/event-stream")
+        assertNull(page.subscribing(revision, 1))
+        assertTrue(page.receivesEvents(1))
+        page.willNavigate()
+        assertFalse(page.receivesEvents(1))
+        val late = checkNotNull(page.subscribing(page.documentStarted(), 1))
+        page.reset()
+        late.response(200, "text/event-stream")
+        assertFalse(page.receivesEvents(1))
+    }
+
+    @Test
     fun addressChangeDismissesOpeningWithoutAcknowledgingRenderer() {
         page.begin("http://localhost:4096/")
         val token = page.armWatchdog()

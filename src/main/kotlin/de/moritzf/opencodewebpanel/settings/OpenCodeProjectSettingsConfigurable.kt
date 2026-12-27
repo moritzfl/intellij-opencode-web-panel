@@ -53,18 +53,16 @@ import com.intellij.util.ui.ColumnInfo
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.ListTableModel
 import com.intellij.util.ui.UIUtil
-import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
-import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
-import de.moritzf.opencodewebpanel.configuration.approval
-import de.moritzf.opencodewebpanel.configuration.preview
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
@@ -86,8 +84,6 @@ import de.moritzf.opencodewebpanel.server.SbxSetupChecklist
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerLifecycleStatusText
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerStatusDetail
 import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
-import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
-import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
@@ -165,11 +161,15 @@ private constructor(
             isVisible = false
         }
     private val actionsHintLabel = openCodeWrappingText().apply { isVisible = false }
-    private val customCommandStatus = OpenCodeStatusLine()
-    private val customCommandApproveButton =
-        JButton("Approve Custom Commands").apply {
-            toolTipText = "Approve the displayed local command revisions for this project"
-            addActionListener { approveDiscoveredCustomCommands() }
+    internal val customCommands =
+        OpenCodeCustomCommandSettings(project) {
+            val sandbox = sbxRuntimeRadioButton.isSelected
+            OpenCodeCommandFolder(
+                effectiveDirectory(),
+                if (sandbox) sbxWorkingDirectoryField.text.ifBlank { "./" } else null,
+                supported = !sandbox || sbxOpenCodeV2RadioButton.isSelected,
+                shareHostConfig = sandbox && sbxShareHostConfigCheckBox.isSelected,
+            )
         }
     private val sbxPrerequisitesLabel =
         openCodeWrappingText().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
@@ -776,13 +776,21 @@ private constructor(
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
             group("Custom Commands") {
-                row { cell(customCommandStatus).resizableColumn().align(AlignX.FILL) }
                 row {
-                    cell(customCommandApproveButton)
-                        .comment(
-                            "Approval stores only the location hash, command name and local source hash. OpenCode controls which registered command it executes for the exact Location; edit and re-approve after local changes.",
-                            maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
-                        )
+                    cell(customCommands.status).resizableColumn().align(AlignX.FILL)
+                    cell(customCommands.refresh)
+                }
+                row {
+                    cell(customCommands.label)
+                    cell(customCommands.names).resizableColumn().align(AlignX.FILL)
+                    cell(customCommands.review)
+                    cell(customCommands.revoke)
+                }
+                row {
+                    comment(
+                        "Click Apply to save approvals. IDE menus require an open OpenCode 2.x conversation for this project.",
+                        maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
+                    )
                 }
             }
         }
@@ -812,7 +820,7 @@ private constructor(
                 formModified = modified
                 updateSandboxControls()
             }
-        }
+        } || customCommands.isModified
 
     private fun formDiffersFromSavedSettings(): Boolean {
         val settings = OpenCodeProjectSettingsState.getInstance(project)
@@ -839,6 +847,11 @@ private constructor(
     }
 
     override fun apply() {
+        // Local approvals alone must never create a sandbox spec or restart the server.
+        if (customCommands.isModified && !formDiffersFromSavedSettings()) {
+            customCommands.prepare().invoke()
+            return
+        }
         val nextMode = selectedProjectDirectoryMode()
         val nextDirectory = projectDirectory()
         if (nextMode == OpenCodeProjectDirectoryMode.CUSTOM && nextDirectory.isBlank()) {
@@ -1000,7 +1013,9 @@ private constructor(
                     .ask(panel)
             if (!confirmed) throw applyCancelled()
         }
+        val saveApprovals = customCommands.prepare()
         applier.apply(plan, exposure)
+        saveApprovals()
         formModified = false
         clearSetupResult()
         fixedPortField.text = plan.values.fixedPort.toString()
@@ -1032,13 +1047,14 @@ private constructor(
             updateProjectDirectoryControls()
             if (hostRuntimeRadioButton.isSelected) detectHostRuntime()
             updateServerStatus()
-            updateCustomCommandPreview()
+            customCommands.reset()
         } finally {
             hydrating = false
         }
     }
 
     override fun disposeUIResources() {
+        customCommands.dispose()
         setupCheckSequence++
         setupCheckRunning = false
         openCodeImageTagsRequested = false
@@ -1106,7 +1122,21 @@ private constructor(
             updateSandboxControls()
             if (!hydrating && hostRuntimeRadioButton.isSelected) detectHostRuntime()
         }
-        sbxRuntimeRadioButton.addItemListener { updateSandboxControls() }
+        sbxRuntimeRadioButton.addItemListener {
+            updateSandboxControls()
+            if (!hydrating) customCommands.updateFolder()
+        }
+        sbxShareHostConfigCheckBox.addItemListener {
+            if (!hydrating && sbxRuntimeRadioButton.isSelected) customCommands.updateFolder()
+        }
+        sbxWorkingDirectoryField.textField.document.addDocumentListener(
+            object : DocumentAdapter() {
+                override fun textChanged(e: DocumentEvent) {
+                    if (!hydrating && sbxRuntimeRadioButton.isSelected)
+                        customCommands.updateFolder()
+                }
+            },
+        )
         autoPortRadioButton.addItemListener { updatePortControls() }
         fixedPortRadioButton.addItemListener { updatePortControls() }
         fixedPortField.document.addDocumentListener(
@@ -1119,7 +1149,10 @@ private constructor(
         resetSandboxButton.addActionListener { resetThisProjectSandbox() }
         // Selecting 2.x deselects 1.x before 2.x reads as selected; update on both events.
         sbxOpenCodeV1RadioButton.addItemListener { updateSandboxControls() }
-        sbxOpenCodeV2RadioButton.addItemListener { updateSandboxControls() }
+        sbxOpenCodeV2RadioButton.addItemListener {
+            updateSandboxControls()
+            if (!hydrating && sbxRuntimeRadioButton.isSelected) customCommands.updateFolder()
+        }
         checkSetupButton.addActionListener { checkSandboxSetup() }
     }
 
@@ -1159,6 +1192,18 @@ private constructor(
                     },
                 )
                 connection.subscribe(
+                    OpenCodeGlobalEventListener.TOPIC,
+                    object : OpenCodeGlobalEventListener {
+                        override fun connected(backendId: String) {
+                            customCommands.serverChanged(backendId = backendId)
+                        }
+
+                        override fun eventReceived(event: OpenCodeGlobalEvent) {
+                            customCommands.serverChanged(event)
+                        }
+                    },
+                )
+                connection.subscribe(
                     OpenCodeServerLifecycleListener.TOPIC,
                     object : OpenCodeServerLifecycleListener {
                         override fun stateChanged(
@@ -1172,6 +1217,7 @@ private constructor(
                                         if (panel != null && !project.isDisposed) {
                                             clearSetupResult()
                                             updateServerStatus()
+                                            customCommands.serverChanged()
                                         }
                                     },
                                     ModalityState.stateForComponent(panel ?: serverStatusLabel),
@@ -1983,54 +2029,7 @@ private constructor(
         showSpecStatus(inspection)
         clearSetupResult()
         updateSandboxControls()
-        updateCustomCommandPreview()
-    }
-
-    private fun updateCustomCommandPreview() {
-        val directory = effectiveDirectory()
-        val store = OpenCodeCustomCommandApprovalStore.getInstance()
-        val previews =
-            if (directory.isNullOrBlank()) emptyList()
-            else
-                OpenCodeCustomCommandSource.discover(directory).mapNotNull { command ->
-                    command.preview(directory) { approval -> store.isApproved(approval) }
-                }
-        customCommandApproveButton.isEnabled = previews.any { !it.approved }
-        if (previews.isEmpty()) {
-            customCommandStatus.show(
-                OpenCodeStatusDot.INACTIVE,
-                "No project custom commands found in .opencode/commands/.",
-            )
-            return
-        }
-        val unapproved = previews.count { !it.approved }
-        customCommandStatus.show(
-            if (unapproved == 0) OpenCodeStatusDot.OK else OpenCodeStatusDot.ATTENTION,
-            if (unapproved == 0) "All project commands are approved"
-            else "$unapproved of ${previews.size} project commands need approval",
-            previews.joinToString("\n") { preview ->
-                "${preview.name} · ${preview.fingerprint.take(12)}… · " +
-                    (if (preview.approved) "approved" else "not approved") +
-                    " · IDE: " +
-                    when {
-                        preview.presentation.hidden -> "hidden"
-                        preview.presentation.contexts == null -> "everywhere"
-                        preview.presentation.contexts.isEmpty() -> "nowhere"
-                        else -> preview.presentation.contexts.joinToString(", ")
-                    }
-            },
-        )
-    }
-
-    private fun approveDiscoveredCustomCommands() {
-        val directory = effectiveDirectory() ?: return
-        val store = OpenCodeCustomCommandApprovalStore.getInstance()
-        val approved =
-            OpenCodeCustomCommandSource.discover(directory).mapNotNull { command ->
-                command.approval(directory)
-            }
-        approved.forEach(store::approve)
-        updateCustomCommandPreview()
+        customCommands.updateFolder()
     }
 
     /**

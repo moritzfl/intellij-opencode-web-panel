@@ -2,277 +2,249 @@ package de.moritzf.opencodewebpanel.features
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.trustedProjects.TrustedProjects
-import com.intellij.openapi.actionSystem.ActionGroup
 import com.intellij.openapi.actionSystem.ActionUpdateThread
-import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.CommonDataKeys
-import com.intellij.openapi.actionSystem.DataKey
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.ValidationInfo
-import com.intellij.ui.components.JBTextField
+import com.intellij.ui.ComboboxSpeedSearch
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.Align
 import com.intellij.ui.dsl.builder.panel
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
-import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.configuration.preview
+import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
-import java.io.File
-import javax.swing.JComboBox
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import javax.swing.JComponent
 
 internal data class ApprovedCustomCommand(
-    val name: String,
-    val fingerprint: String,
     val approval: OpenCodeCustomCommandApproval,
+    val context: String,
+    val origin: OpenCodeCommandOrigin,
 )
 
-/** Runs only a command revision explicitly approved in this project's settings. */
+private fun Project.commandTarget(): OpenCodePromptTargetSnapshot? {
+    if (isDisposed || !TrustedProjects.isProjectTrusted(this)) return null
+    return OpenCodeDirectPromptService.getInstance(this).captureTarget()?.takeIf {
+        it.connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
+            it.connection.projectID != "global" &&
+            !it.connection.locationDirectory.isNullOrBlank() &&
+            OpenCodeServerProtocol.isSessionId(it.sessionID)
+    }
+}
+
+/** Snapshot JCEF on the EDT. Directory resolution and command file reads stay on the worker. */
+internal fun AnActionEvent.commandMenuTarget(): OpenCodePromptTargetSnapshot? {
+    val project = project ?: return null
+    if (!OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals()) return null
+    return updateSession.compute(project, "OpenCode command target", ActionUpdateThread.EDT) {
+        project.commandTarget()
+    }
+}
+
+internal fun OpenCodePromptTargetSnapshot.commandDirectory(project: Project): String? =
+    resolveOpenCodePromptTarget(backendId, connection, sessionID, openCodeProjectDirectory(project))
+        ?.hostIdentity
+        ?.toString()
+
+internal fun OpenCodePromptTargetSnapshot.approvedCommands(
+    project: Project,
+    directory: String,
+    contexts: Set<String>,
+    refresh: Boolean = false,
+): List<ApprovedCustomCommand> {
+    val key = OpenCodeCustomCommandSource.locationKey(directory) ?: return emptyList()
+    val store = OpenCodeCustomCommandApprovalStore.getInstance()
+    val approved = store.approvedAt(key)
+    if (approved.isEmpty()) return emptyList()
+    val catalog = OpenCodeProjectRuntime.getInstance(project).commands
+    val previews =
+        if (refresh) {
+            val sources =
+                catalog.current()?.takeIf {
+                    it.backendId == backendId &&
+                        it.connection == connection &&
+                        it.directory.toString() == directory
+                } ?: return emptyList()
+            catalog.refresh(sources, approved.mapTo(mutableSetOf()) { it.name })
+                ?: return emptyList()
+        } else catalog.forMenu(backendId, connection)
+    return approved.mapNotNull { approval ->
+        val listed = previews[approval.name] ?: return@mapNotNull null
+        if (listed.fingerprint != approval.fingerprint) return@mapNotNull null
+        // Changes to an IDE-only placement sidecar do not cause OpenCode registry events.
+        val source =
+            if (!refresh && listed.origin.markdown)
+                OpenCodeCustomCommandSource.readMarkdown(approval.name, listed.origin)?.preview()
+                    ?: return@mapNotNull null
+            else listed
+        if (!store.isApproved(approval)) return@mapNotNull null
+        if (source.fingerprint != approval.fingerprint) return@mapNotNull null
+        val context = contexts.firstOrNull(source.presentation::visibleIn) ?: return@mapNotNull null
+        ApprovedCustomCommand(approval, context, source.origin)
+    }
+}
+
+/** Tools offers a chooser. A popup action confirms just the revision selected from that menu. */
 internal class OpenCodeRunCustomCommandAction(
-    private val commandContext: String = OpenCodeCustomCommandContext.TOOLS,
-    private val preferredCommand: String? = null,
+    private val preferred: ApprovedCustomCommand? = null,
+    private val menuTarget: OpenCodePromptTargetSnapshot? = null,
     private val initialArguments: String = "",
 ) :
     DumbAwareAction(
-        preferredCommand?.let { "OpenCode: /$it" } ?: "Run OpenCode Custom Command…",
-        "Run an approved project command in the current OpenCode conversation",
+        preferred?.let { "/${it.approval.name}…" } ?: "Run OpenCode Custom Command…",
+        "Run a command approved for this project in the current OpenCode conversation",
         AllIcons.Actions.Execute,
     ) {
+    override fun update(e: AnActionEvent) {
+        val target = e.commandMenuTarget()
+        e.presentation.isEnabledAndVisible =
+            target != null &&
+                if (preferred != null) {
+                    target == menuTarget &&
+                        OpenCodeCustomCommandApprovalStore.getInstance()
+                            .isApproved(preferred.approval)
+                } else {
+                    val directory = target.commandDirectory(e.project!!)
+                    directory != null &&
+                        target
+                            .approvedCommands(
+                                e.project!!,
+                                directory,
+                                setOf(OpenCodeCustomCommandContext.TOOLS),
+                            )
+                            .isNotEmpty()
+                }
+    }
+
+    override fun getActionUpdateThread() = ActionUpdateThread.BGT
+
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        if (!TrustedProjects.isProjectTrusted(project)) {
+        if (project.isDisposed) return
+        fun unavailable() =
             notifyOpenCodeCustomCommand(
                 project,
-                "Custom commands require a trusted IDE project. Nothing was sent.",
+                "Open this project’s conversation in OpenCode 2.x and try again. Nothing was sent.",
             )
+        val target = project.commandTarget()
+        if (target == null || (menuTarget != null && menuTarget != target)) {
+            unavailable()
             return
         }
-        val directory = openCodeProjectDirectory(project)
-        if (directory.isNullOrBlank()) {
-            notifyOpenCodeCustomCommand(
-                project,
-                "Configure this project's OpenCode directory before running a custom command. Nothing was sent.",
-            )
-            return
-        }
-
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            if (project.isDisposed) return@executeOnPooledThread
+            val directory = target.commandDirectory(project)
+            val context = preferred?.context ?: OpenCodeCustomCommandContext.TOOLS
             val commands =
-                OpenCodeCustomCommandSource.discover(directory).mapNotNull { command ->
-                    if (!command.presentation.visibleIn(commandContext)) return@mapNotNull null
-                    command.approval(directory)?.takeIf(store::isApproved)?.let { approval ->
-                        ApprovedCustomCommand(command.name, command.fingerprint, approval)
-                    }
-                }
-            ApplicationManager.getApplication().invokeLater {
+                directory
+                    ?.let { target.approvedCommands(project, it, setOf(context), refresh = true) }
+                    .orEmpty()
+                    .filter { preferred == null || it == preferred }
+            app.invokeLater {
                 if (project.isDisposed) return@invokeLater
-                if (preferredCommand != null && commands.none { it.name == preferredCommand }) {
-                    notifyOpenCodeCustomCommand(
-                        project,
-                        "/$preferredCommand is no longer approved or available in this IDE context. Nothing was sent.",
-                    )
+                if (target != project.commandTarget()) {
+                    unavailable()
                     return@invokeLater
                 }
                 if (commands.isEmpty()) {
                     notifyOpenCodeCustomCommand(
                         project,
-                        "No approved project commands are available. Review and approve commands in Settings > Tools > OpenCode Web Panel > This Project.",
+                        "No approved commands are available here. Review commands in Settings > Tools > OpenCode Web Panel > This Project.",
                     )
                     return@invokeLater
                 }
-                val dialog =
-                    OpenCodeRunCustomCommandDialog(
-                        project,
-                        commands,
-                        preferredCommand,
-                        initialArguments,
-                    )
-                if (!dialog.showAndGet()) return@invokeLater
+                val dialog = OpenCodeRunCustomCommandDialog(project, commands, initialArguments)
+                if (!dialog.showAndGet() || project.isDisposed) return@invokeLater
                 val selected = dialog.selected() ?: return@invokeLater
                 val service = OpenCodeDirectPromptService.getInstance(project)
-                val target = service.captureTarget()
-                if (target == null) {
-                    notifyOpenCodeCustomCommand(
-                        project,
-                        "The current conversation is unavailable or changed. Open this project's conversation and try again. Nothing was sent.",
-                    )
+                if (
+                    target != project.commandTarget() ||
+                        !service.sendCustomCommand(
+                            OpenCodeCustomCommandRequest(selected, dialog.arguments(), target),
+                        )
+                ) {
+                    unavailable()
                     return@invokeLater
                 }
-                val accepted =
-                    service.sendCustomCommand(
-                        OpenCodeCustomCommandRequest(
-                            selected.name,
-                            dialog.arguments(),
-                            selected.approval,
-                            target,
-                        ),
-                    )
                 activateOpenCodePanel(project)
-                if (!accepted) {
-                    notifyOpenCodeCustomCommand(
-                        project,
-                        "The OpenCode panel is unavailable or was replaced. No command was sent.",
-                    )
-                }
             }
         }
     }
-
-    override fun update(e: AnActionEvent) {
-        e.presentation.isEnabledAndVisible =
-            e.project?.let(TrustedProjects::isProjectTrusted) == true &&
-                OpenCodeDirectPromptService.getInstance(e.project!!).captureTarget() != null
-    }
-
-    override fun getActionUpdateThread() = ActionUpdateThread.EDT
 }
-
-internal class OpenCodeContextCustomCommandActionGroup :
-    ActionGroup("OpenCode Custom Commands", true) {
-    override fun getChildren(e: AnActionEvent?): Array<AnAction> {
-        val project = e?.project ?: return emptyArray()
-        if (!TrustedProjects.isProjectTrusted(project)) return emptyArray()
-        val directory = openCodeProjectDirectory(project) ?: return emptyArray()
-        val invocation = invocation(e, directory) ?: return emptyArray()
-        val store = OpenCodeCustomCommandApprovalStore.getInstance()
-        val commands =
-            OpenCodeCustomCommandSource.discover(directory).filter { command ->
-                invocation.contexts.any(command.presentation::visibleIn) &&
-                    command.approval(directory)?.let(store::isApproved) == true
-            }
-        return commands
-            .map { command ->
-                val matchedContext = invocation.contexts.first(command.presentation::visibleIn)
-                OpenCodeRunCustomCommandAction(
-                    matchedContext,
-                    command.name,
-                    invocation.arguments,
-                )
-            }
-            .toTypedArray()
-    }
-
-    override fun getActionUpdateThread() = ActionUpdateThread.BGT
-
-    private data class ContextInvocation(val contexts: Set<String>, val arguments: String)
-
-    private fun invocation(e: AnActionEvent, directory: String): ContextInvocation? {
-        vcsCommitArguments(e)?.let {
-            return ContextInvocation(setOf(OpenCodeCustomCommandContext.VCS_HISTORY), it)
-        }
-        val file = e.getData(CommonDataKeys.VIRTUAL_FILE) ?: return null
-        val contexts =
-            linkedSetOf(OpenCodeCustomCommandContext.EDITOR).apply {
-                if (
-                    file.extension.equals("md", ignoreCase = true) ||
-                        file.extension.equals("markdown", ignoreCase = true)
-                ) {
-                    add(OpenCodeCustomCommandContext.EDITOR_MARKDOWN)
-                }
-            }
-        val selectedText = e.getData(CommonDataKeys.EDITOR)?.selectionModel?.selectedText
-        val fileReference =
-            file
-                .takeIf { it.isInLocalFileSystem }
-                ?.let { File(it.path) }
-                ?.let { OpenCodeServerProtocol.localFileDropText(it, directory) }
-                .orEmpty()
-        return ContextInvocation(
-            contexts,
-            selectedText?.takeIf(String::isNotBlank) ?: fileReference,
-        )
-    }
-
-    /** VCS log APIs are module-fragile across IDE release trains; use only structural data. */
-    @Suppress("UNCHECKED_CAST")
-    private fun vcsCommitArguments(e: AnActionEvent): String? = runCatching {
-        val keys = Class.forName("com.intellij.vcs.log.VcsLogDataKeys")
-        val key = keys.getField("VCS_LOG_COMMIT_SELECTION").get(null) as DataKey<Any>
-        val selection = e.dataContext.getData(key) ?: return@runCatching null
-        vcsCustomCommandArguments(selection)
-    }
-        .getOrNull()
-}
-
-internal fun vcsCustomCommandArguments(selection: Any): String? = runCatching {
-    val commits =
-        selection.javaClass.getMethod("getCommits").invoke(selection) as? Iterable<*>
-            ?: return@runCatching null
-    commits
-        .mapNotNull { commit ->
-            val hash =
-                commit?.javaClass?.getMethod("getHash")?.invoke(commit) ?: return@mapNotNull null
-            hash.javaClass.getMethod("asString").invoke(hash) as? String
-        }
-        .takeIf { it.isNotEmpty() }
-        ?.joinToString(" ")
-}
-    .getOrNull()
 
 internal class OpenCodeRunCustomCommandDialog(
     project: Project,
-    commands: List<ApprovedCustomCommand>,
-    preferredCommand: String? = null,
+    private val commands: List<ApprovedCustomCommand>,
     initialArguments: String = "",
 ) : DialogWrapper(project, true) {
     private val commandCombo =
-        JComboBox(
-            commands.map { "${it.name} · ${it.fingerprint.take(12)}…" }.toTypedArray(),
-        )
-    private val argumentsField = JBTextField()
-    private val commands = commands.toList()
+        ComboBox(
+                commands
+                    .map {
+                        "/${it.approval.name} · ${it.origin} · ${it.approval.fingerprint.take(12)}…"
+                    }
+                    .toTypedArray(),
+            )
+            .apply { ComboboxSpeedSearch.installOn(this) }
+    private val argumentsField =
+        JBTextArea(5, 48).apply {
+            accessibleContext.accessibleName = "Arguments"
+            lineWrap = true
+            wrapStyleWord = true
+            text = initialArguments
+            caretPosition = 0
+        }
 
     init {
         title = "Run OpenCode Custom Command"
         setOKButtonText("Run")
-        commandCombo.selectedIndex =
-            preferredCommand
-                ?.let { name -> commands.indexOfFirst { it.name == name } }
-                ?.takeIf { it >= 0 } ?: 0
-        argumentsField.text = initialArguments
         init()
         setModal(true)
+        initValidation()
     }
 
+    // The test platform's HeadlessDialog ignores setModal. showAndGet checks before interception.
     override fun isModal(): Boolean = true
 
     fun selected(): ApprovedCustomCommand? = commands.getOrNull(commandCombo.selectedIndex)
 
     fun arguments(): String = argumentsField.text
 
-    internal fun selectCommand(index: Int) {
-        commandCombo.selectedIndex = index
-    }
-
-    internal fun setArguments(text: String) {
-        argumentsField.text = text
-    }
-
     override fun createCenterPanel(): JComponent = panel {
-        row("Command:") { cell(commandCombo).align(Align.FILL) }
-        row("Arguments:") { cell(argumentsField).align(Align.FILL) }
+        row("Command:") {
+            if (commands.size == 1) label(commandCombo.getItemAt(0))
+            else cell(commandCombo).resizableColumn().align(Align.FILL)
+        }
+        row("Arguments:") { cell(JBScrollPane(argumentsField)).resizableColumn().align(Align.FILL) }
+            .resizableRow()
         row {
             comment(
-                "The selected command runs in the current OpenCode conversation. OpenCode resolves the registered command for this exact Location.",
+                "OpenCode runs the registered command in the current conversation. Shell blocks can use these arguments and run without a separate permission prompt.",
             )
         }
     }
 
-    override fun getPreferredFocusedComponent(): JComponent = argumentsField
+    override fun getPreferredFocusedComponent(): JComponent =
+        if (commands.size > 1) commandCombo else argumentsField
 
     override fun doValidate(): ValidationInfo? =
         when {
             selected() == null -> ValidationInfo("Choose a command", commandCombo)
-            argumentsField.text.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS ->
+            argumentsField.document.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS ->
                 ValidationInfo(
-                    "Arguments exceed ${OpenCodeSessionCommand.MAX_ARGUMENT_CHARS} characters",
+                    "Shorten the arguments to ${OpenCodeSessionCommand.MAX_ARGUMENT_CHARS} characters or fewer",
                     argumentsField,
                 )
             else -> null

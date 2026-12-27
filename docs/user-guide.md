@@ -99,14 +99,15 @@ While the panel is in an editor, clicking the OpenCode tool window icon returns 
 
 - **Add to OpenCode Chat** (project view, editor tabs) - Insert `@path` references for the selected project files into the chat.
 - **Add Selection to OpenCode Chat** (editor) - Insert the file reference plus the selected lines as a code snippet.
-- **Explain Selection with OpenCode** (editor) - Send the selected code and its project-relative location to the conversation currently displayed for this project.
-- **Explain Stack Trace with OpenCode** (editor, console) - Send a normalized JVM stack trace to the conversation currently displayed for this project.
+- **Explain Selection with OpenCode** (local project file) - Ask about selected code or documentation. OpenCode receives the selection, project-relative path, and line numbers.
+- **Explain with OpenCode** (console) - Click the link beside a JVM exception once its first frame appears. This sends that exception and its contiguous frames, causes, and suppressed exceptions. The link leaves frame navigation and copied text unchanged. From the keyboard, place the caret on the exception header and choose **Explain Stack Trace with OpenCode** in **Find Action**.
+- **Explain Stack Trace with OpenCode** (console, log, or plain-text trace) - Select a JVM exception with frames, or just the relevant frames. A selection takes precedence over the caret. Source files and Markdown examples keep their normal selection actions.
 
 The two add actions activate the panel wherever it is currently placed and deliver the input once OpenCode has finished loading. They follow the **Drop and paste files into chat** setting.
 
 Both explanation actions require a trusted project and an already open conversation. They re-verify the session, full connection, and live project Location before sending, and never queue a prompt for a cold or changed panel. Selections over 50,000 characters are rejected rather than truncated. The prompt asks OpenCode not to edit files, run shell commands, or change configuration; this wording is not a permission sandbox.
 
-Explain Stack Trace sends only contiguous exception, cause, and frame blocks, excluding unrelated console output. It strips absolute frame paths, resolves canonical and case-aware path aliases, and fully redacts credential-like lines, including quoted or escaped values. Limits are 50,000 characters, 4,000 characters per line, and 80 frames; oversized or malformed input is rejected rather than truncated. Redaction is not guaranteed for every secret format.
+Stack trace explanations exclude unrelated console output, strip absolute frame paths, and redact common credential assignments. Check the trace for other sensitive information before sending. Limits are 50,000 characters, 4,000 characters per line, and 80 frames. For larger traces, select the relevant frames.
 
 ## Settings
 
@@ -120,10 +121,19 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
   - The panel uses that binary to start Dedicated Server or a missing Shared Service. Update a bundled CLI by updating Desktop.
 - **Authentication**: edit, generate, show, or copy the dedicated and sandbox server password stored in IntelliJ Password Safe. **Generate** fills the field; **Apply** saves it. Leaving the field blank keeps the saved password. Shared Service pairs automatically and keeps the client token in memory.
 - **HTTP Proxy**: how Dedicated Server reaches the network: the IDE HTTP Proxy, environment variables, or no proxy.
-- **IntelliJ MCP**: a status line shows whether the MCP server is running and matches your global OpenCode config, with links to copy the endpoint and refresh. Optionally wait briefly for the server before starting OpenCode.
+- **[IntelliJ MCP](#intellij-mcp)**: check the server and its global OpenCode entry, copy the endpoint, or wait up to 30 seconds for an enabled server to start.
 - **Logs**: write server logs to disk; opt in to writing a separate navigation log. **Copy … log path** copies the current project's file path, or the log folder if no file path is available. **Reveal in Finder** on macOS, **Reveal in File Explorer** on Windows, or **Reveal in File Manager** on Linux selects the log or opens the nearest existing folder.
 - **Updates**: an optional lightning-bolt action indicates a newer same-major OpenCode release for Dedicated Server or Docker Sandbox. Click it to upgrade a sandbox or view a copyable Host CLI upgrade command. For a 2.x sandbox it also checks Docker's OpenCode image and offers **Reset Sandbox** when that image is newer.
 - Changing the password, an executable, or the proxy restarts affected dedicated or sandbox servers that are running or starting; Apply asks first. A stopped server uses the new settings at its next start.
+
+#### IntelliJ MCP
+
+1. Search the IDE settings for **MCP Server**, enable it and apply the change. In **OpenCode Web Panel → Server → IntelliJ MCP**, choose **Refresh status**.
+2. For host projects, use **Copy endpoint**. OpenCode 2.x requires Streamable HTTP (`/stream`, IDE build 261+). OpenCode 1.18–1.19 also supports `/sse` on older IDEs. The copy link for SSE appears only after the executable check finds a supported 1.x CLI.
+3. If an entry already exists, check its URL and whether it is enabled. To add a new [OpenCode 2.x MCP server](https://opencode.ai/docs/mcp-servers/) for all host projects, replace `<endpoint>` in `opencode mcp add idea --global --url <endpoint>` with the copied URL. Omit `--global` to configure only the current project.
+4. Run `opencode mcp list` in the project to check the connection. The settings page compares the running IDE endpoint with literal URLs in `opencode.json` and `opencode.jsonc` in the global config directory. OpenCode 1.x also reads `config.json`. Project settings can override these entries.
+
+The optional **LLM Subscription Usage** plugin can keep existing URLs in sync when the port changes. For Docker Sandboxes, configure IntelliJ MCP access under **This Project**.
 
 ### Panel
 
@@ -155,12 +165,27 @@ Settings for the open project, stored with it. Apply asks before it recreates th
 - **OpenCode directory**: **Auto detect** opens the IDE project root; **Custom directory** points OpenCode at another directory, such as a monorepo root or a subproject.
 - **Runtime**: Host CLI or Docker Sandbox, stored in `opencode-sbx/opencode-sbx.yaml` (source of truth; the panel hydrates from it). Choosing Docker Sandbox shows whether this computer has a recent enough `sbx` and a network policy. Apply also writes `opencode-sbx/opencode-sbx.sh`: run it with no arguments for the TUI, `--web` for the published browser server, or `acp` for ACP stdio, without the plugin. On Windows, run the `.sh` from Git Bash.
 - **Server** shows the saved runtime and its status. Apply or revert project edits before using the server controls or checking sandbox setup. Shared Service offers **Connect** / **Reconnect**. Dedicated and sandbox servers offer **Start OpenCode Server** / **Restart OpenCode Server**, log controls and automatic or fixed ports. Dedicated Server binds that loopback port; Docker Sandbox republishes VM port 4096 to it without recreating the sandbox. Sandboxes also offer **Upgrade OpenCode** and **Reset Sandbox…**.
-- **Custom Commands** previews project commands under `.opencode/commands/` and lets you approve their current local revision. Use **Tools → Run OpenCode Custom Command…**, or a contextual **OpenCode Custom Commands** menu. The plugin verifies the current OpenCode conversation and exact Location, requires OpenCode to list the command, and sends it once. Editing the command requires fresh approval. OpenCode command frontmatter has no plugin metadata field, so optional IDE placement uses an adjacent sidecar, for example `.opencode/commands/review.ocwp.json`:
-  ```json
-  {"contexts":["vcs-history"],"hidden":false}
-  ```
-  Contexts are `tools`, `editor`, `editor-markdown`, and `vcs-history`; `"*"` means all contexts. A missing sidecar appears everywhere. `"hidden":true` hides only the plugin shortcuts; the command remains usable in OpenCode itself. VCS History actions prefill selected commit hashes, while editor actions prefill the selection or a project-relative `file:` reference.
 - During startup, **Cancel** stays at the top of the panel alongside **View Log** for dedicated and sandbox servers. The panel explains the current step and shows elapsed time and recent activity, even with file logging disabled. Image downloads and kit installation can take several minutes.
+
+#### Custom Commands
+
+1. Connect the panel to OpenCode 2.x. In **This Project → Custom Commands**, select a command and click **Review…**. Use **Refresh** if a recent change has not appeared yet.
+2. Check the source path, definition and menu locations. Click **Approve Revision**, then **Apply**. Approval applies only to this computer and OpenCode working directory. A different definition or source needs a new review, even for global commands.
+3. Open a conversation in that project. Use **Tools → Run OpenCode Custom Command…** or **OpenCode Custom Commands** in the editor or VCS Log. The editor prefills selected text or a project-relative `file:` reference. VCS Log prefills commit hashes from one matching repository. Check the arguments before clicking **Run**.
+
+OpenCode supplies the [commands](https://opencode.ai/docs/commands/) registered for the current working directory and the order in which it loads their sources. The list includes project and global Markdown files, nested names such as `/team/review`, the legacy `command/` directory, and `commands` entries in `opencode.json` or `opencode.jsonc`. A project definition can override a global one. The review dialog shows just the selected definition. Built-ins and plugin commands without a reviewable source stay in OpenCode.
+
+While disconnected, you can review `.opencode/commands/*.md` directly under the working directory. A connected server must confirm the command before you can run it. A sandbox uses its configured working directory and only offers host global commands if the running sandbox shares the host config read-only. You can still select an unavailable approval and choose **Revoke Approval → Apply**.
+
+**Review commands and arguments carefully.** OpenCode expands arguments before evaluating shell blocks. These blocks can run without a separate permission prompt. The plugin checks the source, approval, project and displayed conversation before sending once. OpenCode executes by name and does not provide a revision identifier. If the panel cannot confirm delivery, check the conversation before trying again.
+
+By default, approved commands appear in every applicable IDE menu. To restrict a Markdown command to the VCS Log, put `review.ocwp.json` next to `review.md`:
+
+```json
+{"contexts":["vcs-history"]}
+```
+
+Available contexts: `tools`, `editor`, `editor-markdown`, `vcs-history`, or `"*"` for all. `{"hidden":true}` hides IDE shortcuts. These settings leave native OpenCode commands available.
 
 #### Docker Sandbox
 

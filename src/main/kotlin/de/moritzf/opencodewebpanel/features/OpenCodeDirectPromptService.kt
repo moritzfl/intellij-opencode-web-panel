@@ -1,10 +1,12 @@
 package de.moritzf.opencodewebpanel.features
 
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.project.Project
-import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 
@@ -14,6 +16,60 @@ internal enum class OpenCodeDirectPromptKind(
 ) {
     EXPLAIN_SELECTION("Explain Selection", "Explain selection"),
     EXPLAIN_STACK_TRACE("Explain Stack Trace", "Explain stack trace"),
+}
+
+internal sealed interface OpenCodeExplanation<out E> {
+    data class Ready(val prompt: String) : OpenCodeExplanation<Nothing>
+
+    data class Failed<E>(val error: E) : OpenCodeExplanation<E>
+}
+
+/** Snapshot the conversation on the EDT before resolving paths or preparing diagnostic data. */
+internal fun <E> explainWithOpenCode(
+    project: Project,
+    kind: OpenCodeDirectPromptKind,
+    message: (E) -> String,
+    prepare: () -> OpenCodeExplanation<E>,
+) {
+    fun notify(text: String) = notifyOpenCodeDirectPrompt(project, kind, text)
+    if (project.isDisposed) return
+    if (!TrustedProjects.isProjectTrusted(project)) {
+        notify("${kind.actionName} requires a trusted IDE project. Nothing was sent.")
+        return
+    }
+    val service = OpenCodeDirectPromptService.getInstance(project)
+    val target = service.captureTarget()
+    if (target == null) {
+        activateOpenCodePanel(project)
+        notify(
+            "Open a conversation for this project and wait for it to connect, then try again. Nothing was sent.",
+        )
+        return
+    }
+    val app = ApplicationManager.getApplication()
+    app.executeOnPooledThread {
+        if (project.isDisposed) return@executeOnPooledThread
+        val result = prepare()
+        app.invokeLater {
+            if (project.isDisposed) return@invokeLater
+            when (result) {
+                is OpenCodeExplanation.Failed -> notify(message(result.error))
+                is OpenCodeExplanation.Ready -> {
+                    if (
+                        !TrustedProjects.isProjectTrusted(project) ||
+                            target != service.captureTarget() ||
+                            !service.send(OpenCodeDirectPromptRequest(result.prompt, kind, target))
+                    ) {
+                        notify(
+                            "The conversation changed. Check the current conversation and try again. Nothing was sent.",
+                        )
+                        return@invokeLater
+                    }
+                    activateOpenCodePanel(project)
+                }
+            }
+        }
+    }
 }
 
 /** Immutable target captured on EDT before any worker hand-off. */
@@ -43,18 +99,22 @@ internal data class OpenCodeDirectPromptRequest(
 )
 
 internal data class OpenCodeCustomCommandRequest(
-    val commandName: String,
+    val command: ApprovedCustomCommand,
     val arguments: String,
-    val approval: OpenCodeCustomCommandApproval,
     val target: OpenCodePromptTargetSnapshot,
-)
+) {
+    val commandName
+        get() = command.approval.name
+
+    override fun toString() = "OpenCodeCustomCommandRequest(name=$commandName)"
+}
 
 /**
  * EDT hand-off to the panel that currently displays a conversation. Deliberately no queue: a cold
  * or replaced panel must never receive a prompt intended for an older, unverified session.
  */
 @Service(Service.Level.PROJECT)
-internal class OpenCodeDirectPromptService {
+internal class OpenCodeDirectPromptService : Disposable {
     @Volatile private var handler: ((OpenCodeDirectPromptRequest) -> Boolean)? = null
     @Volatile private var customCommandHandler: ((OpenCodeCustomCommandRequest) -> Boolean)? = null
     @Volatile private var targetProvider: (() -> OpenCodePromptTargetSnapshot?)? = null
@@ -78,6 +138,12 @@ internal class OpenCodeDirectPromptService {
 
     internal fun sendCustomCommand(request: OpenCodeCustomCommandRequest): Boolean =
         customCommandHandler?.invoke(request) == true
+
+    override fun dispose() {
+        handler = null
+        customCommandHandler = null
+        targetProvider = null
+    }
 
     companion object {
         fun getInstance(project: Project): OpenCodeDirectPromptService =

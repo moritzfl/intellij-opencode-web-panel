@@ -19,6 +19,9 @@ data class OpenCodeGlobalEvent(
     internal val sessionID: String?
         get() = sessionID(properties)
 
+    internal val changesCommands: Boolean
+        get() = type == "command.updated" || type == "config.updated"
+
     internal companion object {
         /** CLI events, unnormalized form requests, and 1.x session lifecycle payloads. */
         fun sessionID(data: JsonObject): String? =

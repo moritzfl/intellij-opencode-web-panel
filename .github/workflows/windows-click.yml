@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   click-navigation:
-    name: Native source, directory and diff clicks (3 tests)
+    name: Native source, directory and diff clicks and Project View focus
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -66,7 +66,7 @@ jobs:
           const name = 'OpenCodeRuneSettingsLiveTest';
           const xml = readFileSync(`build/test-results/test/TEST-de.moritzf.opencodewebpanel.jcef.${name}.xml`, 'utf8');
           const suite = xml.match(/<testsuite\b[^>]*>/)?.[0] ?? '';
-          for (const [key, expected] of Object.entries({ tests: 2, skipped: 0, failures: 0, errors: 0 })) {
+          for (const [key, expected] of Object.entries({ tests: 3, skipped: 0, failures: 0, errors: 0 })) {
             const actual = suite.match(new RegExp(`\\b${key}="(\\d+)"`))?.[1];
             if (Number(actual) !== expected) throw new Error(`${name} ${key}: expected ${expected}, got ${actual}`);
           }

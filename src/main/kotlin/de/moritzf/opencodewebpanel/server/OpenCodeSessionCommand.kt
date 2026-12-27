@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 
 internal sealed interface OpenCodeSessionCommandResult {
     data object Sent : OpenCodeSessionCommandResult
@@ -9,6 +10,8 @@ internal sealed interface OpenCodeSessionCommandResult {
         INVALID_REQUEST,
         UNSUPPORTED_SERVER,
         WORKSPACE_CHANGED,
+        SOURCE_CHANGED,
+        APPROVAL_REQUIRED,
         SESSION_NOT_VERIFIED,
         COMMAND_NOT_REGISTERED,
         COMMAND_CHECK_FAILED,
@@ -30,6 +33,7 @@ internal object OpenCodeSessionCommand {
         commandName: String,
         arguments: String,
         stillCurrent: () -> Boolean,
+        verifySource: (String?) -> OpenCodeSessionCommandResult.Failure?,
         sameDirectory: (String, String) -> Boolean,
     ): OpenCodeSessionCommandResult {
         if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) {
@@ -38,7 +42,7 @@ internal object OpenCodeSessionCommand {
         if (
             !OpenCodeApiContract.isSessionId(sessionID) ||
                 !OpenCodeApiContract.isAbsoluteDirectory(directory) ||
-                commandName.isBlank() ||
+                !OpenCodeCustomCommandSource.validName(commandName) ||
                 arguments.length > MAX_ARGUMENT_CHARS
         ) {
             return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
@@ -56,37 +60,33 @@ internal object OpenCodeSessionCommand {
                 wireProtocol = connection.wireProtocol,
             )
         if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-        if (
-            info == null ||
-                !sameDirectory(info.directory.orEmpty(), directory) ||
-                info.projectID.isNullOrBlank() ||
-                info.projectID == "global" ||
-                (connection.locationDirectory == null ||
-                    !sameDirectory(info.directory!!, connection.locationDirectory)) ||
-                (connection.projectID != null && info.projectID != connection.projectID)
-        ) {
+        if (!OpenCodeSessionApi.verifiedLocation(connection, info, directory, sameDirectory)) {
             return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
         }
         if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-        when (commandRegistration(connection, auth, directory, commandName, sameDirectory)) {
-            CommandRegistration.AVAILABLE -> Unit
-            CommandRegistration.NOT_FOUND ->
-                return OpenCodeSessionCommandResult.Failure.COMMAND_NOT_REGISTERED
-            CommandRegistration.CHECK_FAILED ->
-                return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
+        val registered =
+            OpenCodeCommandApi.registered(connection)
+                ?: return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
+        if (commandName !in registered)
+            return OpenCodeSessionCommandResult.Failure.COMMAND_NOT_REGISTERED
+        val body =
+            JsonObject()
+                .apply {
+                    addProperty("name", commandName)
+                    addProperty("text", arguments)
+                }
+                .toString()
+        // Recheck the winning definition, approval and live panel after the registry reply.
+        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+        verifySource(registered[commandName])?.let {
+            return it
         }
         if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-
-        val body =
-            JsonObject().apply {
-                addProperty("name", commandName)
-                addProperty("text", arguments)
-            }
         val submitted =
             OpenCodeHttpTransport.httpPostResult(
                 "${OpenCodeApiContract.buildServerRootUrl(connection.url)}/api/session/$sessionID/command",
                 auth,
-                body.toString(),
+                body,
                 TIMEOUT_MILLIS,
                 TIMEOUT_MILLIS,
             )
@@ -94,46 +94,6 @@ internal object OpenCodeSessionCommand {
             OpenCodeSessionCommandResult.Sent
         } else {
             OpenCodeSessionCommandResult.Failure.PROMPT_NOT_CONFIRMED
-        }
-    }
-
-    private enum class CommandRegistration {
-        AVAILABLE,
-        NOT_FOUND,
-        CHECK_FAILED,
-    }
-
-    private fun commandRegistration(
-        connection: OpenCodeServerConnection,
-        auth: String,
-        directory: String,
-        commandName: String,
-        sameDirectory: (String, String) -> Boolean,
-    ): CommandRegistration {
-        val url =
-            "${OpenCodeApiContract.buildServerRootUrl(connection.url)}/api/command?" +
-                OpenCodeApiContract.locationQuery(directory)
-        val body =
-            OpenCodeHttpTransport.httpGet(
-                url,
-                auth,
-                TIMEOUT_MILLIS,
-                TIMEOUT_MILLIS,
-            ) ?: return CommandRegistration.CHECK_FAILED
-        val root = parseJsonObject(body) ?: return CommandRegistration.CHECK_FAILED
-        val responseDirectory =
-            root.objectMember("location")?.stringMember("directory")
-                ?: return CommandRegistration.CHECK_FAILED
-        if (!sameDirectory(responseDirectory, directory)) return CommandRegistration.CHECK_FAILED
-        val commands =
-            root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
-                ?: return CommandRegistration.CHECK_FAILED
-        return if (
-            commands.any { it.isJsonObject && it.asJsonObject.stringMember("name") == commandName }
-        ) {
-            CommandRegistration.AVAILABLE
-        } else {
-            CommandRegistration.NOT_FOUND
         }
     }
 }

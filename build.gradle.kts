@@ -1,4 +1,5 @@
 import com.ncorti.ktfmt.gradle.tasks.KtfmtBaseTask
+import java.nio.file.Files
 import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
@@ -163,26 +164,35 @@ tasks {
     // from normal `check`; the opt-in run executes only this suite in its own test process.
     // Run with: rtk ./gradlew test -Pjcef
     test {
+        // Gradle flattens IDE module loaders. Prefer the platform's patched SVG library over
+        // the incompatible charts copy when console inlays and other IDE controls render icons.
+        classpath =
+            files(
+                classpath.filter { it.name == "module-intellij.libraries.jsvg.jar" },
+                classpath,
+            )
         if (providers.gradleProperty("jcef").isPresent) {
             include("**/jcef/**")
             // Track CLI changes when switching compatibility lanes in the same checkout.
             providers.environmentVariable("OPENCODE_JCEF_EXECUTABLE").orNull?.let {
                 environment("OPENCODE_JCEF_EXECUTABLE", it)
             }
-            // Gradle flattens IDE module loaders. The charts module bundles an incompatible
-            // jsvg copy; prefer the platform's patched copy when headful tests render icons.
-            classpath =
-                files(
-                    classpath.filter { it.name == "module-intellij.libraries.jsvg.jar" },
-                    classpath,
-                )
             systemProperty("java.awt.headless", "false")
             systemProperty("ide.browser.jcef.testMode.enabled", "true")
             systemProperty("openCode.jcefTests", "true")
-            systemProperty(
-                "openCode.sbxJcefTests",
-                providers.gradleProperty("sbxJcef").isPresent.toString(),
-            )
+            if (providers.gradleProperty("sbxJcef").isPresent) {
+                systemProperty("openCode.sbxJcefTests", "true")
+                // Only the disposable fixtures may be shared with a guest. Allocate a fresh XDG
+                // root on every execution, including when reusing the Gradle configuration cache.
+                doFirst {
+                    val config =
+                        Files.createTempDirectory(temporaryDir.toPath(), "sbx-xdg-")
+                            .toRealPath()
+                            .toString()
+                    environment("XDG_CONFIG_HOME", config)
+                    systemProperty("openCode.sbxFixtureHome", config)
+                }
+            }
         } else {
             exclude("**/jcef/**")
         }

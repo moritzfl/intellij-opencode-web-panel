@@ -1,0 +1,569 @@
+package de.moritzf.opencodewebpanel.settings
+
+import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.ComboboxSpeedSearch
+import com.intellij.ui.components.ActionLink
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
+import com.intellij.ui.dsl.builder.Align
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.MAX_LINE_LENGTH_WORD_WRAP
+import com.intellij.ui.dsl.builder.panel
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandPresentation
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandPreview
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
+import de.moritzf.opencodewebpanel.configuration.preview
+import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
+import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
+import java.awt.Font
+import java.nio.file.Files
+import java.nio.file.Path
+import javax.swing.Action
+import javax.swing.DefaultComboBoxModel
+import javax.swing.JComponent
+import javax.swing.Timer
+import javax.swing.event.PopupMenuEvent
+import javax.swing.event.PopupMenuListener
+
+/** Snapshot of just the fields that determine where OpenCode looks for project commands. */
+internal data class OpenCodeCommandFolder(
+    val workspace: String?,
+    val sandboxCwd: String?,
+    val supported: Boolean,
+    val shareHostConfig: Boolean = false,
+) {
+    fun resolve(): String? = runCatching {
+        val root = Path.of(workspace?.takeIf { it.isNotBlank() } ?: return null).toRealPath()
+        val relative = Path.of(SbxCli.posixPath(sandboxCwd.orEmpty())).normalize()
+        if (relative.isAbsolute || relative.startsWith("..")) return null
+        root
+            .resolve(relative)
+            .toRealPath()
+            .takeIf { it.startsWith(root) && Files.isDirectory(it) }
+            ?.toString()
+    }
+        .getOrNull()
+}
+
+private val placements =
+    mapOf(
+        OpenCodeCustomCommandContext.TOOLS to "Tools",
+        OpenCodeCustomCommandContext.EDITOR to "Editor",
+        OpenCodeCustomCommandContext.EDITOR_MARKDOWN to "Markdown editor",
+        OpenCodeCustomCommandContext.VCS_HISTORY to "VCS Log",
+    )
+
+private fun OpenCodeCustomCommandPresentation.menus(): String =
+    placements
+        .filterKeys { context ->
+            visibleIn(context) &&
+                (context != OpenCodeCustomCommandContext.EDITOR_MARKDOWN ||
+                    !visibleIn(OpenCodeCustomCommandContext.EDITOR))
+        }
+        .values
+        .joinToString()
+
+/** Only the explicit review dialog receives source text. The settings page keeps hashes. */
+internal class OpenCodeCustomCommandSettings(
+    private val project: Project,
+    private val currentFolder: () -> OpenCodeCommandFolder,
+) {
+    private val store
+        get() = OpenCodeCustomCommandApprovalStore.getInstance()
+
+    private val catalog
+        get() = OpenCodeProjectRuntime.getInstance(project).commands
+
+    private fun OpenCodeCommandFolder.connected(directory: String): OpenCodeCommandSources? =
+        catalog.current()?.takeIf {
+            it.directory.toString() == directory &&
+                ((sandboxCwd == null && it.sandboxWorkspace == null) ||
+                    (sandboxCwd != null &&
+                        it.sandboxWorkspace != null &&
+                        it.sandboxWorkspace ==
+                            runCatching { Path.of(workspace!!).toRealPath() }.getOrNull() &&
+                        (shareHostConfig || it.globalConfig == null)))
+        }
+
+    private enum class Discovery {
+        OFFLINE,
+        CONNECTED,
+        UNSUPPORTED,
+        FAILED,
+    }
+
+    @Volatile private var generation = 0L
+    private var folder: OpenCodeCommandFolder? = null
+    private var locationKey: String? = null
+    private var connectedKey: OpenCodeCommandSources.Key? = null
+    private var observedKey: OpenCodeCommandSources.Key? = null
+    private var discovery = Discovery.OFFLINE
+    private var refreshTimer: Timer? = null
+    private var refreshPending = false
+    private var previews = emptyMap<String, OpenCodeCustomCommandPreview>()
+    private var existing = emptyMap<String, OpenCodeCustomCommandApproval>()
+    private val changes = mutableMapOf<String, OpenCodeCustomCommandApproval?>()
+    val status = OpenCodeStatusLine()
+    val names =
+        ComboBox<String>().apply {
+            accessibleContext.accessibleName = "OpenCode command"
+            prototypeDisplayValue = "/review-current-changes"
+            ComboboxSpeedSearch.installOn(this)
+            addActionListener { render() }
+            addPopupMenuListener(
+                object : PopupMenuListener {
+                    override fun popupMenuWillBecomeVisible(event: PopupMenuEvent) = Unit
+
+                    override fun popupMenuWillBecomeInvisible(event: PopupMenuEvent) =
+                        resumeRefresh()
+
+                    override fun popupMenuCanceled(event: PopupMenuEvent) = resumeRefresh()
+                },
+            )
+        }
+    val label = JBLabel("Command:").apply { labelFor = names }
+    val review = ActionLink("Review…") { reviewSelected() }
+    val revoke =
+        ActionLink("Revoke Approval") {
+            val name = selectedName ?: return@ActionLink
+            change(name, if (name in changes) existing[name] else null)
+        }
+    val refresh = ActionLink("Refresh") { reload() }
+    private val selectedName
+        get() = (names.selectedItem as? String)?.removePrefix("/")
+
+    val isModified
+        get() = changes.isNotEmpty()
+
+    fun reset() {
+        changes.clear()
+        reload()
+    }
+
+    fun dispose() {
+        generation++
+        refreshTimer?.stop()
+        refreshTimer = null
+        refreshPending = false
+        observedKey = null
+        connectedKey = null
+        folder = null
+        changes.clear()
+    }
+
+    fun updateFolder() {
+        if (folder == currentFolder()) return
+        val warning =
+            if (isModified) "The working directory or runtime changed. Review approvals again."
+            else null
+        changes.clear()
+        reload(warning)
+    }
+
+    fun serverChanged(event: OpenCodeGlobalEvent? = null, backendId: String? = event?.backendId) {
+        if (event != null && !event.changesCommands) return
+        ApplicationManager.getApplication()
+            .invokeLater(
+                {
+                    if (project.isDisposed || folder == null) return@invokeLater
+                    if (backendId != null && backendId != observedKey?.backendId) return@invokeLater
+                    if (event != null && event.directory != observedKey?.directory)
+                        return@invokeLater
+                    scheduleRefresh()
+                },
+                ModalityState.any(),
+            )
+    }
+
+    private fun deferRefresh(): Boolean {
+        if (review.isEnabled && !names.isPopupVisible && !isModified) return false
+        refreshPending = true
+        return true
+    }
+
+    private fun scheduleRefresh(delay: Int = 250, warning: String? = null, attempt: Int = 0) {
+        refreshTimer?.stop()
+        refreshTimer =
+            Timer(delay) { event ->
+                    if (refreshTimer !== event.source || folder == null || project.isDisposed)
+                        return@Timer
+                    if (!deferRefresh()) reload(warning, attempt, automatic = true)
+                }
+                .apply {
+                    isRepeats = false
+                    start()
+                }
+    }
+
+    private fun resumeRefresh() {
+        if (refreshPending && !isModified && review.isEnabled) scheduleRefresh()
+    }
+
+    private fun reload(warning: String? = null, attempt: Int = 0, automatic: Boolean = false) {
+        refreshTimer?.stop()
+        refreshTimer = null
+        refreshPending = false
+        val target = currentFolder()
+        val revision = ++generation
+        // Keep keyboard focus, selection and revocation available while an event refreshes the
+        // list.
+        val keepList =
+            automatic &&
+                names.isVisible &&
+                folder == target &&
+                TrustedProjects.isProjectTrusted(project)
+        folder = target
+        if (!keepList) {
+            observedKey = null
+            label.isVisible = false
+            names.isVisible = false
+            review.isVisible = false
+            revoke.isVisible = false
+            review.isEnabled = true
+            refresh.isEnabled = false
+            status.show(OpenCodeStatusDot.INACTIVE, "Checking OpenCode commands…")
+        }
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            changes.clear()
+            refresh.isEnabled = true
+            status.show(OpenCodeStatusDot.INACTIVE, "Trust this project to review custom commands.")
+            return
+        }
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            if (revision != generation || project.isDisposed) return@executeOnPooledThread
+            val directory = target.resolve()
+            val key = directory?.let(OpenCodeCustomCommandSource::locationKey)
+            val approved = key?.let(store::approvedAt).orEmpty().associateBy { it.name }
+            val live =
+                if (target.supported && directory != null && key != null)
+                    target.connected(directory)
+                else null
+            // Listen while reading too: an update may race the first response.
+            val liveKey = live?.key
+            app.invokeLater(
+                { if (generation == revision) observedKey = liveKey },
+                ModalityState.any(),
+            )
+            val listed =
+                when {
+                    !target.supported || directory == null || key == null -> emptyMap()
+                    live == null && !catalog.isOffline() -> null
+                    live == null ->
+                        OpenCodeCustomCommandSource.discover(directory).associateBy { it.name }
+                    live.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI -> emptyMap()
+                    else -> catalog.refresh(live)
+                }
+            val found = listed.orEmpty().filterValues { it.presentation.menus().isNotEmpty() }
+            val mode =
+                when {
+                    listed == null -> Discovery.FAILED
+                    live == null -> Discovery.OFFLINE
+                    live.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI ->
+                        Discovery.UNSUPPORTED
+                    else -> Discovery.CONNECTED
+                }
+            app.invokeLater(
+                {
+                    if (revision != generation || project.isDisposed) return@invokeLater
+                    if (target != currentFolder() || !TrustedProjects.isProjectTrusted(project)) {
+                        reset()
+                        return@invokeLater
+                    }
+                    // The chooser or modal review can open while the HTTP request is in flight.
+                    if (keepList && deferRefresh()) return@invokeLater
+                    // Early 2.x can first return no names, then just built-ins. Newer clients
+                    // also notify us through command.updated. Never reload the Location.
+                    if (
+                        mode == Discovery.CONNECTED &&
+                            (found.isEmpty() || approved.keys.any { it !in found }) &&
+                            attempt < 3 &&
+                            !isModified
+                    ) {
+                        scheduleRefresh(250 shl attempt, warning, attempt + 1)
+                        // Keep revocation available even while an approved registration is missing.
+                        if (found.isEmpty() && approved.isEmpty()) return@invokeLater
+                    }
+                    refresh.isEnabled = true
+                    val stale =
+                        changes.entries.removeIf { (name, approval) ->
+                            locationKey != key ||
+                                (approval != null &&
+                                    (connectedKey != liveKey || found[name] != previews[name]))
+                        }
+                    discovery = mode
+                    connectedKey = liveKey
+                    previews = found
+                    existing = approved
+                    locationKey = key
+                    val items = (found.keys + approved.keys).sorted().map { "/$it" }
+                    if (
+                        names.itemCount != items.size ||
+                            items.indices.any { names.getItemAt(it) != items[it] }
+                    ) {
+                        val previous = names.selectedItem as? String
+                        names.model =
+                            DefaultComboBoxModel(items.toTypedArray()).apply {
+                                if (previous in items) selectedItem = previous
+                            }
+                    }
+                    render(warning ?: if (stale) "A command changed. Review it again." else null)
+                },
+                ModalityState.any(),
+            )
+        }
+    }
+
+    private fun approval(name: String) = if (name in changes) changes[name] else existing[name]
+
+    private fun change(name: String, value: OpenCodeCustomCommandApproval?) {
+        if (folder != currentFolder()) return reset()
+        if (value == existing[name]) changes.remove(name) else changes[name] = value
+        render()
+        resumeRefresh()
+    }
+
+    private fun render(warning: String? = null) {
+        val name = selectedName
+        val preview = previews[name]
+        val granted = name?.let(::approval)
+        label.isVisible = name != null
+        names.isVisible = name != null
+        review.isVisible = preview != null
+        revoke.isVisible = granted != null || name in changes
+        revoke.text =
+            when {
+                name !in changes -> "Revoke Approval"
+                granted == null -> "Undo Revocation"
+                else -> "Undo Approval"
+            }
+        val count = previews.values.count { approval(it.name)?.fingerprint == it.fingerprint }
+        val state =
+            when {
+                name in changes && granted == null -> "Revocation pending"
+                name in changes -> "Approval pending"
+                preview == null -> "Unavailable for IDE menus"
+                granted == null -> "Not approved"
+                granted.fingerprint != preview.fingerprint -> "Changed since approval"
+                else -> "Approved"
+            }
+        val details =
+            listOfNotNull(
+                    name?.let { "/$it · $state" },
+                    preview?.let {
+                        "${it.origin} · ${it.fingerprint.take(12)}… · ${it.presentation.menus()}"
+                    },
+                    if (discovery == Discovery.OFFLINE && preview != null)
+                        "Offline · Project Markdown only"
+                    else null,
+                )
+                .joinToString(" · ")
+        val summary =
+            when {
+                locationKey == null -> "Choose an existing OpenCode working directory."
+                folder?.supported == false ->
+                    "Select OpenCode 2.x to use IDE commands in the sandbox."
+                discovery == Discovery.UNSUPPORTED -> "IDE commands require OpenCode 2.x."
+                discovery == Discovery.FAILED ->
+                    "Could not load commands from OpenCode. Check the connection and refresh."
+                previews.isEmpty() && discovery == Discovery.OFFLINE ->
+                    "No commands in .opencode/commands/. Connect to OpenCode 2.x for all project and global commands."
+                previews.isEmpty() ->
+                    "No reviewable commands. Add a project or global command and refresh."
+                else -> "$count of ${previews.size} approved for IDE menus"
+            }
+        status.show(
+            when {
+                warning != null || discovery == Discovery.FAILED -> OpenCodeStatusDot.ATTENTION
+                count == 0 -> OpenCodeStatusDot.INACTIVE
+                else -> OpenCodeStatusDot.OK
+            },
+            if (warning == null) summary else "$warning $summary",
+            details,
+        )
+    }
+
+    private fun reviewSelected() {
+        val name = selectedName ?: return
+        val preview = previews[name] ?: return
+        val key = locationKey ?: return
+        val target = folder ?: return
+        val revision = generation
+        val expected = connectedKey
+        if (target != currentFolder() || !TrustedProjects.isProjectTrusted(project)) return reset()
+        review.isEnabled = false
+        val app = ApplicationManager.getApplication()
+        val modality = ModalityState.stateForComponent(review)
+        app.executeOnPooledThread {
+            val source =
+                target
+                    .resolve()
+                    ?.takeIf { OpenCodeCustomCommandSource.locationKey(it) == key }
+                    ?.let { directory ->
+                        val live = target.connected(directory)
+                        when {
+                            live?.key != expected -> null
+                            live == null && !catalog.isOffline() -> null
+                            live == null -> OpenCodeCustomCommandSource.read(directory, name)
+                            else -> live.read(name)?.takeIf { target.connected(directory) == live }
+                        }
+                    }
+            app.invokeLater(
+                {
+                    if (project.isDisposed || revision != generation) return@invokeLater
+                    try {
+                        if (selectedName != name || currentFolder() != target) return@invokeLater
+                        if (!TrustedProjects.isProjectTrusted(project)) return@invokeLater reset()
+                        if (source == null || source.preview() != preview) {
+                            reload("The command changed. Review the refreshed revision.")
+                            return@invokeLater
+                        }
+                        val selected = OpenCodeCustomCommandApproval(key, name, source.fingerprint)
+                        val approved = approval(name) == selected
+                        val dialog = OpenCodeCommandReviewDialog(project, source, approved)
+                        dialog.show()
+                        if (
+                            dialog.isOK &&
+                                !approved &&
+                                revision == generation &&
+                                !project.isDisposed
+                        )
+                            change(name, selected)
+                    } finally {
+                        review.isEnabled = true
+                        resumeRefresh()
+                    }
+                },
+                modality,
+            )
+        }
+    }
+
+    /** Captures only reviewed revisions. A newly discovered command can never join this Apply. */
+    fun prepare(): () -> Unit {
+        if (!isModified) return {}
+        val target = checkNotNull(folder)
+        val key =
+            locationKey?.takeIf { refresh.isEnabled }
+                ?: throw ConfigurationException("Wait for the OpenCode commands to load.")
+        val revision = generation
+        val pending = changes.toMap()
+        val reviewed = previews
+        val expected = connectedKey
+        val approvals = pending.filterValues { it != null }.keys
+        var valid = false
+        val completed =
+            ProgressManager.getInstance()
+                .runProcessWithProgressSynchronously(
+                    Runnable {
+                        val directory = target.resolve() ?: return@Runnable
+                        if (OpenCodeCustomCommandSource.locationKey(directory) != key)
+                            return@Runnable
+                        if (approvals.isEmpty()) {
+                            valid = true
+                            return@Runnable
+                        }
+                        val live = target.connected(directory)
+                        if (live?.key != expected) return@Runnable
+                        if (live == null && !catalog.isOffline()) return@Runnable
+                        val current =
+                            if (live != null) live.discover(approvals) ?: return@Runnable
+                            else
+                                approvals.associateWith {
+                                    OpenCodeCustomCommandSource.read(directory, it)?.preview()
+                                }
+                        valid =
+                            target.connected(directory) == live &&
+                                (live != null || catalog.isOffline()) &&
+                                pending.all { (name, approval) ->
+                                    ProgressManager.checkCanceled()
+                                    approval == null ||
+                                        (approval.locationKey == key &&
+                                            reviewed[name]?.fingerprint == approval.fingerprint &&
+                                            current[name] == reviewed[name])
+                                }
+                    },
+                    "Checking OpenCode commands",
+                    true,
+                    project,
+                )
+        if (!completed) throw ConfigurationException("Command approval was cancelled.")
+        if (
+            !valid ||
+                revision != generation ||
+                target != currentFolder() ||
+                !TrustedProjects.isProjectTrusted(project)
+        ) {
+            reset()
+            throw ConfigurationException(
+                "The project or commands changed. Review the commands again.",
+            )
+        }
+        return {
+            for ((name, approval) in pending) {
+                if (approval == null) store.revoke(key, name) else store.approve(approval)
+            }
+            if (expected != null) catalog.warm()
+            reset()
+        }
+    }
+}
+
+internal class OpenCodeCommandReviewDialog(
+    project: Project,
+    command: OpenCodeCustomCommand,
+    private val approved: Boolean,
+) : DialogWrapper(project, true) {
+    private val path =
+        openCodeWrappingText("/${command.name} · ${command.origin}\n${command.sourcePath}")
+    private val revision = "${command.fingerprint.take(12)}… · ${command.presentation.menus()}"
+    private val source =
+        JBTextArea(command.source, 14, 58).apply {
+            accessibleContext.accessibleName = "OpenCode command definition"
+            isEditable = false
+            font = Font(Font.MONOSPACED, Font.PLAIN, font.size)
+            lineWrap = true
+            caretPosition = 0
+        }
+
+    init {
+        title = "Review OpenCode Command"
+        setOKButtonText(if (approved) "Close" else "Approve Revision")
+        init()
+    }
+
+    override fun createActions(): Array<Action> =
+        if (approved) arrayOf(okAction) else super.createActions()
+
+    override fun createCenterPanel(): JComponent = panel {
+        row { cell(path).resizableColumn().align(AlignX.FILL) }
+        row { label(revision) }
+        row { cell(JBScrollPane(source)).resizableColumn().align(Align.FILL) }.resizableRow()
+        row {
+            comment(
+                "Approval applies to this revision in this project. OpenCode runs commands by name. Shell blocks can run without a separate permission prompt.",
+                MAX_LINE_LENGTH_WORD_WRAP,
+            )
+        }
+    }
+
+    override fun getPreferredFocusedComponent(): JComponent = source
+}

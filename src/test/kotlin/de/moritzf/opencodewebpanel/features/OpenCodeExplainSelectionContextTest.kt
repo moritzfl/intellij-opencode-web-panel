@@ -1,11 +1,32 @@
 package de.moritzf.opencodewebpanel.features
 
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeExplainSelectionContextTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun projectReferenceRejectsALinkToAnExternalFile() {
+        val root = temp.newFolder("project").toPath()
+        val outside = temp.newFile("outside.kt").toPath()
+        val link = root.resolve("linked.kt")
+        try {
+            Files.createSymbolicLink(link, outside)
+        } catch (_: UnsupportedOperationException) {
+            return
+        } catch (_: java.io.IOException) {
+            return
+        }
+        assertNull(openCodeProjectFileReference(link.toFile(), root.toString()))
+    }
+
     @Test
     fun promptContainsOnlyBoundedSelectionAndProjectLocation() {
         val prompt = readyPrompt("val answer = 42", "file:src/main/Answer.kt", 7, 9, "KT")
@@ -18,6 +39,13 @@ class OpenCodeExplainSelectionContextTest {
         )
         assertTrue(prompt.contains("File: src/main/Answer.kt (lines 7-9)"))
         assertTrue(prompt.contains("```kt\nval answer = 42\n```"))
+    }
+
+    @Test
+    fun proseUsesAnExplanationThatFitsDocumentation() {
+        val prompt = readyPrompt("Run the tests.", "file:README.md", 1, 1, "MD")
+        assertTrue(prompt.contains("Explain the selected text"))
+        assertFalse(prompt.contains("edge cases"))
     }
 
     @Test
@@ -115,10 +143,10 @@ class OpenCodeExplainSelectionContextTest {
                 endLine,
                 fileExtension,
             )
-        assertTrue(result is OpenCodeExplainSelectionContextResult.Ready)
-        return (result as OpenCodeExplainSelectionContextResult.Ready).context.prompt
+        assertTrue(result is OpenCodeExplanation.Ready)
+        return (result as OpenCodeExplanation.Ready).prompt
     }
 
-    private fun OpenCodeExplainSelectionContextResult.error() =
-        (this as OpenCodeExplainSelectionContextResult.Failed).error
+    private fun OpenCodeExplanation<OpenCodeExplainSelectionContextError>.error() =
+        (this as OpenCodeExplanation.Failed).error
 }
