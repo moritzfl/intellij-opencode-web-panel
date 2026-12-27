@@ -2879,14 +2879,22 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             }
                         }
                 SbxFailureKind.EXPOSURE_UNCONFIRMED ->
-                    OpenCodeStartupRecoveryAction(
-                        "Allow and Start",
-                        "Allow the host access listed above for this project's sandbox, then start it",
-                    ) {
-                        val exposure = sbx.pendingExposure()
-                        if (confirmOpenCodeSandboxExposure(project, exposure)) {
-                            sbx.acknowledgeExposure(exposure)
-                            restartOpenCodeServer()
+                    sbx.pendingExposure()?.let { exposure ->
+                        OpenCodeStartupRecoveryAction(
+                            "Allow and Start",
+                            "Review and allow host access for this project's sandbox",
+                        ) {
+                            fun current() =
+                                !isContentDisposed() &&
+                                    !panelBackendIsStale() &&
+                                    sbx.pendingExposure() === exposure
+                            if (
+                                current() &&
+                                    confirmOpenCodeSandboxExposure(project, exposure) &&
+                                    current() &&
+                                    sbx.acknowledgeExposure(exposure)
+                            )
+                                restartOpenCodeServer()
                         }
                     }
                 SbxFailureKind.RECREATE_REQUIRED ->

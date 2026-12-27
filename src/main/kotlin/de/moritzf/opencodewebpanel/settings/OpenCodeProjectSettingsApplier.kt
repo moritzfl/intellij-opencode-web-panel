@@ -15,6 +15,8 @@ import com.intellij.platform.ide.progress.ModalTaskOwner
 import com.intellij.platform.ide.progress.TaskCancellation
 import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
@@ -37,7 +39,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Filesystem and runtime side effects of Apply. The configurable owns form binding and dialogs. */
-internal class OpenCodeProjectSettingsApplier(private val project: Project) {
+internal class OpenCodeProjectSettingsApplier(
+    private val project: Project,
+    private val intellijMcpStatus: () -> IntellijMcpServerStartupStatus =
+        IntellijMcpServerStartup::currentStatus,
+) {
     data class Prepared(
         val plan: OpenCodeProjectSettingsApplyPlan,
         val destination: SbxLaunchSpecSnapshot,
@@ -102,7 +108,8 @@ internal class OpenCodeProjectSettingsApplier(private val project: Project) {
         }
         val exposure =
             try {
-                if (spec.useSandbox) SbxExposure.of(spec, spec.canonicalDirectory)
+                if (spec.useSandbox)
+                    SbxExposure.of(spec, spec.canonicalDirectory, mcpStatus = intellijMcpStatus)
                 else SbxExposure(emptyList(), "")
             } catch (cancelled: ProcessCanceledException) {
                 throw cancelled

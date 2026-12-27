@@ -1,20 +1,44 @@
 package de.moritzf.opencodewebpanel.server
 
+import java.net.URI
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class SbxOpencodeConfigOverlayTest {
+    @get:Rule val temp = TemporaryFolder()
+    private val sse = URI("http://127.0.0.1:64342/sse")
+    private val stream = URI("http://[::1]:64342/stream")
+
+    private fun overlay(
+        ideaMcp: URI?,
+        hostConfigJson: String? = null,
+        idePort: Int? = ideaMcp?.port,
+    ): String? {
+        val shared = hostConfigJson?.let {
+            temp.newFolder().toPath().also { path ->
+                Files.writeString(path.resolve("opencode.jsonc"), it)
+            }
+        }
+        return SbxOpencodeConfigOverlay.environment(
+                shared,
+                ideaMcp,
+                idePort,
+                SbxOpenCodeVersion.V2,
+            )[SbxCli.CONFIG_OVERLAY_ENV]
+    }
+
     @Test
     fun legacyOverlayUsesFlatMcpWithoutProviderOverrides() {
         val overlay =
             com.google.gson.JsonParser.parseString(
-                    SbxOpencodeConfigOverlay.buildContent(
-                        shareHostConfig = true,
-                        ideaMcpPort = 64342,
-                        ideaMcpTransport = IntellijMcpTransport.SSE,
+                    overlay(
+                        ideaMcp = sse,
                         hostConfigJson =
                             """{"mcp":{"other":{"type":"remote","url":"http://[::1]:9999/sse"}}}""",
                     ),
@@ -32,21 +56,13 @@ class SbxOpencodeConfigOverlayTest {
             mcp.getAsJsonObject("other").get("url").asString,
         )
         assertFalse(overlay.has("provider"))
-        assertNull(
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = false,
-                ideaMcpPort = null,
-            ),
-        )
     }
 
     @Test
     fun overlayMergesIdeaMcpAndRewritesLoopbackUrls() {
         val overlay =
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = true,
-                ideaMcpPort = 64342,
-                ideaMcpTransport = IntellijMcpTransport.SSE,
+            overlay(
+                ideaMcp = sse,
                 hostConfigJson =
                     """
                     {
@@ -74,10 +90,8 @@ class SbxOpencodeConfigOverlayTest {
     fun legacyMcpKeepsTimeoutEnabledAndOAuthTogether() {
         val overlay =
             com.google.gson.JsonParser.parseString(
-                    SbxOpencodeConfigOverlay.buildContent(
-                        shareHostConfig = true,
-                        ideaMcpPort = 64342,
-                        ideaMcpTransport = IntellijMcpTransport.SSE,
+                    overlay(
+                        ideaMcp = sse,
                         hostConfigJson =
                             """{"mcp":{"other":{"type":"remote","url":"http://localhost:9999/sse","enabled":false,"timeout":1000,"oauth":{"clientId":"example"}}}}""",
                     ),
@@ -96,10 +110,8 @@ class SbxOpencodeConfigOverlayTest {
     fun nativeMcpKeepsFieldsAndGeneratesNativeIdeaEntry() {
         val overlay =
             com.google.gson.JsonParser.parseString(
-                    SbxOpencodeConfigOverlay.buildContent(
-                        shareHostConfig = true,
-                        ideaMcpPort = 64342,
-                        ideaMcpTransport = IntellijMcpTransport.SSE,
+                    overlay(
+                        ideaMcp = sse,
                         hostConfigJson =
                             """{"mcp":{"servers":{"other":{"type":"remote","url":"http://localhost:9999/mcp","disabled":true,"timeout":{"startup":1000},"oauth":{"client_id":"example"}}}}}""",
                     ),
@@ -117,13 +129,42 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
+    fun sharingConfigDoesNotForwardTheIdeThroughAnAliasOrDuplicateItsConnection() {
+        val entries =
+            """
+            "idea":{"type":"remote","url":"http://localhost:61333/stream"},
+            "alias":{"type":"remote","url":"http://[::1]:64342/sse"},
+            "other":{"type":"remote","url":"http://127.0.0.1:9999/mcp"}
+            """
+                .trimIndent()
+        for (host in listOf("""{"mcp":{$entries}}""", """{"mcp":{"servers":{$entries}}}""")) {
+            for (endpoint in listOf(null, stream)) {
+                val overlay =
+                    checkNotNull(
+                        overlay(
+                            endpoint,
+                            host,
+                            idePort = stream.port,
+                        ),
+                    )
+                assertTrue(overlay.contains("host.docker.internal:9999/mcp"))
+                assertFalse(overlay.contains("61333"))
+                assertFalse(overlay.contains("alias"))
+                assertEquals(
+                    endpoint != null,
+                    overlay.contains("host.docker.internal:64342/stream"),
+                )
+                assertEquals(endpoint != null, overlay.contains("\"idea\""))
+            }
+        }
+    }
+
+    @Test
     fun nativeMcpUsesStreamableHttpWhenSelected() {
         val overlay =
             com.google.gson.JsonParser.parseString(
-                    SbxOpencodeConfigOverlay.buildContent(
-                        shareHostConfig = true,
-                        ideaMcpPort = 64342,
-                        ideaMcpTransport = IntellijMcpTransport.STREAMABLE_HTTP,
+                    overlay(
+                        ideaMcp = stream,
                         hostConfigJson = """{"mcp":{"servers":{}}}""",
                     ),
                 )
@@ -142,29 +183,21 @@ class SbxOpencodeConfigOverlayTest {
         // disabled=false.
         val overlay =
             com.google.gson.JsonParser.parseString(
-                    SbxOpencodeConfigOverlay.buildContent(
-                        shareHostConfig = false,
-                        ideaMcpPort = 64342,
-                        ideaMcpTransport = IntellijMcpTransport.SSE,
-                    ),
+                    overlay(ideaMcp = stream),
                 )
                 .asJsonObject
                 .getAsJsonObject("mcp")
         assertFalse(overlay.has("servers"))
         val idea = overlay.getAsJsonObject("idea")
         assertEquals("remote", idea.get("type").asString)
+        assertEquals("http://host.docker.internal:64342/stream", idea.get("url").asString)
         assertTrue(idea.get("enabled").asBoolean)
         assertFalse(idea.has("disabled"))
     }
 
     @Test
     fun withoutMcpNeedsNoOverlay() {
-        assertNull(
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = false,
-                ideaMcpPort = null,
-            ),
-        )
+        assertNull(overlay(ideaMcp = null))
     }
 
     @Test
@@ -172,10 +205,12 @@ class SbxOpencodeConfigOverlayTest {
         val extra = SbxExtraMount("/tmp/docs", "/home/agent/docs")
         assertEquals(
             listOf(extra),
-            SbxOpencodeConfigOverlay.withHostConfigShare(listOf(extra), share = false),
+            SbxOpencodeConfigOverlay.withHostConfigShare(listOf(extra), null),
         )
-        val shared = SbxOpencodeConfigOverlay.hostConfigShareMount { true }!!
-        assertEquals(SbxOpencodeConfigOverlay.hostConfigDir().toString(), shared.hostPath)
+        val config = temp.root.toPath().toRealPath().resolve("opencode")
+        assertNull(SbxOpencodeConfigOverlay.hostConfigShareMount(config))
+        val shared = SbxOpencodeConfigOverlay.hostConfigShareMount(Files.createDirectory(config))!!
+        assertEquals(config.toString(), shared.hostPath)
         assertEquals(
             "Do not replace the sandbox agent's managed config directory",
             shared.hostPath,
@@ -188,18 +223,32 @@ class SbxOpencodeConfigOverlayTest {
             listOf(extra, writableSamePath),
             SbxOpencodeConfigOverlay.withHostConfigShare(
                 listOf(extra, writableSamePath),
-                share = true,
-                exists = { false },
+                null,
             ),
         )
         assertEquals(
             listOf(extra, shared),
             SbxOpencodeConfigOverlay.withHostConfigShare(
                 listOf(extra, writableSamePath),
-                share = true,
-                exists = { true },
+                shared,
             ),
         )
+    }
+
+    @Test
+    fun sharedOverlayNeverFollowsConfigFilesOutsideTheMount() {
+        val config = temp.newFolder("opencode").toPath()
+        val outside =
+            Files.writeString(
+                temp.root.toPath().resolve("unshared.json"),
+                """{"mcp":{"outside":{"type":"remote","url":"http://localhost:9222/mcp"}}}""",
+            )
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(config.resolve("opencode.json"), outside) }
+                .isSuccess,
+        )
+        val env = SbxOpencodeConfigOverlay.environment(config, null, null, SbxOpenCodeVersion.V2)
+        assertNull(env[SbxCli.CONFIG_OVERLAY_ENV])
     }
 
     @Test
@@ -212,17 +261,15 @@ class SbxOpencodeConfigOverlayTest {
             }
             """
                 .trimIndent()
-        val overlay =
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = true,
-                ideaMcpPort = null,
-                hostConfigJson = SbxOpencodeConfigOverlay.stripJsonc(jsonc),
-            )
+        val overlay = overlay(ideaMcp = null, hostConfigJson = jsonc)
         assertTrue(overlay!!.contains("https://host.docker.internal:9443/mcp"))
     }
 
     @Test
     fun rewriteLoopbackUrlKeepsHttps() {
+        assertNull(SbxOpencodeConfigOverlay.rewriteLoopbackUrl("https://localhost/stream", 443))
+        assertNull(SbxOpencodeConfigOverlay.rewriteLoopbackUrl("http://localhost/sse", 80))
+        assertNull(SbxOpencodeConfigOverlay.rewriteLoopbackUrl("http://localhost:0/mcp"))
         assertEquals(
             "https://host.docker.internal:9443/mcp",
             SbxOpencodeConfigOverlay.rewriteLoopbackUrl("https://localhost:9443/mcp"),
@@ -241,94 +288,69 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
-    fun readHostConfigPrefersJsonThenJsonc() {
-        val root = java.nio.file.Files.createTempDirectory("opencode-overlay-config")
-        try {
-            val jsonc = root.resolve("opencode.jsonc")
-            java.nio.file.Files.writeString(
-                jsonc,
-                """
-                {
-                  // loopback MCP
-                  "mcp": { "other": { "type": "remote", "url": "http://127.0.0.1:9999/sse" } }
-                }
-                """
-                    .trimIndent(),
-            )
-            val overlay =
-                SbxOpencodeConfigOverlay.buildContent(
-                    shareHostConfig = true,
-                    ideaMcpPort = null,
-                    hostConfigJson =
-                        SbxOpencodeConfigOverlay.readHostConfig(
-                            jsonPath = root.resolve("missing.json"),
-                            jsoncPath = jsonc,
-                        ),
-                )
-            assertTrue(overlay!!.contains("host.docker.internal:9999"))
-            java.nio.file.Files.writeString(
-                root.resolve("opencode.json"),
-                """{"${'$'}schema":"https://opencode.ai/config.json","mcp":{"other":{"type":"remote","url":"http://127.0.0.1:1111/sse"}}}""",
-            )
-            java.nio.file.Files.writeString(
-                root.resolve("config.json"),
-                """{"mcp":{"legacy":{"type":"remote","url":"http://localhost:2222/mcp"}}}""",
-            )
-            // The sandbox overlay merges all three files; later files win.
-            val merged =
-                SbxOpencodeConfigOverlay.buildContent(
-                    shareHostConfig = true,
-                    ideaMcpPort = null,
-                    hostConfigJson =
-                        SbxOpencodeConfigOverlay.readHostConfig(
-                            jsonPath = root.resolve("opencode.json"),
-                            jsoncPath = jsonc,
-                            legacyPath = root.resolve("config.json"),
-                        ),
-                )
-            assertTrue(merged!!.contains("host.docker.internal:9999"))
-            assertTrue(merged.contains("host.docker.internal:2222"))
-            assertFalse(merged.contains(":1111"))
-        } finally {
-            root.toFile().deleteRecursively()
-        }
+    fun oneXIncludesLegacyDocumentPrefersFlatNamesAndRespectsLaterToggles() {
+        val root = temp.newFolder("opencode").toPath()
+        fun remote(port: Int) = """{"type":"remote","url":"http://localhost:$port/mcp"}"""
+        Files.writeString(
+            root.resolve("config.json"),
+            """{"mcp":{"legacy":${remote(1000)},"other":${remote(2000)}}}""",
+        )
+        Files.writeString(
+            root.resolve("opencode.json"),
+            """{"mcp":{"other":${remote(3000)},"servers":{"nested":${remote(4000)},"other":${remote(5000)}}}}""",
+        )
+        Files.writeString(
+            root.resolve("opencode.jsonc"),
+            """{"mcp":{"nested":{"enabled":false},"other":{"enabled":false}}}""",
+        )
+        val env = SbxOpencodeConfigOverlay.environment(root, null, null, SbxOpenCodeVersion.V1)
+        val mcp =
+            com.google.gson.JsonParser.parseString(env.getValue(SbxCli.CONFIG_OVERLAY_ENV))
+                .asJsonObject
+                .getAsJsonObject("mcp")
+        assertEquals(
+            "http://host.docker.internal:1000/mcp",
+            mcp.getAsJsonObject("legacy").get("url").asString,
+        )
+        val other = mcp.getAsJsonObject("other")
+        assertEquals("http://host.docker.internal:3000/mcp", other.get("url").asString)
+        assertFalse(other.get("enabled").asBoolean)
+        val nested = mcp.getAsJsonObject("servers").getAsJsonObject("nested")
+        assertTrue(nested.get("disabled").asBoolean)
+        assertEquals("http://host.docker.internal:4000/mcp", nested.get("url").asString)
     }
 
     @Test
-    fun setupCanDetectAnIncompleteGlobalConfigWithoutChangingTheSandboxOverlay() {
-        val root = java.nio.file.Files.createTempDirectory("opencode-overlay-partial")
-        try {
-            val valid =
-                """{"mcp":{"idea":{"type":"remote","url":"http://localhost:1234/stream"}}}"""
-            val json = java.nio.file.Files.writeString(root.resolve("opencode.json"), valid)
-            val jsonc =
-                java.nio.file.Files.writeString(root.resolve("opencode.jsonc"), """{"mcp":""")
-            val missing = root.resolve("missing")
-            val merged = SbxOpencodeConfigOverlay.readHostConfig(json, jsonc, missing)
-            assertEquals(valid, merged)
-            val files = SbxOpencodeConfigOverlay.readHostConfigFiles(missing, json, jsonc)
-            assertEquals(listOf(valid, """{"mcp":"""), files)
-            val status =
-                IntellijMcpServerStartupStatus(
-                    IntellijMcpServerStartupState.ENABLED,
-                    "running",
-                    streamUrl = "http://localhost:1234/stream",
-                )
-            assertEquals(
-                OpenCodeHostMcpEntryState.INVALID,
-                OpenCodeHostMcpSetup.evaluate(status, files).entry,
+    fun incompleteGlobalConfigCannotRestoreAnEarlierLayerInEitherSetupOrSandbox() {
+        val root = temp.newFolder("opencode").toPath()
+        val valid = """{"mcp":{"other":{"type":"remote","url":"http://localhost:1234/stream"}}}"""
+        Files.writeString(root.resolve("opencode.json"), valid)
+        Files.writeString(root.resolve("opencode.jsonc"), """{"mcp":""")
+        val warnings = mutableListOf<String>()
+        val env =
+            SbxOpencodeConfigOverlay.environment(
+                root,
+                null,
+                null,
+                SbxOpenCodeVersion.V2,
+                warnings::add,
             )
-        } finally {
-            root.toFile().deleteRecursively()
-        }
+        assertNull(env[SbxCli.CONFIG_OVERLAY_ENV])
+        assertTrue(warnings.single().contains("MCP"))
+        assertFalse(warnings.single().contains("1234"))
+        val status =
+            IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:1234/stream")
+        assertEquals(
+            OpenCodeHostMcpEntryState.INVALID,
+            OpenCodeHostMcpSetup.load(status, root, root).entry,
+        )
     }
 
     @Test
     fun fileBasedConfigIsNotReplayedAsInlineOverrides() {
         val overlay =
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = true,
-                ideaMcpPort = null,
+            overlay(
+                ideaMcp = null,
                 hostConfigJson =
                     """{
                 "model": "openai/model",
@@ -341,11 +363,157 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
+    fun relativeFileReferencesStayRelativeToTheSharedConfigWithoutReadingThemOnTheHost() {
+        val config = temp.newFolder("config files", "opencode").toPath()
+        val guest = SbxCli.guestBindPath(config.toString())
+        Files.writeString(config.resolve("fixture.txt"), "not copied")
+        Files.writeString(
+            config.resolve("opencode.json"),
+            """
+            {"mcp":{"docs":{"type":"remote","url":"http://localhost:9000/mcp",
+              "headers":{"One":"prefix {file:fixture.txt} {file:./nested/fixture.txt}",
+                         "Two":"{file:~/home.txt} {file:/etc/other.txt} {env:OTHER}"}
+            }}}
+            """
+                .trimIndent(),
+        )
+        for (version in SbxOpenCodeVersion.entries) {
+            val env = SbxOpencodeConfigOverlay.environment(config, null, null, version)
+            val overlay = env.getValue(SbxCli.CONFIG_OVERLAY_ENV)
+            assertFalse(overlay.contains("not copied"))
+            val headers =
+                com.google.gson.JsonParser.parseString(overlay)
+                    .asJsonObject
+                    .getAsJsonObject("mcp")
+                    .getAsJsonObject("docs")
+                    .getAsJsonObject("headers")
+            assertEquals(
+                "prefix {file:$guest/fixture.txt} {file:$guest/./nested/fixture.txt}",
+                headers.get("One").asString,
+            )
+            assertEquals(
+                "{file:~/home.txt} {file:/etc/other.txt} {env:OTHER}",
+                headers.get("Two").asString,
+            )
+        }
+    }
+
+    @Test
+    fun reservedNamesCanBeOrdinaryServersAndLaterNonLoopbackDefinitionsStayInTheirFiles() {
+        val config = temp.newFolder("opencode").toPath()
+        val remote = """{"type":"remote","url":"http://localhost:9000/mcp"}"""
+        Files.writeString(
+            config.resolve("opencode.json"),
+            """{"mcp":{"servers":$remote,"timeout":$remote,"external":$remote,"tool":$remote}}""",
+        )
+        Files.writeString(
+            config.resolve("opencode.jsonc"),
+            """{"mcp":{"external":{"type":"remote","url":"https://example.invalid/mcp"},"tool":{"type":"local","command":["example"]}}}""",
+        )
+        for (version in SbxOpenCodeVersion.entries) {
+            val env = SbxOpencodeConfigOverlay.environment(config, null, null, version)
+            val mcp =
+                com.google.gson.JsonParser.parseString(env.getValue(SbxCli.CONFIG_OVERLAY_ENV))
+                    .asJsonObject
+                    .getAsJsonObject("mcp")
+            assertEquals(setOf("servers", "timeout"), mcp.keySet())
+            for (name in mcp.keySet()) {
+                assertEquals(
+                    "http://host.docker.internal:9000/mcp",
+                    mcp.getAsJsonObject(name).get("url").asString,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun twoXReplacesServersWithoutCopyingHeadersOrFlagsFromThePreviousAddress() {
+        val config = temp.newFolder("opencode").toPath()
+        Files.writeString(
+            config.resolve("opencode.json"),
+            """{"mcp":{"servers":{"docs":{"type":"remote","url":"https://example.org/mcp","disabled":true,"headers":{"X-Old":"old-value"},"oauth":false}}}}""",
+        )
+        Files.writeString(
+            config.resolve("opencode.jsonc"),
+            """{"mcp":{"servers":{"docs":{"type":"remote","url":"http://localhost:9000/mcp",},},}}""",
+        )
+        val env = SbxOpencodeConfigOverlay.environment(config, null, null, SbxOpenCodeVersion.V2)
+        val docs =
+            com.google.gson.JsonParser.parseString(env.getValue(SbxCli.CONFIG_OVERLAY_ENV))
+                .asJsonObject
+                .getAsJsonObject("mcp")
+                .getAsJsonObject("servers")
+                .getAsJsonObject("docs")
+        assertEquals(setOf("type", "url"), docs.keySet())
+        assertEquals("http://host.docker.internal:9000/mcp", docs.get("url").asString)
+    }
+
+    @Test
+    fun twoXResolvesEachNameAcrossMixedLayoutsAndIgnoresLegacyConfigJson() {
+        val config = temp.newFolder("opencode").toPath()
+        fun remote(port: Int) = """{"type":"remote","url":"http://localhost:$port/mcp"}"""
+        Files.writeString(config.resolve("config.json"), """{"mcp":{"ignored":${remote(1000)}}}""")
+        Files.writeString(
+            config.resolve("opencode.json"),
+            """{"mcp":{"flat":${remote(2000)},"servers":{"overridden":${remote(3000)},"winner":${remote(4000)}},"winner":${remote(5000)}}}""",
+        )
+        Files.writeString(
+            config.resolve("opencode.jsonc"),
+            """{"mcp":{"overridden":${remote(6000)},"flat":{"enabled":false}}}""",
+        )
+        val env = SbxOpencodeConfigOverlay.environment(config, null, null, SbxOpenCodeVersion.V2)
+        val mcp =
+            com.google.gson.JsonParser.parseString(env.getValue(SbxCli.CONFIG_OVERLAY_ENV))
+                .asJsonObject
+                .getAsJsonObject("mcp")
+        assertEquals(setOf("flat", "servers", "overridden"), mcp.keySet())
+        assertEquals(
+            "http://host.docker.internal:2000/mcp",
+            mcp.getAsJsonObject("flat").get("url").asString,
+        )
+        assertFalse(mcp.getAsJsonObject("flat").has("enabled"))
+        assertEquals(
+            "http://host.docker.internal:6000/mcp",
+            mcp.getAsJsonObject("overridden").get("url").asString,
+        )
+        val nested = mcp.getAsJsonObject("servers")
+        assertEquals(setOf("winner"), nested.keySet())
+        assertEquals(
+            "http://host.docker.internal:4000/mcp",
+            nested.getAsJsonObject("winner").get("url").asString,
+        )
+    }
+
+    @Test
+    fun malformedOrUnreviewableConfigNeverSuppliesAnInlineOverride() {
+        val config = temp.newFolder("opencode").toPath()
+        val json = config.resolve("opencode.json")
+        for (invalid in
+            listOf(
+                """{mcp:{"other":{"type":"remote","url":"http://localhost:9000/mcp"}}}""",
+                """{"mcp":{"other":{"url":"http://localhost:9000/mcp"}}}""",
+                """{"mcp":{"other":{"type":"local","command":["server"],"url":"http://localhost:9000/mcp"}}}""",
+                """{"mcp":{"servers":{"other":{"type":"remote","url":"http://localhost:9000/mcp","enabled":false}}}}""",
+            )) {
+            Files.writeString(json, invalid)
+            val env =
+                SbxOpencodeConfigOverlay.environment(
+                    config,
+                    stream,
+                    stream.port,
+                    SbxOpenCodeVersion.V2,
+                )
+            val content = env.getValue(SbxCli.CONFIG_OVERLAY_ENV)
+            assertTrue(content.contains(":64342/stream"))
+            assertFalse(invalid, content.contains("9000"))
+        }
+    }
+
+    @Test
     fun providerSettingsDoNotGenerateAnOverlay() {
         val overlay =
-            SbxOpencodeConfigOverlay.buildContent(
-                shareHostConfig = true,
-                ideaMcpPort = null,
+            overlay(
+                ideaMcp = null,
                 hostConfigJson =
                     """{"providers":{"xai":{"settings":{"transport":"websocket"},"models":{"future-model":{}}}}}""",
             )

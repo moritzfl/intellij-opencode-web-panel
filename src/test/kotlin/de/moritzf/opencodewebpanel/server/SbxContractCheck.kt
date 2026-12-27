@@ -80,10 +80,15 @@ object SbxContractCheck {
         surface(listOf("rm"), SbxCli.buildRmForceCommand(executable, name))
         surface(listOf("kit", "add"), SbxCli.buildAddKitCommand(executable, name, "./mixin"))
         surface(listOf("policy", "ls"), SbxCli.buildPolicyLsCommand(executable))
+        surface(listOf("policy", "ls"), SbxCli.buildPolicyLsCommand(executable, name))
         surface(listOf("policy", "init"), SbxCli.buildPolicyInitCommand(executable))
         surface(
             listOf("policy", "allow", "network"),
             SbxCli.buildPolicyAllowCommand(executable, name, "localhost:64342"),
+        )
+        surface(
+            listOf("policy", "rm", "network"),
+            SbxCli.buildPolicyRemoveCommand(executable, name, "rule-id"),
         )
         val daemonHelp = helpFor(listOf("daemon", "start"))
         surface(

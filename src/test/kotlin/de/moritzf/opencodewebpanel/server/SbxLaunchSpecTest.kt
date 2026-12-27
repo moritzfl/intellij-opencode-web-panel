@@ -109,6 +109,7 @@ class SbxLaunchSpecTest {
                 sbxExtraKits = "./kit\n# skip"
                 sbxExtraWorkspaces = "~/docs | /home/agent/docs"
                 sbxShareHostOpencodeConfig = true
+                sbxEnableIntellijMcp = true
                 runtimeMode =
                     de.moritzf.opencodewebpanel.configuration.OpenCodeRuntimeMode.DOCKER_SANDBOX
                         .name
@@ -118,7 +119,7 @@ class SbxLaunchSpecTest {
         assertEquals(SbxCli.DEFAULT_MEMORY, spec.memory)
         assertEquals(emptyList<String>(), spec.kits)
         assertEquals(emptyList<SbxExtraMount>(), spec.extraMounts)
-        assertTrue(spec.enableIntellijMcp)
+        assertFalse(spec.enableIntellijMcp)
         assertFalse(spec.shareHostOpencodeConfig)
         assertFalse("A project without a spec runs the Host CLI", spec.useSandbox)
         assertEquals(SbxOpenCodeVersion.V1, spec.openCodeVersion)
@@ -488,6 +489,17 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun onlyAnExplicitProjectFlagEnablesIntellijMcp() {
+        val yaml = "schemaVersion: 1\ncanonicalDirectory: /tmp/p\nuseSandbox: true\n"
+        assertFalse(checkNotNull(SbxLaunchSpec.parseYaml(yaml)).enableIntellijMcp)
+        for (enabled in listOf(false, true)) {
+            val spec = checkNotNull(SbxLaunchSpec.parseYaml(yaml + "enableIntellijMcp: $enabled\n"))
+            assertEquals(enabled, spec.enableIntellijMcp)
+            assertEquals(spec, SbxLaunchSpec.parseYaml(spec.toYaml()))
+        }
+    }
+
+    @Test
     fun loadReadsLegacyProjectSpecName() {
         val root = Files.createTempDirectory("opencode-sbx-spec")
         val yaml =
@@ -511,6 +523,7 @@ class SbxLaunchSpecTest {
         assertNotNull(loaded)
         assertEquals("ide-ocwp-test", loaded!!.name)
         assertTrue(loaded.useSandbox)
+        assertTrue(loaded.enableIntellijMcp)
     }
 
     @Test

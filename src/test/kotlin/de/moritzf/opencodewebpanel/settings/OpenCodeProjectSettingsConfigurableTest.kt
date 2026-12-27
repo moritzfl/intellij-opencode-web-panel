@@ -41,6 +41,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandTestServer
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
@@ -1359,6 +1360,45 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun applyRechecksTheReviewedIdePortAndRemovesConsentWhenDisabled() {
+        val directory = project.basePath!!
+        writeStampedSpec(directory, "useSandbox: true\nopenCodeVersion: 2.x")
+        val saved = OpenCodeProjectSettingsValues.saved(project)
+        val store = SbxSandboxRecordStore.getInstance()
+        var port = 61234
+        val settings =
+            OpenCodeProjectSettingsApplier(project) {
+                assertFalse(SwingUtilities.isEventDispatchThread())
+                IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:$port/stream")
+            }
+        val before = checkNotNull(settings.read(directory))
+        val disabled = checkNotNull(before.spec)
+        val enabled = disabled.copy(enableIntellijMcp = true)
+        val prepared = settings.prepare(saved, enabled, before, saved)
+        assertTrue(prepared.exposureUnacknowledged)
+        assertTrue(prepared.exposure.items.single().contains("localhost:61234"))
+        assertTrue(prepared.plan.preview.message().contains("Enable IntelliJ MCP access"))
+        assertTrue(prepared.plan.requiresStop)
+        assertFalse(prepared.plan.recreate)
+        port++
+        assertThrows(ConfigurationException::class.java) { settings.apply(prepared) }
+        assertEquals(before, settings.read(directory))
+        assertTrue(store.state.acknowledgedExposure.isEmpty())
+        port--
+        ApplicationManager.getApplication().invokeAndWait {
+            val after = settings.apply(prepared)
+            assertTrue(after.spec!!.enableIntellijMcp)
+            assertTrue(store.isExposureAcknowledged(directory, prepared.exposure.fingerprint))
+            assertFalse(settings.prepare(saved, enabled, after, saved).exposureUnacknowledged)
+            val revoke = settings.prepare(saved, disabled, after, saved)
+            assertTrue(revoke.plan.preview.message().contains("Disable IntelliJ MCP access"))
+            assertFalse(revoke.exposureUnacknowledged)
+            assertFalse(settings.apply(revoke).spec!!.enableIntellijMcp)
+            assertTrue(store.state.acknowledgedExposure.isEmpty())
+        }
+    }
+
+    @Test
     fun anApprovedPlanCannotGrantAccessToAnEditedKitOrReplaceADifferentVm() {
         val root = temp.root.toPath().toRealPath()
         val kit = Files.createDirectories(root.resolve("kit")).resolve("spec.yaml")
@@ -2153,6 +2193,34 @@ class OpenCodeProjectSettingsConfigurableTest {
             call("browseWorkingDirectory")
             assertEquals("./", workdir.text)
             assertEquals("The chooser reopens at the current choice", service, starts.last())
+        }
+    }
+
+    @Test
+    fun sandboxMcpDefaultsOffAndAnOlderIdeCanClearAnExplicitGrant() {
+        SwingUtilities.invokeAndWait {
+            configurable.disposeUIResources()
+            configurable = OpenCodeProjectSettingsConfigurable(project, 253)
+            configurable.reset()
+            configurable.createComponent()
+            val checkBox = field<AbstractButton>("sbxEnableIntellijMcpCheckBox")
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            assertFalse(checkBox.isSelected)
+            writeStampedSpec(
+                project.basePath!!,
+                "useSandbox: true\nopenCodeVersion: 2.x\nenableIntellijMcp: true",
+            )
+            configurable.reset()
+            assertFalse(configurable.isModified())
+            assertTrue(checkBox.isSelected)
+            assertTrue("An unsupported setting must still be removable", checkBox.isEnabled)
+            checkBox.doClick(0)
+            assertTrue(configurable.isModified())
+            assertFalse(checkBox.isSelected)
+            assertFalse(checkBox.isEnabled)
+            configurable.reset()
+            assertTrue(checkBox.isSelected)
+            assertFalse(configurable.isModified())
         }
     }
 

@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
+import java.net.URI
+
 internal object IntellijMcpServerStartup {
     private const val MCP_PLUGIN_ID = "com.intellij.mcpServer"
     private const val PLUGIN_MANAGER_CLASS = "com.intellij.ide.plugins.PluginManager"
@@ -83,15 +85,9 @@ internal object IntellijMcpServerStartup {
                     "IntelliJ MCP server service is unavailable",
                 )
             isMcpServerRunning(service) -> {
-                val sseUrl = mcpServerUrl(service, "getServerSseUrl")
-                val streamUrl = mcpServerUrl(service, "getServerStreamUrl")
-                val messageUrl = streamUrl ?: sseUrl
-                IntellijMcpServerStartupStatus(
-                    IntellijMcpServerStartupState.ENABLED,
-                    if (messageUrl == null) "IntelliJ MCP server is running"
-                    else "IntelliJ MCP server is running at $messageUrl",
-                    sseUrl = sseUrl,
-                    streamUrl = streamUrl,
+                IntellijMcpServerStartupStatus.running(
+                    streamUrl = mcpServerUrl(service, "getServerStreamUrl"),
+                    sseUrl = mcpServerUrl(service, "getServerSseUrl"),
                 )
             }
             else ->
@@ -164,24 +160,40 @@ internal object IntellijMcpServerStartup {
     }
 }
 
-internal data class IntellijMcpServerStartupStatus(
+internal class IntellijMcpServerStartupStatus
+private constructor(
     val state: IntellijMcpServerStartupState,
     val message: String,
-    val sseUrl: String? = null,
-    val streamUrl: String? = null,
+    val endpoint: URI?,
 ) {
-    fun transportFor(openCodeVersion: SbxOpenCodeVersion): IntellijMcpTransport? {
-        if (state != IntellijMcpServerStartupState.ENABLED) return null
-        if (streamUrl != null) return IntellijMcpTransport.STREAMABLE_HTTP
-        if (openCodeVersion == SbxOpenCodeVersion.V1 && sseUrl != null)
-            return IntellijMcpTransport.SSE
-        return null
-    }
-}
+    constructor(state: IntellijMcpServerStartupState, message: String) : this(state, message, null)
 
-internal enum class IntellijMcpTransport(val path: String) {
-    SSE("sse"),
-    STREAMABLE_HTTP("stream"),
+    fun endpointFor(openCodeVersion: SbxOpenCodeVersion): URI? {
+        if (state != IntellijMcpServerStartupState.ENABLED) return null
+        return endpoint?.takeIf {
+            openCodeVersion == SbxOpenCodeVersion.V1 || it.rawPath == "/stream"
+        }
+    }
+
+    companion object {
+        /** Only the IDE's advertised transport can authorize a sandbox network rule. */
+        fun running(
+            streamUrl: String? = null,
+            sseUrl: String? = null,
+        ): IntellijMcpServerStartupStatus {
+            fun advertised(url: String?, path: String) =
+                url?.let(OpenCodeServerProtocol::loopbackHttpUri)?.takeIf {
+                    it.port in 1..65535 && it.rawPath == path
+                }
+            val endpoint = advertised(streamUrl, "/stream") ?: advertised(sseUrl, "/sse")
+            return IntellijMcpServerStartupStatus(
+                IntellijMcpServerStartupState.ENABLED,
+                if (endpoint == null) "IntelliJ MCP server is running"
+                else "IntelliJ MCP server is running at $endpoint",
+                endpoint,
+            )
+        }
+    }
 }
 
 internal enum class IntellijMcpServerStartupState {

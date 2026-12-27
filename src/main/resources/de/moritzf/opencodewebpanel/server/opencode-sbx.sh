@@ -549,7 +549,7 @@ kits: []
 extraMounts: []
 shareHostOpencodeConfig: false
 openCodeVersion: 1.x
-enableIntellijMcp: true
+enableIntellijMcp: false
 protectSandboxFiles: true
 persistSandboxSessions: true
 EOF
@@ -686,11 +686,36 @@ sbx_json_rows() {
       }
       fail()
     }
-    function value(depth, rows,    c,key,start,tail) {
+    # Decode the path escapes produced by Go. Never treat a JSON string containing
+    # a path, or a nested array in some other field, as a workspace.
+    function workspace(token,    s,path,i,escaped,windows) {
+      s = substr(token, 2, length(token)-2)
+      windows = s ~ /^[a-zA-Z]:/
+      while ((i = index(s, "\\"))) {
+        path = path substr(s, 1, i-1)
+        escaped = substr(s, i+1, 1)
+        if (escaped == "u") {
+          escaped = tolower(substr(s, i+2, 4))
+          if (escaped == "0026") path = path "&"
+          else if (escaped == "003c") path = path "<"
+          else if (escaped == "003e") path = path ">"
+          else fail()
+          s = substr(s, i+6)
+        } else {
+          if (escaped == "\\") path = path (windows ? "/" : "\\")
+          else if (escaped == "/" || escaped == "\"") path = path escaped
+          else fail()
+          s = substr(s, i+2)
+        }
+      }
+      if (path s == "") fail()
+      return path s
+    }
+    function value(depth, rows, paths,    c,key,start,tail) {
       if (depth > 64) fail()
       whitespace()
       c = substr(text, pos, 1)
-      if (rows && c != "[") fail()
+      if ((rows || paths) && c != "[") fail()
       if (c == "\"") { string(); return }
       if (c == "{") {
         pos++; whitespace()
@@ -705,7 +730,7 @@ sbx_json_rows() {
             value(depth + 1, 1)
           } else {
             whitespace(); start = pos
-            value(depth + 1, 0)
+            value(depth + 1, 0, mode == "workspaces" && depth == rowDepth && key == "\"workspaces\"")
             if (rowDepth && depth == rowDepth) {
               if (key in fields) fail()
               fields[key] = substr(text, start, pos - start)
@@ -727,9 +752,20 @@ sbx_json_rows() {
             rowDepth = depth + 1
             for (key in fields) delete fields[key]
           }
-          value(depth + 1, 0)
+          if (paths) {
+            if (substr(text, pos, 1) != "\"") fail()
+            objects[++count] = workspace(string())
+          } else value(depth + 1, 0)
           if (rows) rowDepth = 0
-          if (rows && mode == "ports") {
+          if (rows && probe) {
+            if (checked++) fail()
+            pid = fields["\"pid\""] ~ /^[0-9]+$/
+            if (mode == "identity") {
+              if (!pid || fields["\"version\""] !~ /^"[^"[:space:]]+"$/) fail()
+              if ("\"urls\"" in fields && fields["\"urls\""] !~ /^\[/) fail()
+            } else if (fields["\"healthy\""] != "true" &&
+                       !(mode == "api-health" && pid && fields["\"healthy\""] == "")) fail()
+          } else if (rows && mode == "ports") {
             host = fields["\"host_port\""]
             proto = fields["\"protocol\""]
             if (fields["\"host_ip\""] == "\"127.0.0.1\"" && fields["\"sandbox_port\""] "" == wanted &&
@@ -737,8 +773,8 @@ sbx_json_rows() {
               objects[++count] = host " " substr(proto, 2, length(proto)-2)
           } else if (rows) {
             rowName = fields["\"name\""]
-            if (rowName !~ /^".+"$/) fail()
-            if (wanted == "" || rowName == "\"" wanted "\"") {
+            if (rowName !~ /^".+"$/ || names[rowName]++) fail()
+            if (mode != "workspaces" && (wanted == "" || rowName == "\"" wanted "\"")) {
               if (mode == "id") {
                 if (count || fields["\"id\""] !~ /^"[a-zA-Z0-9_-]+"$/) fail()
                 objects[++count] = fields["\"id\""]
@@ -758,11 +794,12 @@ sbx_json_rows() {
     { text = text $0 "\n" }
     END {
       pos = 1; whitespace()
+      probe = mode == "identity" || mode == "health" || mode == "api-health"
       array = substr(text, pos, 1) == "["
       if (!array && (mode == "ports" || substr(text, pos, 1) != "{")) fail()
       if (array) found = 1
       value(0, array); whitespace()
-      if (!found || pos <= length(text)) fail()
+      if (!found || pos <= length(text) || (probe && !checked)) fail()
       # Existing callers consume one object per line, including pretty-printed JSON.
       for (i = 1; i <= count; i++) {
         gsub(/[\r\n]/, "", objects[i])
@@ -780,21 +817,18 @@ sandbox_entry_for_name() {
   printf '%s' "$obj"
 }
 
-# sbx prints Go JSON: `&` is \u0026 and Windows paths use escaped backslashes.
-json_unescape_paths() {
-  printf '%s' "$1" | sed -e 's/\\u0026/\&/g' -e 's/\\u003c/</g' -e 's/\\u003e/>/g' \
-    -e 's#\\/#/#g' -e 's#\\\\#/#g'
-}
-
 entry_has_workspace() {
-  local obj path needle
-  obj="$(json_unescape_paths "$1")"
-  path="${2//\\//}"
-  needle="\"$path\""
-  case "$obj" in
-    *"${needle},"*|*"${needle}]"*|*"${needle} "* ) return 0 ;;
-  esac
-  return 1
+  local paths item found=0
+  paths="$(sbx_json_rows "[$1]" "" workspaces)" || return 1
+  while IFS= read -r item; do
+    if [[ "${item%:ro}" == "${2%:ro}" ]]; then
+      [[ "$found" -eq 0 && "$item" == "$2" ]] || return 1
+      found=1
+    elif [[ "${3:-}" == config ]] && overlaps_config "${item%:ro}"; then
+      return 1
+    fi
+  done <<< "$paths"
+  [[ "$found" -eq 1 ]]
 }
 
 workspace_has() {
@@ -816,24 +850,9 @@ if [[ "$REMOVE" -eq 1 ]]; then
   exit 0
 fi
 
-if [[ "$RECREATE" -eq 1 ]]; then
-  # Inventory errors are not proof that the VM is absent. Only drop its legacy
-  # OpenCode copy after an owned VM was removed successfully, or verified absent.
-  recreate_inventory="$(sandbox_json)" || exit 1
-  if recreate_entry="$(sandbox_entry_for_name "$NAME" "$recreate_inventory")"; then
-    if ! entry_has_workspace "$recreate_entry" "$CANONICAL"; then
-      echo "opencode-sbx: refusing to recreate sandbox $NAME for another workspace." >&2
-      exit 1
-    fi
-    if ! "$SBX" rm --force "$NAME"; then
-      echo "opencode-sbx: could not remove sandbox $NAME." >&2
-      exit 1
-    fi
-  fi
-fi
-
 serve_env=()
-HOST_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/opencode"
+HOST_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
+HOST_CONFIG_DIR="${HOST_CONFIG_DIR%/}/opencode"
 HOST_CONFIG_DIR="${HOST_CONFIG_DIR//\\//}"
 HOST_CONFIG_DIR="$(identity_path "$HOST_CONFIG_DIR")"
 PERSIST_GUEST="/home/agent/.local/share/opencode"
@@ -849,12 +868,6 @@ fi
 PERSIST_HOME="$PERSIST_ROOT/sbx/$NAME"
 # Older releases installed OpenCode 2 here instead of using Docker's kit (SbxCli.legacyGuestOpenCodeDataHome).
 LEGACY_GUEST_OPENCODE_HOME="$PERSIST_ROOT/sbx-opencode/$NAME"
-if [[ "$RECREATE" -eq 1 ]]; then
-  rm -rf -- "$LEGACY_GUEST_OPENCODE_HOME"
-fi
-if [[ "$PERSIST_SESSIONS" == "true" ]]; then
-  mkdir -p -- "$PERSIST_HOME"
-fi
 
 resolve_host_path() {
   local host="${1//\\//}"
@@ -949,6 +962,102 @@ for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
   MOUNT_SANDBOXES[$i]="$sandbox"
 done
 
+protected_kits=()
+if [[ "$PROTECT_FILES" == true ]]; then
+  for kit in "${KITS[@]+"${KITS[@]}"}"; do
+    case "$kit" in
+      git+*|*'://'*) continue ;;
+      .|..|./*|../*|/*|~*|[A-Za-z]:/*) ;;
+      *) continue ;;
+    esac
+    kit_host="$(resolve_host_path "$kit")"
+    case "$kit_host" in
+      "$CANONICAL"|"$CANONICAL/$CONTROL_DIR"|"$CANONICAL/$CONTROL_DIR"/*) continue ;;
+    esac
+    if [[ -d "$kit_host" ]]; then protected_kits+=("$kit_host"); fi
+  done
+fi
+
+normalized_guest_path() {
+  guest_bind_path "$1" | awk -F/ '{
+    for (i=1; i<=NF; i++) {
+      if ($i == "" || $i == ".") continue
+      if ($i == "..") { if (n) n--; continue }
+      parts[++n] = $i
+    }
+    for (i=1; i<=n; i++) printf "/%s", parts[i]
+  }'
+}
+
+# Check both host binds and guest links before creating or replacing a VM. A
+# second mount can cover the config, expose a writable alias or replace a file.
+overlaps_config() {
+  local path root
+  path="$(normalized_guest_path "$1")" || return 0
+  for root in "$CONFIG_GUEST" "$CONFIG_REAL_GUEST"; do
+    if [[ "$root/" == "$path/"* || "$path/" == "$root/"* ]]; then return 0; fi
+  done
+  return 1
+}
+
+check_config_mount() {
+  if overlaps_config "$1"; then
+    echo "opencode-sbx: $1 overlaps the shared OpenCode config. Change the mount or turn off sharing." >&2
+    exit 1
+  fi
+}
+
+if [[ "$SHARE_CONFIG" == true && ! -d "$HOST_CONFIG_DIR" ]]; then
+  echo "opencode-sbx: skipping shared OpenCode config: $HOST_CONFIG_DIR is not a directory." >&2
+  SHARE_CONFIG=false
+fi
+if [[ "$SHARE_CONFIG" == true ]]; then
+  CONFIG_GUEST="$(normalized_guest_path "$HOST_CONFIG_DIR")"
+  CONFIG_REAL_GUEST="$(normalized_guest_path "$(resolve_host_path "$HOST_CONFIG_DIR")")"
+  check_config_mount "$CANONICAL"
+  if [[ "$PERSIST_SESSIONS" == true ]]; then
+    check_config_mount "$PERSIST_HOME"
+    check_config_mount "$PERSIST_GUEST"
+  fi
+  for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
+    host="${MOUNT_HOSTS[$i]}"
+    [[ -e "$host" ]] || continue
+    if [[ "$host" == "$HOST_CONFIG_DIR" && "$host" == "${MOUNT_SANDBOXES[$i]}" ]]; then
+      # The single read-only share below supplies this bind.
+      MOUNT_HOSTS[i]=""
+    else
+      check_config_mount "$host"
+      if [[ "$host" != "${MOUNT_SANDBOXES[$i]}" ]]; then
+        check_config_mount "${MOUNT_SANDBOXES[$i]}"
+      fi
+    fi
+  done
+  for kit_host in "${protected_kits[@]+"${protected_kits[@]}"}"; do
+    check_config_mount "$kit_host"
+  done
+fi
+
+if [[ "$RECREATE" -eq 1 ]]; then
+  # Inventory errors are not proof that the VM is absent. Only drop its legacy
+  # OpenCode copy after an owned VM was removed successfully, or verified absent.
+  if recreate_entry="$(sandbox_entry_for_name "$NAME")"; then
+    if ! entry_has_workspace "$recreate_entry" "$CANONICAL"; then
+      echo "opencode-sbx: refusing to recreate sandbox $NAME for another workspace." >&2
+      exit 1
+    fi
+    if ! "$SBX" rm --force "$NAME"; then
+      echo "opencode-sbx: could not remove sandbox $NAME." >&2
+      exit 1
+    fi
+  elif [[ $? -ne 1 ]]; then
+    exit 1
+  fi
+  rm -rf -- "$LEGACY_GUEST_OPENCODE_HOME"
+fi
+if [[ "$PERSIST_SESSIONS" == "true" ]]; then
+  mkdir -p -- "$PERSIST_HOME"
+fi
+
 EXISTING_ENTRY=""
 if EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")"; then
   if ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL"; then
@@ -968,7 +1077,6 @@ else
 fi
 
 CREATED=0
-SHARE_MOUNTED=0
 if [[ -z "$EXISTING_ENTRY" ]]; then
   CREATED=1
   PUBLISH="${IN_VM_PORT}/tcp4"
@@ -984,21 +1092,8 @@ if [[ -z "$EXISTING_ENTRY" ]]; then
     if [[ -d "$CANONICAL/$CONTROL_DIR" && "$CANONICAL/$CONTROL_DIR" != "$CANONICAL" ]]; then
       create+=( "$CANONICAL/$CONTROL_DIR:ro" )
     fi
-    for kit in "${KITS[@]+"${KITS[@]}"}"; do
-      [[ -z "$kit" ]] && continue
-      case "$kit" in
-        git+*|*'://'*) continue ;;
-        .|..|./*|../*|/*|~*) ;;
-        [A-Za-z]:/*) ;;
-        *) continue ;;
-      esac
-      kit_host="$(resolve_host_path "$kit")"
-      case "$kit_host" in
-        "$CANONICAL/$CONTROL_DIR"|"$CANONICAL/$CONTROL_DIR"/*) continue ;;
-      esac
-      if [[ -d "$kit_host" && "$kit_host" != "$CANONICAL" ]]; then
-        create+=( "$kit_host:ro" )
-      fi
+    for kit_host in "${protected_kits[@]+"${protected_kits[@]}"}"; do
+      create+=( "$kit_host:ro" )
     done
   fi
   if [[ "$PERSIST_SESSIONS" == "true" && -n "${PERSIST_HOME:-}" && -d "$PERSIST_HOME" && "$PERSIST_HOME" != "$CANONICAL" ]]; then
@@ -1007,10 +1102,11 @@ if [[ -z "$EXISTING_ENTRY" ]]; then
   seen_mounts=$'\n'
   for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
     host="${MOUNT_HOSTS[$i]}"
+    [[ -n "$host" ]] || continue
     # First entry per host wins, like SbxCli.extraMountCreateArgs.
     [[ "$seen_mounts" == *$'\n'"$host"$'\n'* ]] && continue
     seen_mounts="$seen_mounts$host"$'\n'
-    if [[ -n "$host" && "$host" != "$CANONICAL" && -e "$host" ]]; then
+    if [[ "$host" != "$CANONICAL" && -e "$host" ]]; then
       if [[ "${MOUNT_READONLY[$i]:-0}" == "1" ]]; then
         create+=( "$host:ro" )
       else
@@ -1022,19 +1118,20 @@ if [[ -z "$EXISTING_ENTRY" ]]; then
   done
   # The shared config is mounted exactly at its host spelling (no symlink resolution), so
   # XDG_CONFIG_HOME below names the same path inside the VM.
-  if [[ "$SHARE_CONFIG" == "true" && -d "$HOST_CONFIG_DIR" ]]; then
+  if [[ "$SHARE_CONFIG" == "true" ]]; then
     create+=( "$HOST_CONFIG_DIR:ro" )
-    SHARE_MOUNTED=1
   fi
   "${create[@]}"
-elif [[ "$SHARE_CONFIG" == "true" ]] && {
-  entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR" || entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR:ro"
-}; then
-  SHARE_MOUNTED=1
-elif [[ "$SHARE_CONFIG" == "true" ]]; then
-  echo "opencode-sbx: this sandbox was created without the shared OpenCode config at $HOST_CONFIG_DIR; run with --recreate to mount it." >&2
 fi
-if [[ "$SHARE_MOUNTED" -eq 1 ]]; then
+if [[ "$SHARE_CONFIG" == true ]]; then
+  if [[ "$CREATED" -eq 1 ]]; then
+    EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")" || EXISTING_ENTRY=""
+  fi
+  if ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL" ||
+     ! entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR:ro" config; then
+    echo "opencode-sbx: could not verify the read-only OpenCode config mount on $NAME. Check sbx ls --json before using --recreate (deletes VM-only data)." >&2
+    exit 1
+  fi
   XDG_CONFIG_HOME="$(guest_bind_path "${HOST_CONFIG_DIR%/opencode}")"
   export XDG_CONFIG_HOME
   serve_env+=( -e XDG_CONFIG_HOME )
@@ -1077,7 +1174,7 @@ publish_web_port() {
     echo "opencode-sbx: could not verify the sandbox port mappings." >&2
     return 1
   }
-  if printf '%s\n' "$mappings" | grep -q "^$HOST_PORT "; then return 0; fi
+  if grep -q "^$HOST_PORT " <<< "$mappings"; then return 0; fi
   if ! web_sandbox_id="$(sbx_json_rows "[$EXISTING_ENTRY]" "$NAME" id)" || ! same_web_sandbox; then
     echo "opencode-sbx: could not verify the sandbox identity; keeping the current port mapping." >&2
     return 1
@@ -1099,16 +1196,12 @@ healthy() {
   else
     body="$(curl -q --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "$url" 2>/dev/null)" || return 1
   fi
-  # CLI 2 serves SPA HTML with HTTP 200 on /global/health. Require a JSON
-  # object and the endpoint's identity fields before publishing the URL.
-  body="$(printf '%s' "$body" | tr -d '\r\n')"
-  printf '%s' "$body" | grep -Eq '^[[:space:]]*\{.*\}[[:space:]]*$' || return 1
+  # A 200 can be the SPA or an error document. Parse exactly one object,
+  # checking only its top-level fields before retiring the previous port.
   case "$url" in
-    */api/info|*/api/status)
-      printf '%s' "$body" | grep -Eq '"pid"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*[,}]' &&
-        printf '%s' "$body" | grep -Eq '"version"[[:space:]]*:[[:space:]]*"[^"[:space:]]+"'
-      ;;
-    *) printf '%s' "$body" | grep -Eq '"healthy"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}]' ;;
+    */api/info|*/api/status) sbx_json_rows "[$body]" "" identity ;;
+    */api/health) sbx_json_rows "[$body]" "" api-health ;;
+    *) sbx_json_rows "[$body]" "" health ;;
   esac
 }
 

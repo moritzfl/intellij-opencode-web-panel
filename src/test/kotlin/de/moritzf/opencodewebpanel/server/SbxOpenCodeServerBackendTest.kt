@@ -52,6 +52,7 @@ class SbxOpenCodeServerBackendTest {
     @get:Rule val disposable = DisposableRule()
 
     @get:Rule val temp = TemporaryFolder()
+    @get:Rule val home = TemporaryFolder()
 
     private val workerFailure = AtomicReference<Throwable>()
     private val executor = lifecycleWorker()
@@ -68,6 +69,8 @@ class SbxOpenCodeServerBackendTest {
     private val calls = Collections.synchronizedList(mutableListOf<String>())
     private val store = SbxSandboxRecordStore()
     private lateinit var directory: String
+    private lateinit var hostConfig: Path
+    private val forwardedConfig = mutableListOf<Map<String, String>>()
     private var selectedDirectory: String? = null
     private lateinit var record: SbxSandboxRecord
     private lateinit var backend: SbxOpenCodeServerBackend
@@ -76,6 +79,8 @@ class SbxOpenCodeServerBackendTest {
     private val missNextHealthCheck = AtomicBoolean()
     private var createWorkingDirectory: Path? = null
     private var trusted = true
+    private var mcp =
+        IntellijMcpServerStartupStatus.running(streamUrl = "http://127.0.0.1:64342/stream")
     private var behavior: (List<String>) -> SbxCommandResult = { command ->
         when (command[1]) {
             "ls" -> listed()
@@ -101,6 +106,7 @@ class SbxOpenCodeServerBackendTest {
     @Before
     fun setUp() {
         directory = temp.root.toPath().toRealPath().toString()
+        hostConfig = home.root.toPath().toRealPath().resolve("opencode")
         selectedDirectory = directory
         writeStampedSpec(directory, "useSandbox: true")
         record =
@@ -150,7 +156,18 @@ class SbxOpenCodeServerBackendTest {
                 trustCheck = { _, _ -> trusted },
                 projectDirectory = { selectedDirectory },
                 serverLogBuffer = OpenCodeServerLogBuffer(temp.root.toPath().resolve("logs")),
-                startProcess = { checkNotNull(serve) { "Unexpected sandbox launch" } },
+                startProcess = { builder ->
+                    val keys =
+                        setOf(
+                            SbxOpencodeConfigOverlay.XDG_CONFIG_HOME_ENV,
+                            SbxCli.CONFIG_OVERLAY_ENV,
+                        )
+                    forwardedConfig +=
+                        builder.environment().filterKeys { it in keys && it in builder.command() }
+                    checkNotNull(serve) { "Unexpected sandbox launch" }
+                },
+                intellijMcpStatus = { mcp },
+                hostConfigDir = hostConfig,
             )
     }
 
@@ -1095,6 +1112,696 @@ class SbxOpenCodeServerBackendTest {
         drain()
         assertFalse(calls.contains("create"))
         assertEquals(SbxFailureKind.UNTRUSTED_PROJECT, backend.lastFailure())
+    }
+
+    @Test
+    fun writableMissingOrDuplicateConfigMountNeverReachesAnExistingOrAdoptedVm() {
+        val spec = prepareConfigShare()
+        store.acknowledgeExposure(
+            directory,
+            SbxExposure.of(spec, directory, hostConfigDir = hostConfig).fingerprint,
+        )
+        for (adopted in listOf(false, true)) {
+            store.save(directory, record.copy(adopted = adopted, shareHostConfig = !adopted))
+            for (mounts in
+                listOf(
+                    emptyList(),
+                    listOf(hostConfig.toString()),
+                    listOf("$hostConfig:ro", hostConfig.toString()),
+                    listOf("$hostConfig:ro", "$hostConfig/commands"),
+                )) {
+                behavior = { command ->
+                    if (command[1] == "ls") listed(workspaces = listOf(directory) + mounts)
+                    else SbxCommandResult(0, "")
+                }
+                backend.ensureStarted(project, directory, { false }, {}, {})
+                drain()
+                assertEquals(
+                    backend.startFailureMessage(),
+                    SbxFailureKind.RECREATE_REQUIRED,
+                    backend.lastFailure(),
+                )
+                assertTrue(
+                    backend.startFailureMessage(),
+                    SbxCli.SHARED_CONFIG_REQUIRED in backend.pendingRecreateReasons(),
+                )
+                assertTrue(backend.startFailureMessage().orEmpty().contains("sbx ls --json"))
+            }
+        }
+        assertTrue(forwardedConfig.isEmpty())
+        assertFalse(calls.any { it in setOf("exec", "create", "kit", "rm", "policy") })
+    }
+
+    @Test
+    fun configShareOnAnAdoptedVmRechecksApprovalTrustAndInventoryBeforeLaunch() {
+        prepareConfigShare()
+        store.save(directory, record.copy(adopted = true))
+        var afterKill = false
+        behavior = { command ->
+            when (command[1]) {
+                "ls" ->
+                    listed(
+                        workspaces =
+                            listOf(directory, if (afterKill) "$hostConfig" else "$hostConfig:ro"),
+                    )
+                "exec" -> {
+                    afterKill = true
+                    SbxCommandResult(0, "")
+                }
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        fun start(expected: SbxFailureKind) {
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(backend.startFailureMessage(), expected, backend.lastFailure())
+            assertTrue(forwardedConfig.isEmpty())
+        }
+        start(SbxFailureKind.EXPOSURE_UNCONFIRMED)
+        assertTrue(backend.acknowledgeExposure())
+        trusted = false
+        start(SbxFailureKind.UNTRUSTED_PROJECT)
+        assertFalse(afterKill)
+        trusted = true
+        start(SbxFailureKind.RECREATE_REQUIRED)
+        assertTrue(afterKill)
+        assertFalse(calls.any { it in setOf("create", "rm", "policy") })
+    }
+
+    @Test
+    fun createdSandboxWithAWritableConfigBindIsKeptForExplicitResetWithoutLaunching() {
+        val spec = prepareConfigShare()
+        store.remove(directory)
+        store.acknowledgeExposure(
+            directory,
+            SbxExposure.of(spec, directory, hostConfigDir = hostConfig).fingerprint,
+        )
+        behavior = { command ->
+            when (command[1]) {
+                "ls" ->
+                    if ("create" in calls)
+                        listed(workspaces = listOf(directory, hostConfig.toString()))
+                    else SbxCommandResult(0, "[]")
+                "create" -> {
+                    assertTrue(command.contains(SbxCli.readOnlyWorkspaceArg(hostConfig.toString())))
+                    SbxCommandResult(0, "")
+                }
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(
+            backend.startFailureMessage(),
+            SbxFailureKind.RECREATE_REQUIRED,
+            backend.lastFailure(),
+        )
+        assertEquals(record.sandboxId, store.recordFor(directory)?.sandboxId)
+        assertTrue(forwardedConfig.isEmpty())
+        assertFalse(calls.any { it in setOf("exec", "rm", "policy") })
+    }
+
+    @Test
+    fun missingHostConfigKeepsTheGuestDefaultsAndHasNoCommandRoot() {
+        startSandboxFixture(shareConfig = true) { true }
+        val connection =
+            checkNotNull(backend.getConnection()) { backend.startFailureMessage().orEmpty() }
+        assertNull(connection.sandboxSharedConfig)
+        assertTrue(forwardedConfig.single().isEmpty())
+    }
+
+    @Test
+    fun overlappingGuestLinksBlockResetBeforeRemovingTheExistingSandbox() {
+        val spec = prepareConfigShare()
+        val guest = SbxCli.guestBindPath(hostConfig.toString())
+        val link = SbxExtraMount(directory, "$guest/commands")
+        assertNotNull(SbxLaunchSpec.persist(spec.copy(extraMounts = listOf(link))))
+        behavior = { command ->
+            if (command[1] == "ls") listed(workspaces = listOf(directory, "$hostConfig:ro"))
+            else SbxCommandResult(0, "")
+        }
+        resetSandbox()
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("overlaps"))
+        assertEquals(record, store.recordFor(directory))
+        assertFalse(calls.any { it in setOf("exec", "create", "rm", "policy") })
+    }
+
+    @Test
+    fun changingTheConfigAliasDuringGuestSetupRequiresReviewOfTheNewDirectory() {
+        val spec = prepareConfigShare()
+        val initial = home.newFolder("first").toPath().toRealPath()
+        val changed = home.newFolder("second").toPath().toRealPath()
+        Files.delete(hostConfig)
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(hostConfig, initial) }.isSuccess,
+        )
+        store.save(directory, record.copy(shareHostConfig = true))
+        store.acknowledgeExposure(
+            directory,
+            SbxExposure.of(spec, directory, hostConfigDir = hostConfig).fingerprint,
+        )
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed(workspaces = listOf(directory, "$hostConfig:ro"))
+                "exec" -> {
+                    Files.delete(hostConfig)
+                    Files.createSymbolicLink(hostConfig, changed)
+                    SbxCommandResult(0, "")
+                }
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(
+            backend.startFailureMessage(),
+            SbxFailureKind.EXPOSURE_UNCONFIRMED,
+            backend.lastFailure(),
+        )
+        assertTrue(
+            backend
+                .pendingExposure()!!
+                .items
+                .single()
+                .contains(SbxCli.posixPath(changed.toString())),
+        )
+        assertTrue(forwardedConfig.isEmpty())
+    }
+
+    @Test
+    fun onlyVerifiedShareSuppliesTheGuestConfigurationAndCommandRoot() {
+        Files.createDirectory(hostConfig)
+        Files.writeString(
+            hostConfig.resolve("opencode.json"),
+            """{"mcp":{"local":{"type":"remote","url":"http://localhost:55123/mcp"},"ide-alias":{"type":"remote","url":"http://localhost:64342/stream"}}}""",
+        )
+        startSandboxFixture(shareConfig = true) { true }
+        val connection =
+            checkNotNull(backend.getConnection()) { backend.startFailureMessage().orEmpty() }
+        assertEquals(hostConfig.toString(), connection.sandboxSharedConfig)
+        val env = forwardedConfig.single()
+        assertEquals(SbxCli.guestBindPath(hostConfig.parent.toString()), env["XDG_CONFIG_HOME"])
+        val overlay = checkNotNull(env[SbxCli.CONFIG_OVERLAY_ENV])
+        assertTrue(overlay.contains("host.docker.internal:55123/mcp"))
+        assertFalse(overlay.contains("64342"))
+        assertFalse("policy" in calls)
+    }
+
+    @Test
+    fun sharingAloneNeverForwardsTheListenerThatOpenedDuringGuestSetup() {
+        Files.createDirectory(hostConfig)
+        Files.writeString(
+            hostConfig.resolve("opencode.json"),
+            """{"mcp":{"alias":{"type":"remote","url":"http://localhost:55123/stream"}}}""",
+        )
+        startSandboxFixture(
+            shareConfig = true,
+            afterKill = {
+                mcp =
+                    IntellijMcpServerStartupStatus.running(
+                        streamUrl = "http://localhost:55123/stream",
+                    )
+            },
+        ) {
+            true
+        }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        assertEquals(
+            mapOf("XDG_CONFIG_HOME" to SbxCli.guestBindPath(hostConfig.parent.toString())),
+            forwardedConfig.single(),
+        )
+        assertFalse("policy" in calls)
+    }
+
+    private fun prepareConfigShare(): SbxLaunchSpec {
+        Files.createDirectory(hostConfig)
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory)
+                .copy(
+                    useSandbox = true,
+                    persistSandboxSessions = false,
+                    protectSandboxFiles = false,
+                    shareHostOpencodeConfig = true,
+                )
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        return spec
+    }
+
+    @Test
+    fun existingAndAdoptedSandboxesNeedTrustAndApprovalForTheActualMcpPort() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory).copy(useSandbox = true, enableIntellijMcp = true)
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        val grants = mutableListOf<List<String>>()
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed()
+                "policy" -> {
+                    grants += command.drop(1)
+                    SbxCommandResult(1, "stop at policy request")
+                }
+                "exec" -> SbxCommandResult(1, "unexpected guest work")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        fun start(expected: SbxFailureKind) {
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(expected, backend.lastFailure())
+        }
+        for (adopted in listOf(false, true)) {
+            store.save(directory, record.copy(adopted = adopted))
+            store.acknowledgeExposure(directory, "")
+            grants.clear()
+            mcp =
+                IntellijMcpServerStartupStatus.running(streamUrl = "http://127.0.0.1:64342/stream")
+            start(SbxFailureKind.EXPOSURE_UNCONFIRMED)
+            assertTrue(backend.pendingExposure()!!.items.single().contains("localhost:64342"))
+            val first = backend.pendingExposure()!!
+            backend.acknowledgeExposure(first)
+            trusted = false
+            start(SbxFailureKind.UNTRUSTED_PROJECT)
+            trusted = true
+            mcp =
+                IntellijMcpServerStartupStatus.running(streamUrl = "http://127.0.0.1:61777/stream")
+            start(SbxFailureKind.EXPOSURE_UNCONFIRMED)
+            assertTrue(backend.pendingExposure()!!.items.single().contains("localhost:61777"))
+            assertNotEquals(first.fingerprint, backend.pendingExposure()!!.fingerprint)
+            assertTrue(grants.isEmpty())
+            backend.acknowledgeExposure()
+            start(SbxFailureKind.COMMAND_FAILED)
+            assertEquals(
+                listOf("policy", "allow", "network", "--sandbox", record.name, "localhost:61777"),
+                grants.single(),
+            )
+        }
+        assertFalse(
+            "No recreation or guest command needed",
+            calls.any { it in listOf("create", "exec", "rm") },
+        )
+    }
+
+    @Test
+    fun stopRemovesOnlyTheNewMcpRuleEvenIfAnAdoptedVmIsAlreadyStopped() {
+        record = record.copy(adopted = true)
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        assertTrue(policy.present)
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertTrue(policy.present)
+        assertEquals(1, policy.grants)
+        val serveBehavior = behavior
+        behavior = { command ->
+            if (command[1] == "ls") listed("stopped") else serveBehavior(command)
+        }
+        backend.stopServer()
+        drain()
+        assertFalse("Stop left the IDE port open", policy.present)
+        assertEquals(1, policy.removals)
+        backend.stopServer()
+        drain()
+        assertEquals(1, policy.removals)
+        assertFalse("stop" in calls)
+    }
+
+    @Test
+    fun aDuplicateGrantSurvivesFailedStartupAndStop() {
+        val policy = McpPolicy(record.name).apply { present = true }
+        startSandboxFixture(policy = policy, ports = { _, _ -> SbxCommandResult(1, "failed") }) {
+            true
+        }
+        assertNull(backend.getConnection())
+        assertEquals(1, policy.grants)
+        backend.stopServer()
+        drain()
+        assertTrue(policy.present)
+        assertEquals(0, policy.removals)
+    }
+
+    @Test
+    fun retryRechecksAnUnconfirmedRemovalBeforeReusingTheSandbox() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        val original = behavior
+        behavior = { command ->
+            if (command.drop(1).take(2) == listOf("policy", "rm"))
+                SbxCommandResult(-1, "temporary failure")
+            else original(command)
+        }
+        backend.stopServer()
+        drain()
+        assertTrue(policy.present)
+        // Turning off MCP must not silently restart a VM while the old grant is still open.
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        assertNotNull(SbxLaunchSpec.persist(spec.copy(enableIntellijMcp = false)))
+        serve = SandboxServe()
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertNull(backend.getConnection())
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("sbx policy ls"))
+        assertEquals(1, forwardedConfig.size)
+        behavior = { command ->
+            if (command.drop(1).take(2) == listOf("policy", "ls"))
+                SbxCommandResult(0, """{"rules":[""")
+            else original(command)
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertNull(backend.getConnection())
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertTrue(policy.present)
+        assertEquals(1, forwardedConfig.size)
+        behavior = original
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+        assertEquals(1, policy.grants)
+        assertTrue(forwardedConfig.last().isEmpty())
+    }
+
+    @Test
+    fun restartDoesNotTurnAFailedPolicyLookupIntoAPreExistingGrant() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        val original = behavior
+        behavior = { command ->
+            if (command.drop(1).take(2) == listOf("policy", "ls"))
+                SbxCommandResult(1, "temporary failure")
+            else original(command)
+        }
+        backend.stopServer()
+        drain()
+        assertTrue(policy.present)
+        behavior = original
+        serve = SandboxServe()
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        assertEquals(1, policy.removals)
+        assertEquals(2, policy.grants)
+        backend.stopServer()
+        drain()
+        assertFalse(policy.present)
+        assertEquals(2, policy.removals)
+    }
+
+    @Test
+    fun timeoutAfterGrantRollsBackBeforeAnyGuestProcessIsRecorded() {
+        val policy = McpPolicy(record.name).apply { grantExit = -1 }
+        startSandboxFixture(policy = policy) { true }
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertFalse("exec" in calls)
+        assertFalse("A failed command can still have created a rule", policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun stopDuringGrantRollsBackBeforeReusingTheVm() {
+        val policy = McpPolicy(record.name).apply { afterGrant = { backend.stopServer() } }
+        startSandboxFixture(policy = policy) { true }
+        drain()
+        assertNull(backend.getConnection())
+        assertFalse("exec" in calls)
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun losingTheIdeListenerDuringGrantWithdrawsAccessBeforeLaunching() {
+        val policy =
+            McpPolicy(record.name).apply {
+                afterGrant = {
+                    mcp =
+                        IntellijMcpServerStartupStatus(
+                            IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                            "Disabled",
+                        )
+                }
+            }
+        startSandboxFixture(policy = policy) { true }
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertFalse("exec" in calls)
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun movingTheIdeListenerDuringGuestCleanupCannotLaunchWithTheOldGrant() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(
+            policy = policy,
+            afterKill = {
+                mcp =
+                    IntellijMcpServerStartupStatus.running(
+                        streamUrl = "http://localhost:61777/stream",
+                    )
+            },
+        ) {
+            true
+        }
+        assertTrue(forwardedConfig.isEmpty())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("endpoint changed"))
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun trustWithdrawnAfterTheGrantBlocksLaunchAndRevokesTheRule() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy, afterKill = { trusted = false }) { true }
+        assertTrue(forwardedConfig.isEmpty())
+        assertEquals(SbxFailureKind.UNTRUSTED_PROJECT, backend.lastFailure())
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun replacingTheVmDuringGuestCleanupCannotReceiveTheOverlayOrCleanup() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(
+            policy = policy,
+            afterKill = {
+                val original = behavior
+                behavior = { command ->
+                    if (command[1] == "ls") listed(id = "replacement-id") else original(command)
+                }
+            },
+        ) {
+            true
+        }
+        assertTrue(forwardedConfig.isEmpty())
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertEquals(0, policy.removals)
+    }
+
+    @Test
+    fun cancelledLaunchRollsBackMcpBeforeReturningTheFailure() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy, ports = { _, _ -> throw ProcessCanceledException() }) {
+            true
+        }
+        assertNull(backend.getConnection())
+        assertEquals(SbxFailureKind.CANCELLED, backend.lastFailure())
+        assertFalse(policy.present)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun restartReleasesTheFirstGrantAndDisposalReleasesItsSuccessor() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        serve = SandboxServe()
+        backend.restartServer(project, directory, { false }, {}, {})
+        drain()
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        assertEquals(2, policy.grants)
+        assertEquals(1, policy.removals)
+        assertTrue(policy.present)
+        backend.dispose()
+        assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS))
+        assertFalse(policy.present)
+        assertEquals(2, policy.removals)
+    }
+
+    @Test
+    fun resetReleasesMcpBeforeRemovingTheOldVm() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        val original = behavior
+        behavior = { command ->
+            if (command[1] == "rm") {
+                assertFalse(policy.present)
+                SbxCommandResult(1, "stop at removal")
+            } else original(command)
+        }
+        resetSandbox()
+        drain()
+        assertTrue("rm" in calls)
+        assertEquals(1, policy.removals)
+    }
+
+    @Test
+    fun aReplacedVmCannotInheritTheOldMcpCleanup() {
+        val policy = McpPolicy(record.name)
+        startSandboxFixture(policy = policy) { true }
+        assertNotNull(backend.startFailureMessage(), backend.getConnection())
+        val original = behavior
+        behavior = { command ->
+            if (command[1] == "ls") listed(id = "replacement-id") else original(command)
+        }
+        backend.stopServer()
+        drain()
+        assertEquals(0, policy.removals)
+        assertTrue(policy.present)
+    }
+
+    @Test
+    fun mcpApprovalIsRequiredBeforeCreationAndAgainIfTheIdePortChangesDuringCreate() {
+        store.remove(directory)
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory).copy(useSandbox = true, enableIntellijMcp = true)
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        var created = false
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> if (created) listed() else SbxCommandResult(0, "[]")
+                "create" -> {
+                    created = true
+                    mcp =
+                        IntellijMcpServerStartupStatus.running(
+                            streamUrl = "http://localhost:62000/stream",
+                        )
+                    SbxCommandResult(0, "")
+                }
+                "policy",
+                "exec" -> error("Unapproved port")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        fun review(): SbxExposure {
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(SbxFailureKind.EXPOSURE_UNCONFIRMED, backend.lastFailure())
+            return checkNotNull(backend.pendingExposure())
+        }
+        val initial = review()
+        assertFalse(created)
+        assertTrue(initial.items.single().contains("localhost:64342"))
+        assertTrue(backend.acknowledgeExposure(initial))
+        val current = review()
+        assertTrue(created)
+        assertTrue(current.items.single().contains("localhost:62000"))
+        assertFalse(
+            "A stale card cannot clear the new review",
+            backend.acknowledgeExposure(initial),
+        )
+        assertEquals(current, backend.pendingExposure())
+        assertFalse(store.isExposureAcknowledged(directory, current.fingerprint))
+        assertTrue(backend.acknowledgeExposure(current))
+        assertFalse(backend.acknowledgeExposure(current))
+    }
+
+    @Test
+    fun changesDuringTheFinalInventoryCannotGrantMcpAccess() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory).copy(useSandbox = true, enableIntellijMcp = true)
+        val granted = SbxExposure.of(spec, directory) { mcp }
+        fun refuse(expected: SbxFailureKind, change: () -> SbxCommandResult) {
+            trusted = true
+            store.save(directory, record)
+            store.acknowledgeExposure(directory, granted.fingerprint)
+            assertNotNull(SbxLaunchSpec.persist(spec))
+            var reads = 0
+            behavior = { command ->
+                when (command[1]) {
+                    "ls" -> if (++reads == 1) listed() else change()
+                    "policy",
+                    "exec" -> error("Refused access must leave the VM unchanged")
+                    else -> SbxCommandResult(0, "")
+                }
+            }
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(2, reads)
+            assertEquals(expected, backend.lastFailure())
+        }
+        refuse(SbxFailureKind.COMMAND_FAILED) { listed(id = "replacement-id") }
+        refuse(SbxFailureKind.COMMAND_FAILED) {
+            store.save(directory, record.copy(sandboxId = "replacement-id"))
+            listed()
+        }
+        refuse(SbxFailureKind.COMMAND_FAILED) {
+            assertNotNull(SbxLaunchSpec.persist(spec.copy(enableIntellijMcp = false)))
+            listed()
+        }
+        refuse(SbxFailureKind.UNTRUSTED_PROJECT) {
+            trusted = false
+            listed()
+        }
+        refuse(SbxFailureKind.EXPOSURE_UNCONFIRMED) {
+            store.acknowledgeExposure(directory, "")
+            listed()
+        }
+        refuse(SbxFailureKind.COMMAND_FAILED) {
+            mcp =
+                IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:62345/stream")
+            listed()
+        }
+    }
+
+    @Test
+    fun disabledMissingOrIncompatibleMcpDoesNotRequireAGrantOrChangeNetworkPolicy() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed()
+                "exec" -> SbxCommandResult(2, "stop before serve")
+                "policy" -> error("No endpoint to grant")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        val spec =
+            SbxLaunchSpec.defaults(directory)
+                .copy(useSandbox = true, openCodeVersion = SbxOpenCodeVersion.V2)
+        for ((optIn, status) in
+            listOf(
+                false to mcp,
+                true to
+                    IntellijMcpServerStartupStatus.running(sseUrl = "http://localhost:64342/sse"),
+                true to
+                    IntellijMcpServerStartupStatus.running(
+                        streamUrl = "http://example.org:64342/stream",
+                    ),
+                true to
+                    IntellijMcpServerStartupStatus(
+                        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                        "Disabled",
+                    ),
+            )) {
+            calls.clear()
+            mcp = status
+            assertNotNull(SbxLaunchSpec.persist(spec.copy(enableIntellijMcp = optIn)))
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertNull(backend.pendingExposure())
+            assertTrue(calls.toString(), "exec" in calls)
+            assertFalse("policy" in calls)
+        }
     }
 
     @Test
@@ -2925,8 +3632,57 @@ class SbxOpenCodeServerBackendTest {
             },
         )
 
+    private class McpPolicy(private val name: String) {
+        var present = false
+        var grants = 0
+        var removals = 0
+        var grantExit = 0
+        var afterGrant = {}
+        private val id = "bb65b73c-3799-45a3-b47b-e746aafce496"
+        private val target = "localhost:64342"
+
+        fun run(command: List<String>): SbxCommandResult {
+            val args = command.drop(2)
+            return when (args.first()) {
+                "allow" -> {
+                    assertEquals(listOf("allow", "network", "--sandbox", name, target), args)
+                    grants++
+                    val added =
+                        "Added rule $id to policy local (scope: sandbox:$name): $target [tcp]"
+                    val stdout =
+                        if (present)
+                            "Already covered in policy local (scope: sandbox:$name): $target [tcp] (by rule \"$id\")"
+                        else added
+                    present = true
+                    afterGrant()
+                    // The combined log can contain unrelated output from stderr.
+                    SbxCommandResult(grantExit, "$added\n$stdout", "$stdout\n")
+                }
+                "ls" -> {
+                    assertEquals(listOf("ls", name, "--json"), args)
+                    val row = if (!present) "" else mcpPolicyRow(name, id, target)
+                    SbxCommandResult(0, "stderr notice", """{"rules":[$row]}""")
+                }
+                "rm" -> {
+                    assertEquals(
+                        listOf("rm", "network", "--sandbox", name, "--id", id, "--force"),
+                        args,
+                    )
+                    assertTrue(present)
+                    present = false
+                    removals++
+                    SbxCommandResult(0, "Removed rule from policy local: id=$id")
+                }
+                else -> error("Unexpected policy command: $args")
+            }
+        }
+    }
+
     private fun startSandboxFixture(
         ports: (List<String>, Int) -> SbxCommandResult = { _, port -> publishedPorts(setOf(port)) },
+        policy: McpPolicy? = null,
+        shareConfig: Boolean = false,
+        afterKill: () -> Unit = {},
         ready: () -> Boolean,
     ): SandboxServe {
         val server =
@@ -2942,16 +3698,35 @@ class SbxOpenCodeServerBackendTest {
                     useSandbox = true,
                     persistSandboxSessions = false,
                     protectSandboxFiles = false,
-                    enableIntellijMcp = false,
+                    enableIntellijMcp = policy != null,
+                    shareHostOpencodeConfig = shareConfig,
                     openCodeVersion = SbxOpenCodeVersion.V2,
                 )
         assertNotNull(SbxLaunchSpec.persist(spec))
-        record = record.copy(openCodeImage = SbxCli.agentFor(spec.openCodeVersion))
+        if (policy != null || shareConfig)
+            store.acknowledgeExposure(
+                directory,
+                SbxExposure.of(spec, directory, hostConfigDir = hostConfig) { mcp }.fingerprint,
+            )
+        record =
+            record.copy(
+                openCodeImage = SbxCli.agentFor(spec.openCodeVersion),
+                shareHostConfig = shareConfig,
+            )
         store.save(directory, record)
         behavior = { command ->
             when (command[1]) {
-                "ls" -> listed(id = checkNotNull(store.recordFor(directory)).sandboxId)
+                "ls" ->
+                    listed(
+                        workspaces =
+                            if (shareConfig && Files.isDirectory(hostConfig))
+                                listOf(directory, "$hostConfig:ro")
+                            else listOf(directory),
+                        id = checkNotNull(store.recordFor(directory)).sandboxId,
+                    )
                 "ports" -> ports(command, port)
+                "policy" -> checkNotNull(policy).run(command)
+                "exec" -> SbxCommandResult(0, "").also { afterKill() }
                 else -> SbxCommandResult(0, "")
             }
         }

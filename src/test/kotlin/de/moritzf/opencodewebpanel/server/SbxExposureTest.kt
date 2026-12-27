@@ -4,6 +4,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.nio.file.Files
 import java.nio.file.Path
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -22,6 +23,40 @@ class SbxExposureTest {
             SbxExposure.of(spec, project, hostHome = "/home/user", hostConfigDir = Path.of("/cfg"))
         assertTrue(exposure.isEmpty)
         assertEquals("", exposure.fingerprint)
+    }
+
+    @Test
+    fun mcpReviewCoversOnlyTheUsableIdePortAndIncludesTheScopeOfAccess() {
+        val project = temp.root.toPath().toRealPath().toString()
+        val spec = base(project).copy(useSandbox = true, enableIntellijMcp = true)
+        val stream =
+            IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:62001/stream")
+        val sse = IntellijMcpServerStartupStatus.running(sseUrl = "http://127.0.0.1:62002/sse")
+        val invalid =
+            IntellijMcpServerStartupStatus.running(streamUrl = "http://example.org:62001/stream")
+        val disabled =
+            IntellijMcpServerStartupStatus(
+                IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                "Disabled",
+            )
+        val legacy = SbxExposure.of(spec, project) { sse }
+        val current = SbxExposure.of(spec, project) { stream }
+        assertTrue(current.items.single().contains("localhost:62001"))
+        assertTrue(current.reviewMessage().contains("Any process"))
+        assertTrue(current.reviewMessage().contains("run commands"))
+        assertTrue(current.reviewMessage().contains("after OpenCode stops"))
+        assertTrue("Kits" !in current.reviewMessage())
+        assertNotEquals(current.fingerprint, legacy.fingerprint)
+        assertTrue(
+            SbxExposure.of(spec.copy(enableIntellijMcp = false), project) { error("Disabled") }
+                .isEmpty,
+        )
+        assertTrue(
+            SbxExposure.of(spec.copy(openCodeVersion = SbxOpenCodeVersion.V2), project) { sse }
+                .isEmpty,
+        )
+        assertTrue(SbxExposure.of(spec, project) { invalid }.isEmpty)
+        assertTrue(SbxExposure.of(spec, project) { disabled }.isEmpty)
     }
 
     @Test
@@ -54,6 +89,62 @@ class SbxExposureTest {
     }
 
     @Test
+    fun sharingRejectsConflictingHostAndGuestPathsBeforeConfirmingAReset() {
+        val project = temp.newFolder("project").toPath().toRealPath().toString()
+        val shared = temp.newFolder("config", "opencode").toPath().toRealPath()
+        val commands = Files.createDirectory(shared.resolve("commands"))
+        val other = temp.newFolder("other").toPath().toRealPath().toString()
+        val spec = base(project).copy(shareHostOpencodeConfig = true)
+        val guest = SbxCli.guestBindPath(shared.toString())
+        for (mount in
+            listOf(
+                SbxExtraMount(other, guest),
+                SbxExtraMount(other, guest.substringBeforeLast("/")),
+                SbxExtraMount(other, "$guest/commands"),
+                SbxExtraMount(other, "$guest/../opencode/opencode.json"),
+                SbxExtraMount(commands.toString(), "/elsewhere"),
+                SbxExtraMount(shared.parent.toString(), "/elsewhere"),
+            )) {
+            val error =
+                org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                    SbxExposure.of(
+                        spec.copy(extraMounts = listOf(mount)),
+                        project,
+                        hostConfigDir = shared,
+                    )
+                }
+            assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("overlap"))
+        }
+        val sibling = SbxExtraMount(other, "$guest-backup")
+        val duplicate = SbxExtraMount(shared.toString(), shared.toString())
+        val exposure =
+            SbxExposure.of(
+                spec.copy(extraMounts = listOf(duplicate, sibling)),
+                project,
+                hostConfigDir = shared,
+            )
+        assertEquals(2, exposure.items.size)
+        assertEquals(1, exposure.items.count { "read-write" in it })
+        assertTrue(exposure.reviewMessage().contains("credentials"))
+    }
+
+    @Test
+    fun inventoryRechecksTheRealPathOfOtherBindsIncludingMissingDescendants() {
+        val shared = temp.newFolder("config").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val alias = other.resolveSibling("link")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, other) }.isSuccess,
+        )
+        val binds = listOf("$shared:ro", "$alias/commands")
+        assertTrue(SbxCli.hasReadOnlyWorkspace(binds, shared.toString()))
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, shared)
+        assertFalse(SbxCli.hasReadOnlyWorkspace(binds, shared.toString()))
+        Files.delete(alias)
+    }
+
+    @Test
     fun retargetingAnAliasChangesTheGrantEvenWithAnUnchangedMountList() {
         val project = temp.newFolder("project").toPath().toRealPath()
         val inside = Files.createDirectory(project.resolve("inside"))
@@ -83,12 +174,19 @@ class SbxExposureTest {
             Files.createSymbolicLink(alias, second)
             assertNotEquals(granted.fingerprint, exposure().fingerprint)
             val shared = spec.copy(extraMounts = emptyList(), shareHostOpencodeConfig = true)
-            fun configGrant() = SbxExposure.of(shared, project.toString(), hostConfigDir = alias)
+            // Even when it resolves outside, a config bind in the writable project is ambiguous.
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                SbxExposure.of(shared, project.toString(), hostConfigDir = alias)
+            }
+            val config = temp.root.toPath().toRealPath().resolve("opencode")
+            Files.createSymbolicLink(config, second)
+            fun configGrant() = SbxExposure.of(shared, project.toString(), hostConfigDir = config)
             val before = configGrant()
-            Files.delete(alias)
-            Files.createSymbolicLink(alias, first)
+            Files.delete(config)
+            Files.createSymbolicLink(config, first)
             assertNotEquals(before.fingerprint, configGrant().fingerprint)
-            Files.delete(first)
+            Files.delete(config)
+            Files.delete(second)
             org.junit.Assert.assertThrows(java.io.IOException::class.java) { exposure() }
         } finally {
             Files.deleteIfExists(alias)

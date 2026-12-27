@@ -301,6 +301,107 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun sharingRequiresOneReadOnlyConfigWorkspaceBeforeExec() {
+        val project = directory("project")
+        val shared =
+            Files.createDirectories(temp.root.toPath().resolve("home/.config/opencode"))
+                .toRealPath()
+        val name = SbxCli.sandboxName(project.toString())
+        val script = launcher(project)
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nshareHostOpencodeConfig: true\n",
+        )
+        for (mounts in
+            listOf(
+                emptyList(),
+                listOf(shared.toString()),
+                listOf("$shared:ro", shared.toString()),
+                listOf("$shared:ro", "$shared:ro"),
+                listOf("$shared:ro", "$shared/commands"),
+                listOf("$shared:ro", shared.parent.toString()),
+            )) {
+            val paths = com.google.gson.Gson().toJson(listOf(project.toString()) + mounts)
+            runLauncher(
+                script,
+                project,
+                "--cli",
+                expectedExit = 1,
+                lsJson = """[{"name":"$name","workspaces":$paths,"extra":["$shared:ro"]}]""",
+            )
+            assertTrue(launcherOutput(), launcherOutput().contains("read-only"))
+            assertTrue(launcherOutput(), launcherOutput().contains("--recreate"))
+        }
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/exec.args")))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+    }
+
+    @Test
+    fun sharedConfigIsCheckedAfterCreateEvenForAcp() {
+        val project = directory("project")
+        val shared =
+            Files.createDirectories(temp.root.toPath().resolve("home/.config/opencode"))
+                .toRealPath()
+        val name = SbxCli.sandboxName(project.toString())
+        val script = launcher(project)
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nshareHostOpencodeConfig: true\npersistSandboxSessions: false\n",
+        )
+        val input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"
+        fun run(config: String, expected: Int) {
+            Files.deleteIfExists(temp.root.toPath().resolve("log/create.args"))
+            runLauncher(
+                script,
+                project,
+                "acp",
+                expectedExit = expected,
+                createExit = 0,
+                lsJson = "[]",
+                afterCreate = """[{"name":"$name","workspaces":["$project","$config"]}]""",
+                acpInput = input,
+                mergeErrorStream = false,
+            )
+        }
+        run(shared.toString(), 1)
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/exec.args")))
+        assertEquals("", launcherOutput())
+        run("$shared:ro", 37)
+        assertEquals(input, Files.readString(temp.root.toPath().resolve("log/acp-input")))
+        assertEquals(
+            shared.parent.toString(),
+            Files.readString(temp.root.toPath().resolve("log/config-home")),
+        )
+    }
+
+    @Test
+    fun sharedConfigCannotBeHiddenByAnotherMountOrLinkedOverDuringRecreate() {
+        val project = directory("project")
+        val shared =
+            Files.createDirectories(temp.root.toPath().resolve("home/.config/opencode"))
+                .toRealPath()
+        val extra = directory("extra")
+        val script = launcher(project)
+        for (guest in
+            listOf(
+                shared.toString(),
+                "${shared.parent}",
+                "$shared/commands",
+                "${shared.parent}/x/../opencode",
+            )) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                "canonicalDirectory: ./\nshareHostOpencodeConfig: true\nextraMounts:\n  - host: $extra\n    sandbox: $guest\n",
+            )
+            runLauncher(script, project, "--recreate", expectedExit = 1, owned = true)
+            assertTrue(launcherOutput(), launcherOutput().contains("overlap"))
+        }
+        for (command in listOf("create", "exec", "rm")) assertFalse(
+            Files.exists(temp.root.toPath().resolve("log/$command.args")),
+        )
+    }
+
+    @Test
     fun sharingDisabledDoesNotForwardConfigOrAuthEnvironment() {
         val project = directory("project")
         Files.writeString(
@@ -328,7 +429,14 @@ class SbxLauncherTest {
             project.resolve("opencode-sbx.yaml"),
             "canonicalDirectory: ./\nshareHostOpencodeConfig: true\n",
         )
-        runLauncher(launcher(project), project, serve = true)
+        val name = SbxCli.sandboxName(project.toString())
+        runLauncher(
+            launcher(project),
+            project,
+            serve = true,
+            lsJson =
+                """[{"name":"$name","workspaces":["$project","${home.resolve(".config/opencode")}:ro"]}]""",
+        )
         val forwarded = Files.readString(temp.root.toPath().resolve("log/auth-content"))
         assertEquals("", forwarded)
     }
@@ -989,6 +1097,53 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun launcherOnlyAcceptsAnUnambiguousDirectWorkspaceInTheNamedRow() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val name = SbxCli.sandboxName(project.toString())
+        val script = launcher(project)
+        for (entry in
+            listOf(
+                """"metadata":["$project"],"workspaces":["/other"]""",
+                """"workspaces":["/other"],"nested":{"workspaces":["$project"]}""",
+                """"workspaces":[["$project"]]""",
+                """"workspaces":["$project",null]""",
+                """"workspaces":["$project","$project:ro"]""",
+                """"workspaces":["$project"]},{"name":"$name","workspaces":["/other"]""",
+            )) {
+            val inventory = """[{"name":"$name",$entry}]"""
+            for (mode in listOf("--rm", "--recreate", "--cli")) runLauncher(
+                script,
+                project,
+                mode,
+                expectedExit = 1,
+                lsJson = inventory,
+            )
+        }
+        for (command in listOf("create", "exec", "rm")) assertFalse(
+            Files.exists(temp.root.toPath().resolve("log/$command.args")),
+        )
+    }
+
+    @Test
+    fun launcherAcceptsPrettyPrintedGoWorkspaceStringsWithPunctuation() {
+        val project = directory("project \"A&B\" <works> ☃")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val name = SbxCli.sandboxName(project.toString())
+        val encoded = com.google.gson.Gson().toJson(project.toString())
+        val inventory =
+            """
+            [{"name":"$name", "workspaces": [
+              "/other", $encoded
+            ]}]
+        """
+                .trimIndent()
+        val args =
+            runLauncher(launcher(project), project, "--cli", serve = true, lsJson = inventory)
+        assertTrue(args.contains(project.toString()))
+    }
+
+    @Test
     fun recreateDoesNotRemoveUnownedNameMatch() {
         val project = directory("project")
         Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
@@ -1181,7 +1336,7 @@ class SbxLauncherTest {
             extraMounts: []
             shareHostOpencodeConfig: false
             openCodeVersion: 1.x
-            enableIntellijMcp: true
+            enableIntellijMcp: false
             protectSandboxFiles: true
             persistSandboxSessions: true
             """
@@ -1203,6 +1358,19 @@ class SbxLauncherTest {
         runLauncher(launcher(project), project, "--web", serve = true, cliHealth = true)
         assertEquals(
             listOf("http://127.0.0.1:49123/global/health", "http://127.0.0.1:49123/api/info"),
+            Files.readAllLines(temp.root.toPath().resolve("log/health-paths")),
+        )
+    }
+
+    @Test
+    fun webHealthRequiresACompleteResponseWithTopLevelIdentityFields() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        runLauncher(launcher(project), project, "--web", serve = true, misleadingHealth = true)
+        assertEquals(
+            listOf("global/health", "api/info", "api/status", "api/health").map {
+                "http://127.0.0.1:49123/$it"
+            },
             Files.readAllLines(temp.root.toPath().resolve("log/health-paths")),
         )
     }
@@ -1492,6 +1660,7 @@ class SbxLauncherTest {
         serverPassword: String? = "launcher-test-only",
         cliPassword: String? = null,
         lsJson: String? = null,
+        afterCreate: String? = null,
         mergeErrorStream: Boolean = true,
         createExit: Int = 37,
         removeExit: Int = 0,
@@ -1499,6 +1668,7 @@ class SbxLauncherTest {
         guestVersion: String = "",
         acpInput: String? = null,
         cliHealth: Boolean = false,
+        misleadingHealth: Boolean = false,
         portsJson: String =
             """[{"host_ip":"127.0.0.1","host_port":49123,"sandbox_port":4096,"protocol":"tcp4"}]""",
     ): List<String> {
@@ -1531,7 +1701,9 @@ class SbxLauncherTest {
                     fi
                     exit 0 ;;
                   ls)
-                    if [[ -n "${'$'}OCWP_TEST_LS" ]]; then
+                    if [[ -n "${'$'}OCWP_TEST_AFTER_CREATE" && -e "${'$'}OCWP_TEST_LOG/create.args" ]]; then
+                      printf '%s\n' "${'$'}OCWP_TEST_AFTER_CREATE"
+                    elif [[ -n "${'$'}OCWP_TEST_LS" ]]; then
                       printf '%s\n' "${'$'}OCWP_TEST_LS"
                     elif [[ "${'$'}OCWP_TEST_SERVE" == true ]]; then
                       printf '{"sandboxes":[{"name":"%s","workspaces":["%s"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE"
@@ -1586,7 +1758,14 @@ class SbxLauncherTest {
                     done
                     url="${'$'}{!#}"
                     echo "${'$'}url" >> "${'$'}OCWP_TEST_LOG/health-paths"
-                    if [[ "${'$'}OCWP_TEST_CLI_HEALTH" == true ]]; then
+                    if [[ "${'$'}OCWP_TEST_MISLEADING_HEALTH" == true ]]; then
+                      case "${'$'}url" in
+                        */global/health) echo '{"metadata":{"healthy":true}}'; exit 0 ;;
+                        */api/info) echo '{"pid":123,"nested":{"version":"2.6.7"}}'; exit 0 ;;
+                        */api/status) echo '{"pid":123,"version":"2.6.7",}'; exit 0 ;;
+                        */api/health) echo '{"healthy":true}' ;;
+                      esac
+                    elif [[ "${'$'}OCWP_TEST_CLI_HEALTH" == true ]]; then
                       if [[ "${'$'}url" == */api/info ]]; then
                         echo '{"pid":123,"version":"2.0.12"}'
                       else
@@ -1637,7 +1816,9 @@ class SbxLauncherTest {
                                 "OCWP_TEST_GUEST_VERSION" to guestVersion,
                                 "OCWP_TEST_ACP" to (acpInput != null).toString(),
                                 "OCWP_TEST_CLI_HEALTH" to cliHealth.toString(),
+                                "OCWP_TEST_MISLEADING_HEALTH" to misleadingHealth.toString(),
                                 "OCWP_TEST_PORTS" to portsJson,
+                                "OCWP_TEST_AFTER_CREATE" to afterCreate.orEmpty(),
                                 "OCWP_TEST_LS" to
                                     (lsJson
                                         ?: if (owned) {

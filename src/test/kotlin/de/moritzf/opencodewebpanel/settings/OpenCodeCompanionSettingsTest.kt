@@ -6,7 +6,6 @@ import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
-import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetupStatus
@@ -174,9 +173,7 @@ class OpenCodeCompanionSettingsTest {
         stream: String? = "http://127.0.0.1:64342/stream",
     ) =
         OpenCodeHostMcpSetupStatus(
-            IntellijMcpServerStartupStatus(
-                IntellijMcpServerStartupState.ENABLED,
-                "running",
+            IntellijMcpServerStartupStatus.running(
                 sseUrl = "http://127.0.0.1:64342/sse",
                 streamUrl = stream,
             ),

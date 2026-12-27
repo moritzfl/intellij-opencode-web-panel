@@ -83,7 +83,12 @@ internal data class SbxApplyPreview(
             if (!newSpec.useSandbox)
                 return SbxApplyPreview(directory, runtimeLabel(newSpec), changes, historyNote)
             if (oldSpec.enableIntellijMcp != newSpec.enableIntellijMcp) {
-                changes += SbxApplyChange("IntelliJ MCP overlay", SbxApplyEffect.RESTART)
+                changes +=
+                    SbxApplyChange(
+                        if (newSpec.enableIntellijMcp) "Enable IntelliJ MCP access"
+                        else "Disable IntelliJ MCP access",
+                        SbxApplyEffect.RESTART,
+                    )
             }
             if (oldSpec.workingDirectory != newSpec.workingDirectory) {
                 changes += SbxApplyChange("OpenCode working directory", SbxApplyEffect.RESTART)

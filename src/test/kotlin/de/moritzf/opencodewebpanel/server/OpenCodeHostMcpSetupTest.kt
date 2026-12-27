@@ -192,6 +192,36 @@ class OpenCodeHostMcpSetupTest {
     }
 
     @Test
+    fun rejectLenientJsonEvenWhenTheEndpointLooksCurrent() {
+        val valid = """{"mcp":{"idea":$remote}}"""
+        val invalid =
+            listOf(
+                """{mcp:{idea:$remote}}""",
+                """{'mcp':{'idea':$remote}}""",
+                valid.replace("\"remote\"", "remote"),
+                "$valid /* unterminated",
+                """{"mcp":{"idea":$remote},"extra":tr/* comment */ue}""",
+                """{"mcp":{"idea":$remote},"extra":{,}}""",
+                """{"mcp":{"idea":$remote},"extra":[,]}""",
+            )
+        for (text in invalid) {
+            val setup = OpenCodeHostMcpSetup.evaluate(server, listOf(text))
+            for (version in listOf("1.18.0", "1.19.6", "2.6.7")) {
+                assertEquals(
+                    text,
+                    OpenCodeHostMcpEntryState.INVALID,
+                    setup.forHostVersion(version).entry,
+                )
+            }
+        }
+        val commented = """{"mcp":{/* remote */"idea":$remote,},"extra":[true, /* trailing */],}"""
+        assertEquals(
+            OpenCodeHostMcpEntryState.CURRENT,
+            OpenCodeHostMcpSetup.evaluate(server, listOf(commented)).entry,
+        )
+    }
+
+    @Test
     fun onlyKnownLegacyCliCanUseAnSseOnlyIde() {
         val sse = "http://127.0.0.1:64342/sse"
         val setup =
@@ -233,6 +263,7 @@ class OpenCodeHostMcpSetupTest {
             listOf(
                 "https://example.com/stream",
                 "http://127.0.0.1:0/stream",
+                "http://localhost:/stream",
                 "http://localhost:65536/stream",
                 "http://user@localhost:64342/stream",
                 "$url?token=example",
@@ -240,15 +271,16 @@ class OpenCodeHostMcpSetupTest {
                 "http://localhost:64342//stream",
             )) {
             assertNull(bad, OpenCodeHostMcpSetup.parseEndpoint(bad))
-            assertNull(OpenCodeHostMcpSetup.evaluate(status(stream = bad), emptyList()).endpoint)
+            assertNull(
+                OpenCodeHostMcpSetup.evaluate(status(stream = bad, sse = null), emptyList())
+                    .endpoint,
+            )
+            val fallback = OpenCodeHostMcpSetup.evaluate(status(stream = bad), emptyList())
+            assertNull(fallback.forHostVersion("2.6.7").endpoint)
+            assertEquals("http://127.0.0.1:64342/sse", fallback.forHostVersion("1.18.0").endpoint)
         }
     }
 
     private fun status(stream: String? = null, sse: String? = "http://127.0.0.1:64342/sse") =
-        IntellijMcpServerStartupStatus(
-            IntellijMcpServerStartupState.ENABLED,
-            "running",
-            sseUrl = sse,
-            streamUrl = stream,
-        )
+        IntellijMcpServerStartupStatus.running(streamUrl = stream, sseUrl = sse)
 }

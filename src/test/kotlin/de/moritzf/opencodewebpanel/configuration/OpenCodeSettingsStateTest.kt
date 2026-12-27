@@ -42,7 +42,7 @@ class OpenCodeSettingsStateTest {
     fun sbxShareAndKitsDefaultEmpty() {
         val settings = OpenCodeSettingsState()
         assertFalse(settings.sbxShareHostOpencodeConfig)
-        assertTrue(settings.sbxEnableIntellijMcp)
+        assertFalse(settings.sbxEnableIntellijMcp)
         assertEquals("", settings.sbxExtraWorkspaces)
         assertEquals("", settings.sbxExtraKits)
     }

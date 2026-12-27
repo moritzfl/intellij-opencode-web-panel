@@ -66,11 +66,7 @@ class OpenCodeHostMcpSetupViewTest {
 
     private fun setup(entry: OpenCodeHostMcpEntryState) =
         OpenCodeHostMcpSetupStatus(
-            IntellijMcpServerStartupStatus(
-                IntellijMcpServerStartupState.ENABLED,
-                "running",
-                sseUrl = "http://127.0.0.1:64342/sse",
-            ),
+            IntellijMcpServerStartupStatus.running(sseUrl = "http://127.0.0.1:64342/sse"),
             entry,
             "http://127.0.0.1:64342/sse",
         )

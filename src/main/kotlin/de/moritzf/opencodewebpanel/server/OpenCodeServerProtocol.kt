@@ -1767,18 +1767,23 @@ internal object OpenCodeServerProtocol {
 
     /** Accept only loopback URLs so a misbehaving binary cannot redirect auth traffic. */
     fun isLoopbackServerUrl(serverUrl: String): Boolean {
-        return try {
-            val uri = URI(serverUrl)
-            val scheme = uri.scheme?.lowercase()
-            if (scheme != "http" && scheme != "https") return false
-            isLoopbackHost(uri.host ?: return false) &&
-                uri.port in 1..65535 &&
-                uri.rawUserInfo == null &&
-                (uri.rawPath.isEmpty() || uri.rawPath == "/") &&
-                uri.rawQuery == null &&
-                uri.rawFragment == null
-        } catch (_: Exception) {
-            false
+        val uri = loopbackHttpUri(serverUrl) ?: return false
+        return uri.port in 1..65535 && (uri.rawPath.isEmpty() || uri.rawPath == "/")
+    }
+
+    /** MCP config can use a default port; listeners must additionally require an explicit one. */
+    internal fun loopbackHttpUri(raw: String): URI? {
+        val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (!isLoopbackHost(uri.host ?: return null)) return null
+        return uri.takeIf {
+            it.rawUserInfo == null &&
+                it.rawQuery == null &&
+                it.rawFragment == null &&
+                !it.rawPath.startsWith("//") &&
+                !it.rawAuthority.endsWith(':') &&
+                (it.port == -1 || it.port in 1..65535)
         }
     }
 

@@ -62,7 +62,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
 import de.moritzf.opencodewebpanel.features.OpenCodeTraceLink
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
-import de.moritzf.opencodewebpanel.server.IntellijMcpTransport
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
@@ -87,6 +87,8 @@ import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
+import de.moritzf.opencodewebpanel.server.objectMember
+import de.moritzf.opencodewebpanel.server.stringMember
 import de.moritzf.opencodewebpanel.settings.OpenCodeCommandReviewDialog
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
@@ -252,11 +254,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             System.getProperty("openCode.sbxJcefTests") == "true",
         )
         IntellijMcpTransportLiveTest().withMcpServer { status ->
-            assumeTrue("Sandbox MCP requires Streamable HTTP", status.streamUrl != null)
-            assertEquals(
-                IntellijMcpTransport.STREAMABLE_HTTP,
-                status.transportFor(SbxOpenCodeVersion.V2),
-            )
+            val endpoint = status.endpointFor(SbxOpenCodeVersion.V2)
+            assumeTrue("Sandbox MCP requires Streamable HTTP", endpoint != null)
+            assertEquals("/stream", endpoint!!.rawPath)
             smoke(
                 sandbox = true,
                 intellijMcp = true,
@@ -412,6 +412,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
         val guestPort = 41237
         val name = SbxCli.sandboxName(root.toString())
+        var ideTarget: String? = null
         val node = System.getenv("OPENCODE_NAVIGATION_SBX_NODE")
         val guestNode =
             if (sandbox && !node.isNullOrBlank()) {
@@ -478,9 +479,30 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 commands.resolve("team/global.ocwp.json"),
                 """{"contexts":["tools"]}""",
             )
+            val sharedMcp =
+                if (config == sharedFixtureConfig) {
+                    // Disabled endpoints exercise the guest's own schema migration without traffic.
+                    Files.writeString(config.resolve("fixture-header.txt"), "shared fixture")
+                    Files.writeString(
+                        workspace.resolve(".opencode/opencode.jsonc"),
+                        """{"mcp":{"servers":{"custom":{"type":"remote","url":"https://example.invalid/project","disabled":true}}}}""",
+                    )
+                    Files.writeString(
+                        config.resolve("opencode.json"),
+                        """
+                        {"mcp":{
+                          "flat":{"type":"remote","url":"http://localhost:9001/mcp","enabled":false},
+                          "custom":{"type":"remote","url":"http://localhost:9004/mcp","enabled":false,"headers":{"X-Old":"old"}},
+                          "servers":{"docs":{"type":"remote","url":"http://localhost:9002/mcp","disabled":true,"headers":{"X-Old":"old"}}}
+                        }}
+                        """
+                            .trimIndent(),
+                    )
+                    ""","mcp":{"servers":{"docs":{"type":"remote","url":"http://localhost:9003/mcp","disabled":true,"headers":{"X-New":"{file:./fixture-header.txt}"}}}}"""
+                } else ""
             Files.writeString(
                 config.resolve("opencode.jsonc"),
-                """{"commands":{"from-config":{"template":"JSON COMMAND FIXTURE"}}}""",
+                """{"commands":{"from-config":{"template":"JSON COMMAND FIXTURE"}}$sharedMcp}""",
             )
         }
         if (liveModel == null) {
@@ -665,10 +687,26 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             if (sharedFixtureConfig != null) {
                 check(sandbox && withApprovedCommand)
                 addGlobalCommands(sharedFixtureConfig)
+            }
+            if (sharedFixtureConfig != null || intellijMcp) {
                 val spec = checkNotNull(SbxLaunchSpec.load(root.toString()))
                 val exposure = SbxExposure.of(spec, root.toString())
-                val path = SbxCli.posixPath(sharedFixtureConfig.toString())
-                assertEquals(listOf("Host OpenCode config shared read-only: $path"), exposure.items)
+                if (intellijMcp) {
+                    val endpoint =
+                        checkNotNull(
+                            IntellijMcpServerStartup.currentStatus()
+                                .endpointFor(spec.openCodeVersion),
+                        )
+                    assertTrue(exposure.items.single().startsWith("IntelliJ MCP:"))
+                    assertTrue(exposure.items.single().contains("localhost:${endpoint.port} "))
+                    ideTarget = "localhost:${endpoint.port}"
+                } else {
+                    val path = SbxCli.posixPath(checkNotNull(sharedFixtureConfig).toString())
+                    assertEquals(
+                        listOf("Host OpenCode config shared read-only: $path"),
+                        exposure.items,
+                    )
+                }
                 SbxSandboxRecordStore.getInstance()
                     .acknowledgeExposure(root.toString(), exposure.fingerprint)
             }
@@ -861,7 +899,40 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     model = guestModel
                     assertEquals(guestPort, modelPort(guestModel))
                 }
+                if (sharedFixtureConfig != null) {
+                    val directory = URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
+                    val entries =
+                        api(connection, "/api/config?location[directory]=$directory").asJsonArray
+                    fun effective(name: String): JsonObject =
+                        entries
+                            .mapNotNull {
+                                it.asJsonObject
+                                    .objectMember("info")
+                                    ?.objectMember("mcp")
+                                    ?.objectMember("servers")
+                                    ?.objectMember(name)
+                            }
+                            .last()
+                    val flat = effective("flat")
+                    val docs = effective("docs")
+                    assertEquals("http://host.docker.internal:9001/mcp", flat.stringMember("url"))
+                    assertEquals("http://host.docker.internal:9003/mcp", docs.stringMember("url"))
+                    assertTrue(flat.get("disabled").asBoolean && docs.get("disabled").asBoolean)
+                    assertEquals(setOf("X-New"), docs.getAsJsonObject("headers").keySet())
+                    val custom = effective("custom")
+                    assertEquals("https://example.invalid/project", custom.stringMember("url"))
+                    assertFalse(custom.has("headers"))
+                    assertEquals(
+                        "shared fixture",
+                        docs.getAsJsonObject("headers").stringMember("X-New"),
+                    )
+                }
                 if (intellijMcp) {
+                    assertEquals(
+                        1,
+                        sandboxMcpRules(checkNotNull(sbx), root, name, checkNotNull(ideTarget))
+                            .size,
+                    )
                     val directory = URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
                     OpenCodeJcefTestHelper.awaitCondition(
                         "guest IntelliJ MCP connected after tools/list",
@@ -2179,13 +2250,24 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 if (!it.waitFor(3, TimeUnit.SECONDS)) it.destroyForcibly()
             }
             if (sbx != null) {
-                if (sharedFixtureConfig != null)
+                if (sharedFixtureConfig != null || intellijMcp)
                     SbxSandboxRecordStore.getInstance().acknowledgeExposure(root.toString(), "")
                 val owned = SbxSandboxRecordStore.getInstance().recordFor(root.toString())
                 val existing = sandboxInventory(sbx, root).singleOrNull { it.name == name }
                 if (existing != null) {
                     check(owned?.matches(existing) == true) {
                         "Refusing to remove a sandbox not owned by the fixture"
+                    }
+                    // Removing the VM also removes its rules. Verify Stop independently first.
+                    ideTarget?.let { target ->
+                        runCatching {
+                            check(sandboxMcpRules(sbx, root, name, target).isEmpty())
+                            println("Sandbox IntelliJ MCP network rule removed before VM deletion")
+                        }
+                            .onFailure {
+                                cleanupFailures +=
+                                    "Sandbox MCP rule cleanup failed before VM deletion"
+                            }
                     }
                     val removed =
                         SbxProcessRunner.run(
@@ -2558,6 +2640,26 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             assertEquals(it.output, 0, it.exitCode)
             SbxCli.parseLsJson(it.stdout)
         }
+
+    private fun sandboxMcpRules(
+        sbx: String,
+        root: Path,
+        name: String,
+        target: String,
+    ): List<String> {
+        val result =
+            SbxProcessRunner.run(SbxCli.buildPolicyLsCommand(sbx, name), emptyMap(), 30_000, root)
+        assertEquals("Read disposable VM policy", 0, result.exitCode)
+        return JsonParser.parseString(result.stdout)
+            .asJsonObject
+            .getAsJsonArray("rules")
+            .map { it.asJsonObject }
+            .filter { rule ->
+                rule.get("scope")?.asString == "sandbox:$name" &&
+                    rule.getAsJsonArray("resources")?.any { it.asString == target } == true
+            }
+            .map { it.get("id").asString }
+    }
 
     private fun modelConfig(v2: Boolean, port: Int, legacyProvider: Boolean = false): String {
         val url = "http://127.0.0.1:$port/v1"

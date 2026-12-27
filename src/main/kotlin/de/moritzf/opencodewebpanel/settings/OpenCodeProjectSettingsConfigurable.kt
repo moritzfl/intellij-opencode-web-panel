@@ -624,7 +624,7 @@ private constructor(
             row {
                 cell(sbxShareHostConfigCheckBox)
                     .comment(
-                        "The sandbox can read config files, plugins and any credentials in them. It cannot read auth.json. Sign in inside the sandbox or use sbx secret. Changing this requires a new sandbox.",
+                        "The sandbox can read the entire config folder, including plugins and embedded credentials. Sign in separately in the sandbox or use sbx secret. Changing this requires a new sandbox.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
@@ -645,7 +645,8 @@ private constructor(
             row {
                 cell(sbxEnableIntellijMcpCheckBox)
                     .comment(
-                        "Restarts OpenCode. OpenCode 2.x uses Streamable HTTP (IDE 261+); 1.x also supports legacy SSE. The standalone launcher (opencode-sbx.sh) runs without it.",
+                        "Restarts OpenCode. Review the IDE port before the sandbox connects. " +
+                            "All processes in this sandbox can use the IDE’s exposed tools. Existing Docker rules stay in place.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
@@ -967,8 +968,7 @@ private constructor(
                     else -> preview.message()
                 } +
                     if (exposureUnacknowledged) {
-                        "\n\nThe sandbox gets access beyond the project:\n" +
-                            prepared.exposure.items.joinToString("\n") { "• $it" }
+                        "\n\n" + prepared.exposure.reviewMessage()
                     } else {
                         ""
                     }
@@ -982,7 +982,7 @@ private constructor(
                     else -> "Allow Sandbox Access" to "Allow and Apply"
                 }
             val confirmed =
-                if (plan.recreate) {
+                if (plan.recreate || exposureUnacknowledged) {
                     Messages.showDialog(
                         project,
                         message,
@@ -1136,6 +1136,7 @@ private constructor(
         resetSandboxButton.addActionListener { resetThisProjectSandbox() }
         // Selecting 2.x deselects 1.x before 2.x reads as selected; update on both events.
         sbxOpenCodeV1RadioButton.addItemListener { updateSandboxControls() }
+        sbxEnableIntellijMcpCheckBox.addItemListener { updateIntellijMcpCompatibility() }
         sbxOpenCodeV2RadioButton.addItemListener {
             updateSandboxControls()
             if (!hydrating && sbxRuntimeRadioButton.isSelected) customCommands.updateFolder()
@@ -1489,7 +1490,7 @@ private constructor(
         val image = spec?.openCodeImage ?: SbxCli.LATEST_IMAGE
         sbxOpenCodeImageModel.selectedItem = image
         sbxOpenCodeImageComboBox.editor.item = image
-        sbxEnableIntellijMcpCheckBox.isSelected = spec?.enableIntellijMcp ?: true
+        sbxEnableIntellijMcpCheckBox.isSelected = spec?.enableIntellijMcp == true
         sbxProtectSandboxFilesCheckBox.isSelected = spec?.protectSandboxFiles ?: true
         sbxPersistSandboxSessionsCheckBox.isSelected = spec?.persistSandboxSessions ?: true
         loadPortIntoUi(spec)
@@ -1942,12 +1943,14 @@ private constructor(
             sbxRuntimeRadioButton.isSelected &&
                 sbxOpenCodeV2RadioButton.isSelected &&
                 ideBaselineVersion() < 261
-        sbxEnableIntellijMcpCheckBox.isEnabled = !unsupported
+        // A shared YAML file may have been written on a newer IDE. Allow clearing its opt-in.
+        sbxEnableIntellijMcpCheckBox.isEnabled =
+            !unsupported || sbxEnableIntellijMcpCheckBox.isSelected
         sbxIntellijMcpCompatibilityHint.isVisible = unsupported
         sbxIntellijMcpCompatibilityHint.text =
             if (unsupported) {
-                "OpenCode 2.x needs Streamable HTTP (IDE 261+). Select 1.x or upgrade the IDE; " +
-                    "starting continues without IntelliJ MCP tools."
+                "<html>OpenCode 2.x needs Streamable HTTP (IDE 261+).<br>" +
+                    "Choose 1.x or continue without IntelliJ MCP tools.</html>"
             } else {
                 ""
             }

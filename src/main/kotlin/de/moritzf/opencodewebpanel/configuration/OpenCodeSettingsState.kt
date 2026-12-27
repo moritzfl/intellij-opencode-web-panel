@@ -32,7 +32,7 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
     var sbxMemory: String = SbxSettingsValues.DEFAULT_MEMORY
     var sbxCpus: String = SbxSettingsValues.DEFAULT_CPUS
     var sbxShareHostOpencodeConfig: Boolean = false
-    var sbxEnableIntellijMcp: Boolean = true
+    var sbxEnableIntellijMcp: Boolean = false
     var sbxExtraWorkspaces: String = ""
     var sbxExtraKits: String = ""
     var proxyMode: String = OpenCodeProxyMode.IDE.name

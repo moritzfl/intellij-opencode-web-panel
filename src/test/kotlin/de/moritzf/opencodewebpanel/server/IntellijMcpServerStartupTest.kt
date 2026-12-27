@@ -77,8 +77,11 @@ class IntellijMcpServerStartupTest {
                 enabled = true,
                 service = FakeMcpService(true, "http://127.0.0.1:64342/sse"),
             )
-        assertEquals(IntellijMcpTransport.SSE, legacy.transportFor(SbxOpenCodeVersion.V1))
-        assertNull(legacy.transportFor(SbxOpenCodeVersion.V2))
+        assertEquals(
+            "http://127.0.0.1:64342/sse",
+            legacy.endpointFor(SbxOpenCodeVersion.V1).toString(),
+        )
+        assertNull(legacy.endpointFor(SbxOpenCodeVersion.V2))
 
         val current =
             IntellijMcpServerStartup.statusForRuntimeState(
@@ -86,24 +89,54 @@ class IntellijMcpServerStartupTest {
                 service =
                     FakeMcpService(
                         true,
-                        "http://127.0.0.1:64342/sse",
+                        "http://127.0.0.1:61777/sse",
                         "http://127.0.0.1:64342/stream",
                     ),
             )
-        assertEquals("http://127.0.0.1:64342/sse", current.sseUrl)
-        assertEquals("http://127.0.0.1:64342/stream", current.streamUrl)
-        assertEquals(
-            IntellijMcpTransport.STREAMABLE_HTTP,
-            current.transportFor(SbxOpenCodeVersion.V1),
-        )
-        assertEquals(
-            IntellijMcpTransport.STREAMABLE_HTTP,
-            current.transportFor(SbxOpenCodeVersion.V2),
-        )
+        for (version in SbxOpenCodeVersion.entries) {
+            val endpoint = current.endpointFor(version)
+            assertEquals("http://127.0.0.1:64342/stream", endpoint.toString())
+            assertEquals(64342, endpoint!!.port)
+        }
         assertEquals(
             "IntelliJ MCP server is running at http://127.0.0.1:64342/stream",
             current.message,
         )
+    }
+
+    @Test
+    fun requireTheAdvertisedTransportAndAnExplicitLoopbackPort() {
+        val valid = "http://127.0.0.1:64342/stream"
+        val displayOnly =
+            IntellijMcpServerStartupStatus(IntellijMcpServerStartupState.ENABLED, valid)
+        for (bad in
+            listOf(
+                "http://example.org:64342/stream",
+                "http://localhost:64342@outside.example/stream",
+                "http://localhost:0/stream",
+                "http://localhost:65536/stream",
+                "http://localhost/stream",
+                "http://localhost:64342/sse",
+                "http://localhost:64342/other",
+                "$valid?token=example",
+                "$valid#fragment",
+            )) {
+            val status =
+                IntellijMcpServerStartup.statusForRuntimeState(
+                    true,
+                    FakeMcpService(true, streamUrl = bad),
+                )
+            for (version in SbxOpenCodeVersion.entries) {
+                assertNull(bad, status.endpointFor(version))
+                assertNull(displayOnly.endpointFor(version))
+            }
+            assertFalse(status.message.contains(bad))
+        }
+        assertNull(IntellijMcpServerStartupStatus.running(sseUrl = valid).endpoint)
+        val sse = "http://[::1]:61777/sse"
+        val fallback = IntellijMcpServerStartupStatus.running("http://localhost/stream", sse)
+        assertEquals(sse, fallback.endpointFor(SbxOpenCodeVersion.V1).toString())
+        assertNull(fallback.endpointFor(SbxOpenCodeVersion.V2))
     }
 
     @Test

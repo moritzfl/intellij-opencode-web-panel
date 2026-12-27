@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.thisLogger
@@ -18,6 +20,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
@@ -142,6 +145,9 @@ internal class SbxOpenCodeServerBackend(
     },
     private val serverLogBuffer: OpenCodeServerLogBuffer = OpenCodeServerLogBuffer(),
     private val startProcess: (ProcessBuilder) -> Process = ProcessBuilder::start,
+    private val intellijMcpStatus: () -> IntellijMcpServerStartupStatus =
+        IntellijMcpServerStartup::currentStatus,
+    private val hostConfigDir: Path = SbxOpencodeConfigOverlay.hostConfigDir(),
 ) : OpenCodeServerBackend {
 
     override val backendId: String = "sbx:${SbxCli.sandboxName(canonicalDirectory)}"
@@ -197,6 +203,26 @@ internal class SbxOpenCodeServerBackend(
     private val globalEventStream = OpenCodeGlobalEventStream()
     private val processTerminator = OpenCodeProcessTerminator()
     private val startupProgress = OpenCodeStartupProgressTracker()
+    private val mcpNetwork =
+        SbxMcpNetworkAccess(
+            commandRunner,
+            { id -> recordStore().recordFor(canonicalDirectory)?.sandboxId == id },
+        ) { message ->
+            serverLogBuffer.append(message)
+            thisLogger().warn(message)
+            val app = ApplicationManager.getApplication()
+            if (!app.isDisposed && !app.isUnitTestMode) {
+                app.invokeLater {
+                    Notification(
+                            OpenCodeServerProtocol.NOTIFICATION_GROUP_ID,
+                            "Review sandbox access to IntelliJ MCP",
+                            message,
+                            NotificationType.WARNING,
+                        )
+                        .notify(null)
+                }
+            }
+        }
 
     override fun getStartupProgress(): OpenCodeStartupProgress? = startupProgress.snapshot()
 
@@ -403,8 +429,8 @@ internal class SbxOpenCodeServerBackend(
                     ?: "A Docker Sandboxes command failed. Check the recent output, then retry."
             SbxFailureKind.CANCELLED -> "Start was cancelled."
             SbxFailureKind.UNTRUSTED_PROJECT ->
-                "This project is not trusted, so its opencode-sbx.yaml is not used to create a Docker Sandbox. " +
-                    "Trust the project, or switch this project to the Host CLI runtime."
+                "Trust this project before creating a Docker Sandbox or granting it more access. " +
+                    "You can also switch to Host CLI in This Project."
             SbxFailureKind.EXPOSURE_UNCONFIRMED -> {
                 val items = synchronized(lock) { pendingExposure?.items }.orEmpty()
                 "opencode-sbx.yaml gives this sandbox access beyond the project:\n" +
@@ -413,9 +439,18 @@ internal class SbxOpenCodeServerBackend(
             }
             SbxFailureKind.RECREATE_REQUIRED -> {
                 val reasons = synchronized(lock) { pendingRecreateReasons }
-                "This sandbox was created with different settings than opencode-sbx.yaml:\n" +
-                    reasons.joinToString("\n") { "• $it" } +
-                    "\nRecreate the sandbox to apply them, or revert the file. Recreating drops VM-only data."
+                buildString {
+                    append("This sandbox differs from opencode-sbx.yaml:\n")
+                    append(reasons.joinToString("\n") { "• $it" })
+                    if (SbxCli.SHARED_CONFIG_REQUIRED in reasons) {
+                        append(
+                            "\nCheck the mounts in This Project and sbx ls --json before recreating.",
+                        )
+                    }
+                    append(
+                        "\nRecreate the sandbox to apply the settings, or revert the file. Recreating deletes VM-only data.",
+                    )
+                }
             }
         }
     }
@@ -428,15 +463,21 @@ internal class SbxOpenCodeServerBackend(
      * Records exactly the exposure shown by the failure card. Start recomputes the fingerprint on
      * its worker, so edits while the dialog is open require another acknowledgement.
      */
-    fun acknowledgeExposure(exposure: SbxExposure? = pendingExposure()) {
-        if (exposure == null) return
-        recordStore().acknowledgeExposure(canonicalDirectory, exposure.fingerprint)
+    fun acknowledgeExposure(exposure: SbxExposure? = pendingExposure()): Boolean =
         synchronized(lock) {
+            if (
+                exposure == null ||
+                    pendingExposure !== exposure ||
+                    lastFailure != SbxFailureKind.EXPOSURE_UNCONFIRMED ||
+                    lifecycleState != OpenCodeServerLifecycleState.FAILED ||
+                    disposed
+            )
+                return false
+            recordStore().acknowledgeExposure(canonicalDirectory, exposure.fingerprint)
             pendingExposure = null
-            if (lastFailure == SbxFailureKind.EXPOSURE_UNCONFIRMED)
-                lastFailure = SbxFailureKind.NONE
+            lastFailure = SbxFailureKind.NONE
+            true
         }
-    }
 
     fun startupStage(): String? = synchronized(lock) { startupStage }
 
@@ -802,6 +843,7 @@ internal class SbxOpenCodeServerBackend(
             lastFailure = SbxFailureKind.NONE
             lastFailureDetails = null
             lastForeignSandbox = null
+            pendingExposure = null
             pendingRecreateReasons = emptyList()
             val startId = ++startSequence
             startupProgress.begin(startId)
@@ -851,6 +893,20 @@ internal class SbxOpenCodeServerBackend(
                     if (!isCurrentStart(startId)) return@runOnLifecycle
                     stopOwnedServe(stopVm = false, expected = change?.target?.record)
                     if (!isCurrentStart(startId)) return@runOnLifecycle
+                    mcpNetwork.pendingCleanup?.let { warning ->
+                        // Do not boot a VM with the last launch's grant still open, even if the
+                        // saved settings now disable MCP. Cleanup has already run for this attempt.
+                        recordCommandFailure(
+                            SbxCommandFailure(
+                                "Remove previous IntelliJ MCP access",
+                                -1,
+                                warning,
+                                fromSbx = false,
+                            ),
+                        )
+                        finishStart(startId, success = false)
+                        return@runOnLifecycle
+                    }
                     if (
                         change?.action == SbxSandboxAction.RESET &&
                             !prepareSandboxReset(startId, checkNotNull(project), change.target)
@@ -1062,14 +1118,21 @@ internal class SbxOpenCodeServerBackend(
             val spec = sandboxSpecForChange(project, change?.target?.spec)
             val shareHostConfig = spec.shareHostOpencodeConfig
             val sharedConfigMount =
-                if (shareHostConfig) SbxOpencodeConfigOverlay.hostConfigShareMount() else null
+                if (shareHostConfig) SbxOpencodeConfigOverlay.hostConfigShareMount(hostConfigDir)
+                else null
+            if (shareHostConfig && sharedConfigMount == null) {
+                serverLogBuffer.append(
+                    "Skipping shared OpenCode config: $hostConfigDir is not a directory.",
+                    startId,
+                )
+            }
             val extraMounts =
                 existingExtraMounts(
                     SbxOpencodeConfigOverlay.withHostConfigShare(
                         checkSandboxInputs {
                             SbxCli.resolveExtraMounts(spec.extraMounts, canonicalDirectory)
                         },
-                        shareHostConfig,
+                        sharedConfigMount,
                     ),
                 )
             val protectMounts =
@@ -1220,6 +1283,26 @@ internal class SbxOpenCodeServerBackend(
                 )
             }
             if (!isCurrentStart(startId)) return
+            val sharedRoot = sharedConfigMount?.let { Path.of(it.hostPath) }
+            fun verifyShare(workspaces: List<String>): Boolean {
+                if (sharedRoot == null) return true
+                if (
+                    sharedConfigMount !in extraMounts ||
+                        !Files.isDirectory(sharedRoot) ||
+                        !SbxCli.hasReadOnlyWorkspace(workspaces, sharedRoot.toString())
+                ) {
+                    synchronized(lock) {
+                        pendingRecreateReasons = listOf(SbxCli.SHARED_CONFIG_REQUIRED)
+                    }
+                    fail(startId, SbxFailureKind.RECREATE_REQUIRED)
+                    return false
+                }
+                if (!gateSandboxProvisioning(startId, spec, project)) return false
+                checkOwnership(record)
+                return true
+            }
+            // Includes adopted VMs, and the actual inventory after a successful create.
+            if (!verifyShare(listedWorkspaces)) return
             if (spec.enableIntellijMcp && !waitForIntellijMcpServerIfNeeded(startId)) {
                 failStartIfCurrent(startId)
                 return
@@ -1247,16 +1330,16 @@ internal class SbxOpenCodeServerBackend(
                 )
             }
             val mcpStatus =
-                if (spec.enableIntellijMcp) IntellijMcpServerStartup.currentStatus() else null
-            val mcpPort = mcpStatus?.let { SbxCli.ideMcpLoopbackPort(it.message) }
-            val mcpTransport = mcpStatus?.transportFor(spec.openCodeVersion)
+                if (spec.enableIntellijMcp || sharedRoot != null) intellijMcpStatus() else null
+            val mcpEndpoint =
+                mcpStatus?.takeIf { spec.enableIntellijMcp }?.endpointFor(spec.openCodeVersion)
             if (
                 spec.enableIntellijMcp &&
                     mcpStatus?.state == IntellijMcpServerStartupState.ENABLED &&
-                    mcpTransport == null
+                    mcpEndpoint == null
             ) {
                 val requirement =
-                    if (spec.openCodeVersion == SbxOpenCodeVersion.V2) {
+                    if (mcpStatus.endpoint != null) {
                         "OpenCode 2.x requires Streamable HTTP (IDE 261+)."
                     } else {
                         "No usable IntelliJ MCP endpoint was found."
@@ -1268,31 +1351,47 @@ internal class SbxOpenCodeServerBackend(
                 startupProgress.output(startId, warning)
                 thisLogger().warn(warning)
             }
-            if (mcpPort != null && mcpTransport != null) {
-                if (!isCurrentStart(startId)) return
-                sandboxSpecForChange(project, spec)
+            fun verifyListener(endpoint: java.net.URI?) {
+                if (intellijMcpStatus().endpoint != endpoint)
+                    throw SbxCommandFailure(
+                        "Verify IntelliJ MCP",
+                        -1,
+                        "The IntelliJ MCP endpoint changed. Retry to review the current port.",
+                        fromSbx = false,
+                    )
+            }
+            fun approvedMcp(): Boolean {
+                if (!gateSandboxProvisioning(startId, spec, project) { checkNotNull(mcpStatus) })
+                    return false
                 checkOwnership(record)
-                requiredCommand(
-                    "Allow IntelliJ MCP connection",
-                    SbxCli.buildPolicyAllowCommand(sbx, name, "localhost:$mcpPort"),
-                    15_000L,
-                )
+                verifyListener(mcpEndpoint)
+                ProgressManager.checkCanceled()
+                return isCurrentStart(startId)
             }
-            val overlay =
-                SbxOpencodeConfigOverlay.buildContent(
-                    shareHostConfig = shareHostConfig,
-                    ideaMcpPort = if (mcpTransport == null) null else mcpPort,
-                    ideaMcpTransport = mcpTransport,
-                )
-            val extraEnv = linkedMapOf<String, String>()
-            if (overlay != null) {
-                extraEnv[SbxCli.CONFIG_OVERLAY_ENV] = overlay
-            }
-            // Only when the config directory is actually mounted; otherwise OpenCode would read an
-            // empty path instead of the sandbox agent's own config.
-            if (sharedConfigMount != null) {
-                extraEnv[SbxOpencodeConfigOverlay.XDG_CONFIG_HOME_ENV] =
-                    SbxCli.guestBindPath(Path.of(sharedConfigMount.hostPath).parent.toString())
+            if (mcpEndpoint != null) {
+                // sbx policy addresses a local VM by name. Check its ID again after waiting for
+                // the IDE and before granting access, including for previously adopted VMs.
+                if (!isCurrentStart(startId)) return
+                val inventory =
+                    parseSandboxList(
+                        requiredCommand(
+                            "Verify sandbox for IntelliJ MCP",
+                            SbxCli.buildLsCommand(sbx),
+                            15_000L,
+                        ),
+                    )
+                if (SbxCli.findOwnedSandbox(inventory, record)?.name != name) ownershipChanged()
+                if (!approvedMcp()) return
+                mcpNetwork.allow(sbx, name, record.sandboxId, mcpEndpoint.port) { command ->
+                    // Finish the bounded write so Stop can recover the ID even during cancellation.
+                    ProgressManager.getInstance().computeInNonCancelableSection<
+                        SbxCommandResult,
+                        RuntimeException,
+                    > {
+                        runStartupCommand("Allow IntelliJ MCP connection", command, 15_000L)
+                    }
+                }
+                if (!approvedMcp()) return
             }
             val hidden =
                 OpenCodeHostPaths.shadowedRoots(
@@ -1311,6 +1410,41 @@ internal class SbxOpenCodeServerBackend(
                     .toString()
             }
             val password = OpenCodePasswordStore.getInstance().ensurePasswordBlocking()
+            if (!isCurrentStart(startId)) return
+            // A serve from an earlier IDE session, superseded start, or host-side timeout can
+            // outlive its `sbx exec` client. It would hold 4096 or answer health with stale env.
+            sandboxSpecForChange(project, spec)
+            checkOwnership(record)
+            killLeftoverGuestServe(sbx, name)
+            if (!isCurrentStart(startId)) return
+            if (sharedRoot != null || mcpEndpoint != null) {
+                // Password retrieval and guest cleanup can take time. Check the VM before
+                // passing it any shared settings or the approved IDE endpoint.
+                val inventory =
+                    parseSandboxList(
+                        requiredCommand(
+                            "Verify sandbox before launch",
+                            SbxCli.buildLsCommand(sbx),
+                            15_000L,
+                        ),
+                    )
+                val current =
+                    SbxCli.findOwnedSandbox(inventory, record)?.takeIf { it.name == name }
+                        ?: ownershipChanged()
+                if (!verifyShare(current.workspaces)) return
+            }
+            val listener =
+                mcpEndpoint ?: if (sharedRoot != null) intellijMcpStatus().endpoint else null
+            val extraEnv =
+                SbxOpencodeConfigOverlay.environment(
+                    sharedRoot,
+                    mcpEndpoint,
+                    listener?.port,
+                    spec.openCodeVersion,
+                ) { message ->
+                    serverLogBuffer.append(message, startId)
+                    startupProgress.output(startId, message)
+                }
             val processBuilder =
                 ProcessBuilder(
                         SbxCli.buildExecServeCommand(
@@ -1325,14 +1459,14 @@ internal class SbxOpenCodeServerBackend(
             OpenCodeProcessLaunch.setServePassword(processBuilder.environment(), password)
             extraEnv.forEach { (key, value) -> processBuilder.environment()[key] = value }
             processBuilder.directory(java.io.File(canonicalDirectory))
-            if (!isCurrentStart(startId)) return
-            // A serve from an earlier IDE session, superseded start, or host-side timeout can
-            // outlive its `sbx exec` client. It would hold 4096 or answer health with stale env.
-            sandboxSpecForChange(project, spec)
-            checkOwnership(record)
-            killLeftoverGuestServe(sbx, name)
-            sandboxSpecForChange(project, spec)
-            checkOwnership(record)
+            if (mcpEndpoint != null) {
+                if (!approvedMcp()) return
+            } else {
+                sandboxSpecForChange(project, spec)
+                checkOwnership(record)
+                // An alias in the shared config must not forward a newly opened IDE port.
+                if (SbxCli.CONFIG_OVERLAY_ENV in extraEnv) verifyListener(listener)
+            }
             if (!isCurrentStart(startId)) return
             val process = startProcess(processBuilder)
             if (!setStartedProcess(startId, process, password, record.sandboxId)) {
@@ -1461,13 +1595,6 @@ internal class SbxOpenCodeServerBackend(
             }
             sandboxSpecForChange(project, spec)
             checkOwnership(record)
-            val sharedRoot =
-                sharedConfigMount
-                    ?.takeIf {
-                        it in extraMounts &&
-                            SbxCli.hasReadOnlyWorkspace(listedWorkspaces, it.hostPath)
-                    }
-                    ?.hostPath
             val target =
                 synchronized(lock) {
                     if (startId != startSequence) return
@@ -1522,7 +1649,7 @@ internal class SbxOpenCodeServerBackend(
                 checkOwnership(record)
                 if (updated != record) updateOwnership(record, updated)
                 serverUrl = healthyUrl
-                sharedConfigDirectory = sharedRoot
+                sharedConfigDirectory = sharedRoot?.toString()
                 shadowedRoots = hidden
                 serveDirectory = hostDirectory
                 serverVersion = resolved.version
@@ -1607,8 +1734,18 @@ internal class SbxOpenCodeServerBackend(
             )
         }
 
-    private fun unacknowledgedExposure(spec: SbxLaunchSpec): SbxExposure? {
-        val exposure = checkSandboxInputs { SbxExposure.of(spec, canonicalDirectory) }
+    private fun unacknowledgedExposure(
+        spec: SbxLaunchSpec,
+        mcpStatus: () -> IntellijMcpServerStartupStatus = intellijMcpStatus,
+    ): SbxExposure? {
+        val exposure = checkSandboxInputs {
+            SbxExposure.of(
+                spec,
+                canonicalDirectory,
+                hostConfigDir = hostConfigDir,
+                mcpStatus = mcpStatus,
+            )
+        }
         return exposure.takeUnless {
             recordStore().isExposureAcknowledged(canonicalDirectory, it.fingerprint)
         }
@@ -1619,17 +1756,25 @@ internal class SbxOpenCodeServerBackend(
         startId: Long,
         spec: SbxLaunchSpec,
         project: Project?,
+        mcpStatus: () -> IntellijMcpServerStartupStatus = intellijMcpStatus,
     ): Boolean {
         if (!isCurrentStart(startId)) return false
         if (!trustCheck(project, canonicalDirectory)) {
             fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
             return false
         }
-        val exposure = unacknowledgedExposure(spec)
+        val exposure = unacknowledgedExposure(spec, mcpStatus)
         sandboxSpecForChange(project, spec)
         if (!isCurrentStart(startId)) return false
+        if (!trustCheck(project, canonicalDirectory)) {
+            fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
+            return false
+        }
         if (exposure != null) {
-            synchronized(lock) { pendingExposure = exposure }
+            synchronized(lock) {
+                if (startId != startSequence) return false
+                pendingExposure = exposure
+            }
             fail(startId, SbxFailureKind.EXPOSURE_UNCONFIRMED)
             return false
         }
@@ -1919,7 +2064,7 @@ internal class SbxOpenCodeServerBackend(
             ?: throw SbxCommandFailure(
                 "Read sandbox list",
                 result.exitCode,
-                "Could not verify sandbox ownership. Check the names and IDs in sbx ls --json, then retry.",
+                "Could not verify sandbox ownership. Check the names, IDs and workspaces in sbx ls --json, then retry.",
             )
 
     private fun startSandboxDaemon(sbx: String) {
@@ -2093,7 +2238,7 @@ internal class SbxOpenCodeServerBackend(
 
     private fun waitForIntellijMcpServerIfNeeded(startId: Long): Boolean {
         val settings = OpenCodeSettingsState.getInstance()
-        val initialStatus = IntellijMcpServerStartup.currentStatus()
+        val initialStatus = intellijMcpStatus()
         if (
             !IntellijMcpServerStartup.shouldWaitFor(
                 initialStatus,
@@ -2107,7 +2252,7 @@ internal class SbxOpenCodeServerBackend(
             IntellijMcpServerStartup.waitUntilReady(
                 stillWaiting = {
                     IntellijMcpServerStartup.shouldWaitFor(
-                        IntellijMcpServerStartup.currentStatus(),
+                        intellijMcpStatus(),
                         OpenCodeSettingsState.getInstance().waitForIntellijMcpServer,
                     )
                 },
@@ -2207,7 +2352,12 @@ internal class SbxOpenCodeServerBackend(
     private fun stopOwnedServe(stopVm: Boolean, expected: SbxSandboxRecord? = null): Boolean {
         var ok = true
         ProgressManager.getInstance().executeNonCancelableSection {
-            ok = stopOwnedServeNow(stopVm, expected)
+            try {
+                ok = stopOwnedServeNow(stopVm, expected)
+            } finally {
+                // A failed launch can own a rule before it has a serve process or an origin.
+                mcpNetwork.release()
+            }
         }
         return ok
     }

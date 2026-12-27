@@ -293,10 +293,38 @@ class SbxCliTest {
         assertTrue(
             SbxCli.hasReadOnlyWorkspace(listOf("C:/Users/me/config:ro"), "C:\\Users\\me\\config"),
         )
+        assertFalse(
+            SbxCli.hasReadOnlyWorkspace(
+                listOf("C:/Users/me/config:ro", "/c/Users/me/config/plugins"),
+                "C:\\Users\\me\\config",
+            ),
+        )
         assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("/workspace", root), root))
         assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", root), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "$root:ro"), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "$root/commands"), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "/home/user/.config"), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "$root:rw"), root))
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "relative/path"), root))
+        assertTrue(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "$root-backup"), root))
         assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root/sub:ro"), root))
         assertFalse(SbxCli.hasReadOnlyWorkspace(emptyList(), root))
+    }
+
+    @Test
+    fun incompleteWorkspaceArraysCannotVerifySandboxMounts() {
+        for (invalid in
+            listOf(
+                """["/project","/cfg:ro",null]""",
+                """["/project","/cfg:ro",{}]""",
+                """["/project","/cfg:ro",""]""",
+                """["/project","/cfg:ro",]""",
+                """["/project","/cfg:ro",["/other"]]""",
+                """"/cfg:ro"""",
+            )) {
+            val json = """[{"id":"id","name":"example","workspaces":$invalid}]"""
+            assertNull(invalid, SbxCli.parseLsJsonOrNull(json, requireUniqueIdentities = true))
+        }
     }
 
     @Test
@@ -637,25 +665,6 @@ class SbxCliTest {
     }
 
     @Test
-    fun ideaMcpOverlayUsesHostDockerInternal() {
-        assertEquals(
-            """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:64342/sse","enabled":true}}}""",
-            SbxCli.ideaMcpConfigContent(64342, IntellijMcpTransport.SSE),
-        )
-        assertEquals(
-            """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:64342/stream","enabled":true}}}""",
-            SbxCli.ideaMcpConfigContent(64342, IntellijMcpTransport.STREAMABLE_HTTP),
-        )
-        assertEquals(
-            64342,
-            SbxCli.ideMcpLoopbackPort(
-                "IntelliJ MCP server is running at http://127.0.0.1:64342/sse",
-            ),
-        )
-        assertNull(SbxCli.ideMcpLoopbackPort("IntelliJ MCP server is running"))
-    }
-
-    @Test
     fun policyAllowIsSandboxScoped() {
         assertEquals(
             listOf(
@@ -777,7 +786,7 @@ class SbxCliTest {
     }
 
     @Test
-    fun serveOverlayKeepsTheKitsInlineConfig() {
+    fun serveOverlayUsesASeparateAnonymousConfigAndKeepsTheKitsInlineConfig() {
         org.junit.Assume.assumeTrue(
             java.nio.file.Files.isExecutable(java.nio.file.Path.of("/bin/sh")),
         )
@@ -787,7 +796,14 @@ class SbxCliTest {
             val opencode = bin.resolve("opencode")
             java.nio.file.Files.writeString(
                 opencode,
-                "#!/bin/sh\nprintf '%s|%s|%s' \"\$OPENCODE_CONFIG_CONTENT\" \"\${OCWP_CONFIG_OVERLAY-unset}\" \"\$*\"\n",
+                $$"""
+                #!/bin/sh
+                set -eu
+                [ -r "$OPENCODE_CONFIG" ]
+                printf '%s|%s|%s|' "$OPENCODE_CONFIG_CONTENT" "${OCWP_CONFIG_OVERLAY-unset}" "$*"
+                cat "$OPENCODE_CONFIG"
+                """
+                    .trimIndent(),
             )
             assertTrue(opencode.toFile().setExecutable(true))
             val script =
@@ -798,45 +814,39 @@ class SbxCliTest {
                         extraEnvKeys = listOf(SbxCli.CONFIG_OVERLAY_ENV),
                     ),
                 )!!
-            fun serve(path: String, kitConfig: String): String {
+            val overlay =
+                """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:64342/stream","enabled":true}}}"""
+            val inline = """{"permission":{"*":"deny"},"mcp":{"idea":{"enabled":false}}}"""
+            // Docker guests are Linux. Use the fixture directory and the equivalent descriptor
+            // path when exercising the script on macOS.
+            val local =
+                script.replace("/dev/shm/", "./").let {
+                    if (java.nio.file.Files.isDirectory(java.nio.file.Path.of("/proc/self/fd"))) it
+                    else it.replace("/proc/\$\$/fd/", "/dev/fd/")
+                }
+            fun serve(explicit: Boolean = false): Pair<Int, String> {
                 val process =
-                    ProcessBuilder("/bin/sh", "-c", script)
+                    ProcessBuilder("/bin/sh", "-c", local)
                         .apply {
+                            directory(root.toFile())
                             environment().clear()
-                            environment()["PATH"] = path
-                            environment()["OPENCODE_CONFIG_CONTENT"] = kitConfig
-                            environment()[SbxCli.CONFIG_OVERLAY_ENV] =
-                                """{"mcp":{"idea":{"type":"remote","enabled":true}}}"""
+                            environment()["PATH"] = "$bin:/usr/bin:/bin"
+                            if (explicit) environment()["OPENCODE_CONFIG"] = "private-path"
+                            environment()["OPENCODE_CONFIG_CONTENT"] = inline
+                            environment()[SbxCli.CONFIG_OVERLAY_ENV] = overlay
                         }
                         .redirectErrorStream(true)
                         .start()
                 val output = process.inputStream.bufferedReader().readText()
                 assertTrue(process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS))
-                return output
+                return process.exitValue() to output.trimEnd()
             }
-            val args = "|unset|serve --hostname 0.0.0.0 --port 4096 --print-logs"
-            assertEquals(
-                "Without jq the overlay alone applies",
-                """{"mcp":{"idea":{"type":"remote","enabled":true}}}$args""",
-                serve(bin.toString(), """{"permission":{"*":"allow"}}"""),
-            )
-            val jq =
-                System.getenv("PATH")
-                    .orEmpty()
-                    .split(java.io.File.pathSeparator)
-                    .map { java.nio.file.Path.of(it, "jq") }
-                    .firstOrNull { java.nio.file.Files.isExecutable(it) }
-            org.junit.Assume.assumeNotNull(jq)
-            val withJq = "$bin${java.io.File.pathSeparator}${jq!!.parent}"
-            assertEquals(
-                """{"permission":{"*":"allow"},"mcp":{"idea":{"type":"remote","enabled":true}}}$args""",
-                serve(withJq, """{"permission":{"*":"allow"}}"""),
-            )
-            assertEquals(
-                "Invalid kit JSON falls back to the overlay",
-                """{"mcp":{"idea":{"type":"remote","enabled":true}}}$args""",
-                serve(withJq, "not json"),
-            )
+            val args = "serve --hostname 0.0.0.0 --port 4096 --print-logs"
+            assertEquals(0 to "$inline|unset|$args|$overlay", serve())
+            val (exit, message) = serve(explicit = true)
+            assertTrue(message, exit != 0 && "OPENCODE_CONFIG" in message)
+            assertFalse("private-path" in message || inline in message || overlay in message)
+            assertEquals(listOf("bin"), root.toFile().list()?.toList())
         } finally {
             root.toFile().deleteRecursively()
         }
@@ -1088,14 +1098,14 @@ class SbxCliTest {
     }
 
     @Test
-    fun recreateReasonsCoverReadOnlyChangesButKeepLegacySharedConfigBinds() {
+    fun recreateReasonsRequireReadOnlyConfigEvenOnLegacyAndAdoptedVms() {
         val record = SbxSandboxRecord("id", "ide-ocwp-x", "opencode", "/p", shareHostConfig = true)
         val config =
             SbxExtraMount("/home/u/.config/opencode", "/home/u/.config/opencode", readOnly = true)
         val data = SbxExtraMount("/data", "/data", readOnly = true)
-        fun reasons(listed: List<String>) =
+        fun reasons(listed: List<String>, adopted: Boolean = false) =
             SbxCli.recreateReasons(
-                record,
+                record.copy(adopted = adopted),
                 listed,
                 "/p",
                 "",
@@ -1104,10 +1114,14 @@ class SbxCliTest {
                 emptyList(),
                 config.hostPath,
             )
-        assertEquals(
-            emptyList<String>(),
-            reasons(listOf("/p", "/home/u/.config/opencode", "/data:ro")),
-        )
+        for (adopted in listOf(false, true)) {
+            val writable = reasons(listOf("/p", config.hostPath, "/data:ro"), adopted)
+            assertTrue(writable.toString(), writable.single().contains("read-only"))
+            assertTrue(reasons(listOf("/p", "/data:ro"), adopted).isNotEmpty())
+            assertTrue(
+                reasons(listOf("/p", "${config.hostPath}:ro", "/data:ro"), adopted).isEmpty(),
+            )
+        }
         assertEquals(
             listOf("mount /data should be read-only"),
             reasons(listOf("/p", "/home/u/.config/opencode:ro", "/data")),

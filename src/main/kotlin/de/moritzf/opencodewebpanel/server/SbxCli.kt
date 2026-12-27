@@ -1,12 +1,16 @@
 package de.moritzf.opencodewebpanel.server
 
+import com.google.gson.GsonBuilder
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.Strictness
 import com.intellij.openapi.util.io.FileUtil
 import de.moritzf.opencodewebpanel.configuration.SbxSettingsValues
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.Base64
@@ -146,7 +150,7 @@ internal object SbxCli {
     const val OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT"
     const val OPENCODE_AUTH_CONTENT_ENV = "OPENCODE_AUTH_CONTENT"
 
-    /** Plugin config overlay; merged over the kit's own [OPENCODE_CONFIG_CONTENT_ENV] in the VM. */
+    /** MCP defaults passed to the guest separately from the kit's own inline settings. */
     const val CONFIG_OVERLAY_ENV = "OCWP_CONFIG_OVERLAY"
     const val DATA_DIR_ENV = "OCWP_DATA_DIR"
     const val SANDBOX_HOME = "/home/agent"
@@ -177,19 +181,26 @@ internal object SbxCli {
         )
 
     /**
-     * Docker's OpenCode kit sets its own inline config (tool permissions). Merge the plugin overlay
-     * over it instead of replacing it; without jq or with invalid kit JSON, the overlay alone
-     * applies. Values are read from the environment, never argv.
+     * Both kits read OPENCODE_CONFIG after global files and before the project's own definitions.
+     * Leave OPENCODE_CONFIG_CONTENT (including Docker's tool permissions) untouched. Unlink the
+     * empty tmpfs file before writing any data. The read descriptor survives exec and lets the CLI
+     * reopen the same snapshot on config reload. Its last close frees the anonymous file.
      */
     private val GUEST_SERVE_WITH_OVERLAY =
         $$"""
-        if merged=$(jq -cn '(env.OPENCODE_CONFIG_CONTENT // "{}" | fromjson) * (env.OCWP_CONFIG_OVERLAY | fromjson)' 2>/dev/null); then
-          OPENCODE_CONFIG_CONTENT=$merged
-        else
-          OPENCODE_CONFIG_CONTENT=$OCWP_CONFIG_OVERLAY
+        set -eu
+        if [ -n "${OPENCODE_CONFIG:-}" ]; then
+          echo 'The sandbox already sets OPENCODE_CONFIG. Remove it from the kit or turn off IntelliJ MCP and config sharing in This Project.' >&2
+          exit 1
         fi
-        export OPENCODE_CONFIG_CONTENT
+        file=$(mktemp /dev/shm/ocwp.XXXXXXXXXX)
+        exec 9<"$file"
+        exec 8>"$file"
+        rm -- "$file"
+        printf '%s\n' "$OCWP_CONFIG_OVERLAY" >&8
+        exec 8>&-
         unset OCWP_CONFIG_OVERLAY
+        export OPENCODE_CONFIG=/proc/$$/fd/9
         exec opencode "$@"
         """
             .trimIndent()
@@ -400,8 +411,11 @@ internal object SbxCli {
         legacyGuestOpenCodePath: String? = null,
         openCodeVersion: SbxOpenCodeVersion = SbxOpenCodeVersion.V2,
     ): List<String> {
-        if (record.adopted) return emptyList()
         val reasons = ArrayList<String>()
+        // Even adopted VMs must satisfy the read-only promise before we use their config.
+        if (sharedConfigPath != null && !hasReadOnlyWorkspace(listedWorkspaces, sharedConfigPath))
+            reasons += SHARED_CONFIG_REQUIRED
+        if (record.adopted) return reasons
         if (record.requiresKitChange(openCodeVersion)) {
             reasons += "OpenCode ${openCodeVersion.yamlValue()} requires a different Docker kit"
         }
@@ -435,16 +449,13 @@ internal object SbxCli {
             OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(it), host)
         }
         for (mount in extraMountsForCreate(desiredMounts, workspace)) {
+            if (sharedConfigPath != null && mount.hostPath == posixPath(sharedConfigPath)) continue
             val attached = listed(mount.hostPath)
             if (attached == null) {
                 reasons += "new mount ${mount.hostPath}"
                 continue
             }
-            // A VM created before config sharing became read-only keeps its bind until Reset.
-            val sharedConfig =
-                sharedConfigPath != null &&
-                    OpenCodeServerProtocol.isSameFilesystemPath(mount.hostPath, sharedConfigPath)
-            if (!sharedConfig && workspaceIsReadOnly(attached) != mount.readOnly) {
+            if (workspaceIsReadOnly(attached) != mount.readOnly) {
                 reasons +=
                     if (mount.readOnly) "mount ${mount.hostPath} should be read-only"
                     else "mount ${mount.hostPath} should be writable"
@@ -912,14 +923,41 @@ internal object SbxCli {
         return workspaces.any { OpenCodeServerProtocol.isSameFilesystemPath(it, path) }
     }
 
-    /** A requested share alone is insufficient, especially on adopted or older VMs. */
-    fun hasReadOnlyWorkspace(workspaces: List<String>, path: String): Boolean {
-        val attached =
-            workspaces.singleOrNull {
-                OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(it), path)
-            } ?: return false
-        return workspaceIsReadOnly(attached)
+    const val SHARED_CONFIG_REQUIRED = "host OpenCode config needs a separate read-only mount"
+
+    // Optional mounts can be missing on this machine. Resolve the existing prefix each time;
+    // a dangling or unreadable link cannot establish that the grant is project-local.
+    fun resolvedMountPath(path: Path): Path {
+        var prefix = path
+        while (Files.notExists(prefix, NOFOLLOW_LINKS)) {
+            prefix = prefix.parent ?: return path
+        }
+        return prefix.toRealPath().resolve(prefix.relativize(path))
     }
+
+    /** Compare guest path segments, including the /c/... spelling of a Windows bind. */
+    fun mountsOverlap(first: String, second: String): Boolean {
+        fun guest(path: String) = Path.of(guestBindPath(path.replace('\\', '/'))).normalize()
+        val left = guest(first)
+        val right = guest(second)
+        return left.startsWith(right) || right.startsWith(left)
+    }
+
+    /** Require the exact guest path. Neither an alias nor a second overlapping bind is proof. */
+    fun hasReadOnlyWorkspace(workspaces: List<String>, path: String): Boolean = runCatching {
+        val resolved = resolvedMountPath(Path.of(path)).toString()
+        val only = workspaces.singleOrNull {
+            val host = workspaceHostPath(it)
+            if (
+                !isAbsolutePosixPath(guestBindPath(host)) || host.endsWith(":rw", ignoreCase = true)
+            )
+                return false
+            mountsOverlap(path, host) ||
+                mountsOverlap(resolved, resolvedMountPath(Path.of(host)).toString())
+        }
+        only != null && posixPath(only) == "${posixPath(path)}:ro"
+    }
+        .getOrDefault(false)
 
     fun persistMountIsAttached(workspaces: List<String>, persistMount: SbxExtraMount): Boolean {
         return workspaceContains(workspaces, persistMount.hostPath)
@@ -1009,8 +1047,8 @@ internal object SbxCli {
         Regex("""^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^{}]*))?}(.*)$""")
 
     /**
-     * Runs the kit's `opencode` from PATH. With [CONFIG_OVERLAY_ENV] among [extraEnvKeys], a guest
-     * script merges that overlay into the kit's inline config before `exec`.
+     * Runs the kit's `opencode` from PATH. With [CONFIG_OVERLAY_ENV] among [extraEnvKeys], the
+     * guest script exposes the MCP defaults through OPENCODE_CONFIG before `exec`.
      */
     fun buildExecServeCommand(
         executable: String = DEFAULT_EXECUTABLE,
@@ -1227,8 +1265,10 @@ internal object SbxCli {
         return listOf(executable, "policy", "init", profile)
     }
 
-    fun buildPolicyLsCommand(executable: String = DEFAULT_EXECUTABLE): List<String> =
-        listOf(executable, "policy", "ls", "--json")
+    fun buildPolicyLsCommand(
+        executable: String = DEFAULT_EXECUTABLE,
+        name: String? = null,
+    ): List<String> = listOfNotNull(executable, "policy", "ls", name, "--json")
 
     /**
      * True once a global network policy exists (`sbx policy init`, a terminal setup, or org
@@ -1272,15 +1312,8 @@ internal object SbxCli {
         return listOf(executable, "policy", "allow", "network", "--sandbox", name, target)
     }
 
-    fun ideaMcpConfigContent(port: Int, transport: IntellijMcpTransport): String {
-        return """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:$port/${transport.path}","enabled":true}}}"""
-    }
-
-    fun ideMcpLoopbackPort(statusMessage: String): Int? {
-        val match =
-            Regex("""https?://(?:127\.0\.0\.1|localhost|\[::1]):(\d+)""").find(statusMessage)
-        return match?.groupValues?.get(1)?.toIntOrNull()
-    }
+    fun buildPolicyRemoveCommand(executable: String, name: String, ruleId: String): List<String> =
+        listOf(executable, "policy", "rm", "network", "--sandbox", name, "--id", ruleId, "--force")
 
     fun commandContainsBoundEnvAssignment(command: List<String>): Boolean {
         return command.any { token ->
@@ -1328,9 +1361,13 @@ internal object SbxCli {
         return entries
     }
 
+    private val inventoryJson = GsonBuilder().setStrictness(Strictness.STRICT).create()
+
     /** sbx 0.48 removed the envelope from the sandbox list. */
     private fun parseListArray(json: String, legacyKey: String): JsonArray? {
-        val root = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
+        val root =
+            runCatching { inventoryJson.fromJson(json, JsonElement::class.java) }.getOrNull()
+                ?: return null
         return when {
             root.isJsonArray -> root.asJsonArray
             root.isJsonObject ->
@@ -1343,7 +1380,9 @@ internal object SbxCli {
         parseJsonArray(json)?.let(::parsePortArray).orEmpty()
 
     fun parseCompletePorts(json: String): List<SbxPortMapping>? {
-        val rows = parseJsonArray(json) ?: return null
+        val rows =
+            runCatching { inventoryJson.fromJson(json, JsonArray::class.java) }.getOrNull()
+                ?: return null
         return parsePortArray(rows).takeIf { rows.complete(it) }
     }
 
@@ -1482,12 +1521,17 @@ internal object SbxCli {
         val status = obj.stringMember("status").orEmpty()
         val rows = obj.get("ports")?.takeIf { it.isJsonArray }?.asJsonArray
         val ports = rows?.let(::parsePortArray).orEmpty()
+        // Dropping one malformed item could make a writable/overlapping share look safe.
         val workspaces =
             obj.get("workspaces")
-                ?.takeIf { it.isJsonArray }
-                ?.asJsonArray
-                ?.mapNotNull { element ->
-                    element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+                ?.let { value ->
+                    if (!value.isJsonArray) return null
+                    value.asJsonArray.map { element ->
+                        if (!element.isJsonPrimitive || !element.asJsonPrimitive.isString)
+                            return null
+                        element.asString.takeIf { it.isNotBlank() && '\u0000' !in it }
+                            ?: return null
+                    }
                 }
                 .orEmpty()
         return SbxSandboxListEntry(

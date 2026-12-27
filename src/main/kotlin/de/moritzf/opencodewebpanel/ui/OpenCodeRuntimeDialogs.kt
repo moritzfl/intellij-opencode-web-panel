@@ -198,20 +198,16 @@ internal fun openCodeSandboxUpdateMessage(
     return "OpenCode $latest is available. This sandbox runs $installed.\n\n$upgrade\n\n$reset"
 }
 
-internal fun confirmOpenCodeSandboxExposure(project: Project?, exposure: SbxExposure?): Boolean {
-    val items = exposure?.items.orEmpty()
-    if (items.isEmpty()) return true
-    return MessageDialogBuilder.yesNo(
-            "Allow Sandbox Access",
-            "This project's opencode-sbx.yaml gives its Docker Sandbox access beyond the project:\n\n" +
-                items.joinToString("\n") { "• $it" } +
-                "\n\nKits can grant network access and run setup inside the VM. " +
-                "Allow only if you trust the source of this file. You are asked again when these grants change.",
-        )
-        .yesText("Allow and Start")
-        .noText("Cancel")
-        .icon(Messages.getWarningIcon())
-        .ask(project)
+internal fun confirmOpenCodeSandboxExposure(project: Project?, exposure: SbxExposure): Boolean {
+    return Messages.showDialog(
+        project,
+        exposure.reviewMessage() +
+            "\n\nAllow access only if you trust this project's opencode-sbx.yaml. You’ll be asked again when access changes.",
+        "Allow Sandbox Access",
+        arrayOf("Allow and Start", Messages.getCancelButton()),
+        1,
+        Messages.getWarningIcon(),
+    ) == 0
 }
 
 internal fun confirmDiscardForeignSandbox(project: Project?, name: String): Boolean {

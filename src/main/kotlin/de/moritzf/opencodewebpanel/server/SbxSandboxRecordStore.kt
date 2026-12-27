@@ -15,7 +15,7 @@ import com.intellij.openapi.components.Storage
 internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecordStore> {
     var records: MutableMap<String, SbxSandboxRecordBean> = HashMap()
 
-    /** Directory → [SbxExposure.fingerprint] the user allowed for sandbox creation. */
+    /** Directory → [SbxExposure.fingerprint] the user allowed for this sandbox. */
     var acknowledgedExposure: MutableMap<String, String> = HashMap()
     private val lock = Any()
 

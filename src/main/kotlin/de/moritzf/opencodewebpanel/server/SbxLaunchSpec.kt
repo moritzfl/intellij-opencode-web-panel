@@ -174,7 +174,7 @@ internal data class SbxLaunchSpec(
                 extraMounts = emptyList(),
                 shareHostOpencodeConfig = false,
                 openCodeVersion = SbxOpenCodeVersion.V1,
-                enableIntellijMcp = true,
+                enableIntellijMcp = false,
                 useSandbox = false,
                 hostPort = hostPort?.takeIf { it in 1..65535 },
             )
@@ -416,7 +416,7 @@ internal data class SbxLaunchSpec(
         private val BOOLEAN_KEYS =
             listOf(
                 "shareHostOpencodeConfig" to false,
-                "enableIntellijMcp" to true,
+                "enableIntellijMcp" to false,
                 "useSandbox" to true,
                 "protectSandboxFiles" to true,
                 "persistSandboxSessions" to true,

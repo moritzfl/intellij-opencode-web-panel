@@ -8,7 +8,6 @@ import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerWaitResult
 import de.moritzf.opencodewebpanel.server.IntellijMcpTestRuntime
-import de.moritzf.opencodewebpanel.server.IntellijMcpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetup
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
@@ -35,12 +34,10 @@ class IntellijMcpTransportLiveTest {
 
     @Test
     fun streamableHttpInitializeAndToolsList() = withMcpServer { status ->
-        val url = status.streamUrl
-        assumeTrue("Streamable HTTP is unavailable on this IDE", url != null)
-        assertEquals(
-            IntellijMcpTransport.STREAMABLE_HTTP,
-            status.transportFor(SbxOpenCodeVersion.V2),
-        )
+        val endpoint = status.endpointFor(SbxOpenCodeVersion.V2)
+        assumeTrue("Streamable HTTP is unavailable on this IDE", endpoint != null)
+        assertEquals("/stream", endpoint!!.rawPath)
+        val url = endpoint.toString()
         val setup =
             OpenCodeHostMcpSetup.evaluate(
                 status,
@@ -48,16 +45,18 @@ class IntellijMcpTransportLiveTest {
             )
         assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("2.6.7").entry)
         assertEquals(url, setup.forHostVersion("1.18.0").endpoint)
-        verifyStreamableHttp(url!!)
+        verifyStreamableHttp(url)
     }
 
     @Test
     fun legacySseInitializeAndToolsList() = withMcpServer { status ->
-        assumeTrue("Legacy SSE is unavailable on this IDE", status.streamUrl == null)
-        val url = status.sseUrl
-        assumeTrue("SSE endpoint is unavailable on this IDE", url != null)
-        assertEquals(IntellijMcpTransport.SSE, status.transportFor(SbxOpenCodeVersion.V1))
-        assertEquals(null, status.transportFor(SbxOpenCodeVersion.V2))
+        assumeTrue(
+            "Streamable HTTP takes precedence on this IDE",
+            status.endpointFor(SbxOpenCodeVersion.V2) == null,
+        )
+        val endpoint = requireNotNull(status.endpointFor(SbxOpenCodeVersion.V1))
+        assertEquals("/sse", endpoint.rawPath)
+        val url = endpoint.toString()
         val setup =
             OpenCodeHostMcpSetup.evaluate(
                 status,
@@ -65,7 +64,7 @@ class IntellijMcpTransportLiveTest {
             )
         assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("1.18.0").entry)
         assertEquals(null, setup.forHostVersion("2.6.7").endpoint)
-        verifyLegacySse(url!!)
+        verifyLegacySse(url)
     }
 
     @Test
@@ -98,29 +97,49 @@ class IntellijMcpTransportLiveTest {
         }
 
     private fun verifyStreamableHttp(url: String) {
-        val initialize = initializeBody("2025-06-18")
-        val (response, message) = post(url, initialize, "2025-06-18", null, 1)
-        val result = message.result()
-        val protocolVersion = result.get("protocolVersion").asString
-        assertTrue(result.getAsJsonObject("serverInfo").get("name").asString.isNotBlank())
-        assertTrue(result.getAsJsonObject("capabilities").has("tools"))
-        val sessionID = response.sessionID
-
-        post(
-            url,
-            """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
-            protocolVersion,
-            sessionID,
-        )
-        val (_, toolsMessage) =
+        var protocolVersion = "2025-06-18"
+        val (sessionID, message) =
+            post(url, initializeBody(protocolVersion), protocolVersion, null, 1)
+        var notifications: HttpURLConnection? = null
+        try {
+            val result = message.result()
+            protocolVersion = result.get("protocolVersion").asString
+            assertTrue(result.getAsJsonObject("serverInfo").get("name").asString.isNotBlank())
+            assertTrue(result.getAsJsonObject("capabilities").has("tools"))
             post(
                 url,
-                """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
+                """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
                 protocolVersion,
                 sessionID,
-                2,
             )
-        assertTrue(toolsMessage.result().getAsJsonArray("tools").size() > 0)
+            // IU-262 promotes a pending session to the active DELETE registry on the first GET.
+            if (sessionID != null) {
+                notifications = request(url, "GET", protocolVersion, sessionID)
+                notifications.setRequestProperty("Accept", "text/event-stream")
+                assertEquals("MCP notification stream", 200, notifications.responseCode)
+                assertEquals("text/event-stream", notifications.contentType.substringBefore(';'))
+            }
+            val (_, toolsMessage) =
+                post(
+                    url,
+                    """{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""",
+                    protocolVersion,
+                    sessionID,
+                    2,
+                )
+            assertTrue(toolsMessage.result().getAsJsonArray("tools").size() > 0)
+        } finally {
+            if (sessionID != null) {
+                val connection = request(url, "DELETE", protocolVersion, sessionID)
+                try {
+                    val status = connection.responseCode
+                    assertTrue("MCP DELETE returned HTTP $status", status in 200..299)
+                } finally {
+                    connection.disconnect()
+                    notifications?.disconnect()
+                }
+            }
+        }
     }
 
     private fun verifyLegacySse(url: String) {
@@ -163,7 +182,18 @@ class IntellijMcpTransportLiveTest {
     private fun initializeBody(protocolVersion: String) =
         """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"$protocolVersion","capabilities":{},"clientInfo":{"name":"ocwp-live-test","version":"1.0"}}}"""
 
-    private data class PostResponse(val status: Int, val sessionID: String?)
+    private fun request(url: String, method: String, protocolVersion: String, sessionID: String?) =
+        (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 5_000
+            readTimeout = 10_000
+            instanceFollowRedirects = false
+            setRequestProperty("Accept", "application/json, text/event-stream")
+            setRequestProperty("MCP-Protocol-Version", protocolVersion)
+            if (sessionID != null) setRequestProperty("mcp-session-id", sessionID)
+        }
+
+    private data class PostResponse(val sessionID: String?, val message: JsonObject)
 
     private fun post(
         url: String,
@@ -171,37 +201,25 @@ class IntellijMcpTransportLiveTest {
         protocolVersion: String,
         sessionID: String?,
         readID: Int? = null,
-    ): Pair<PostResponse, JsonObject> {
-        val connection = URI(url).toURL().openConnection() as HttpURLConnection
+    ): PostResponse {
+        val connection = request(url, "POST", protocolVersion, sessionID)
         try {
             val bytes = body.toByteArray()
-            connection.requestMethod = "POST"
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 10_000
-            connection.instanceFollowRedirects = false
             connection.doOutput = true
             connection.setFixedLengthStreamingMode(bytes.size)
             connection.setRequestProperty("Content-Type", "application/json")
-            connection.setRequestProperty("Accept", "application/json, text/event-stream")
-            connection.setRequestProperty("MCP-Protocol-Version", protocolVersion)
-            if (sessionID != null) connection.setRequestProperty("mcp-session-id", sessionID)
             connection.outputStream.use { it.write(bytes) }
             val status = connection.responseCode
             assertTrue("MCP POST returned HTTP $status", status in 200..299)
-            val response = PostResponse(status, connection.header("mcp-session-id"))
-            if (readID == null) return response to JsonObject()
-            val stream = if (status >= 400) connection.errorStream else connection.inputStream
-            return response to readJsonRpc(stream.bufferedReader(), readID)
+            val id = connection.getHeaderField("mcp-session-id")
+            val message =
+                if (readID == null) JsonObject()
+                else connection.inputStream.bufferedReader().use { readJsonRpc(it, readID) }
+            return PostResponse(id, message)
         } finally {
             connection.disconnect()
         }
     }
-
-    private fun HttpURLConnection.header(name: String): String? =
-        headerFields.entries
-            .firstOrNull { it.key.equals(name, ignoreCase = true) }
-            ?.value
-            ?.firstOrNull()
 
     private fun readEndpoint(reader: BufferedReader, sseUrl: String): String {
         val text = StringBuilder()
@@ -324,7 +342,7 @@ class IntellijMcpTransportLiveTest {
                 val status = IntellijMcpServerStartup.currentStatus()
                 assertTrue(
                     "MCP is running but exposes no SSE or Streamable HTTP endpoint",
-                    status.sseUrl != null || status.streamUrl != null,
+                    status.endpoint != null,
                 )
                 test(status)
             } finally {
