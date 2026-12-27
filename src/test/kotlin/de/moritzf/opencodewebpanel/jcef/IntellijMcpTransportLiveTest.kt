@@ -257,7 +257,9 @@ class IntellijMcpTransportLiveTest {
         val loader = mcpClassLoader()
         val settingsClass = Class.forName(SETTINGS_CLASS, true, loader)
         val settings = settingsClass.getMethod("getInstance").invoke(null)
-        val state = settingsClass.getMethod("getState").invoke(settings)
+        val state =
+            runCatching { settingsClass.getMethod("getState").invoke(settings) }.getOrNull()
+                ?: settings
         val serviceClass = Class.forName(SERVICE_CLASS, true, loader)
         val companion = serviceClass.getField("Companion").get(null)
         val service = companion.javaClass.getMethod("getInstance").invoke(companion)
@@ -270,8 +272,7 @@ class IntellijMcpTransportLiveTest {
                     initialRunning != null &&
                         service.javaClass.getMethod("isRunning").invoke(service) != initialRunning
                 ) {
-                    if (initialRunning) service.javaClass.getMethod("start").invoke(service)
-                    else service.javaClass.getMethod("stop").invoke(service)
+                    invokeServiceOffEdt(service, if (initialRunning) "start" else "stop")
                 }
                 if (initialEnabled != null) {
                     state.javaClass
@@ -292,7 +293,7 @@ class IntellijMcpTransportLiveTest {
                         .getMethod("setEnableMcpServer", Boolean::class.java)
                         .invoke(state, true)
                     if (service.javaClass.getMethod("isRunning").invoke(service) == false) {
-                        service.javaClass.getMethod("start").invoke(service)
+                        invokeServiceOffEdt(service, "start")
                     }
                 }
                 val ready =
@@ -317,6 +318,15 @@ class IntellijMcpTransportLiveTest {
         } finally {
             entryRuntime.restore()
             afterEntryRestore(entryRuntime)
+        }
+    }
+
+    private fun invokeServiceOffEdt(service: Any, method: String) {
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) {
+            app.executeOnPooledThread { service.javaClass.getMethod(method).invoke(service) }.get()
+        } else {
+            service.javaClass.getMethod(method).invoke(service)
         }
     }
 

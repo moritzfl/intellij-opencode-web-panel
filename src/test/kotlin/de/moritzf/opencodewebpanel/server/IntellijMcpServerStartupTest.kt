@@ -20,6 +20,29 @@ class IntellijMcpServerStartupTest {
         fun getServerStreamUrl(): String? = streamUrl
     }
 
+    class DirectMcpSettings(private val enabled: Boolean) {
+        fun getEnableMcpServer(): Boolean = enabled
+    }
+
+    class StatefulMcpSettings(private val enabled: Boolean) {
+        fun getState() = LegacyMcpState(enabled)
+    }
+
+    class LegacyMcpState(private val enabled: Boolean) {
+        fun getEnableMcpServer(): Boolean = enabled
+    }
+
+    class UnknownMcpSettings
+
+    @Test
+    fun mcpEnabledStateSupportsDirectAndPersistentStateApis() {
+        assertTrue(IntellijMcpServerStartup.readEnabled(DirectMcpSettings(true)) == true)
+        assertFalse(IntellijMcpServerStartup.readEnabled(DirectMcpSettings(false)) == true)
+        assertTrue(IntellijMcpServerStartup.readEnabled(StatefulMcpSettings(true)) == true)
+        assertFalse(IntellijMcpServerStartup.readEnabled(StatefulMcpSettings(false)) == true)
+        assertNull(IntellijMcpServerStartup.readEnabled(UnknownMcpSettings()))
+    }
+
     @Test
     fun intellijMcpServerStatusUsesRuntimeState() {
         val runningStatus =

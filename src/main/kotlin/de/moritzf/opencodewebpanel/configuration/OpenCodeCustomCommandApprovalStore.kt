@@ -1,0 +1,151 @@
+package de.moritzf.opencodewebpanel.configuration
+
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.PersistentStateComponent
+import com.intellij.openapi.components.RoamingType
+import com.intellij.openapi.components.Service
+import com.intellij.openapi.components.State
+import com.intellij.openapi.components.Storage
+
+@State(
+    name = "OpenCodeWebPanelCustomCommandApprovals",
+    storages =
+        [Storage("opencode-web-panel-command-approvals.xml", roamingType = RoamingType.DISABLED)],
+)
+@Service(Service.Level.APP)
+internal class OpenCodeCustomCommandApprovalStore :
+    PersistentStateComponent<OpenCodeCustomCommandApprovalStore> {
+    private val lock = Any()
+    var approvals: MutableMap<String, String> = HashMap()
+    var audit: MutableList<OpenCodeCustomCommandAuditEventBean> = ArrayList()
+
+    override fun getState(): OpenCodeCustomCommandApprovalStore =
+        OpenCodeCustomCommandApprovalStore().also { snapshot ->
+            synchronized(lock) {
+                snapshot.approvals = HashMap(approvals)
+                snapshot.audit = audit.map { it.copy() }.toCollection(ArrayList())
+            }
+        }
+
+    override fun loadState(state: OpenCodeCustomCommandApprovalStore) {
+        synchronized(lock) {
+            approvals =
+                HashMap(
+                    state.approvals.filter { (key, value) ->
+                        key.length in 1..320 &&
+                            value.length == 64 &&
+                            value.all { it in '0'..'9' || it in 'a'..'f' }
+                    },
+                )
+            audit =
+                state.audit
+                    .filter(OpenCodeCustomCommandAuditEventBean::isValid)
+                    .takeLast(MAX_AUDIT_EVENTS)
+                    .map { it.copy() }
+                    .toCollection(ArrayList())
+        }
+    }
+
+    fun isApproved(approval: OpenCodeCustomCommandApproval): Boolean =
+        synchronized(lock) { approvals[approval.key] == approval.fingerprint }
+
+    fun approve(approval: OpenCodeCustomCommandApproval) {
+        synchronized(lock) { approvals[approval.key] = approval.fingerprint }
+    }
+
+    fun revoke(locationKey: String, name: String) {
+        synchronized(lock) { approvals.remove("$locationKey:$name") }
+    }
+
+    fun recordAudit(
+        approval: OpenCodeCustomCommandApproval?,
+        locationKey: String,
+        name: String,
+        outcome: OpenCodeCustomCommandAuditOutcome,
+        nowMillis: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(lock) {
+            val event =
+                OpenCodeCustomCommandAuditEventBean.from(
+                    approval,
+                    locationKey,
+                    name,
+                    outcome,
+                    nowMillis,
+                )
+            if (event.isValid()) {
+                audit += event
+                if (audit.size > MAX_AUDIT_EVENTS) {
+                    audit.subList(0, audit.size - MAX_AUDIT_EVENTS).clear()
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_AUDIT_EVENTS = 100
+
+        fun getInstance(): OpenCodeCustomCommandApprovalStore =
+            ApplicationManager.getApplication()
+                .getService(OpenCodeCustomCommandApprovalStore::class.java)
+    }
+}
+
+internal enum class OpenCodeCustomCommandAuditOutcome {
+    SENT,
+    NOT_DISCOVERED,
+    SOURCE_CHANGED,
+    APPROVAL_REQUIRED,
+    WORKSPACE_CHANGED,
+    INVALID_REQUEST,
+    UNSUPPORTED_SERVER,
+    SESSION_NOT_VERIFIED,
+    PROMPT_NOT_CONFIRMED,
+}
+
+internal class OpenCodeCustomCommandAuditEventBean {
+    var timestampMillis: Long = 0
+    var locationKey: String = ""
+    var name: String = ""
+    var fingerprint: String = ""
+    var outcome: String = ""
+
+    fun copy() =
+        OpenCodeCustomCommandAuditEventBean().also {
+            it.timestampMillis = timestampMillis
+            it.locationKey = locationKey
+            it.name = name
+            it.fingerprint = fingerprint
+            it.outcome = outcome
+        }
+
+    fun isValid() =
+        timestampMillis > 0 &&
+            locationKey.length == 64 &&
+            locationKey.all { it in '0'..'9' || it in 'a'..'f' } &&
+            NAME.matches(name) &&
+            name.length <= 128 &&
+            (fingerprint.isEmpty() ||
+                (fingerprint.length == 64 &&
+                    fingerprint.all { it in '0'..'9' || it in 'a'..'f' })) &&
+            runCatching { OpenCodeCustomCommandAuditOutcome.valueOf(outcome) }.isSuccess
+
+    companion object {
+        private val NAME = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
+
+        fun from(
+            approval: OpenCodeCustomCommandApproval?,
+            locationKey: String,
+            name: String,
+            outcome: OpenCodeCustomCommandAuditOutcome,
+            nowMillis: Long,
+        ) =
+            OpenCodeCustomCommandAuditEventBean().apply {
+                timestampMillis = nowMillis
+                this.locationKey = locationKey
+                this.name = name
+                fingerprint = approval?.fingerprint.orEmpty()
+                this.outcome = outcome.name
+            }
+    }
+}

@@ -118,9 +118,24 @@ internal object IntellijMcpServerStartup {
     private fun isMcpServerEnabled(classLoader: ClassLoader): Boolean? {
         val settingsClass = Class.forName(MCP_SETTINGS_CLASS, true, classLoader)
         val settings = settingsClass.getMethod("getInstance").invoke(null) ?: return null
-        val state = settingsClass.getMethod("getState").invoke(settings) ?: return null
-        return state.javaClass.getMethod("getEnableMcpServer").invoke(state) as? Boolean
+        return readEnabled(settings)
     }
+
+    /** Supports the persistent-state wrapper through IU-261 and the IU-263 settings interface. */
+    internal fun readEnabled(settings: Any): Boolean? {
+        readBoolean(settings, "getEnableMcpServer")?.let {
+            return it
+        }
+        val state =
+            runCatching { settings.javaClass.getMethod("getState").invoke(settings) }.getOrNull()
+                ?: return null
+        return readBoolean(state, "getEnableMcpServer")
+    }
+
+    private fun readBoolean(target: Any, method: String): Boolean? = runCatching {
+        target.javaClass.getMethod(method).invoke(target) as? Boolean
+    }
+        .getOrNull()
 
     private fun mcpServerService(classLoader: ClassLoader): Any? {
         val serviceClass = Class.forName(MCP_SERVICE_CLASS, true, classLoader)

@@ -16,6 +16,7 @@
 
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.modules.jcef</depends>
+    <depends optional="true" config-file="opencode-vcs.xml">com.intellij.modules.vcs</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <applicationConfigurable id="opencode.web.panel.settings" parentId="tools" displayName="OpenCode Web Panel" instance="de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable"/>
@@ -34,6 +35,12 @@
                     class="de.moritzf.opencodewebpanel.toolWindow.OpenCodeMovePanelAction"
                     text="Move OpenCode Panel"
                     description="Move the live OpenCode panel between the tool window and an editor tab"/>
+            <action id="OpenCodeWebPanel.RunCustomCommand"
+                    class="de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandAction"
+                    text="Run OpenCode Custom Command…"
+                    description="Run an approved project command in the current OpenCode conversation">
+                <add-to-group group-id="ToolsMenu" anchor="last"/>
+            </action>
             <action id="OpenCodeWebPanel.NewSession"
                     class="com.intellij.openapi.actionSystem.EmptyAction"
                     text="OpenCode: New Session"

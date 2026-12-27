@@ -70,6 +70,7 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 
 internal const val OPEN_CODE_MOVE_PANEL_ACTION_ID = "OpenCodeWebPanel.MovePanel"
+internal const val OPEN_CODE_RUN_CUSTOM_COMMAND_ACTION_ID = "OpenCodeWebPanel.RunCustomCommand"
 
 internal fun openCodeTitleActions() =
     listOf(
@@ -85,6 +86,7 @@ internal fun openCodeGearActions() =
     DefaultActionGroup().apply {
         add(OpenCodeUpdateAvailableAction())
         add(OpenCodeNewSessionAction())
+        add(ActionManager.getInstance().getAction(OPEN_CODE_RUN_CUSTOM_COMMAND_ACTION_ID))
         add(ActionManager.getInstance().getAction(OPEN_CODE_MOVE_PANEL_ACTION_ID))
         addSeparator()
         add(OpenCodeZoomOutAction())

@@ -53,12 +53,16 @@ import com.intellij.util.ui.ColumnInfo
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.ListTableModel
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.configuration.preview
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
@@ -159,6 +163,12 @@ private constructor(
             isVisible = false
         }
     private val actionsHintLabel = openCodeWrappingText().apply { isVisible = false }
+    private val customCommandPreviewLabel = openCodeWrappingText()
+    private val customCommandApproveButton =
+        JButton("Approve Custom Commands").apply {
+            toolTipText = "Approve the displayed local command revisions for this project"
+            addActionListener { approveDiscoveredCustomCommands() }
+        }
     private val sbxPrerequisitesLabel =
         openCodeWrappingText().apply { foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND }
     private val sbxPrerequisitesLink =
@@ -763,6 +773,16 @@ private constructor(
                 row { cell(installedHintLabel).resizableColumn().align(AlignX.FILL) }
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
+            group("Custom Commands") {
+                row { cell(customCommandPreviewLabel).resizableColumn().align(AlignX.FILL) }
+                row {
+                    cell(customCommandApproveButton)
+                        .comment(
+                            "Approval stores only the location hash, command name and local source hash. OpenCode controls which registered command it executes for the exact Location; edit and re-approve after local changes.",
+                            maxLineLength = MAX_LINE_LENGTH_WORD_WRAP,
+                        )
+                }
+            }
         }
         // A Swing separator can report its last allocated width as its minimum. The DSL
         // adds the group insets again on the next pass, growing the settings viewport.
@@ -1010,6 +1030,7 @@ private constructor(
             updateProjectDirectoryControls()
             if (hostRuntimeRadioButton.isSelected) detectHostRuntime()
             updateServerStatus()
+            updateCustomCommandPreview()
         } finally {
             hydrating = false
         }
@@ -1960,6 +1981,46 @@ private constructor(
         showSpecStatus(inspection)
         clearSetupResult()
         updateSandboxControls()
+        updateCustomCommandPreview()
+    }
+
+    private fun updateCustomCommandPreview() {
+        val directory = effectiveDirectory()
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        val previews =
+            if (directory.isNullOrBlank()) emptyList()
+            else
+                OpenCodeCustomCommandSource.discover(directory).mapNotNull { command ->
+                    command.preview(directory) { approval -> store.isApproved(approval) }
+                }
+        customCommandApproveButton.isEnabled = previews.any { !it.approved }
+        customCommandPreviewLabel.text =
+            if (previews.isEmpty()) {
+                "No project custom commands found in .opencode/commands/."
+            } else {
+                previews.joinToString("\n") { preview ->
+                    "${preview.name} · ${preview.fingerprint.take(12)}… · " +
+                        (if (preview.approved) "approved" else "not approved") +
+                        " · IDE: " +
+                        when {
+                            preview.presentation.hidden -> "hidden"
+                            preview.presentation.contexts == null -> "everywhere"
+                            preview.presentation.contexts.isEmpty() -> "nowhere"
+                            else -> preview.presentation.contexts.joinToString(", ")
+                        }
+                }
+            }
+    }
+
+    private fun approveDiscoveredCustomCommands() {
+        val directory = effectiveDirectory() ?: return
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        val approved =
+            OpenCodeCustomCommandSource.discover(directory).mapNotNull { command ->
+                command.approval(directory)
+            }
+        approved.forEach(store::approve)
+        updateCustomCommandPreview()
     }
 
     /**

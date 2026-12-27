@@ -69,6 +69,7 @@ internal fun startIsolatedService(
     builder: ProcessBuilder,
     root: Path,
     extraEnvironment: Map<String, String> = emptyMap(),
+    disableProjectConfig: Boolean = true,
 ): Process =
     builder
         .directory(root.toFile())
@@ -85,7 +86,8 @@ internal fun startIsolatedService(
                     Files.createDirectories(root.resolve("local-appdata")).toString()
             }
             env["OPENCODE_TEST_HOME"] = root.toString()
-            env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            if (disableProjectConfig) env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+            else env.remove("OPENCODE_DISABLE_PROJECT_CONFIG")
             env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
             env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
             for (dir in listOf("state", "config", "cache", "data")) {

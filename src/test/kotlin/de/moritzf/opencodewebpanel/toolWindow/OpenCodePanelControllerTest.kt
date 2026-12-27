@@ -4,7 +4,9 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptKind
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
@@ -107,6 +109,51 @@ class OpenCodePanelControllerTest {
                 ),
             )
             assertEquals(listOf("next prompt"), next.explanations)
+        }
+    }
+
+    @Test
+    fun customCommandStaysWithCurrentPanelAndIsNotQueued() {
+        val first = TestPanel()
+        val next = TestPanel()
+        val candidates = ArrayDeque(listOf(first, next))
+        val project = ProjectManager.getInstance().defaultProject
+        val service = OpenCodeDirectPromptService.getInstance(project)
+        lateinit var stale: OpenCodePromptTargetSnapshot
+        lateinit var controller: OpenCodePanelController
+        val approval = OpenCodeCustomCommandApproval("a".repeat(64), "review", "b".repeat(64))
+        onEdt {
+            controller = OpenCodePanelController(project) { candidates.removeFirst() }
+            controller.ensurePanel()
+            controller.replacePanel()
+            stale = service.captureTarget()!!
+            assertTrue(
+                service.sendCustomCommand(
+                    OpenCodeCustomCommandRequest("review", "HEAD", approval, stale),
+                ),
+            )
+            assertEquals(listOf("review"), first.commands)
+        }
+        next.ready.complete(Unit)
+        onEdt {
+            assertFalse(
+                service.sendCustomCommand(
+                    OpenCodeCustomCommandRequest("stale", "HEAD", approval, stale),
+                ),
+            )
+            val current = service.captureTarget()!!
+            assertTrue(
+                service.sendCustomCommand(
+                    OpenCodeCustomCommandRequest("review", "HEAD", approval, current),
+                ),
+            )
+            assertEquals(listOf("review"), next.commands)
+            Disposer.dispose(controller)
+            assertFalse(
+                service.sendCustomCommand(
+                    OpenCodeCustomCommandRequest("not-queued", "HEAD", approval, stale),
+                ),
+            )
         }
     }
 
@@ -234,6 +281,7 @@ class OpenCodePanelControllerTest {
         val ready = CompletableFuture<Unit>()
         val deliveries = mutableListOf<OpenCodeChatInputService.Delivery>()
         val explanations = mutableListOf<String>()
+        val commands = mutableListOf<String>()
         var loads = 0
         var restarts = 0
         var disposals = 0
@@ -274,6 +322,14 @@ class OpenCodePanelControllerTest {
                 return false
             }
             explanations += request.prompt
+            return true
+        }
+
+        override fun sendCustomCommand(request: OpenCodeCustomCommandRequest): Boolean {
+            if (!request.target.matches("test", connection, sessionID, browserRevision)) {
+                return false
+            }
+            commands += request.commandName
             return true
         }
 

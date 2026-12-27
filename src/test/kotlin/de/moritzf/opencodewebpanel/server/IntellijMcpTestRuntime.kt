@@ -26,13 +26,22 @@ internal fun restoreIntellijMcpRuntime(
     val running = service.javaClass.getMethod("isRunning").invoke(service) == true
     if (!wasRunning && running) {
         // Stop first: the IDE's stop method also clears the persistent enabled flag.
-        service.javaClass.getMethod("stop").invoke(service)
+        invokeServiceOffEdt(service, "stop")
     } else if (wasRunning && !running) {
         state.javaClass.getMethod("setEnableMcpServer", Boolean::class.java).invoke(state, true)
-        service.javaClass.getMethod("start").invoke(service)
+        invokeServiceOffEdt(service, "start")
     }
     // Reapply last because both stop and start may change the persistent flag.
     state.javaClass
         .getMethod("setEnableMcpServer", Boolean::class.java)
         .invoke(state, previousEnabled)
+}
+
+private fun invokeServiceOffEdt(service: Any, method: String) {
+    val app = runCatching { ApplicationManager.getApplication() }.getOrNull()
+    if (app?.isDispatchThread == true) {
+        app.executeOnPooledThread { service.javaClass.getMethod(method).invoke(service) }.get()
+    } else {
+        service.javaClass.getMethod(method).invoke(service)
+    }
 }

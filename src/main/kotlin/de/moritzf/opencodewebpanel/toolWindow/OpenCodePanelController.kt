@@ -17,6 +17,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.components.BorderLayoutPanel
 import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusState
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
@@ -41,6 +42,8 @@ internal interface OpenCodePanel : Disposable {
     fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean
 
     fun sendDirectPrompt(request: OpenCodeDirectPromptRequest): Boolean
+
+    fun sendCustomCommand(request: OpenCodeCustomCommandRequest): Boolean = false
 
     fun captureDirectPromptTarget(panelGeneration: Long): OpenCodePromptTargetSnapshot? = null
 
@@ -116,6 +119,14 @@ internal constructor(
                     false
                 } else {
                     current.sendDirectPrompt(request)
+                }
+            }
+            setCustomCommandHandler { request ->
+                val current = panel
+                if (current == null || request.target.panelGeneration != panelGeneration) {
+                    false
+                } else {
+                    current.sendCustomCommand(request)
                 }
             }
             setTargetProvider { panel?.captureDirectPromptTarget(panelGeneration) }
@@ -401,6 +412,7 @@ internal constructor(
             }
             OpenCodeDirectPromptService.getInstance(project).apply {
                 setHandler(null)
+                setCustomCommandHandler(null)
                 setTargetProvider(null)
             }
         }

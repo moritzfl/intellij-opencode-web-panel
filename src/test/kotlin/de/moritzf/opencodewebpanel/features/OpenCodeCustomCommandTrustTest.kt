@@ -1,0 +1,197 @@
+package de.moritzf.opencodewebpanel.features
+
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
+import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.configuration.preview
+import java.nio.file.Files
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class OpenCodeCustomCommandTrustTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    class FakeHash(private val value: String) {
+        fun asString(): String = value
+    }
+
+    class FakeCommit(private val value: String) {
+        fun getHash() = FakeHash(value)
+    }
+
+    class FakeVcsSelection(private val values: List<String>) {
+        fun getCommits() = values.map(::FakeCommit)
+    }
+
+    @Test
+    fun vcsHistoryArgumentsUseOnlySelectedCommitHashes() {
+        assertEquals(
+            "abc123 def456",
+            vcsCustomCommandArguments(FakeVcsSelection(listOf("abc123", "def456"))),
+        )
+        assertNull(vcsCustomCommandArguments(FakeVcsSelection(emptyList())))
+    }
+
+    @Test
+    fun discoversOnlyBoundedRegularMarkdownCommandsInProjectCommandsDirectory() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("safe.md"), "Explain $1")
+        Files.writeString(commands.resolve("ignored.txt"), "ignored")
+        Files.createSymbolicLink(commands.resolve("linked.md"), commands.resolve("safe.md"))
+        Files.writeString(commands.resolve("large.md"), "x".repeat(64 * 1024 + 1))
+
+        val found = OpenCodeCustomCommandSource.discover(root.toString())
+
+        assertEquals(listOf("safe"), found.map { it.name })
+        assertEquals(
+            OpenCodeCustomCommandSource.fingerprint("Explain $1"),
+            found.single().fingerprint,
+        )
+        assertNull(OpenCodeCustomCommandSource.read(root.toString(), "../safe"))
+        assertNull(OpenCodeCustomCommandSource.read(temp.newFolder("missing").path, "safe"))
+
+        val external = Files.createDirectories(root.resolve("external"))
+        Files.writeString(external.resolve("outside.md"), "Outside")
+        val linkedRoot = temp.newFolder("linked-root").toPath().toRealPath()
+        Files.createDirectories(linkedRoot.resolve(".opencode"))
+        Files.createSymbolicLink(linkedRoot.resolve(".opencode/commands"), external)
+        assertTrue(OpenCodeCustomCommandSource.discover(linkedRoot.toString()).isEmpty())
+    }
+
+    @Test
+    fun integrationPlacementDefaultsToEverywhereAndSupportsLocalSidecar() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("everywhere.md"), "Explain $1")
+        Files.writeString(commands.resolve("review.md"), "Review $1")
+        Files.writeString(
+            commands.resolve("review.ocwp.json"),
+            """{"contexts":["vcs-history","tools"]}""",
+        )
+        Files.writeString(commands.resolve("hidden.md"), "Hidden $1")
+        Files.writeString(commands.resolve("hidden.ocwp.json"), """{"hidden":true}""")
+
+        val found = OpenCodeCustomCommandSource.discover(root.toString()).associateBy { it.name }
+        assertTrue(
+            found
+                .getValue("everywhere")
+                .presentation
+                .visibleIn(OpenCodeCustomCommandContext.EDITOR),
+        )
+        assertTrue(
+            found
+                .getValue("everywhere")
+                .presentation
+                .visibleIn(OpenCodeCustomCommandContext.VCS_HISTORY),
+        )
+        assertTrue(
+            found.getValue("everywhere").presentation.visibleIn(OpenCodeCustomCommandContext.TOOLS),
+        )
+        assertTrue(
+            found
+                .getValue("review")
+                .presentation
+                .visibleIn(OpenCodeCustomCommandContext.VCS_HISTORY),
+        )
+        assertFalse(
+            found.getValue("review").presentation.visibleIn(OpenCodeCustomCommandContext.EDITOR),
+        )
+        assertFalse(
+            found.getValue("hidden").presentation.visibleIn(OpenCodeCustomCommandContext.TOOLS),
+        )
+
+        Files.writeString(commands.resolve("hidden.ocwp.json"), "not-json")
+        val invalid = OpenCodeCustomCommandSource.read(root.toString(), "hidden")!!
+        assertFalse(invalid.presentation.visibleIn(OpenCodeCustomCommandContext.TOOLS))
+    }
+
+    @Test
+    fun previewIsHashOnlyAndReportsApprovalStatus() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("safe.md"), "SAFE SOURCE")
+        val command = OpenCodeCustomCommandSource.read(root.toString(), "safe")!!
+        val store = OpenCodeCustomCommandApprovalStore()
+        val preview = command.preview(root.toString()) { store.isApproved(it) }!!
+
+        assertEquals("safe", preview.name)
+        assertEquals(command.fingerprint, preview.fingerprint)
+        assertFalse(preview.approved)
+        store.approve(command.approval(root.toString())!!)
+        assertTrue(command.preview(root.toString()) { store.isApproved(it) }!!.approved)
+    }
+
+    @Test
+    fun sourceAndProjectChangesInvalidateFingerprintsAndApprovalKeys() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        val source = commands.resolve("review.md")
+        Files.writeString(source, "Review $1")
+        val first = OpenCodeCustomCommandSource.read(root.toString(), "review")!!
+        Files.writeString(source, "Review deeply: $1")
+        val changed = OpenCodeCustomCommandSource.read(root.toString(), "review")!!
+
+        assertNotEquals(first.fingerprint, changed.fingerprint)
+        assertNotNull(first.approval(root.toString()))
+        assertNotEquals(
+            first.approval(root.toString())!!.key,
+            first.copy(name = "other").approval(root.toString())!!.key,
+        )
+    }
+
+    @Test
+    fun approvalPersistsOnlyHashAndChangedFingerprintRequiresNewApproval() {
+        val store = OpenCodeCustomCommandApprovalStore()
+        val approval = OpenCodeCustomCommandApproval("b".repeat(64), "review", "a".repeat(64))
+        assertFalse(store.isApproved(approval))
+
+        store.approve(approval)
+        assertTrue(store.isApproved(approval))
+        val snapshot = store.state
+        assertEquals(mapOf(approval.key to approval.fingerprint), snapshot.approvals)
+        assertFalse(store.isApproved(approval.copy(fingerprint = "b".repeat(64))))
+
+        val longName =
+            OpenCodeCustomCommandApproval("b".repeat(64), "n".repeat(240), "c".repeat(64))
+        store.approve(longName)
+        val longSnapshot = store.state
+        store.loadState(longSnapshot)
+        assertTrue(store.isApproved(longName))
+
+        repeat(105) { index ->
+            store.recordAudit(
+                approval,
+                approval.locationKey,
+                approval.name,
+                de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandAuditOutcome.SENT,
+                index.toLong() + 1,
+            )
+        }
+        assertEquals(100, store.audit.size)
+        assertTrue(store.audit.none { it.locationKey.contains("/") })
+        assertTrue(store.audit.none { it.fingerprint.length != 64 })
+
+        val beforeInvalid = store.audit.size
+        store.recordAudit(
+            approval,
+            "/private/project-with-token",
+            "secret\ncommand",
+            de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandAuditOutcome
+                .PROMPT_NOT_CONFIRMED,
+        )
+        assertEquals(beforeInvalid, store.audit.size)
+
+        store.revoke(approval.locationKey, approval.name)
+        assertFalse(store.isApproved(approval))
+    }
+}

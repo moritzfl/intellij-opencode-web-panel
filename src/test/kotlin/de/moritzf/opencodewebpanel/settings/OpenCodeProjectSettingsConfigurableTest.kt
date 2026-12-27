@@ -17,11 +17,17 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.table.TableView
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.configuration.approval
+import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
+import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
@@ -36,6 +42,7 @@ import java.awt.event.ActionEvent
 import java.nio.file.Files
 import java.nio.file.Path
 import javax.swing.AbstractButton
+import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JTextField
 import javax.swing.SwingUtilities
@@ -144,6 +151,53 @@ class OpenCodeProjectSettingsConfigurableTest {
                 if (width >= 760) assertEquals(width, panel.width)
                 assertTrue(field<JComponent>("setupChecklistLabel").width > 0)
             }
+        }
+    }
+
+    @Test
+    fun customCommandConfirmationDialogIsModal() {
+        SwingUtilities.invokeAndWait {
+            val command =
+                ApprovedCustomCommand(
+                    "review",
+                    "a".repeat(64),
+                    OpenCodeCustomCommandApproval("b".repeat(64), "review", "a".repeat(64)),
+                )
+            val dialog = OpenCodeRunCustomCommandDialog(project, listOf(command))
+            try {
+                assertTrue(dialog.isModal)
+            } finally {
+                dialog.disposeIfNeeded()
+            }
+        }
+    }
+
+    @Test
+    fun customCommandPreviewShowsHashPlacementAndApprovesExplicitly() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "PRIVATE SOURCE $1")
+        SwingUtilities.invokeAndWait {
+            val panel = configurable.createComponent()
+            field<JButton>("customCommandApproveButton").isEnabled = true
+            configurable.reset()
+            val label = field<com.intellij.ui.components.JBTextArea>("customCommandPreviewLabel")
+            assertTrue(label.text.contains("review"))
+            assertTrue(label.text.contains("·") && label.text.contains("…"))
+            assertTrue(label.text.contains("IDE: everywhere"))
+            assertFalse(label.text.contains("PRIVATE SOURCE"))
+
+            field<JButton>("customCommandApproveButton").doClick()
+            val command = OpenCodeCustomCommandSource.read(root.toString(), "review")!!
+            val approval = command.approval(root.toString())!!
+            assertTrue(OpenCodeCustomCommandApprovalStore.getInstance().isApproved(approval))
+            assertFalse(field<JButton>("customCommandApproveButton").isEnabled)
+            assertTrue(
+                SwingUtilities.isDescendingFrom(
+                    field<JButton>("customCommandApproveButton"),
+                    panel,
+                ),
+            )
         }
     }
 

@@ -1,0 +1,12 @@
+<idea-plugin>
+    <actions>
+        <group id="OpenCodeWebPanel.ContextCustomCommands"
+               class="de.moritzf.opencodewebpanel.features.OpenCodeContextCustomCommandActionGroup"
+               text="OpenCode Custom Commands"
+               popup="true"
+               icon="/icons/opencode.svg">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="Vcs.Log.ContextMenu" anchor="last"/>
+        </group>
+    </actions>
+</idea-plugin>

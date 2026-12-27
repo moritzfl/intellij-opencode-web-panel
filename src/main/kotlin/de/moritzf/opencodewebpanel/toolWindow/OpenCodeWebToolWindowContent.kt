@@ -31,6 +31,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
@@ -41,6 +42,9 @@ import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusState
 import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusTracker
 import de.moritzf.opencodewebpanel.features.OpenCodeCefFileDialogHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandRequest
+import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
+import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDiffNavigation
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
@@ -56,6 +60,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
 import de.moritzf.opencodewebpanel.features.OpenCodeWorkspaceRefreshCoordinator
+import de.moritzf.opencodewebpanel.features.notifyOpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.features.notifyOpenCodeDirectPrompt
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
@@ -197,6 +202,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private var startingNavigationAnalysis = false
     private val explanationGeneration = AtomicLong()
     @Volatile private var explanationInFlight = false
+    private val customCommandGeneration = AtomicLong()
+    @Volatile private var customCommandInFlight = false
     private val pageLifecycle = OpenCodePageLifecycle()
     private val navigationRequests =
         OpenCodeNavigationRequests(
@@ -1398,6 +1405,165 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED ->
                         notify(
                             "OpenCode did not confirm the prompt. Check the conversation before trying again.",
+                        )
+                }
+            }
+        }
+        return true
+    }
+
+    override fun sendCustomCommand(request: OpenCodeCustomCommandRequest): Boolean {
+        val expected = request.target
+        fun notify(message: String, type: NotificationType = NotificationType.WARNING) =
+            notifyOpenCodeCustomCommand(project, message, type)
+        if (isContentDisposed() || !host.isCurrent(this)) return false
+        val connection = serverManager.getConnection()
+        if (connection == null) {
+            notify(
+                "Start this project's OpenCode server and open a conversation, then try again. No command was sent.",
+            )
+            return true
+        }
+        val currentSessionID =
+            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
+        if (currentSessionID == null) {
+            notify(
+                "Open a conversation for this project in OpenCode Web Panel, then try again. No command was sent.",
+            )
+            return true
+        }
+        if (
+            displayedSession.displayedSessionID != currentSessionID ||
+                !expected.matches(
+                    serverManager.backendId,
+                    connection,
+                    currentSessionID,
+                    pageLifecycle.browserRevision,
+                ) ||
+                displayedSession.displayedSessionID != expected.sessionID
+        ) {
+            notify(
+                "The conversation target changed. No command was sent; try again in the current conversation.",
+            )
+            return true
+        }
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            notify("Custom commands require a trusted IDE project. Nothing was sent.")
+            return true
+        }
+        if (customCommandInFlight) {
+            notify(
+                "OpenCode is still confirming the previous command. No additional command was sent.",
+            )
+            return true
+        }
+
+        val generation = customCommandGeneration.incrementAndGet()
+        customCommandInFlight = true
+        val workspaceDirectory = sandboxWorkspaceDirectory()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result = runCatching {
+                if (!TrustedProjects.isProjectTrusted(project)) {
+                    OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED
+                } else {
+                    val hostDirectory = SbxLaunchSpec.hostOpenCodeDirectory(workspaceDirectory)
+                    val target =
+                        resolveOpenCodePromptTarget(
+                            serverManager.backendId,
+                            connection,
+                            expected.sessionID,
+                            hostDirectory,
+                        )
+                    if (target == null) {
+                        OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED
+                    } else {
+                        fun stillCurrent(): Boolean {
+                            if (
+                                isContentDisposed() ||
+                                    project.isDisposed ||
+                                    !host.isCurrent(this) ||
+                                    customCommandGeneration.get() != generation ||
+                                    pageLifecycle.browserRevision != expected.browserRevision
+                            ) {
+                                return false
+                            }
+                            val currentBackend =
+                                OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+                            if (serverManager !== currentBackend) return false
+                            val sessionID =
+                                OpenCodeServerProtocol.sessionIdForPage(
+                                    connection.browserUrl,
+                                    currentPageUrl(),
+                                )
+                            return displayedSession.displayedSessionID == expected.sessionID &&
+                                sessionID == expected.sessionID &&
+                                target.isCurrent(
+                                    currentBackend.backendId,
+                                    serverManager.getConnection(),
+                                    sessionID,
+                                    rawOpenCodeProjectDirectory(),
+                                    TrustedProjects.isProjectTrusted(project),
+                                )
+                        }
+                        OpenCodeCustomCommandService.send(
+                            target,
+                            request.commandName,
+                            request.arguments,
+                            request.approval,
+                            OpenCodeCustomCommandApprovalStore.getInstance(),
+                            ::stillCurrent,
+                        )
+                    }
+                }
+            }
+                .onFailure { error ->
+                    thisLogger().warn("Could not send an approved OpenCode command", error)
+                }
+                .getOrDefault(OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED)
+            ApplicationManager.getApplication().invokeLater {
+                if (
+                    customCommandGeneration.get() != generation ||
+                        isContentDisposed() ||
+                        !host.isCurrent(this)
+                ) {
+                    return@invokeLater
+                }
+                customCommandInFlight = false
+                when (result) {
+                    OpenCodeCustomCommandSendResult.Sent ->
+                        notify(
+                            "/${request.commandName} was sent to the current conversation.",
+                            NotificationType.INFORMATION,
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.NOT_DISCOVERED ->
+                        notify(
+                            "OpenCode does not currently expose /${request.commandName} for this exact Location. Let OpenCode finish reloading its configuration, then try again. Nothing was sent.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED ->
+                        notify(
+                            "The local command changed after approval. Review and approve it again in OpenCode Web Panel project settings. Nothing was sent.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED ->
+                        notify(
+                            "The command is not approved for its current local revision. Approve it in project settings. Nothing was sent.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED ->
+                        notify(
+                            "Project trust, the local command, or the conversation target changed. Nothing was sent; try again.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST ->
+                        notify("The command request was invalid. Nothing was sent.")
+                    OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER ->
+                        notify(
+                            "OpenCode could not confirm the command registry for this Location. Nothing was sent.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED ->
+                        notify(
+                            "OpenCode could not verify this conversation's project and Location. Nothing was sent.",
+                        )
+                    OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED ->
+                        notify(
+                            "OpenCode did not confirm /${request.commandName}. Check the conversation before trying again; the command is not retried automatically.",
                         )
                 }
             }
@@ -2691,6 +2857,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun invalidateExplanation() {
         explanationGeneration.incrementAndGet()
         explanationInFlight = false
+        customCommandGeneration.incrementAndGet()
+        customCommandInFlight = false
     }
 
     private fun clearDisplayedSession() {
