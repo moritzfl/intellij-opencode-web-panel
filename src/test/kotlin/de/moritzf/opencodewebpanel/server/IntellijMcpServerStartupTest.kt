@@ -66,7 +66,7 @@ class IntellijMcpServerStartupTest {
             runningStatus.message,
         )
         assertEquals(IntellijMcpServerStartupState.ENABLED_NOT_RUNNING, stoppedStatus.state)
-        assertEquals(IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED, disabledStatus.state)
+        assertEquals(IntellijMcpServerStartupState.DISABLED, disabledStatus.state)
         assertEquals(IntellijMcpServerStartupState.UNAVAILABLE, unavailableStatus.state)
     }
 
@@ -160,8 +160,16 @@ class IntellijMcpServerStartupTest {
         assertFalse(
             IntellijMcpServerStartup.shouldWaitFor(
                 IntellijMcpServerStartupStatus(
-                    IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                    IntellijMcpServerStartupState.DISABLED,
                     "disabled",
+                ),
+            ),
+        )
+        assertFalse(
+            IntellijMcpServerStartup.shouldWaitFor(
+                IntellijMcpServerStartupStatus(
+                    IntellijMcpServerStartupState.PLUGIN_UNAVAILABLE,
+                    "plugin unavailable",
                 ),
             ),
         )

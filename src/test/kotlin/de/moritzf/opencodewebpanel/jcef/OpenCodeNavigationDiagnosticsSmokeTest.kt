@@ -23,6 +23,7 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.DataKey
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -31,6 +32,7 @@ import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.JDOMUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
@@ -39,6 +41,7 @@ import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.UiInterceptors
 import com.intellij.ui.jcef.JBCefBrowser
+import com.intellij.util.xmlb.XmlSerializer
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
@@ -140,6 +143,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.ClassRule
 import org.junit.Rule
@@ -407,7 +411,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 OpenCodeSharedServiceDiscovery.supportsPairing(version),
             )
         }
-        val ide = temp.newFolder("ide project").toPath().toRealPath()
+        // The 261 MCP server builds unescaped file: URIs for both projectPath and every open
+        // project. Keep spaces in the OpenCode workspace and in the IDE path on other builds.
+        val ideName =
+            if (intellijMcp != null && ApplicationInfo.getInstance().build.baselineVersion == 261)
+                "ide-project"
+            else "ide project"
+        val ide = temp.newFolder(ideName).toPath().toRealPath()
         val root = temp.newFolder("opencode project").toPath().toRealPath()
         val workspace = root.resolve("app")
         val configuredDirectory = (if (sandbox) root else workspace).toString()
@@ -624,6 +634,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
         }
 
+        // Only the IDE project has this file. The model learns its name from an MCP tool result.
+        val mcpMarker =
+            if (intellijMcp == null) null
+            else {
+                val folder = Files.createDirectory(ide.resolve("mcp-fixture"))
+                Files.createTempFile(folder, "ocwp-ide-", ".txt").fileName.toString()
+            }
         val modelScript = workspace.resolve("model.mjs")
         if (liveModel == null) {
             checkNotNull(javaClass.getResourceAsStream("/jcef/navigation-model.mjs")).use {
@@ -632,7 +649,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
         val modelLog = temp.newFile("model.log").toPath()
         fun startModel(command: List<String>) =
-            ProcessBuilder(command)
+            ProcessBuilder(if (mcpMarker == null) command else command + ide.toString())
                 .redirectErrorStream(true)
                 .redirectOutput(modelLog.toFile())
                 .start()
@@ -648,7 +665,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
         var model =
             if (sandbox || liveModel != null) null
-            else startModel(listOf("node", modelScript.toString()))
+            else startModel(listOf("node", modelScript.toString(), "0"))
         val sharedServices = ConcurrentLinkedQueue<IsolatedSharedService>()
         var sharedRegistry: OpenCodeServerBackendRegistry? = null
         var primaryFailure: Throwable? = null
@@ -1223,19 +1240,34 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     prompt,
                 )
                 var fixtureMessages = ""
+                var fixtureReply = ""
                 try {
                     await("fixture model Markdown") {
                         val messages =
                             api(connection, "$base/$originalId/message" + if (v2) "" else query)
                         fixtureMessages = messages.toString()
-                        if (liveModel == null) messages.toString().contains("MissingFile.kt")
-                        else assistantText(messages).contains("[Missing file](src/MissingFile.kt)")
+                        fixtureReply = assistantText(messages)
+                        fixtureReply.contains("[Missing file](src/MissingFile.kt)")
                     }
                 } catch (error: AssertionError) {
                     val modelLogText = runCatching { Files.readString(modelLog) }.getOrDefault("")
                     throw AssertionError(
                         "Fixture messages: $fixtureMessages\nModel log: $modelLogText",
                         error,
+                    )
+                }
+                if (mcpMarker != null) {
+                    val invocation =
+                        Files.readAllLines(modelLog).filter {
+                            it.startsWith("MCP directory listing via ")
+                        }
+                    assertEquals("$runtime MCP calls: $invocation", 1, invocation.size)
+                    assertTrue(
+                        "$runtime MCP did not list the IDE-only file: ${Files.readString(modelLog)}",
+                        fixtureReply.contains("IDE tool result: $mcpMarker"),
+                    )
+                    println(
+                        "$runtime IntelliJ MCP listed the IDE-only file via ${invocation.single().substringAfter("via ")}",
                     )
                 }
                 // The transcript can arrive before the notification worker finishes its checks.
@@ -1336,6 +1368,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "!!window.__releaseEvents && document.body.innerText.includes('Existing file')",
                         ) == "true"
                     }
+                    assertEquals("false", js(browser, "navigator.onLine"))
                     assertNull(
                         "A fast reply could be lost before the event subscription",
                         currentTarget(),
@@ -1543,6 +1576,26 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             fun running() =
                                 api(connection, "$base/active").asJsonObject.getAsJsonObject("data")
                             await("running subagent") { running().has(id) }
+                            if (sharedService) {
+                                // Wait for the last write before moving the child to page two.
+                                await("partial subagent reply") {
+                                    api(connection, "$base/$id/message")
+                                        .toString()
+                                        .contains("Partial fixture reply")
+                                }
+                                repeat(50) {
+                                    createSession("Newer child $it", serverWorkspace, parent)
+                                }
+                                val firstPage =
+                                    api(connection, "$base$query&parentID=$parent&limit=50")
+                                        .asJsonObject
+                                val children = firstPage.getAsJsonArray("data")
+                                assertEquals(50, children.size())
+                                assertTrue(
+                                    children.none { it.asJsonObject.stringMember("id") == id },
+                                )
+                                assertTrue(firstPage.getAsJsonObject("cursor").has("next"))
+                            }
                             submit(parent, "Render navigation fixture")
                             await("idle parent with a running subagent") {
                                 api(connection, "$base/$parent/message")
@@ -2006,8 +2059,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(serverWorkspace, target.directory)
                     fun messages() = api(connection, messagePath).toString()
                     val before = messages()
-                    val sensitiveArguments =
-                        "HEAD token=[REDACTED:known:70ad812df9e1]:secret:live-fixture]"
+                    val sensitiveArguments = "HEAD private-argument-marker"
                     val actions = ActionManager.getInstance()
                     val toolsMenu = actions.getAction("ToolsMenu") as ActionGroup
                     val projectContext =
@@ -2213,26 +2265,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(1, Regex("Custom command completed").findAll(messages()).count())
                     awaitRendered("Custom command", "Custom command completed")
 
-                    val audit = approvalStore.audit.takeLast(3)
+                    val saved = approvalStore.state
+                    val audit = saved.audit.takeLast(3)
                     assertEquals(
                         listOf("SOURCE_CHANGED", "WORKSPACE_CHANGED", "SENT"),
                         audit.map { it.outcome },
                     )
-                    val auditText =
-                        audit.joinToString("|") {
-                            listOf(
-                                    it.locationKey,
-                                    it.name,
-                                    it.fingerprint,
-                                    it.outcome,
-                                    it.timestampMillis.toString(),
-                                )
-                                .joinToString(":")
-                        }
-                    assertFalse(auditText.contains(sensitiveArguments))
+                    val auditText = JDOMUtil.writeElement(XmlSerializer.serialize(saved))
+                    assertTrue(auditText.contains(approval.fingerprint))
+                    assertTrue(auditText.contains("SENT"))
+                    assertFalse(auditText.contains("private-argument-marker"))
+                    assertFalse(auditText.contains("second argument"))
                     assertFalse(auditText.contains(originalId))
                     assertFalse(auditText.contains(workspace.toString()))
-                    assertFalse(auditText.contains(source.source))
+                    assertFalse(auditText.contains("CUSTOM COMMAND FIXTURE"))
                     assertFalse(auditText.contains(connection.url))
                     assertTrue(audit.all { it.locationKey.length == 64 })
                     fun runGlobal(name: String, sourceText: String, count: Int, reply: String) {
@@ -2322,6 +2368,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         """
                         Exception in thread "main" java.lang.IllegalStateException: failed for ${workspace}/src/Main.kt token=abc123
                             at com.example.Main.run(${workspace}/src/Main.kt:42)
+                            at com.example.MainTest.rejects empty input (after trim)(MainTest.kt:17)
                         Caused by: java.io.IOException: Authorization${'\t'}: Bearer abc.def
                             at com.example.Main.main(Main.kt:10)
                             ... 2 common frames omitted
@@ -2356,6 +2403,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "Stack trace explained: Main.kt:42",
                         )
                     assertTrue(explainedPrompt.contains("Main.run(Main.kt:42)"))
+                    assertTrue(
+                        explainedPrompt.contains(
+                            "MainTest.rejects empty input (after trim)(MainTest.kt:17)",
+                        ),
+                    )
                     assertTrue(explainedPrompt.contains("Main.main(Main.kt:10)"))
                     assertTrue(explainedPrompt.contains("... 2 common frames omitted"))
                     assertTrue(explainedPrompt.contains("connection refused"))
@@ -2625,18 +2677,50 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(2, entries.model.size)
                     clickDialogAction(dialog, "Run Analysis")
                 }
-                OpenCodeJcefTestHelper.awaitCondition(
-                    "report shown in production panel",
-                    timeoutSeconds = if (liveModel == null) 60 else 120,
-                ) {
-                    js(
+                fun searchEvidence() =
+                    Files.readAllLines(modelLog)
+                        .filter { it.startsWith("analysis tools=") }
+                        .map { it.substringAfter(" evidence=") }
+                try {
+                    OpenCodeJcefTestHelper.awaitCondition(
+                        "report shown in production panel",
+                        timeoutSeconds = if (liveModel == null) 60 else 120,
+                    ) {
+                        if (liveModel == null) {
+                            Files.readAllLines(modelLog)
+                                .firstOrNull { it.startsWith("Diagnostic search failed:") }
+                                ?.let { fail(it) }
+                        }
+                        js(
+                            browser,
+                            "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')].some(" +
+                                "el => el.textContent.includes('$expectedMatch')" +
+                                (if (publicRepo == null) ""
+                                else " && el.textContent.includes('$publicRepo')") +
+                                ")",
+                        ) == "true"
+                    }
+                } catch (error: AssertionError) {
+                    if (liveModel != null) throw error
+                    val routed = OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url)
+                    val changed = routed != null && routed != originalId
+                    val saved = runCatching {
+                        if (!changed || backend.getConnection() != connection) return@runCatching null
+                        val history = api(connection, "$base/$routed/message" + if (v2) "" else query)
+                        assistantText(history).contains(expectedMatch)
+                    }.getOrNull()
+                    val page = OpenCodeJcefTestHelper.diagnosticSnapshot(
                         browser,
-                        "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')].some(" +
-                            "el => el.textContent.includes('$expectedMatch')" +
-                            (if (publicRepo == null) ""
-                            else " && el.textContent.includes('$publicRepo')") +
-                            ")",
-                    ) == "true"
+                        """({visibility: document.visibilityState,
+                            transcript: !!document.getElementById('scroll-$routed'),
+                            report: document.body?.innerText.includes('$expectedMatch')})""",
+                    )
+                    throw AssertionError(
+                        "${error.message}; evidence=${searchEvidence()} saved=$saved " +
+                            "newRoute=$changed loaded=${lifecycle.loadSucceeded} " +
+                            "events=${lifecycle.receivesEvents(connection.generation)} page=$page",
+                        error,
+                    )
                 }
                 val analysisId =
                     checkNotNull(OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url))
@@ -2647,8 +2731,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     if (v2) session.asJsonObject.getAsJsonObject("data") else session.asJsonObject
                 assertEquals(OpenCodeNavigationAnalysis.TITLE, info.get("title").asString)
                 assertTrue(!info.has("share") || info.get("share").isJsonNull)
-                val messages =
-                    api(connection, "$base/$analysisId/message" + if (v2) "" else query).toString()
+                val history = api(connection, "$base/$analysisId/message" + if (v2) "" else query)
+                val messages = history.toString()
                 assertTrue(
                     messages.contains(reference) &&
                         messages.contains(runtime) &&
@@ -2660,7 +2744,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 )
                 if (publicRepo != null) assertTrue(messages.contains(publicRepo))
                 if (liveModel == null) {
-                    assertTrue(Files.readString(modelLog).contains("evidence=true"))
+                    assertTrue("No saved report", assistantText(history).contains(expectedMatch))
+                    assertEquals(
+                        "Expected one grep followed by its matching result",
+                        listOf("false", "true"),
+                        searchEvidence(),
+                    )
                 } else {
                     verifyLiveReport(
                         connection,
@@ -3554,12 +3643,21 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         return listOfNotNull(direct, arrayText("parts"), arrayText("content")).joinToString("\n")
     }
 
-    private fun assistantParts(messages: JsonElement): List<JsonObject> =
-        messages.asJsonObject
-            .getAsJsonArray("data")
+    private fun assistantParts(messages: JsonElement): List<JsonObject> {
+        val classic = messages.isJsonArray
+        val entries =
+            if (classic) messages.asJsonArray else messages.asJsonObject.getAsJsonArray("data")
+        return entries
             .map(JsonElement::getAsJsonObject)
-            .filter { it.get("type").asString == "assistant" }
-            .flatMap { it.getAsJsonArray("content").map(JsonElement::getAsJsonObject) }
+            .filter {
+                if (classic) it.getAsJsonObject("info").stringMember("role") == "assistant"
+                else it.stringMember("type") == "assistant"
+            }
+            .flatMap {
+                it.getAsJsonArray(if (classic) "parts" else "content")
+                    .map(JsonElement::getAsJsonObject)
+            }
+    }
 
     private fun assistantText(messages: JsonElement): String =
         assistantParts(messages)
@@ -3788,11 +3886,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         action.actionPerformed(ActionEvent(dialog, ActionEvent.ACTION_PERFORMED, label))
     }
 
-    /** Delay only the fixture page's first subscription. The real server supplies all responses. */
+    /** Simulate loopback-only connectivity and hold the first real Shared Service subscription. */
     private fun holdRuneEvents(browser: JBCefBrowser) {
         val source =
             """
             (() => {
+              Object.defineProperty(navigator, 'onLine', { value: false });
               const fetch = window.fetch;
               window.fetch = async function(input, ...rest) {
                 if (new URL(input.url || input, location.href).pathname === '/api/event') {

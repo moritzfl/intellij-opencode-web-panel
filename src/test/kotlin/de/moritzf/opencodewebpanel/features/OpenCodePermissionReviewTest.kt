@@ -6,9 +6,11 @@ import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodePermissionScope
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -43,6 +45,7 @@ class OpenCodePermissionReviewTest {
     @Volatile private var permissions = pending
     @Volatile private var active = ""
     @Volatile private var children = ""
+    @Volatile private var childPage: (String) -> String = { """{"data":[$children]}""" }
     @Volatile private var beforeResponse: (String) -> Unit = {}
     @Volatile private var postStatus = 200
 
@@ -56,7 +59,8 @@ class OpenCodePermissionReviewTest {
                 when (path) {
                     "/api/session/ses_one" -> """{"data":$info}"""
                     "/api/session/active" -> """{"data":{$active}}"""
-                    "/api/session" -> """{"data":[$children]}"""
+                    "/api/session",
+                    "/session/ses_one/children" -> childPage(exchange.requestURI.rawQuery.orEmpty())
                     "/session/ses_one" -> info
                     "/api/permission/request",
                     "/api/form" ->
@@ -158,18 +162,144 @@ class OpenCodePermissionReviewTest {
         assertEquals(listOf("GET /api/session/active"), requests)
         active = """"ses_child":{"type":"running"}"""
         assertNull(scope.recheck(ready, connection))
-        assertEquals("GET /api/session?directory=%2Fworkspace&parentID=ses_one", requests.last())
+        assertEquals(
+            "GET /api/session?directory=%2Fworkspace&parentID=ses_one&limit=50",
+            requests.last(),
+        )
         children = child.replace("ses_one", "ses_parent")
         assertEquals(ready, scope.recheck(ready, connection))
         children = child.replace("/workspace", "/elsewhere")
         assertEquals(ready, scope.recheck(ready, connection))
         children = child.replace("\"project\"", "\"another\"")
         assertEquals(ready, scope.recheck(ready, connection))
+        children = child.dropLast(1) + ""","time":{"archived":1}}"""
+        assertEquals(ready, scope.recheck(ready, connection))
         children = child
         requests.clear()
         assertEquals(error, scope.recheck(error, connection))
         assertEquals(ready, scope.recheck(ready, connection.copy(version = "2.0.17")))
+        assertEquals(ready, scope.recheck(ready, connection.copy(projectID = null)))
         assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun responseReadyFindsAnOlderRunningChildAndStopsAtTheFirstMatch() {
+        val scope = identity.copy(wireProtocol = connection.wireProtocol)
+        val ready = alert("session")
+        val query = "GET /api/session?directory=%2Fworkspace&parentID=ses_one&limit=50"
+        val child =
+            """{"id":"ses_child","parentID":"ses_one","location":{"directory":"/workspace"},"projectID":"project"}"""
+        val siblings = (1..49).joinToString(",") { child.replace("ses_child", "ses_$it") }
+        active = """"ses_child":{"type":"running"}"""
+        childPage = { params ->
+            val last = if ("cursor=" in params) child else child.replace("/workspace", "/elsewhere")
+            """{"data":[$siblings,$last],"cursor":{"next":"next +&"}}"""
+        }
+        assertNull(scope.recheck(ready, connection))
+        assertEquals(
+            listOf("GET /api/session/active", query, "$query&cursor=next+%2B%26"),
+            requests,
+        )
+
+        requests.clear()
+        active = """"ses_1":{"type":"running"}"""
+        assertNull(scope.recheck(ready, connection))
+        assertEquals(listOf("GET /api/session/active", query), requests)
+
+        requests.clear()
+        active = """"ses_unrelated":{"type":"running"}"""
+        assertEquals(ready, scope.recheck(ready, connection))
+        assertEquals("Repeated cursor", 3, requests.size)
+        requests.clear()
+        childPage = { """{"data":[$siblings],"cursor":{"next":"unused"}}""" }
+        assertEquals(ready, scope.recheck(ready, connection))
+        assertEquals("Short final page", 2, requests.size)
+    }
+
+    @Test
+    fun responseReadyBoundsChildLookupsWhenOtherProjectsAreBusy() {
+        val scope = identity.copy(wireProtocol = connection.wireProtocol)
+        val ready = alert("session")
+        val siblings = (1..50).joinToString(",") { """{"id":"ses_$it","parentID":"ses_one"}""" }
+        active = """"ses_unrelated":{"type":"running"}"""
+        childPage = { """{"data":[$siblings],"cursor":{"next":"page-${requests.size}"}}""" }
+        assertEquals(ready, scope.recheck(ready, connection))
+        assertEquals("One active lookup and at most ten pages", 11, requests.size)
+        for (cursor in listOf("", " ", "x".repeat(16385))) {
+            requests.clear()
+            childPage = { """{"data":[$siblings],"cursor":{"next":"$cursor"}}""" }
+            assertEquals(ready, scope.recheck(ready, connection))
+            assertEquals("Invalid cursor", 2, requests.size)
+        }
+        for (page in
+            listOf(
+                """{"data":[$siblings,{}],"cursor":{"next":"oversized"}}""",
+                """{"data":{},"cursor":{"next":"invalid"}}""",
+                """{"data":[$siblings],"cursor":{"next":42}}""",
+                """[$siblings]""",
+                "Invalid response",
+            )) {
+            requests.clear()
+            childPage = { page }
+            assertEquals(ready, scope.recheck(ready, connection))
+            assertEquals("Invalid child page", 2, requests.size)
+        }
+    }
+
+    @Test
+    fun childLookupsStopWhenTheServerChangesOrTheReadBudgetExpires() {
+        val scope = identity.copy(wireProtocol = connection.wireProtocol)
+        active = """"ses_unrelated":{"type":"running"}"""
+        val siblings = (1..50).joinToString(",") { """{"id":"ses_$it","parentID":"ses_one"}""" }
+        childPage = { """{"data":[$siblings],"cursor":{"next":"page-${requests.size}"}}""" }
+        assertNull(scope.recheck(alert("session"), connection) { false })
+        assertTrue(requests.isEmpty())
+        for ((path, expected) in listOf("/api/session/active" to 1, "/api/session" to 2)) {
+            requests.clear()
+            current.set(true)
+            beforeResponse = { if (it == path) current.set(false) }
+            assertNull(scope.recheck(alert("session"), connection, current::get))
+            assertEquals("Stale server after $path", expected, requests.size)
+        }
+
+        requests.clear()
+        beforeResponse = {}
+        val sequence =
+            OpenCodeSessionApi.fetchSessionChildren(
+                url,
+                "",
+                identity.directory,
+                "ses_one",
+                wireProtocol = connection.wireProtocol,
+                readTimeoutMillis = 3000,
+                nanoTime = { TimeUnit.MILLISECONDS.toNanos(1500L * requests.size) },
+            )
+        assertTrue(requests.isEmpty())
+        assertEquals(100, sequence.count())
+        assertEquals("No third page after two slow reads", 2, requests.size)
+    }
+
+    @Test
+    fun classicChildrenAlwaysUseOneDirectoryScopedRequest() {
+        val child = """{"id":"ses_child","parentID":"ses_one","directory":"/my app"}"""
+        for (protocol in
+            listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {
+            requests.clear()
+            childPage = {
+                if (protocol == OpenCodeWireProtocol.V1_18) "[$child]"
+                else """{"data":[$child],"cursor":{"next":"unused"}}"""
+            }
+            val result =
+                OpenCodeServerProtocol.fetchSessionChildren(
+                    url,
+                    "",
+                    "/my app",
+                    "ses_one",
+                    wireProtocol = protocol,
+                )
+            assertEquals("ses_child", result.single().id)
+            assertEquals(listOf("GET /session/ses_one/children?directory=%2Fmy+app"), requests)
+        }
     }
 
     @Test

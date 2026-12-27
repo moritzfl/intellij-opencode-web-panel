@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptScheduler
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
@@ -54,6 +55,16 @@ internal class OpenCodePanelInjections(
     }
 
     private val openProjectSeedFeature = EarlyInjectedFeature(buildScript = ::buildOpenProjectSeed)
+    private val bootFeature =
+        EarlyInjectedFeature(
+            buildScript = { url ->
+                frontend.buildBootScript(
+                    url,
+                    isLinux = SystemInfo.isLinux,
+                    sharedService = OpenCodeServerBackend.isSharedService(serverManager.backendId),
+                )
+            },
+        )
 
     // A runtime switch can replace the server while this panel stays alive.
     private val serverVersion
@@ -156,6 +167,7 @@ internal class OpenCodePanelInjections(
     val earlyInjectedFeatures =
         listOf(
             openProjectSeedFeature,
+            bootFeature,
             draftActivityFeature,
             compactLayoutFeature,
             hideWebsiteButtonFeature,

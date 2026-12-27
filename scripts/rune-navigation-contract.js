@@ -1,8 +1,5 @@
-async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
-  const context = await page.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    viewport: { width: 590, height: 1800 },
-  });
+async (openContext, { origin, workspace, snippets, paintedLinks }) => {
+  const context = await openContext({ viewport: { width: 590, height: 1800 } });
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   const post = async (path, data) => {
     const response = await context.request.post(origin + path, { data });

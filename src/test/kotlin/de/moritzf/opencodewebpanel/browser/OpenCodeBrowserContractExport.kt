@@ -7,6 +7,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -15,6 +16,7 @@ object OpenCodeBrowserContractExport {
     @JvmStatic
     fun main(args: Array<String>) {
         val (directory, origin, output) = args
+        val sharedOrigin = "http://ocwp-${"1".repeat(32)}.localhost:${URI(origin).port}"
         fun commands(frontend: OpenCodeFrontend) =
             OpenCodeBrowserCommand.entries.associate { command ->
                 command.intellijActionID.substringAfterLast('.') to
@@ -59,6 +61,14 @@ object OpenCodeBrowserContractExport {
                         origin,
                         selectLegacyProject = false,
                         backendId = "native:browser-contract",
+                    ),
+                "runeLinuxBoot" to OpenCodeRuneFrontend.buildBootScript(origin, isLinux = true),
+                "sharedOrigin" to sharedOrigin,
+                "runeSharedBoot" to
+                    OpenCodeRuneFrontend.buildBootScript(
+                        sharedOrigin,
+                        isLinux = true,
+                        sharedService = true,
                     ),
                 "runePermissionOwnerGuard" to
                     OpenCodeRuneFrontend.storage.buildPermissionOwnerGuardScript(

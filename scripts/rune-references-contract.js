@@ -1,10 +1,7 @@
 // Real prompt, reply, shell command and output paragraphs look alike in Rune's mirror.
 // Import a completed turn and expand its disclosures through the canvas.
-async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonPoint }) => {
-  const context = await page.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    viewport: { width: 1300, height: 1400 },
-  });
+async (openContext, { origin, workspace, snippets, paintedLinks, buttonPoint }) => {
+  const context = await openContext({ viewport: { width: 1300, height: 1400 } });
   const tab = await context.newPage();
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
   const post = async (path, data) => {

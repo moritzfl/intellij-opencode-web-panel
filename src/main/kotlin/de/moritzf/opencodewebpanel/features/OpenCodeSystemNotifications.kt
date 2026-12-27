@@ -643,7 +643,9 @@ internal class OpenCodeSystemNotifications(
             val eligible =
                 targetsFor(identity.backendId).filter { it.verifiedWorkspace(identity, connection) }
             if (eligible.isEmpty()) return null
-            val current = identity.recheck(notification, connection) ?: return null
+            val current =
+                identity.recheck(notification, connection) { connection == connectionFor(identity) }
+                    ?: return null
             return {
                 val panels = eligible.filter {
                     it.isCurrentServer(identity) &&

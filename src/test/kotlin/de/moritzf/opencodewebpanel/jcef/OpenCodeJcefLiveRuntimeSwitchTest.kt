@@ -1017,6 +1017,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     @Test
     fun firstDocumentDeliversRendererHeartbeatsWithoutReload() {
         var previous: Disposable? = null
+        val detachedBeforeClose = AtomicInteger()
         repeat(3) { index ->
             // Test first-document callbacks independently of 1.x stalls after an old page
             // disconnects.
@@ -1032,10 +1033,18 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     parent,
                     spareQueryChannels = 0,
                     onBrowserCreated = { next ->
+                        val queries = mutableListOf<OpenCodeJsQuery>()
+                        // Children run in reverse registration order, before browser.dispose().
+                        Disposer.register(next) {
+                            if (!next.isDisposed && queries.none { it.isAvailable }) {
+                                detachedBeforeClose.incrementAndGet()
+                            }
+                        }
                         // Register all ten channels before Chromium creation, while the sibling
                         // lives.
                         heartbeats = beats.map { count ->
                             val query = OpenCodeJsQuery.create(next)
+                            queries.add(query)
                             assertTrue(query.isAvailable)
                             query.addHandler {
                                 count.incrementAndGet()
@@ -1049,6 +1058,11 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             { SwingUtilities.invokeAndWait { Disposer.dispose(old) } }
                         },
                 )
+            assertEquals(
+                "Detach the previous browser's routers before close",
+                index,
+                detachedBeforeClose.get(),
+            )
             val heartbeat =
                 OpenCodeBrowserSnippets.buildRendererHeartbeatScript(
                     true,

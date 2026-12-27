@@ -1,9 +1,6 @@
-async (page, { origin, workspace, authorization, snippets }) => {
+async (openContext, { origin, workspace, snippets }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
-  const browser = page.context().browser();
-  const setup = await browser.newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-  });
+  const setup = await openContext();
   let id;
   try {
     const created = await setup.request.post(`${origin}/api/session`, {
@@ -31,10 +28,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
 
   const evidence = [];
   for (const scenario of ['pointerup-after-cleanup', 'microtask-owned-open']) {
-    const context = await browser.newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
-    });
+    const context = await openContext({ viewport: { width: 1500, height: 1000 } });
     await context.addInitScript(() => {
       window.__nativeOpenCalls = [];
       window.open = (...args) => {

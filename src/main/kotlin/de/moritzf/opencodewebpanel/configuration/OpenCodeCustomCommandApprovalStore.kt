@@ -119,6 +119,9 @@ internal enum class OpenCodeCustomCommandAuditOutcome {
     PROMPT_NOT_CONFIRMED,
 }
 
+/**
+ * Persist only these fields. Never include source, arguments, paths, session IDs or server URLs.
+ */
 internal class OpenCodeCustomCommandAuditEventBean {
     var timestampMillis: Long = 0
     var locationKey: String = ""

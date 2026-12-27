@@ -4,6 +4,7 @@
 // Targeted Rune open regressions: OPENCODE_RUNE_OPEN_CONTRACT=1 (skips other gates).
 // Targeted Rune promotions: OPENCODE_RUNE_PROMO_CONTRACT=1 (OPENCODE_PROMO_TIP=browse|hex).
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, request } from 'node:http';
 import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises';
@@ -30,7 +31,7 @@ await mkdir(base, { recursive: true });
 const root = await realpath(await mkdtemp(path.join(base, 'browser-contract-')));
 if (evidenceDir) await mkdir(path.resolve(evidenceDir), { recursive: true });
 const workspace = path.join(root, 'workspace');
-const password = 'contract-test-only';
+const password = randomBytes(24).toString('base64url');
 const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
 const session = `ocwp-contract-${process.pid}`;
 let server;
@@ -40,6 +41,46 @@ const execFileAsync = promisify(execFile);
 const browser = args => execFileAsync('playwright-cli', ['--session=' + session, ...args], {
   cwd: root, timeout: 360_000, maxBuffer: 2 * 1024 * 1024,
 });
+
+// Serialized into Playwright's run-code sandbox. Browser fetches on 2.x don't get a Basic
+// challenge. Navigate to a protected endpoint first so Chromium scopes credentials to that
+// origin, including across redirects. `send` covers Playwright's separate request client.
+async function openContext(browser, { origins, password, identityPath, omit }, { origin = origins[0], ...options } = {}) {
+  if (!origins.includes(origin)) throw new Error('Unexpected browser fixture origin');
+  const context = await browser.newContext({
+    locale: 'en-US', serviceWorkers: 'block', ...options,
+    httpCredentials: { origin, username: 'opencode', password, send: 'always' },
+  });
+  try {
+    const login = await context.newPage();
+    const response = await login.goto(origin + identityPath);
+    if (!response?.ok() || response.url() !== origin + identityPath ||
+        !response.headers()['content-type']?.includes('application/json')) {
+      throw new Error(`Fixture authentication failed: HTTP ${response?.status()}`);
+    }
+    await login.close();
+    // Rune 2.6.0–1 opts out of Chromium's auth cache even for its own API. JCEF adds
+    // credentials on the network request. In Playwright, let Chromium do that for
+    // these fetches without giving a page script the password or overriding headers.
+    if (omit) await context.addInitScript(origin => {
+      if (location.origin !== origin || window !== window.top) return;
+      const fetch = window.fetch;
+      window.fetch = function(input, init) {
+        if ((init?.credentials ?? input?.credentials) === 'omit') {
+          const url = new URL(input instanceof Request ? input.url : input, document.baseURI);
+          if (url.origin === origin && url.pathname.startsWith('/api/')) {
+            return fetch.call(this, input, { ...init, credentials: 'same-origin' });
+          }
+        }
+        return fetch.apply(this, arguments);
+      };
+    }, origin);
+    return context;
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
 
 async function stallingProxy(origin) {
   const target = new URL(origin);
@@ -144,6 +185,29 @@ async function stopServer() {
   }
 }
 
+// Rune has a boot module instead of Solid's asset graph. Review the Linux startup
+// workaround if the optional worker disappears or its constructor changes.
+async function checkRuneBoot(origin) {
+  const read = async path => {
+    const response = await fetch(new URL(path, origin), {
+      headers: { Authorization: authorization }, redirect: 'error', signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new Error(`Rune ${path}: HTTP ${response.status}`);
+    return response.text();
+  };
+  const html = await read('/');
+  const boot = html.match(/<script\b[^>]*\bsrc=["'](\/?boot\.js(?:\?v=[\w.-]+)?)["']/)?.[1];
+  if (!boot || !/<script\b[^>]*\bid=["']page["']/.test(html)) throw new Error('Rune boot document changed');
+  const source = await read(boot);
+  if (!source.includes('warm.js') || !/new Worker\([^;]{0,160}\bname\s*:\s*['"`]warm['"`]/.test(source)) {
+    throw new Error('Rune warm-up worker changed; review the Linux JCEF boot script');
+  }
+  if (!/addEventListener\(['"`]runepresent['"`]/.test(source)) {
+    throw new Error('Rune first paint signal changed; review Shared Service offline recovery');
+  }
+  console.log('OK: Rune boot document, warm-up worker and first paint signal');
+}
+
 try {
   for (const dir of ['workspace/src', 'workspace/nested', 'home', 'config/opencode', 'data', 'cache', 'state']) {
     await mkdir(path.join(root, dir), { recursive: true });
@@ -180,7 +244,9 @@ try {
   // CLI 2.x serves SPA HTML at /global/health; 1.x can do the same at /api/info.
   // Accept only the documented JSON shapes, never a successful HTML response.
   const readJson = async path => {
-    const response = await fetch(`${origin}${path}`, { headers: { Authorization: authorization } });
+    const response = await fetch(`${origin}${path}`, {
+      headers: { Authorization: authorization }, redirect: 'error', signal: AbortSignal.timeout(30_000),
+    });
     if (!response.ok) return null;
     try {
       return await response.json();
@@ -188,9 +254,13 @@ try {
       return null;
     }
   };
+  // 1.x challenges on a root-level API path, 2.x on a path below /api/.
+  let identityPath = '/permission';
   const readCliIdentity = async path => {
     const value = await readJson(path);
-    return typeof value?.version === 'string' && Number.isInteger(value?.pid) ? value : null;
+    if (typeof value?.version !== 'string' || !Number.isInteger(value?.pid)) return null;
+    identityPath = path;
+    return value;
   };
   const globalHealth = await readJson('/global/health');
   const legacy = globalHealth?.healthy === true;
@@ -223,7 +293,8 @@ try {
   if (openContractOnly && !rune) throw new Error('Targeted open lane requires Rune 2.6+');
   if (promoContractOnly && !rune) throw new Error('Promotion lane requires Rune 2.6+');
   if (!openContractOnly && !promoContractOnly) {
-    if (!rune) process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
+    if (rune) await checkRuneBoot(origin);
+    else process.stdout.write(await run('bash', ['scripts/check-dom-contract.sh', origin], { env, timeout: 360_000 }));
     process.stdout.write(await run('bash', ['scripts/check-wire-contract.sh', origin, workspace], { env }));
   }
   let fileWorkspace = '';
@@ -286,7 +357,9 @@ try {
   if (!openContractOnly && !promoContractOnly) suites.push('draft');
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const args = { origin, serverKey, version, rune, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
+  const omit = version[0] === 2 && version[1] === 6 && version[2] <= 1;
+  const auth = { password, identityPath, omit, origins: [origin, rune ? snippets.sharedOrigin : stallOrigin] };
+  const args = { origin, serverKey, version, rune, fileWorkspace, fileSpecialNames, fileNestedSpecialName,
     snippets, stallOrigin, promoTip, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.
@@ -315,9 +388,10 @@ try {
       ? navigationWorkspace : workspace;
     const returnResult = openContractOnly || promoContractOnly ? 'result' : "'OCWP_BROWSER_CONTRACT_OK'";
     const code = `async (page) => { const args = ${JSON.stringify({ ...args, workspace: directory, suite })};
-      ${helpers.join('\n')} const result = await (${scenario})(page, args); return ${returnResult}; }`;
+      const context = (${openContext}).bind(null, page.context().browser(), ${JSON.stringify(auth)});
+      ${helpers.join('\n')} const result = await (${scenario})(context, args); return ${returnResult}; }`;
     const filename = path.join(root, `${suite}-contract.js`);
-    await writeFile(filename, code);
+    await writeFile(filename, code, { mode: 0o600 });
     let output;
     try {
       ({ stdout: output } = await browser(['--raw', 'run-code', '--filename', filename]));
@@ -331,7 +405,7 @@ try {
     else console.log(`OK: ${suite} real-page behavior`);
   }
 } catch (error) {
-  console.error(error.message);
+  console.error(error.message.replaceAll(authorization, '[redacted]').replaceAll(password, '[redacted]'));
   process.exitCode = 1;
 } finally {
   if (browserOpened) await browser(['close']).catch(() => {});

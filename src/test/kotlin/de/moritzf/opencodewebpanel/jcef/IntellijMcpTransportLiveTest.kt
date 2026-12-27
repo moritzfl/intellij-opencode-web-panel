@@ -54,20 +54,27 @@ class IntellijMcpTransportLiveTest {
 
     @Test
     fun legacySseInitializeAndToolsList() = withMcpServer { status ->
-        assumeTrue(
-            "Streamable HTTP takes precedence on this IDE",
-            status.endpointFor(SbxOpenCodeVersion.V2) == null,
-        )
-        val endpoint = requireNotNull(status.endpointFor(SbxOpenCodeVersion.V1))
-        assertEquals("/sse", endpoint.rawPath)
+        val endpoint = status.sseEndpoint
+        assumeTrue("SSE is unavailable on this IDE", endpoint != null)
+        assertEquals("/sse", endpoint!!.rawPath)
         val url = endpoint.toString()
         val setup =
             OpenCodeHostMcpSetup.evaluate(
                 status,
                 listOf("""{"mcp":{"idea":{"type":"remote","url":"$url"}}}"""),
             )
-        assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion("1.18.0").entry)
-        assertEquals(null, setup.forHostVersion("2.6.7").endpoint)
+        for (version in listOf("1.18.0", "1.19.6")) {
+            assertEquals(OpenCodeHostMcpEntryState.CURRENT, setup.forHostVersion(version).entry)
+            assertEquals(url, setup.forHostVersion(version).endpoint)
+        }
+        val stream = status.endpointFor(SbxOpenCodeVersion.V2)
+        val modern = setup.forHostVersion("2.6.7")
+        assertEquals(stream?.toString(), modern.endpoint)
+        assertEquals(
+            if (stream == null) OpenCodeHostMcpEntryState.SSE_ONLY
+            else OpenCodeHostMcpEntryState.STALE,
+            modern.entry,
+        )
         verifyLegacySse(url)
     }
 

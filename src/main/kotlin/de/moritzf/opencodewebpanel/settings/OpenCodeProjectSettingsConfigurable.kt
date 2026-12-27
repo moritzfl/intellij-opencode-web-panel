@@ -1832,7 +1832,7 @@ private constructor(
         sbxIntellijMcpCompatibilityHint.isVisible = unsupported
         sbxIntellijMcpCompatibilityHint.text =
             if (unsupported) {
-                "<html>OpenCode 2.x needs Streamable HTTP (IDE 261+).<br>" +
+                "<html>OpenCode 2.x needs Streamable HTTP (IDE 2026.1+).<br>" +
                     "Choose 1.x or continue without IntelliJ MCP tools.</html>"
             } else {
                 ""

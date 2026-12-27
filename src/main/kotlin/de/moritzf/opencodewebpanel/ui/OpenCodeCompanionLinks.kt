@@ -1,23 +1,19 @@
 package de.moritzf.opencodewebpanel.ui
 
-import com.intellij.ide.BrowserUtil
 import com.intellij.ide.DataManager
 import com.intellij.ide.plugins.PluginManagerCore
-import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.extensions.PluginId
-import com.intellij.openapi.options.SearchableConfigurable
-import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.options.ex.Settings
 import com.intellij.openapi.ui.Messages
 import javax.swing.JComponent
 
-/** Loose, optional navigation to the companion plugin; no classpath dependency. */
+/** Navigate by settings ID. Both plugins are optional, and the IDE moved MCP Server in 263. */
 internal object OpenCodeCompanionLinks {
+    private const val MCP_SERVER_SETTINGS_ID = "com.intellij.mcpserver.settings"
     const val PLUGIN_ID = "de.moritzf.openai-usage-quota"
     const val CONFIGURABLE_ID = "openai.usage.quota.settings"
-    const val MCP_TAB = "MCP URL Sync"
-    const val MARKETPLACE_URL = "https://plugins.jetbrains.com/plugin/30690-openai-usage-quota"
+    const val MARKETPLACE_URL = "https://plugins.jetbrains.com/plugin/30690-llm-subscription-usage"
     const val MIN_IDE_BUILD = 261
 
     enum class Availability {
@@ -39,31 +35,26 @@ internal object OpenCodeCompanionLinks {
         )
     }
 
-    fun openMcpUrlSync(invoker: JComponent) {
-        val context = DataManager.getInstance().getDataContext(invoker)
-        val settings = Settings.KEY.getData(context)
-        if (settings != null) {
-            val target = settings.find(CONFIGURABLE_ID)
-            if (target != null) {
-                settings.select(target, MCP_TAB)
-            } else {
-                Messages.showInfoMessage(
-                    invoker,
-                    "Enable LLM Subscription Usage in Settings → Plugins, then reopen this page.",
-                    "Companion Plugin Unavailable",
-                )
-            }
-            return
-        }
-        ShowSettingsUtil.getInstance().showSettingsDialog(
-            CommonDataKeys.PROJECT.getData(context),
-            { (it as? SearchableConfigurable)?.id == CONFIGURABLE_ID },
-        ) { configurable ->
-            (configurable as? SearchableConfigurable)?.enableSearch(MCP_TAB)?.run()
-        }
-    }
+    fun openMcpServerSettings(invoker: JComponent) =
+        openSettings(invoker, MCP_SERVER_SETTINGS_ID, "MCP Server")
 
-    fun openMarketplace() {
-        BrowserUtil.browse(MARKETPLACE_URL)
+    fun openUsageSettings(invoker: JComponent) =
+        openSettings(invoker, CONFIGURABLE_ID, "LLM Subscription Usage")
+
+    private fun openSettings(invoker: JComponent, id: String, name: String) {
+        val settings = Settings.KEY.getData(DataManager.getInstance().getDataContext(invoker))
+        val target = settings?.find(id)
+        if (settings != null && target != null) {
+            // The companion has no search handler for MCP URL Sync. Passing the tab name
+            // would filter the whole Settings dialog instead of selecting that tab.
+            settings.select(target)
+        } else {
+            // Optional pages can disappear. ShowSettingsUtil's predicate overload throws then.
+            Messages.showInfoMessage(
+                invoker,
+                "Search Settings for $name. If the page is missing, check Settings → Plugins.",
+                "Settings Unavailable",
+            )
+        }
     }
 }

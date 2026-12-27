@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.settings
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetup
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetupStatus
 import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
 import org.junit.Assert.assertEquals
@@ -30,7 +31,7 @@ class OpenCodeHostMcpSetupViewTest {
             hostMcpSetupView(
                 OpenCodeHostMcpSetupStatus(
                     IntellijMcpServerStartupStatus(
-                        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                        IntellijMcpServerStartupState.DISABLED,
                         "IntelliJ MCP server is disabled",
                     ),
                     OpenCodeHostMcpEntryState.MISSING,
@@ -38,7 +39,20 @@ class OpenCodeHostMcpSetupViewTest {
                 ),
             )
         assertEquals(OpenCodeStatusDot.INACTIVE, disabled.dot)
-        assertTrue(disabled.detail!!.contains("Search Settings for MCP Server"))
+        assertTrue(disabled.detail!!.contains("Enable MCP Server"))
+        assertTrue(disabled.detail.contains("Apply"))
+    }
+
+    @Test
+    fun otherLocalServersDoNotImplyAnExistingIntellijEntry() {
+        val status =
+            IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:64342/stream")
+        val unrelated =
+            """{"mcp":{"servers":{"docs":{"type":"remote","url":"http://localhost:9999/mcp"}}}}"""
+        val view = hostMcpSetupView(OpenCodeHostMcpSetup.evaluate(status, listOf(unrelated)))
+        assertTrue(view.summary.contains("no matching endpoint"))
+        assertTrue(view.detail!!.contains("add this endpoint as a new remote server"))
+        assertFalse(view.detail.contains("9999"))
     }
 
     @Test

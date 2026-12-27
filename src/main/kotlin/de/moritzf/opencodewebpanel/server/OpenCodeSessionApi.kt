@@ -21,6 +21,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResult
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResultAndHeader
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpPostJson
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
 
 /** A global 2.x conversation can receive unsent context when its directory is verified. */
 internal enum class OpenCodeSessionAccess {
@@ -32,6 +33,8 @@ internal enum class OpenCodeSessionAccess {
 /** Dual-version session REST operations and their loose JSON envelopes. */
 internal object OpenCodeSessionApi {
     const val RECENT_SESSION_WINDOW_MILLIS = 5 * 60 * 1000L
+    private const val CHILD_PAGE_LIMIT = 50
+    private const val MAX_CHILD_PAGES = 10
     private val fileTools = setOf("write", "edit", "multiedit", "patch", "apply_patch")
 
     fun replyToPermission(
@@ -173,28 +176,48 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): List<OpenCodeSessionInfo> {
-        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN || !isSessionId(sessionID))
-            return emptyList()
+        stillCurrent: () -> Boolean = { true },
+        nanoTime: () -> Long = System::nanoTime,
+    ): Sequence<OpenCodeSessionInfo> = sequence {
+        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN || !isSessionId(sessionID)) return@sequence
+        val root = buildServerRootUrl(serverUrl)
         val encodedDirectory = java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
-        val url =
-            if (usesCliHttpApi(wireProtocol)) {
-                buildServerRootUrl(serverUrl) +
-                    "/api/session?directory=" +
-                    encodedDirectory +
-                    "&parentID=" +
-                    java.net.URLEncoder.encode(sessionID, StandardCharsets.UTF_8)
-            } else {
-                buildServerRootUrl(serverUrl) +
-                    "/session/" +
-                    sessionID +
-                    "/children?directory=" +
-                    encodedDirectory
-            }
-        val body =
-            httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
-                ?: return emptyList()
-        return parseSessionChildren(body)
+        if (!usesCliHttpApi(wireProtocol)) {
+            if (!stillCurrent()) return@sequence
+            val url = "$root/session/$sessionID/children?directory=$encodedDirectory"
+            val body =
+                httpGet(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+                    ?: return@sequence
+            yieldAll(parseSessionChildren(body))
+            return@sequence
+        }
+
+        // A running child can be older than the newest 50 sessions. Keep the parent and
+        // directory filters on every page, and stop reading as soon as the caller finds a match.
+        val query =
+            "$root/api/session?directory=$encodedDirectory&parentID=$sessionID&limit=$CHILD_PAGE_LIMIT"
+        var url = query
+        val seen = mutableSetOf<String>()
+        // All notifications share one ordered worker. Do not give each page a fresh timeout.
+        val deadline = nanoTime() + TimeUnit.MILLISECONDS.toNanos(readTimeoutMillis.toLong())
+        repeat(MAX_CHILD_PAGES) {
+            if (!stillCurrent()) return@sequence
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - nanoTime())
+            if (remaining <= 0) return@sequence
+            val timeout = remaining.toInt()
+            val body =
+                httpGet(url, basicAuthHeader, minOf(connectTimeoutMillis, timeout), timeout)
+                    ?: return@sequence
+            val page = parseJsonObject(body) ?: return@sequence
+            val children = page.dataArray() ?: return@sequence
+            if (children.size() > CHILD_PAGE_LIMIT) return@sequence
+            yieldAll(parseSessionChildren(children))
+            // The CLI supplies cursor.next for every nonempty page, even the final short one.
+            if (children.size() < CHILD_PAGE_LIMIT) return@sequence
+            val cursor = page.objectMember("cursor")?.stringMember("next") ?: return@sequence
+            if (cursor.length > 16 * 1024 || cursor.isBlank() || !seen.add(cursor)) return@sequence
+            url = query + "&cursor=" + java.net.URLEncoder.encode(cursor, StandardCharsets.UTF_8)
+        }
     }
 
     private fun responseObject(json: String): JsonObject? {
@@ -205,12 +228,13 @@ internal object OpenCodeSessionApi {
     fun parseSessionInfo(json: String): OpenCodeSessionInfo? =
         responseObject(json)?.let(::parseSessionInfoObject)
 
-    fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> {
-        val array = responseArray(json) ?: return emptyList()
-        return array.mapNotNull { element ->
+    fun parseSessionChildren(json: String): List<OpenCodeSessionInfo> =
+        responseArray(json)?.let(::parseSessionChildren).orEmpty()
+
+    private fun parseSessionChildren(array: JsonArray): List<OpenCodeSessionInfo> =
+        array.mapNotNull { element ->
             element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseSessionInfoObject)
         }
-    }
 
     fun isArchived(session: JsonObject?): Boolean =
         session?.objectMember("time")?.get("archived")?.isJsonNull == false

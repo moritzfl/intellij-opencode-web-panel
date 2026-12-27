@@ -16,7 +16,8 @@ jobs:
   jcef:
     name: Compatibility (${{ matrix.version }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Allow for a cold IDE download and compilation before the browser and JCEF suites.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +47,8 @@ jobs:
       - name: Install browsers, display dependencies, and OpenCode
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libnss3 libatk-bridge2.0-0 libgbm1 libasound2t64
+          # OpenCode 1.x otherwise downloads rg on the first diagnostic search.
+          sudo apt-get install -y ripgrep xvfb libnss3 libatk-bridge2.0-0 libgbm1 libasound2t64
           npm install --global @playwright/cli@0.1.15 '${{ matrix.package }}'
           opencode --version
           echo "OPENCODE_JCEF_EXECUTABLE=$(command -v opencode)" >> "$GITHUB_ENV"

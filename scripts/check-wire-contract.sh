@@ -6,8 +6,8 @@ set -euo pipefail
 
 BASE_URL="${1:-http://127.0.0.1:4096}"
 DIRECTORY="${2:-$PWD}"
-PASSWORD="${OPENCODE_SERVER_PASSWORD:?set OPENCODE_SERVER_PASSWORD}"
-AUTH="opencode:${PASSWORD}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+get() { node "$SCRIPT_DIR/contract-get.mjs" "$BASE_URL$1"; }
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 ENCODED_DIRECTORY="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' -- "$DIRECTORY")"
@@ -15,7 +15,7 @@ ENCODED_DIRECTORY="$(node -e 'console.log(encodeURIComponent(process.argv[1]))' 
 cli_identity_ok() {
   local path="$1"
   local out="$2"
-  curl -fsu "$AUTH" "$BASE_URL$path" -o "$out" && node -e '
+  get "$path" > "$out" 2>/dev/null && node -e '
     const data = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
     if (!Number.isInteger(data?.pid) || !/^v?2\.\d+\.\d+/i.test(data.version)) process.exit(1);
   ' "$out" 2>/dev/null
@@ -38,11 +38,11 @@ if [ "$PROTOCOL" = "v2" ]; then
     echo "FAIL: CLI 2.x identity missing (/api/info, /api/status or /api/health)" >&2
     exit 1
   fi
-  curl -fsu "$AUTH" "$BASE_URL/openapi.json" -o "$WORKDIR/doc.json"
+  get /openapi.json > "$WORKDIR/doc.json"
   LOCATION="location%5Bdirectory%5D=$ENCODED_DIRECTORY"
-  curl -fsu "$AUTH" "$BASE_URL/api/location?$LOCATION" -o "$WORKDIR/location.json"
+  get "/api/location?$LOCATION" > "$WORKDIR/location.json"
   # Config documents can contain secrets. Check the envelope in memory and retain no content.
-  curl -fsu "$AUTH" "$BASE_URL/api/config?$LOCATION" | node -e '
+  get "/api/config?$LOCATION" | node -e '
     let data;
     try { data = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
     if (!Array.isArray(data) || data.some(entry => {
@@ -56,30 +56,30 @@ if [ "$PROTOCOL" = "v2" ]; then
       process.exit(1);
     }
   '
-  curl -fsu "$AUTH" "$BASE_URL/api/command?$LOCATION" -o "$WORKDIR/command.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/session/active" -o "$WORKDIR/active.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/permission/request?$LOCATION" -o "$WORKDIR/permission.json"
+  get "/api/command?$LOCATION" > "$WORKDIR/command.json"
+  get /api/session/active > "$WORKDIR/active.json"
+  get "/api/permission/request?$LOCATION" > "$WORKDIR/permission.json"
   FORM_PATH="$(node -e '
     const match = /^v?2\.0\.(\d+)/i.exec(require(process.argv[1]).version);
     console.log(match && Number(match[1]) < 4 ? "/api/form/request" : "/api/form");
   ' "$WORKDIR/status.json")"
-  curl -fsu "$AUTH" "$BASE_URL$FORM_PATH?$LOCATION" -o "$WORKDIR/form.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/vcs?$LOCATION" -o "$WORKDIR/vcs.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/vcs/diff?mode=working&$LOCATION" -o "$WORKDIR/vcs-diff.json"
+  get "$FORM_PATH?$LOCATION" > "$WORKDIR/form.json"
+  get "/api/vcs?$LOCATION" > "$WORKDIR/vcs.json"
+  get "/api/vcs/diff?mode=working&$LOCATION" > "$WORKDIR/vcs-diff.json"
   if node -e 'process.exit(/^v?2\.(\d+)\./i.exec(require(process.argv[1]).version)?.[1] >= 6 ? 0 : 1)' "$WORKDIR/status.json"; then
-    curl -fsu "$AUTH" "$BASE_URL/api/experimental/flag?$LOCATION" -o "$WORKDIR/flags.json"
+    get "/api/experimental/flag?$LOCATION" > "$WORKDIR/flags.json"
   fi
 else
   FORM_PATH=""
-  curl -fsu "$AUTH" "$BASE_URL/doc" -o "$WORKDIR/doc.json"
-  curl -fsu "$AUTH" "$BASE_URL/global/health" -o "$WORKDIR/health.json"
-  curl -fsu "$AUTH" "$BASE_URL/session/status?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/status.json"
-  curl -fsu "$AUTH" "$BASE_URL/permission?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/permission.json"
-  curl -fsu "$AUTH" "$BASE_URL/question?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/question.json"
-  curl -fsu "$AUTH" "$BASE_URL/vcs?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs.json"
-  curl -fsu "$AUTH" "$BASE_URL/vcs/diff?mode=git&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs-diff.json"
+  get /doc > "$WORKDIR/doc.json"
+  get /global/health > "$WORKDIR/health.json"
+  get "/session/status?directory=$ENCODED_DIRECTORY" > "$WORKDIR/status.json"
+  get "/permission?directory=$ENCODED_DIRECTORY" > "$WORKDIR/permission.json"
+  get "/question?directory=$ENCODED_DIRECTORY" > "$WORKDIR/question.json"
+  get "/vcs?directory=$ENCODED_DIRECTORY" > "$WORKDIR/vcs.json"
+  get "/vcs/diff?mode=git&directory=$ENCODED_DIRECTORY" > "$WORKDIR/vcs-diff.json"
 fi
-curl -fsu "$AUTH" "$BASE_URL/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/sessions.json"
+get "/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" > "$WORKDIR/sessions.json"
 
 node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
 import { readFileSync } from 'node:fs';
@@ -170,6 +170,7 @@ function finish(summary) {
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const sessions = load('sessions');
 if (!Array.isArray(sessions?.data) || !object(sessions.cursor) ||
+    (sessions.cursor.next != null && typeof sessions.cursor.next !== 'string') ||
     sessions.data.some(row => typeof row?.id !== 'string' || !Number.isInteger(row?.time?.updated) ||
       typeof (row.location?.directory ?? row.directory) !== 'string')) {
   failures.push('/api/session envelope or session identity changed');
@@ -202,6 +203,16 @@ if (!identity) {
   process.exit(0);
 }
 const schemas = doc.components?.schemas;
+// session.list filters by directory directly. A Location query can silently return other projects.
+const sessionList = doc.paths?.['/api/session']?.get;
+for (const name of ['directory', 'parentID', 'limit', 'order', 'cursor']) {
+  if (!sessionList?.parameters?.some(param => param.in === 'query' && param.name === name)) {
+    failures.push(`GET /api/session missing query parameter ${name}`);
+  }
+}
+if (!schemas?.SessionsResponse?.properties?.cursor?.properties?.next) {
+  failures.push('GET /api/session missing cursor.next');
+}
 const eventData = doc.paths?.['/api/event']?.get?.responses?.[200]?.content?.['text/event-stream']
   ?.schema?.properties?.data;
 // Early 2.0.x publishes the SSE payload as a JSON-encoded string, without event variants.

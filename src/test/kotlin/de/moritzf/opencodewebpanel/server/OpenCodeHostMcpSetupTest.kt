@@ -246,6 +246,65 @@ class OpenCodeHostMcpSetupTest {
     }
 
     @Test
+    fun existingSseEntriesMatchOnlyAnAdvertisedEndpointAndASupportedOneXClient() {
+        val sse = "http://127.0.0.1:61777/sse"
+        val dual = status(stream = url, sse = sse)
+        val configured =
+            """{"mcp":{"idea":{"type":"remote","url":"http://localhost:61777/sse/"}}}"""
+        val setup = OpenCodeHostMcpSetup.evaluate(dual, listOf(configured))
+        for (version in listOf("1.18.0", "1.18.24", "1.19.6")) {
+            val legacy = setup.forHostVersion(version)
+            assertEquals(OpenCodeHostMcpEntryState.CURRENT, legacy.entry)
+            assertEquals(sse, legacy.endpoint)
+            for (other in listOf(null, "unknown", "1.17.9", "2.0.17", "2.6.7")) {
+                val changed = legacy.forHostVersion(other)
+                assertEquals(OpenCodeHostMcpEntryState.STALE, changed.entry)
+                assertEquals(url, changed.endpoint)
+                assertEquals(legacy, changed.forHostVersion(version))
+            }
+        }
+        for (unavailable in listOf(null, "$sse?invalid", sse.replace("61777", "64342"))) {
+            val missing =
+                OpenCodeHostMcpSetup.evaluate(status(url, unavailable), listOf(configured))
+                    .forHostVersion("1.19.6")
+            assertEquals(OpenCodeHostMcpEntryState.STALE, missing.entry)
+            assertEquals(url, missing.endpoint)
+        }
+        // A host configuration match cannot authorize the other port for a sandbox.
+        for (version in SbxOpenCodeVersion.entries) {
+            assertEquals(url, dual.endpointFor(version).toString())
+        }
+    }
+
+    @Test
+    fun dualTransportPrefersEnabledEntriesThenStreamRegardlessOfConfigOrder() {
+        val sse = "http://127.0.0.1:64342/sse"
+        fun entry(name: String, endpoint: String, enabled: Boolean) =
+            """"$name":{"type":"remote","url":"$endpoint","enabled":$enabled}"""
+        fun check(expected: OpenCodeHostMcpEntryState, endpoint: String, vararg entries: String) {
+            for (order in listOf(entries.toList(), entries.reversed())) {
+                val json = """{"mcp":{${order.joinToString(",")}}}"""
+                val setup = OpenCodeHostMcpSetup.evaluate(server, listOf(json))
+                for (version in listOf("1.18.0", "1.19.6")) {
+                    val match = setup.forHostVersion(version)
+                    assertEquals(json, expected, match.entry)
+                    assertEquals(json, endpoint, match.endpoint)
+                }
+            }
+        }
+        val streamOn = entry("stream", url, true)
+        val streamOff = entry("streamOff", url, false)
+        val sseOn = entry("sse", sse, true)
+        val sseOff = entry("sseOff", sse, false)
+        check(OpenCodeHostMcpEntryState.MISSING, url)
+        check(OpenCodeHostMcpEntryState.CURRENT, url, streamOn, sseOn)
+        check(OpenCodeHostMcpEntryState.CURRENT, sse, streamOff, sseOn, sseOff)
+        check(OpenCodeHostMcpEntryState.CURRENT, url, streamOff, sseOff, streamOn)
+        check(OpenCodeHostMcpEntryState.DISABLED, sse, sseOff)
+        check(OpenCodeHostMcpEntryState.DISABLED, url, streamOff, sseOff)
+    }
+
+    @Test
     fun normalizesLoopbackAliasesDefaultPortsAndTrailingSlashes() {
         assertEquals(
             OpenCodeMcpEndpoint("https", 443, "/mcp"),

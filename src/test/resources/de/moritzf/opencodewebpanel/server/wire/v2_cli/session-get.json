@@ -1,7 +1,7 @@
 {
   "data": {
     "id": "ses_f547e1692ffelWnvCLl1OK8i4s",
-    "projectID": "33e66e89b7e7c38eaab8a8ee90537a6022de32a5",
+    "projectID": "0123456789abcdef0123456789abcdef01234567",
     "title": "wire-capture",
     "parentID": null,
     "outcome": "succeeded",
@@ -11,7 +11,7 @@
       "idle": 1789583902618
     },
     "location": {
-      "directory": "/Users/moritz/Desktop/git/intellij-opencode-web-ui"
+      "directory": "/Users/sample/projects/demo"
     }
   }
 }

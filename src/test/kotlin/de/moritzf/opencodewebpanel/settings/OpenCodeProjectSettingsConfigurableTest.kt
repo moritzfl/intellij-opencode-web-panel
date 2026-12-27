@@ -2669,7 +2669,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             val hint = field<JBLabel>("sbxIntellijMcpCompatibilityHint")
             val checkBox = field<AbstractButton>("sbxEnableIntellijMcpCheckBox")
             assertTrue(hint.isVisible)
-            assertTrue(hint.text.contains("IDE 261+"))
+            assertTrue(hint.text.contains("IDE 2026.1+"))
             assertTrue(hint.text.contains("without IntelliJ MCP tools"))
             assertFalse(checkBox.isEnabled)
 

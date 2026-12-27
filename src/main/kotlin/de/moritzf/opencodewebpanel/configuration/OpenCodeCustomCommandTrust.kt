@@ -73,15 +73,6 @@ internal data class OpenCodeCustomCommandApproval(
     val key: String = "$locationKey:$name"
 }
 
-/** Redacted audit data: never stores source, arguments, paths, session IDs, or server URLs. */
-internal data class OpenCodeCustomCommandAuditEvent(
-    val timestampMillis: Long,
-    val locationKey: String,
-    val name: String,
-    val fingerprint: String,
-    val outcome: String,
-)
-
 internal object OpenCodeCustomCommandSource {
     const val MAX_COMMANDS = 2_048
     const val MAX_NAME_CHARS = 128

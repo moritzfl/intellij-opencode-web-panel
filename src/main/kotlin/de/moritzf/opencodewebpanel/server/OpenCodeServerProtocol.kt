@@ -2219,8 +2219,8 @@ internal object OpenCodeServerProtocol {
         )
 
     /**
-     * Direct children of [sessionID] (`GET /session/{sessionID}/children?directory=...`). Bare
-     * array or `{"data":[...]}`. Empty on any error.
+     * Direct children of [sessionID]. Iterate off the EDT: 1.x reads one children response, while
+     * 2.x fetches bounded session.list pages on demand.
      */
     fun fetchSessionChildren(
         serverUrl: String,
@@ -2230,7 +2230,8 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): List<OpenCodeSessionInfo> =
+        stillCurrent: () -> Boolean = { true },
+    ): Sequence<OpenCodeSessionInfo> =
         OpenCodeSessionApi.fetchSessionChildren(
             serverUrl,
             basicAuthHeader,
@@ -2239,6 +2240,7 @@ internal object OpenCodeServerProtocol {
             connectTimeoutMillis,
             readTimeoutMillis,
             wireProtocol,
+            stillCurrent,
         )
 
     fun parseSessionInfo(json: String): OpenCodeSessionInfo? =

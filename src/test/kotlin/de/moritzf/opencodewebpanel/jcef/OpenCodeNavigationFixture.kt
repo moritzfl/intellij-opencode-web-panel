@@ -148,7 +148,7 @@ internal class OpenCodeNavigationFixture(
 
     fun focusPanelBeforeFirstReveal(browser: JBCefBrowser) {
         check(sameFrame)
-        bringToFront()
+        val frame = checkNotNull(editorFrame)
         app.invokeAndWait {
             val view =
                 checkNotNull(
@@ -157,11 +157,26 @@ internal class OpenCodeNavigationFixture(
             check(!view.isVisible && (view.contentManagerIfCreated?.contentCount ?: 0) == 0) {
                 "Project View was already initialized"
             }
-            browser.cefBrowser.uiComponent.requestFocus()
         }
+        // AWT can report the old owner while the previous window is still deactivating.
+        // Only acquire focus before the click. The reveal must move it to the tree on its own.
+        var consecutive = 0
+        var missed = 0
         OpenCodeJcefTestHelper.awaitCondition("OpenCode panel owns keyboard focus", 15) {
-            val owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
-            owner != null && SwingUtilities.isDescendingFrom(owner, controller.toolWindowComponent)
+            var foreground = false
+            app.invokeAndWait {
+                val focus = KeyboardFocusManager.getCurrentKeyboardFocusManager()
+                val owner = focus.focusOwner
+                foreground = frame.isActive && focus.focusedWindow === frame
+                val ready =
+                    foreground &&
+                        owner != null &&
+                        SwingUtilities.isDescendingFrom(owner, controller.toolWindowComponent)
+                consecutive = if (ready) consecutive + 1 else 0
+                if (foreground && !ready) browser.cefBrowser.uiComponent.requestFocusInWindow()
+            }
+            if (foreground) missed = 0 else if (missed++ % 10 == 0) bringToFront()
+            consecutive >= 3
         }
     }
 

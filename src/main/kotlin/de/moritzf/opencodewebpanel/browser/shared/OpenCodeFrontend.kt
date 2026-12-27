@@ -10,6 +10,12 @@ internal interface OpenCodeFrontend {
     val clipboard: OpenCodeClipboardScripts
     val chunkRecovery: OpenCodeChunkRecovery
 
+    fun buildBootScript(
+        serverUrl: String,
+        isLinux: Boolean,
+        sharedService: Boolean = false,
+    ): String? = null
+
     fun buildResponseModelLabelScript(enabled: Boolean): String?
 
     fun buildFileLinkHandlerScript(

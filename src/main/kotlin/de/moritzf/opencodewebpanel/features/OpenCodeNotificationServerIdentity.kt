@@ -12,6 +12,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.util.concurrent.TimeUnit
 
 /** The reader captures the identity. Only the notification worker reads live server state. */
 internal data class OpenCodeNotificationServerIdentity(
@@ -89,10 +90,17 @@ internal data class OpenCodeNotificationServerIdentity(
      * A request can be answered while its session is loading. Restored requests are already a live
      * snapshot.
      */
-    fun recheck(alert: Notify, connection: OpenCodeServerConnection): Notify? {
-        if (!matches(connection)) return null
+    fun recheck(
+        alert: Notify,
+        connection: OpenCodeServerConnection,
+        stillCurrent: () -> Boolean = { true },
+    ): Notify? {
+        if (!matches(connection) || !stillCurrent()) return null
         val payload = alert.payload
-        if (payload.kind == "session" && hasRunningChild(connection, payload.sessionID)) return null
+        if (payload.kind == "session") {
+            if (hasRunningChild(connection, payload.sessionID, stillCurrent)) return null
+            return alert.takeIf { stillCurrent() }
+        }
         if (!alert.live || payload.requestID.isEmpty()) return alert
         val path =
             if (payload.kind == "permission") OpenCodeServerProtocol.PERMISSION_LIST_PATH
@@ -117,24 +125,37 @@ internal data class OpenCodeNotificationServerIdentity(
         )
     }
 
-    private fun hasRunningChild(connection: OpenCodeServerConnection, sessionID: String): Boolean {
-        if (!connection.cliAtLeast(RUNNING_CHILD)) return false
+    private fun hasRunningChild(
+        connection: OpenCodeServerConnection,
+        sessionID: String,
+        stillCurrent: () -> Boolean,
+    ): Boolean {
+        if (!connection.cliAtLeast(RUNNING_CHILD) || connection.projectID.isNullOrBlank())
+            return false
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+        // Share one read budget with the active snapshot so later permissions can get through.
+        val started = System.nanoTime()
         val active =
             OpenCodeServerProtocol.fetchBusySessionIds(
                 serverUrl,
                 auth,
                 directory,
+                connectTimeoutMillis = CHILD_LOOKUP_MILLIS,
+                readTimeoutMillis = CHILD_LOOKUP_MILLIS,
                 wireProtocol = wireProtocol,
             ) ?: return false
         if (active.none { it != sessionID }) return false
+        val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        if (elapsed >= CHILD_LOOKUP_MILLIS) return false
         // session.active is server-wide. Only direct children in this workspace can wake this root.
         return OpenCodeServerProtocol.fetchSessionChildren(
                 serverUrl,
                 auth,
                 directory,
                 sessionID,
+                readTimeoutMillis = CHILD_LOOKUP_MILLIS - elapsed.toInt(),
                 wireProtocol = wireProtocol,
+                stillCurrent = stillCurrent,
             )
             .any {
                 it.id != sessionID &&
@@ -145,6 +166,7 @@ internal data class OpenCodeNotificationServerIdentity(
     }
 
     private companion object {
+        const val CHILD_LOOKUP_MILLIS = 3_000
         val RUNNING_CHILD = requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion("2.2.1"))
         val REQUIRED_PERMISSION =
             requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion("2.4.4"))

@@ -1,12 +1,9 @@
-async (page, { origin, workspace, authorization, snippets, evidenceDir, promoTip }) => {
+async (openContext, { origin, workspace, snippets, evidenceDir, promoTip }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   assert(promoTip === 'browse' || promoTip === 'hex', `Unsupported promotion fixture: ${promoTip}`);
-  const browser = page.context().browser();
   const queueKey = 'opencode.global.dat:tips.queue';
   const providerKey = 'opencode.global.dat:new-session.provider-tip';
-  const setup = await browser.newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-  });
+  const setup = await openContext();
   try {
     for (const title of ['Promo fixture A', 'Promo fixture B']) {
       const created = await setup.request.post(`${origin}/api/session`, {
@@ -19,9 +16,7 @@ async (page, { origin, workspace, authorization, snippets, evidenceDir, promoTip
   }
 
   const openCase = async ({ suppress, waitMs, provider = 'ancient' }) => {
-    const context = await browser.newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const context = await openContext();
     const promo = await context.newPage();
     await promo.addInitScript(({ tip, suppress, provider, script }) => {
       if (sessionStorage.getItem('promo-seeded') !== 'yes') {

@@ -1412,7 +1412,7 @@ internal class SbxOpenCodeServerBackend(
             ) {
                 val requirement =
                     if (mcpStatus.endpoint != null) {
-                        "OpenCode 2.x requires Streamable HTTP (IDE 261+)."
+                        "OpenCode 2.x requires Streamable HTTP (IDE 2026.1+)."
                     } else {
                         "No usable IntelliJ MCP endpoint was found."
                     }

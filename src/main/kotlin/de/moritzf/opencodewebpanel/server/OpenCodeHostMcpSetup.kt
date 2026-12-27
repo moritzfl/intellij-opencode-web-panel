@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.server.OpenCodeMcpConfig.Layout
+import java.net.URI
 import java.nio.file.Path
 
 internal data class OpenCodeMcpEndpoint(val scheme: String, val port: Int, val path: String)
@@ -20,24 +21,28 @@ internal data class OpenCodeHostMcpSetupStatus(
     val server: IntellijMcpServerStartupStatus,
     val entry: OpenCodeHostMcpEntryState,
     val endpoint: String?,
-    private val legacyEntry: OpenCodeHostMcpEntryState = entry,
-    private val compatibleEntry: OpenCodeHostMcpEntryState = legacyEntry,
+    private val matches: Map<Layout, Match> = emptyMap(),
 ) {
+    internal data class Match(val entry: OpenCodeHostMcpEntryState, val endpoint: String)
+
     /** The executable and config probes can complete in either order. Never offer SSE to 2.x. */
     fun forHostVersion(version: String?): OpenCodeHostMcpSetupStatus {
-        if (endpoint == null) return this
+        if (server.endpoint == null) return this
         val parsed = OpenCodeServerProtocol.parseOpenCodeVersion(version)
         val legacy =
             parsed?.major == 1 && !OpenCodeServerProtocol.isOpenCodeVersionUnsupported(version)
-        val cli = if (legacy) SbxOpenCodeVersion.V1 else SbxOpenCodeVersion.V2
-        return when {
-            server.endpointFor(cli) == null ->
-                copy(entry = OpenCodeHostMcpEntryState.SSE_ONLY, endpoint = null)
-            // 1.18.24 introduced ConfigV2Compat.lower before the 1.x config merge.
-            legacy && parsed >= v2Compatibility -> copy(entry = compatibleEntry)
-            legacy -> copy(entry = legacyEntry)
-            else -> this
+        if (!legacy && server.endpointFor(SbxOpenCodeVersion.V2) == null) {
+            return copy(entry = OpenCodeHostMcpEntryState.SSE_ONLY, endpoint = null)
         }
+        val layout =
+            when {
+                !legacy -> Layout.V2
+                // 1.18.24 introduced ConfigV2Compat.lower before the 1.x config merge.
+                parsed >= v2Compatibility -> Layout.V1_COMPAT
+                else -> Layout.V1
+            }
+        val match = matches[layout] ?: return this
+        return copy(entry = match.entry, endpoint = match.endpoint)
     }
 
     private companion object {
@@ -81,43 +86,59 @@ internal object OpenCodeHostMcpSetup {
         val endpoint = server.endpoint
         if (server.state != IntellijMcpServerStartupState.ENABLED || endpoint == null)
             return OpenCodeHostMcpSetupStatus(server, OpenCodeHostMcpEntryState.MISSING, null)
-        val expected =
-            OpenCodeMcpEndpoint(endpoint.scheme.lowercase(), endpoint.port, endpoint.rawPath)
         val current = OpenCodeMcpConfig.sections(files)
-        // Only 1.x reads config.json. Never retain configuration, headers or URLs in settings.
+        // Only 1.x reads config.json. Retain only the match and the IDE's own advertised URL.
         val legacy = current?.let { OpenCodeMcpConfig.sections(legacyFiles)?.plus(it) }
-        return OpenCodeHostMcpSetupStatus(
-            server,
-            match(current, expected, Layout.V2),
-            endpoint.toString(),
-            match(legacy, expected, Layout.V1),
-            match(legacy, expected, Layout.V1_COMPAT),
-        )
+        val matches =
+            Layout.entries.associateWith { layout ->
+                if (layout == Layout.V2) match(current, layout, endpoint)
+                else match(legacy, layout, endpoint, server.sseEndpoint)
+            }
+        val default = matches.getValue(Layout.V2)
+        return OpenCodeHostMcpSetupStatus(server, default.entry, default.endpoint, matches)
     }
 
     private fun match(
         sections: List<JsonObject>?,
-        expected: OpenCodeMcpEndpoint,
         layout: Layout,
-    ): OpenCodeHostMcpEntryState {
+        preferred: URI,
+        sse: URI? = null,
+    ): OpenCodeHostMcpSetupStatus.Match {
+        fun result(entry: OpenCodeHostMcpEntryState, url: URI = preferred) =
+            OpenCodeHostMcpSetupStatus.Match(entry, url.toString())
+
         val servers =
-            when (val result = OpenCodeMcpConfig.resolve(sections, layout)) {
-                OpenCodeMcpConfig.Invalid -> return OpenCodeHostMcpEntryState.INVALID
-                OpenCodeMcpConfig.RequiresV2 -> return OpenCodeHostMcpEntryState.V2_CONFIG
-                is OpenCodeMcpConfig.Servers -> result.entries
+            when (val resolved = OpenCodeMcpConfig.resolve(sections, layout)) {
+                OpenCodeMcpConfig.Invalid -> return result(OpenCodeHostMcpEntryState.INVALID)
+                OpenCodeMcpConfig.RequiresV2 -> return result(OpenCodeHostMcpEntryState.V2_CONFIG)
+                is OpenCodeMcpConfig.Servers -> resolved.entries
             }
-        var state = OpenCodeHostMcpEntryState.MISSING
+        // Prefer an enabled entry, then /stream within the same state. Never infer an SSE
+        // listener from a stream port or use a configured URL as the copy target.
+        val candidates =
+            listOfNotNull(preferred, sse).associateBy {
+                OpenCodeMcpEndpoint(it.scheme.lowercase(), it.port, it.rawPath)
+            }
+        val matches = mutableMapOf<URI, Boolean>()
+        var unmatched = OpenCodeHostMcpEntryState.MISSING
         for (entry in servers.values) {
             if (entry.source.stringMember("type") != "remote") continue
             val configured = entry.source.stringMember("url")?.let(::parseEndpoint) ?: continue
-            if (configured == expected) {
-                if (entry.enabled) return OpenCodeHostMcpEntryState.CURRENT
-                state = OpenCodeHostMcpEntryState.DISABLED
-            } else if (state == OpenCodeHostMcpEntryState.MISSING) {
-                state = OpenCodeHostMcpEntryState.STALE
-            }
+            unmatched = OpenCodeHostMcpEntryState.STALE
+            val url = candidates[configured] ?: continue
+            matches[url] = entry.enabled || matches[url] == true
         }
-        return state
+        candidates.values
+            .firstOrNull { matches[it] == true }
+            ?.let {
+                return result(OpenCodeHostMcpEntryState.CURRENT, it)
+            }
+        candidates.values
+            .firstOrNull { matches[it] == false }
+            ?.let {
+                return result(OpenCodeHostMcpEntryState.DISABLED, it)
+            }
+        return result(unmatched)
     }
 
     fun parseEndpoint(raw: String): OpenCodeMcpEndpoint? {

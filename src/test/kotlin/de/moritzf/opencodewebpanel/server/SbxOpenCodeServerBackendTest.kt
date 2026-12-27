@@ -1561,7 +1561,7 @@ class SbxOpenCodeServerBackendTest {
                 afterGrant = {
                     mcp =
                         IntellijMcpServerStartupStatus(
-                            IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                            IntellijMcpServerStartupState.DISABLED,
                             "Disabled",
                         )
                 }
@@ -1857,7 +1857,7 @@ class SbxOpenCodeServerBackendTest {
                     ),
                 true to
                     IntellijMcpServerStartupStatus(
-                        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                        IntellijMcpServerStartupState.DISABLED,
                         "Disabled",
                     ),
             )) {

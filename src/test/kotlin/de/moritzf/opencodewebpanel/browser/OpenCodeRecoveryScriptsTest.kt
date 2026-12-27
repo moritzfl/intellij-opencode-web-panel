@@ -14,6 +14,178 @@ import org.junit.Test
  */
 class OpenCodeRecoveryScriptsTest {
     @Test
+    fun onlyLinuxRuneSkipsTheOptionalWarmWorkerDuringBoot() {
+        val origin = "http://127.0.0.1:4096"
+        assertNull(OpenCodeSolidFrontend.buildBootScript(origin, isLinux = true))
+        assertNull(OpenCodeRuneFrontend.buildBootScript(origin, isLinux = false))
+        runJavaScript(
+            mapOf("boot" to OpenCodeRuneFrontend.buildBootScript(origin, isLinux = true)),
+            """
+            const location = new URL('$origin/?session=ses_example&directory=%2Fsrc');
+            const native = window.Worker = class {
+              constructor(url, options) { this.args = [url, options]; }
+            };
+            const install = () => eval(scripts.boot);
+            document.readyState = 'loading';
+            window.top = {};
+            install();
+            assert.equal(window.Worker, native);
+            window.top = window;
+            location.port = '4097';
+            install();
+            assert.equal(window.Worker, native);
+            location.port = '4096';
+            location.pathname = '/other';
+            install();
+            assert.equal(window.Worker, native);
+            location.pathname = '/';
+            install();
+            const guarded = window.Worker;
+            install();
+            assert.equal(window.Worker, guarded);
+            const url = new URL('/warm.js?v=fixture', location);
+            const options = { name: 'warm' };
+            assert.throws(() => new guarded(url, options), { name: 'NotSupportedError' });
+            class Child extends guarded {}
+            for (const pair of [
+              [new URL('/main.js', location), options],
+              [new URL('http://127.0.0.1:4097/warm.js'), options],
+              [url, { name: 'other' }], [url, undefined], ['worker.js', options],
+            ]) {
+              const child = new Child(...pair);
+              assert(child instanceof Child && child instanceof native);
+              assert.deepEqual(child.args, pair);
+            }
+            document.readyState = 'complete';
+            window.dispatchEvent(new Event('load'));
+            install();
+            assert.equal(window.Worker, native);
+            assert(new guarded(url, options) instanceof native);
+            assert.equal(location.search, '?session=ses_example&directory=%2Fsrc');
+            document.readyState = 'interactive';
+            install();
+            const replacement = window.Worker = class {};
+            window.dispatchEvent(new Event('load'));
+            assert.equal(window.Worker, replacement);
+            """,
+        )
+    }
+
+    @Test
+    fun sharedRuneResumesOnlyOnLocalOfflineTransitions() {
+        val origin = "http://ocwp-${"1".repeat(32)}.localhost:4096"
+        assertNull(
+            OpenCodeSolidFrontend.buildBootScript(origin, isLinux = true, sharedService = true),
+        )
+        assertNull(OpenCodeRuneFrontend.buildBootScript(origin, isLinux = false))
+        runJavaScript(
+            mapOf(
+                "boot" to
+                    OpenCodeRuneFrontend.buildBootScript(
+                        origin,
+                        isLinux = false,
+                        sharedService = true,
+                    ),
+            ),
+            """
+            const location = new URL('$origin/?session=ses_example&directory=%2Fsrc');
+            const network = Object.assign(new EventTarget(), { effectiveType: '4g' });
+            const navigator = { onLine: false, connection: network };
+            const install = () => eval(scripts.boot);
+            document.querySelector = () => null;
+            let wakes = 0;
+            window.addEventListener('online', () => wakes++);
+            const fire = (target, type) => target.dispatchEvent(new Event(type));
+            const check = expected => { flushTimers(); assert.equal(wakes, expected); };
+            window.top = {};
+            install();
+            window.top = window;
+            location.port = '4097';
+            install();
+            location.port = '4096';
+            location.pathname = '/other';
+            install();
+            location.pathname = '/';
+            location.searchParams.set('server', 'https://other.invalid');
+            install();
+            location.searchParams.delete('server');
+            fire(document, 'runepresent');
+            check(0);
+            install();
+            install();
+            check(0);
+            fire(document, 'runepresent');
+            check(1);
+            fire(document, 'runepresent');
+            network.rtt = 200;
+            fire(network, 'change');
+            document.hidden = true;
+            fire(document, 'visibilitychange');
+            check(1);
+            document.hidden = false;
+            fire(document, 'visibilitychange');
+            fire(document, 'resume');
+            fire(window, 'pageshow');
+            check(2);
+            network.effectiveType = '3g';
+            fire(network, 'change');
+            check(3);
+            fire(window, 'offline');
+            navigator.onLine = true;
+            check(3);
+            fire(document, 'visibilitychange');
+            check(3);
+            navigator.onLine = false;
+            fire(window, 'offline');
+            location.searchParams.set('server', 'https://other.invalid');
+            check(3);
+            location.searchParams.delete('server');
+            fire(window, 'offline');
+            check(4);
+            assert.equal(navigator.onLine, false);
+            """,
+        )
+    }
+
+    @Test
+    fun lateRuneInjectionLeavesOnlineSessionsAloneAndSurvivesMissingNetworkInformation() {
+        val origin = "http://ocwp-${"1".repeat(32)}.localhost:4096"
+        runJavaScript(
+            mapOf(
+                "boot" to
+                    OpenCodeRuneFrontend.buildBootScript(
+                        origin,
+                        isLinux = false,
+                        sharedService = true,
+                    ),
+            ),
+            """
+            const location = new URL('$origin/');
+            const navigator = { onLine: true };
+            window.top = window;
+            document.querySelector = selector => selector === '[data-rune-a11y]' ? {} : null;
+            let wakes = 0;
+            window.addEventListener('online', () => wakes++);
+            eval(scripts.boot);
+            flushTimers();
+            window.dispatchEvent(new Event('pageshow'));
+            document.dispatchEvent(new Event('visibilitychange'));
+            document.dispatchEvent(new Event('resume'));
+            flushTimers();
+            assert.equal(wakes, 0);
+            navigator.onLine = false;
+            window.dispatchEvent(new Event('offline'));
+            assert.equal(wakes, 0);
+            flushTimers();
+            assert.equal(wakes, 1);
+            eval(scripts.boot);
+            flushTimers();
+            assert.equal(wakes, 1);
+            """,
+        )
+    }
+
+    @Test
     fun buildEventStreamWatchdogScriptIsMissingWhenDisabled() {
         for (protocol in OpenCodeWireProtocol.entries) {
             assertNull(

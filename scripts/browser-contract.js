@@ -1,13 +1,14 @@
-async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigin }) => {
+async (openContext, { origin, serverKey, workspace, snippets, stallOrigin }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
+  const mainContext = await openContext({ serviceWorkers: 'allow' });
+  const page = await mainContext.newPage();
   // Pin the SPA language so the remaining label-based assertions (1.18's "New session") do not
   // depend on the developer's OS locale; the served UI is otherwise localized.
   await page.addInitScript(() => {
     try { localStorage.setItem('opencode.global.dat:language', JSON.stringify({ locale: 'en' })); } catch (_) {}
   });
-  await page.setExtraHTTPHeaders({ Authorization: authorization });
   const getJson = async path => {
-    const response = await page.request.get(`${origin}${path}`, { headers: { Authorization: authorization } });
+    const response = await page.request.get(`${origin}${path}`);
     return response.ok() && response.headers()['content-type']?.includes('application/json')
       ? response.json() : null;
   };
@@ -41,7 +42,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
         if (!url.startsWith(`${origin}/`) || (request.method() === 'POST' && url.startsWith(`${origin}/api/session`))) {
           return route.abort();
         }
-        return route.continue({ headers: { ...request.headers(), Authorization: authorization } });
+        return route.continue();
       });
       await draft.goto(origin);
       const editor = draft.locator('main [contenteditable=true]').last();
@@ -98,14 +99,13 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       entries.push('other');
     }
     for (const entry of entries) {
-      const context = await page.context().browser().newContext({ serviceWorkers: 'block', locale: 'en-US' });
+      const context = await openContext();
       try {
         await checkDraft(context, entry, entry === 'other' ? other : location.directory);
       } finally { await context.close(); }
     }
   }
   const response = await page.request.post(v2 ? `${origin}/api/session` : `${origin}/session?directory=${encodeURIComponent(workspace)}`, {
-    headers: { Authorization: authorization },
     data: v2 ? { title: 'Browser contract', location: { directory: workspace } } : { title: 'Browser contract' },
   });
   assert(response.ok(), `Session creation failed: ${response.status()}`);
@@ -115,7 +115,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Import a projected transcript: real tool DOM, without executing a tool/provider turn.
     const now = Date.now();
     const imported = await page.request.post(origin + importPath, {
-      headers: { Authorization: authorization },
       data: {
         location: { directory: workspace },
         info: { ...session, id: session.id + 'fixture', title: 'Browser contract transcript' },
@@ -146,9 +145,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await page.setViewportSize({ width: 1500, height: 1000 });
   if (isAtLeast25) {
     // Keep this window's navigation history and draft independent of the other scenarios.
-    const context = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const context = await openContext();
     try {
       const tab = await context.newPage();
       await tab.addInitScript(seed);
@@ -293,7 +290,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       const now = Date.now();
       const id = session.id + 'nav' + i;
       const result = await page.request.post(origin + importPath, {
-        headers: { Authorization: authorization },
         data: { info: { ...session, id, title: question }, messages: [
           { id: `msg_nav_user${i}`, type: 'user', text: question, time: { created: now } },
           { id: `msg_nav_reply${i}`, type: 'assistant', agent: 'build', model: { providerID: 'test', id: 'test' },
@@ -460,7 +456,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   } else {
     const legacy = await page.context().newPage();
     try {
-      await legacy.setExtraHTTPHeaders({ Authorization: authorization });
       await legacy.setViewportSize({ width: 1500, height: 1000 });
       await legacy.addInitScript(snippets.compact);
       await legacy.goto(origin);
@@ -516,9 +511,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       // delay; no synthetic cards or translated-text selectors. Both known products must display
       // in the opt-out control, disappear when enabled, and return after toggle-off + reload.
       for (const tip of ['browse', 'hex']) {
-        const context = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization },
-        });
+        const context = await openContext({ serviceWorkers: 'allow' });
         try {
           const promo = await context.newPage();
           await promo.addInitScript(seed);
@@ -592,7 +585,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       }
     }
     const home = await page.context().newPage();
-    await home.setExtraHTTPHeaders({ Authorization: authorization });
     await home.addInitScript(`
       const originalTimeout = window.setTimeout;
       ${snippets.pathHover}
@@ -691,9 +683,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       };
     };
     for (const early of [true, false]) {
-      const narrowContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, viewport: { width: 700, height: 900 },
-      });
+      const narrowContext = await openContext({ serviceWorkers: 'allow', viewport: { width: 700, height: 900 } });
       const narrow = await narrowContext.newPage();
       await narrow.addInitScript(seed);
       await narrow.addInitScript({ content: `(${observeMetadataRequests})();\n${snippets.pathHover}\n${early ? snippets.responseModel : ''}` });
@@ -862,9 +852,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     // Solid 2.3.1+ can collapse adjacent file tools into one row with comma-joined part IDs.
     // Exercise both real timeline renderers, including their separate turn-diff rows.
     for (const newTimeline of [false, true]) {
-      const context = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      });
+      const context = await openContext();
       try {
         const grouped = await context.newPage();
         await grouped.addInitScript(seed);
@@ -886,7 +874,6 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
             metadata: { files: [{ file: path, additions: 1, deletions: 1, status: 'modified', patch: patch(path, text) }] } },
         });
         const imported = await grouped.request.post(origin + importPath, {
-          headers: { Authorization: authorization },
           data: { info: { ...session, id, title: 'Grouped diff contract' }, messages: [
             { id: userID, type: 'user', text: 'Grouped fixture', time: { created: now } },
             { id: `msg_contract_group_assistant_${suffix}`, type: 'assistant', agent: 'build',
@@ -1499,9 +1486,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
 
   // Exercise Solid's actual error boundary, hiding DOM error events to require field detection.
   // A fresh context avoids the app's service worker serving an already cached route chunk.
-  const brokenContext = await page.context().browser().newContext({
-    serviceWorkers: 'block', extraHTTPHeaders: { Authorization: authorization },
-  });
+  const brokenContext = await openContext();
   const broken = await brokenContext.newPage();
   const blockedScripts = [];
   await broken.addInitScript(`
@@ -1526,8 +1511,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await brokenContext.close();
 
   // Exercise the real SPA's reconnect loop; merely finding watchdog text in a bundle is insufficient.
-  const stalled = await page.context().newPage();
-  await stalled.setExtraHTTPHeaders({ Authorization: authorization });
+  const stallContext = await openContext({ origin: stallOrigin, serviceWorkers: 'allow' });
+  const stalled = await stallContext.newPage();
   await stalled.addInitScript(() => { window.__originalFetch = window.fetch; });
   const watchdog = v2 ? snippets.nativeWatchdog : snippets.watchdog;
   if (watchdog) await stalled.addInitScript(watchdog);
@@ -1538,8 +1523,8 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     return streams.some((stream, index) => stream.closed && stream.firstByte &&
       stream.closed - stream.firstByte >= 40_000 && streams[index + 1]?.firstByte);
   }, null, { timeout: 65_000, polling: 1000 });
-  await stalled.close();
+  await stallContext.close();
   // Release the original tab's live event stream too. On 1.x, leaving the SPA running can
   // stall later contexts while they fetch the Markdown worker or the Branch file list.
-  await page.goto('about:blank');
+  await mainContext.close();
 }

@@ -68,7 +68,7 @@ internal fun buildOpenCodeExplainStackTraceContext(
             }
             continue
         }
-        val frame = STACK_FRAME.matchEntire(line)
+        val frame = matchStackFrame(line)
         if (frame != null) {
             // A headerless block is accepted only at the start of the selection. After unrelated
             // output, a new exception header is required before more frames can be accepted.
@@ -166,7 +166,11 @@ private fun invalidTrace() =
 
 internal fun isOpenCodeStackFrame(line: String): Boolean =
     line.length <= MAX_STACK_TRACE_LINE_CHARS &&
-        STACK_FRAME.matchEntire(line)?.let { normalizeFrameLocation(it.groupValues[2]) } != null
+        matchStackFrame(line)?.let { normalizeFrameLocation(it.groupValues[2]) } != null
+
+private fun matchStackFrame(line: String): MatchResult? =
+    STACK_FRAME.matchEntire(line)
+        ?: if (".kt" in line) KOTLIN_TEST_FRAME.matchEntire(line) else null
 
 internal fun looksLikeOpenCodeFrame(trimmed: String): Boolean =
     trimmed.startsWith("at") && trimmed.getOrNull(2)?.isWhitespace() == true && '(' in trimmed
@@ -249,9 +253,14 @@ private const val JVM_NAME = """[\p{L}\p{M}\p{N}_$-]++"""
 private const val JVM_QUALIFIED_NAME = """$JVM_NAME(?:\.$JVM_NAME)*+"""
 private const val JVM_MODULE = """$JVM_QUALIFIED_NAME(?:@[\w.+-]++)?"""
 private const val JVM_PREFIX = """(?:$JVM_QUALIFIED_NAME/(?:$JVM_MODULE)?/|$JVM_MODULE/)?"""
-private const val JVM_METHOD =
-    """(?:$JVM_NAME(?:/0x[\da-fA-F]++)?\.)++(?:$JVM_NAME|<init>|<clinit>)"""
-private val STACK_FRAME = Regex("""^\s*at\s+($JVM_PREFIX$JVM_METHOD)\(([^()]*)\)(?:\s+.*)?$""")
+private const val JVM_OWNER = """$JVM_PREFIX(?:$JVM_NAME(?:/0x[\da-fA-F]++)?\.)++"""
+private val STACK_FRAME =
+    Regex("""^\s*at\s+($JVM_OWNER(?:$JVM_NAME|<init>|<clinit>))\(([^()]*)\)(?:\s+.*)?$""")
+// Kotlin prints backtick test names verbatim, e.g. "ParserTest.rejects input (empty)(Test.kt:7)".
+// Only accept spaces inside a method with a Kotlin source location, never before the location.
+private const val KOTLIN_TEST_NAME = """$JVM_NAME [\p{L}\p{M}\p{N}_$ (),'+?!-]+(?<! )"""
+private val KOTLIN_TEST_FRAME =
+    Regex("""^\s*at\s+($JVM_OWNER$KOTLIN_TEST_NAME)\(([^()]+\.kts?:\d++)\)(?:\s+.*)?$""")
 private val JVM_SOURCE_EXTENSIONS =
     setOf("java", "kt", "kts", "scala", "sc", "groovy", "gradle", "clj", "cljc", "jsp", "aj")
 private val FRAME_LINE = Regex("^(.*):([+-]?\\d+)$")

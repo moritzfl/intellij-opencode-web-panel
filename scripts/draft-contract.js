@@ -1,13 +1,10 @@
 // Verify the real composer's text and attachments. Only this test's explicit submit may issue a
 // prompt; the route intercepts it before the server can invoke a provider.
-async (page, { origin, serverKey, workspace, authorization, snippets, rune, classicSessionID, draftPath, version }) => {
+async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessionID, draftPath, version }) => {
   const clipboard = rune ? snippets.runeClipboard : snippets.solidClipboard;
   const legacy = !!classicSessionID;
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
-  const newContext = () => page.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-    viewport: { width: 480, height: 980 }, locale: 'en-US',
-  });
+  const newContext = () => openContext({ viewport: { width: 480, height: 980 } });
   let context = await newContext();
   let step = 'startup';
   let submitted = 0, explicit = 0;

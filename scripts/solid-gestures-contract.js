@@ -1,10 +1,7 @@
 // Real transcript targets on 1.x and CLI Solid. Track native click delivery at the
 // element, before the SPA can change tabs or replace the transcript under test.
-async (first, { origin, workspace, authorization, serverKey, snippets, version, classicSessionID }) => {
-  const context = await first.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-    viewport: { width: 1540, height: 920 },
-  });
+async (openContext, { origin, workspace, serverKey, snippets, version, classicSessionID }) => {
+  const context = await openContext({ viewport: { width: 1540, height: 920 } });
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const assert = (ok, text) => { if (!ok) throw new Error(text); };

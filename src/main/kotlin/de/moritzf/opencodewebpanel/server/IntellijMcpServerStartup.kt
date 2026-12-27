@@ -15,12 +15,13 @@ internal object IntellijMcpServerStartup {
             val classLoader =
                 mcpClassLoader()
                     ?: return IntellijMcpServerStartupStatus(
-                        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
-                        "IntelliJ MCP server plugin is not installed, disabled, or unavailable",
+                        IntellijMcpServerStartupState.PLUGIN_UNAVAILABLE,
+                        "The MCP Server plugin is unavailable",
                     )
+            val enabled = isMcpServerEnabled(classLoader)
             statusForRuntimeState(
-                enabled = isMcpServerEnabled(classLoader),
-                service = mcpServerService(classLoader),
+                enabled = enabled,
+                service = if (enabled == true) mcpServerService(classLoader) else null,
             )
         }
             .getOrElse { error ->
@@ -71,7 +72,7 @@ internal object IntellijMcpServerStartup {
         return when {
             enabled == false ->
                 IntellijMcpServerStartupStatus(
-                    IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                    IntellijMcpServerStartupState.DISABLED,
                     "IntelliJ MCP server is disabled",
                 )
             enabled == null ->
@@ -165,8 +166,13 @@ private constructor(
     val state: IntellijMcpServerStartupState,
     val message: String,
     val endpoint: URI?,
+    /** Existing 1.x host entries may use this even when the IDE also offers Streamable HTTP. */
+    val sseEndpoint: URI?,
 ) {
-    constructor(state: IntellijMcpServerStartupState, message: String) : this(state, message, null)
+    constructor(
+        state: IntellijMcpServerStartupState,
+        message: String,
+    ) : this(state, message, null, null)
 
     fun endpointFor(openCodeVersion: SbxOpenCodeVersion): URI? {
         if (state != IntellijMcpServerStartupState.ENABLED) return null
@@ -185,12 +191,14 @@ private constructor(
                 url?.let(OpenCodeServerProtocol::loopbackHttpUri)?.takeIf {
                     it.port in 1..65535 && it.rawPath == path
                 }
-            val endpoint = advertised(streamUrl, "/stream") ?: advertised(sseUrl, "/sse")
+            val sse = advertised(sseUrl, "/sse")
+            val endpoint = advertised(streamUrl, "/stream") ?: sse
             return IntellijMcpServerStartupStatus(
                 IntellijMcpServerStartupState.ENABLED,
                 if (endpoint == null) "IntelliJ MCP server is running"
                 else "IntelliJ MCP server is running at $endpoint",
                 endpoint,
+                sse,
             )
         }
     }
@@ -199,7 +207,8 @@ private constructor(
 internal enum class IntellijMcpServerStartupState {
     ENABLED,
     ENABLED_NOT_RUNNING,
-    NOT_CONFIGURED_OR_DISABLED,
+    DISABLED,
+    PLUGIN_UNAVAILABLE,
     UNAVAILABLE,
 }
 

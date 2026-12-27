@@ -300,6 +300,35 @@ class OpenCodeExplainStackTraceContextTest {
     }
 
     @Test
+    fun recognizesKotlinTestNamesWithSpacesOnlyAtKotlinSourceLocations() {
+        val actual = `rejects empty input (after trim)`().stackTrace.first()
+        val frame = "\tat $actual"
+        assertTrue(isOpenCodeStackFrame(frame))
+        assertTrue(readyPrompt(frame).contains("rejects empty input (after trim)("))
+        val name = "app//demo.ParserTest.parses valid UTF-8"
+        val script = "at $name(/workspace/Test.kts:17) ~[test-classes/:na]"
+        assertTrue(isOpenCodeStackFrame(script))
+        assertTrue(readyPrompt(script).contains("at $name(Test.kts:17)"))
+        for (invalid in
+            listOf(
+                "at some point (Test.kt:1)",
+                "at app.Test.run (Test.kt:1)",
+                "at app.Test.returns a value (Test.kt:1)",
+                "at $name(Unknown Source)",
+                "at $name(Test.kt:0)",
+                "at $name(Test.kt:8:2)",
+                "at $name(Test.kt.js:1)",
+                "at $name(Test.cs:1)",
+                "at $name(System.String argument)",
+            )) {
+            assertFalse(invalid, isOpenCodeStackFrame(invalid))
+            assertTrue(invalid, build(invalid) is OpenCodeExplanation.Failed)
+        }
+    }
+
+    private fun `rejects empty input (after trim)`() = IllegalArgumentException("empty")
+
+    @Test
     fun invalidFrameLineNumbersFailClosed() {
         for (location in
             listOf(

@@ -314,7 +314,7 @@ class OpenCodeGlobalEventStreamTest {
                 fallbackDirectory = "/fallback",
             )!!
         assertEquals("permission.asked", asked.type)
-        assertEquals("/Users/moritz/Desktop/git/intellij-opencode-web-ui", asked.directory)
+        assertEquals("/Users/sample/projects/demo", asked.directory)
         assertEquals("per_0ab82a936001Ab0k4zIgsRFD7a", asked.properties.get("id").asString)
         val replied =
             OpenCodeGlobalEventStream.parseCliEvent(
@@ -326,6 +326,7 @@ class OpenCodeGlobalEventStreamTest {
                 fallbackDirectory = "/fallback",
             )!!
         assertEquals("permission.replied", replied.type)
+        assertEquals(asked.directory, replied.directory)
         assertEquals("once", replied.properties.get("reply").asString)
         assertEquals("per_0ab82a936001Ab0k4zIgsRFD7a", replied.properties.get("requestID").asString)
     }

@@ -1,4 +1,4 @@
-async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization, snippets, paintedLinks, buttonPoint, suite }) => {
+async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, snippets, paintedLinks, buttonPoint, suite }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   // Rows are re-keyed and move while the page is still loading; a press held across that is rejected.
@@ -48,9 +48,8 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     throw new Error(`Visible text not found: ${search}`);
   }, { search, length });
-  const context = await page.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-  });
+  const wideContext = () => openContext({ viewport: { width: 1500, height: 1000 } });
+  const context = await openContext();
   const errors = [];
   try {
     const rune = await context.newPage();
@@ -166,14 +165,48 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     });
     assert(turnsImported.ok(), `Rune turn-ownership transcript import failed: ${await turnsImported.text()}`);
     step = 'boot';
+    // Headless Rune can skip warm-up itself. Exercise its exact constructor on both documents.
+    await rune.addInitScript({ content: `(() => {
+      const original = window.Worker;
+      ${snippets.runeLinuxBoot}
+      let blocked = false;
+      try { new Worker(new URL('/warm.js?v=fixture', location.href), { name: 'warm' }).terminate(); }
+      catch (error) { blocked = error.name === 'NotSupportedError'; }
+      window.__warmupChecked = () => blocked && window.Worker === original;
+    })();` });
     await rune.goto(origin);
     await rune.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
+    assert(await rune.evaluate(() => window.__warmupChecked()), 'Rune Home warm-up guard or cleanup failed');
     // The original 2.6.0 Wasm build never loads chunk-loader.js. The boot document
     // opts into that module explicitly for builds with a split manifest.
     const splitBoot = await rune.evaluate(() =>
       JSON.parse(document.querySelector('script#page[type="application/json"]').textContent).split === true);
     const query = 'session=' + encodeURIComponent(id) + '&directory=' + encodeURIComponent(workspace);
+    step = 'offline Shared Service';
+    const sharedContext = await openContext({ origin: snippets.sharedOrigin });
+    try {
+      const shared = await sharedContext.newPage();
+      // Reproduce a machine with loopback only. Keep the real server reachable, as in JCEF.
+      await shared.addInitScript({ content: `
+        Object.defineProperty(navigator, 'onLine', { value: false });
+        ${snippets.runeSharedBoot}
+      ` });
+      const subscribed = () => shared.waitForResponse(response =>
+        response.url() === snippets.sharedOrigin + '/api/event' && response.status() === 200 &&
+        response.request().headers().accept === 'text/event-stream' &&
+        response.headers()['content-type']?.startsWith('text/event-stream'), { timeout: 30000 });
+      await Promise.all([subscribed(), shared.goto(`${snippets.sharedOrigin}/?${query}`)]);
+      await shared.locator(`#scroll-${id}`).waitFor({ timeout: 30000 });
+      await Promise.all([subscribed(), shared.evaluate(() => window.dispatchEvent(new Event('offline')))]);
+      await Promise.all([subscribed(), shared.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
+      assert(await shared.evaluate(() => navigator.onLine === false),
+        'The panel changed Chromium connectivity for unrelated features');
+    } finally {
+      await sharedContext.close();
+    }
+    step = 'session boot';
     await rune.goto(`${origin}/?${query}`);
+    assert(await rune.evaluate(() => window.__warmupChecked()), 'Rune session warm-up guard or cleanup failed');
     const summary = rune.locator('[data-rune-a11y] button[aria-expanded]').filter({ hasText: 'Main.kt' })
       .filter({ hasText: 'README.md' }).first();
     await summary.waitFor({ timeout: 30000 });
@@ -233,10 +266,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     assert(await rune.evaluate(() => window.__diffCalls.length) === 3,
       'Modified native file-row expansion opened an IDE diff');
     step = 'read-disclosure';
-    const readContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
-    });
+    const readContext = await wideContext();
     const readPage = await readContext.newPage();
     try {
       await readPage.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -303,10 +333,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await readContext.close();
     }
     step = 'turn-ownership';
-    const turnContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
-    });
+    const turnContext = await wideContext();
     const turnPage = await turnContext.newPage();
     await turnPage.goto(`${origin}/?session=${encodeURIComponent(turnsID)}&directory=${encodeURIComponent(workspace)}`);
     const turnSummaries = turnPage.locator('[data-rune-a11y] button[aria-expanded]')
@@ -442,10 +469,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     async function runModifierSuite(platform, primaryModifier, rejectedModifier) {
       step = `modifiers: ${platform} diff`;
-      const modifierContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        viewport: { width: 1500, height: 1000 },
-      });
+      const modifierContext = await wideContext();
       await modifierContext.addInitScript({ content: `
         Object.defineProperty(navigator, 'platform', { configurable: true, get: () => ${JSON.stringify(platform)} });
         Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => null });
@@ -939,10 +963,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     async function runModifierLinkSuite(platform, primaryModifier, rejectedModifier) {
       step = `modifiers: ${platform} links`;
-      const linkContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        viewport: { width: 1500, height: 1000 },
-      });
+      const linkContext = await wideContext();
       await linkContext.addInitScript({ content: `
         Object.defineProperty(navigator, 'platform', { configurable: true, get: () => ${JSON.stringify(platform)} });
         Object.defineProperty(navigator, 'userAgentData', { configurable: true, get: () => null });
@@ -994,10 +1015,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     async function runLinkProvenanceSuite() {
       step = 'link provenance';
-      const provenanceContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        viewport: { width: 1500, height: 1000 },
-      });
+      const provenanceContext = await wideContext();
       const provenance = await provenanceContext.newPage();
       try {
         await provenance.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
@@ -1124,9 +1142,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     async function runScriptedExternalSuite() {
       step = 'scripted external links';
-      const scriptedContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      });
+      const scriptedContext = await openContext();
       await scriptedContext.addInitScript(() => {
         window.__nativeOpenCalls = [];
         window.open = (...args) => {
@@ -1165,10 +1181,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       ];
       for (const scenario of scenarios) {
         step = `external gesture: ${scenario}`;
-        const externalContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const externalContext = await wideContext();
         await externalContext.addInitScript(() => {
           window.__nativeOpenCalls = [];
           window.open = (...args) => {
@@ -1293,10 +1306,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       assert(handledScript !== snippets.runeExternal && rejectedScript !== snippets.runeExternal,
         'Rune dispatch-attempt instrumentation did not bind to the production script');
       for (const scenario of ['plain-to-alt', 'alt-to-plain', 'neutral', 'handled-duplicate', 'rejected-duplicate']) {
-        const context = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const context = await wideContext();
         await context.addInitScript(() => {
           window.__nativeOpenCalls = [];
           window.open = (...args) => {
@@ -1404,10 +1414,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     async function runHeldPhysicalExternalSuite() {
       step = 'held external link';
       for (const altKey of [false, true]) {
-        const physicalContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const physicalContext = await wideContext();
         await physicalContext.addInitScript(() => {
           window.__nativeOpenCalls = [];
           window.open = (...args) => {
@@ -1459,10 +1466,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     async function runHeldPhysicalKeyboardTransitionSuite() {
       step = 'keyboard modifier transition';
-      const transitionContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        viewport: { width: 1500, height: 1000 },
-      });
+      const transitionContext = await wideContext();
       await transitionContext.addInitScript(() => {
         window.__nativeOpenCalls = [];
         window.open = (...args) => {
@@ -1526,10 +1530,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         { description: 'example.com', external: 'https://example.com' },
         { description: 'src/Main.kt:2-3', file: 'src/Main.kt#L2-L3' },
       ]) {
-        const keyboardContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const keyboardContext = await wideContext();
         const keyboard = await keyboardContext.newPage();
         try {
           await keyboard.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -1610,10 +1611,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     async function runKeyboardMirrorSuite() {
       step = 'keyboard mirror';
       for (const changeDestination of [false, true]) {
-        const mirrorContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const mirrorContext = await wideContext();
         const mirror = await mirrorContext.newPage();
         try {
           await mirror.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
@@ -1690,10 +1688,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         { scenario: 'native-resulting-mutation', external: [], files: [], nativeKey: true },
       ];
       for (const { scenario, external: expected, files: expectedFiles, bubble = 0, callbackBubble = false, nativeKey = false } of cases) {
-        const edgeContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const edgeContext = await wideContext();
         await edgeContext.addInitScript(() => {
           window.__nativeOpenCalls = [];
           window.open = (...args) => {
@@ -1918,10 +1913,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     async function runComposerKeyboardSuite() {
       step = 'composer keyboard';
       const run = async inject => {
-        const composerContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-          viewport: { width: 1500, height: 1000 },
-        });
+        const composerContext = await wideContext();
         const promptRequests = [];
         try {
           const created = await composerContext.request.post(`${origin}/api/session`, {
@@ -2020,10 +2012,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       'Modified Rune Markdown link did not keep native file-link behavior');
 
     // Ordinary links retain drag rejection; only modified file-tree rows tolerate intermediate motion.
-    const dragContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
-    });
+    const dragContext = await wideContext();
     try {
       const dragPage = await dragContext.newPage();
       await dragPage.goto(rune.url());
@@ -2109,10 +2098,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     const clipboard = snippets.runeClipboard;
     // The composer and file picker share both a URL and a textarea. A delayed IDE read
     // may complete only while that same logical field owns the proxy.
-    const inputContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'de-DE', serviceWorkers: 'block',
-      viewport: { width: 1200, height: 900 },
-    });
+    const inputContext = await openContext({ locale: 'de-DE', viewport: { width: 1200, height: 900 } });
     try {
       const input = await inputContext.newPage();
       await input.goto(rune.url());
@@ -2328,9 +2314,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       focusAfter.start === focusAfter.before.start && focusAfter.end === focusAfter.before.end,
       `Rune Cancel/Stop moved the composer caret: ${JSON.stringify(focusAfter)}`);
     step = 'busy-stop';
-    const busyContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const busyContext = await openContext();
     const busyPage = await busyContext.newPage();
     await busyPage.route('**/api/session/active', route => route.fulfill({
       contentType: 'application/json',
@@ -2699,9 +2683,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       `Rune absent-key boot suppression failed: ${JSON.stringify(absent)}`);
     await promo.close();
     step = 'permission-owner';
-    const ownerContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const ownerContext = await openContext();
     const owner = await ownerContext.newPage();
     await owner.goto(origin);
     await owner.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -2743,9 +2725,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       `Rune owner change retained permissions or lost unrelated settings: ${JSON.stringify(changedOwner)}`);
     await ownerContext.close();
     step = 'path-hover';
-    const hoverContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const hoverContext = await openContext();
     const hover = await hoverContext.newPage();
     await hover.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
     const hoverTab = hover.getByRole('tab').filter({ hasText: 'Rune diff contract' }).first();
@@ -2774,9 +2754,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     await hover.mouse.move(5, 500);
     await hoverContext.close();
     step = 'review';
-    const reviewContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'de-DE', serviceWorkers: 'block',
-    });
+    const reviewContext = await openContext({ locale: 'de-DE' });
     const review = await reviewContext.newPage();
     await review.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
     await review.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
@@ -2993,10 +2971,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     }
     await review.evaluate(() => window.__syntheticReviewNodes?.forEach(node => node.remove()));
     await reviewContext.close();
-    const geometryContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1000 },
-    });
+    const geometryContext = await wideContext();
     const geometry = await geometryContext.newPage();
     try {
       await geometry.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
@@ -3093,9 +3068,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     step = 'boot-recovery';
     const runBootRecoverySuite = async () => {
       for (const asset of ['boot.js', 'app.js', 'app_bg.wasm', ...(splitBoot ? ['chunk-loader.js'] : [])]) {
-        const bootContext = await page.context().browser().newContext({
-          extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        });
+        const bootContext = await openContext();
         const boot = await bootContext.newPage();
         try {
           await bootContext.addInitScript(() => { window.__chunkCalls = []; });
@@ -3122,9 +3095,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
           await bootContext.close();
         }
       }
-      const negativeContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      });
+      const negativeContext = await openContext();
       const negative = await negativeContext.newPage();
       try {
         await negativeContext.addInitScript(() => { window.__chunkCalls = []; });
@@ -3157,9 +3128,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     };
     await runBootRecoverySuite();
     step = 'auto-accept';
-    const autoContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    });
+    const autoContext = await openContext();
     try {
       const auto = await autoContext.newPage();
       const projectKey = `local\0${session.projectID}`;
@@ -3191,10 +3160,7 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await autoContext.close();
     }
     step = 'file-browser';
-    const fileContext = await page.context().browser().newContext({
-      extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-      viewport: { width: 1500, height: 1200 },
-    });
+    const fileContext = await openContext({ viewport: { width: 1500, height: 1200 } });
     const files = await fileContext.newPage();
     let fileAction = 'setup';
     let fileSequence = 0;

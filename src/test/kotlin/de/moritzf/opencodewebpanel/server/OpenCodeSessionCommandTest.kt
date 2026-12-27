@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
+import com.intellij.openapi.util.JDOMUtil
+import com.intellij.util.xmlb.XmlSerializer
 import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
@@ -165,7 +167,7 @@ class OpenCodeSessionCommandTest {
                 OpenCodeCustomCommandSource.read(target.hostIdentity.toString(), "review")!!
             val approval = command.approval(target.hostIdentity.toString())!!
             val store = OpenCodeCustomCommandApprovalStore()
-            val arguments = "HEAD [REDACTED:secret:fixture]"
+            val arguments = "HEAD private-argument-marker"
 
             assertEquals(
                 OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED,
@@ -182,14 +184,14 @@ class OpenCodeSessionCommandTest {
                 listOf("APPROVAL_REQUIRED", "SOURCE_CHANGED"),
                 store.audit.map { it.outcome },
             )
-            val redactedAudit =
-                store.audit.joinToString("|") {
-                    "${it.locationKey}:${it.name}:${it.fingerprint}:${it.outcome}:${it.timestampMillis}"
-                }
-            org.junit.Assert.assertFalse(redactedAudit.contains(arguments))
-            org.junit.Assert.assertFalse(redactedAudit.contains(target.sessionID))
-            org.junit.Assert.assertFalse(redactedAudit.contains(target.hostIdentity.toString()))
-            org.junit.Assert.assertFalse(redactedAudit.contains(connection.url))
+            // Check every persisted field, including any added to the audit bean later.
+            val xml = JDOMUtil.writeElement(XmlSerializer.serialize(store.state))
+            assertTrue(xml.contains("APPROVAL_REQUIRED"))
+            assertTrue(xml.contains("SOURCE_CHANGED"))
+            assertFalse(xml.contains("private-argument-marker"))
+            assertFalse(xml.contains(target.sessionID))
+            assertFalse(xml.contains(target.hostIdentity.toString()))
+            assertFalse(xml.contains(connection.url))
         }
 
     @Test

@@ -1,10 +1,7 @@
 // Real Rune controls for duplicate basenames, filtered rows, and narrow Changes.
-async (page, { origin, workspace, authorization, snippets, buttonPoint, fileNestedSpecialName = true }) => {
+async (openContext, { origin, workspace, snippets, buttonPoint, fileNestedSpecialName = true }) => {
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
-  const createContext = () => page.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block', locale: 'en-US',
-    viewport: { width: 1400, height: 980 },
-  });
+  const createContext = () => openContext({ viewport: { width: 1400, height: 980 } });
   let context = await createContext();
   let tab = await context.newPage();
   const reads = [];

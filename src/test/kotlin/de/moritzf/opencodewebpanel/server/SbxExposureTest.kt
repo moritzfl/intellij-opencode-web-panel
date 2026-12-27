@@ -252,7 +252,7 @@ class SbxExposureTest {
             IntellijMcpServerStartupStatus.running(streamUrl = "http://example.org:62001/stream")
         val disabled =
             IntellijMcpServerStartupStatus(
-                IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED,
+                IntellijMcpServerStartupState.DISABLED,
                 "Disabled",
             )
         val legacy = SbxExposure.of(spec, project) { sse }

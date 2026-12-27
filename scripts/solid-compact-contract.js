@@ -1,11 +1,8 @@
 // Compact Changes uses a native accordion on both Solid generations. The source action
 // lives inside the trigger on 1.x and alongside the expanded summary on CLI 2.x.
-async (first, { origin, workspace, authorization, serverKey, snippets, version, classicSessionID }) => {
+async (openContext, { origin, workspace, serverKey, snippets, version, classicSessionID }) => {
   const classic = version[0] === 1;
-  const context = await first.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-    locale: 'de-DE', viewport: { width: 540, height: 920 },
-  });
+  const context = await openContext({ locale: 'de-DE', viewport: { width: 540, height: 920 } });
   const page = await context.newPage();
   page.setDefaultTimeout(20000);
   const assert = (ok, text) => { if (!ok) throw new Error(text); };

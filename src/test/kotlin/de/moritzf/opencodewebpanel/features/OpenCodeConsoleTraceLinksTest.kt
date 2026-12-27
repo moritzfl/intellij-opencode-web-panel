@@ -90,13 +90,19 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
         assertEquals(editor.document.getLineEndOffset(1), link.offset)
         assertEquals(trace, editor.document.openCodeTraceAt(link.offset))
         assertTrue(link.widthInPixels > 0)
+        val testFrame = "    at example.MainTest.rejects empty input (after trim)(MainTest.kt:21)"
+        append("$testFrame\n")
+        assertSame(link, editor.links().single())
         val cause = "Caused by: java.io.IOException: detail\n$frame\n    ... 2 more"
         val suppressed = "    Suppressed: java.lang.Exception: inner\n    $frame"
         append("$cause\n$suppressed\n")
         append("ordinary output\n$frame\njava.lang.Error: another\n$frame\n")
         assertEquals(2, editor.links().size)
         assertSame(link, editor.links().first())
-        assertEquals("$trace\n$cause\n$suppressed", editor.document.openCodeTraceAt(link.offset))
+        assertEquals(
+            "$trace\n$testFrame\n$cause\n$suppressed",
+            editor.document.openCodeTraceAt(link.offset),
+        )
         assertEquals(
             "java.lang.Error: another\n$frame",
             editor.document.openCodeTraceAt(editor.links().last().offset),

@@ -78,7 +78,7 @@ internal class OpenCodePermissionAutoResponder(
             sessionID: String,
         ) -> List<OpenCodeSessionInfo> =
         { url, auth, directory, sessionID ->
-            OpenCodeServerProtocol.fetchSessionChildren(url, auth, directory, sessionID)
+            OpenCodeServerProtocol.fetchSessionChildren(url, auth, directory, sessionID).toList()
         },
     private val reply:
         (

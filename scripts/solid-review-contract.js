@@ -1,10 +1,7 @@
 // Real session, native mode selection and persisted state across page loads. Imported or
 // empty sessions lack turn snapshots, so supply that one response to render Last turn.
-async (first, { origin, workspace, authorization, serverKey, snippets, version }) => {
-  const context = await first.context().browser().newContext({
-    extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-    locale: 'de-DE', viewport: { width: 1600, height: 940 },
-  });
+async (openContext, { origin, workspace, serverKey, snippets, version }) => {
+  const context = await openContext({ locale: 'de-DE', viewport: { width: 1600, height: 940 } });
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
   const assert = (ok, text) => { if (!ok) throw new Error(text); };

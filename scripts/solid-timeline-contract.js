@@ -1,11 +1,11 @@
 // Native Solid transcripts. Only the imported turn's Git snapshot and the optional
 // Code Mode flag are supplied separately. No provider or tool execution required.
-async (first, { origin, workspace, authorization, serverKey, snippets, version }) => {
+async (openContext, { origin, workspace, serverKey, snippets, version }) => {
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
   const location = { directory: workspace };
-  const headers = { Authorization: authorization };
+  const setup = await openContext();
   const api = async (path, data) => {
-    const response = await first.request.post(origin + path, { headers, data });
+    const response = await setup.request.post(origin + path, { data });
     assert(response.ok(), `${path}: ${response.status()}`);
     return (await response.json()).data;
   };
@@ -60,12 +60,11 @@ async (first, { origin, workspace, authorization, serverKey, snippets, version }
   }
   const endpoint = version[1] === 0 && version[2] < 4 ? '/api/session/import' : '/api/experimental/session/import';
   await api(endpoint, { location, info: { ...info, id }, messages });
+  await setup.close();
   const variants = modern ? [[false, true], [true, true]] : [[false, false]];
   if (scripts) variants.push([true, false]);
   for (const [next, full] of variants) {
-    const context = await first.context().browser().newContext({
-      extraHTTPHeaders: headers, serviceWorkers: 'block', viewport: { width: 1440, height: 3600 },
-    });
+    const context = await openContext({ viewport: { width: 1440, height: 3600 } });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     let step = 'load transcript';

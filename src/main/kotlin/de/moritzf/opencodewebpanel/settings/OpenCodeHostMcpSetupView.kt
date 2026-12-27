@@ -14,11 +14,17 @@ internal data class HostMcpSetupView(
 internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupView {
     val server = setup.server
     when (server.state) {
-        IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED ->
+        IntellijMcpServerStartupState.PLUGIN_UNAVAILABLE ->
             return HostMcpSetupView(
                 OpenCodeStatusDot.INACTIVE,
                 server.message,
-                "Search Settings for MCP Server to enable it, then refresh.",
+                "Check that MCP Server is installed and enabled in Settings → Plugins.",
+            )
+        IntellijMcpServerStartupState.DISABLED ->
+            return HostMcpSetupView(
+                OpenCodeStatusDot.INACTIVE,
+                server.message,
+                "To use IntelliJ tools, select Enable MCP Server and click Apply.",
             )
         IntellijMcpServerStartupState.ENABLED_NOT_RUNNING ->
             return HostMcpSetupView(
@@ -58,7 +64,7 @@ internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupVi
         OpenCodeHostMcpEntryState.STALE ->
             attention(
                 "Running. The global OpenCode config has no matching endpoint.",
-                "Check the URL in the IntelliJ MCP entry.",
+                "Check the IntelliJ MCP URL or add this endpoint as a new remote server.",
             )
         OpenCodeHostMcpEntryState.MISSING ->
             attention(
@@ -79,7 +85,7 @@ internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupVi
             HostMcpSetupView(
                 OpenCodeStatusDot.ATTENTION,
                 "This IDE only offers legacy SSE",
-                "OpenCode 2.x requires Streamable HTTP (IDE 261+). For SSE, select OpenCode 1.18 or later in the 1.x series.",
+                "OpenCode 2.x requires Streamable HTTP (IDE 2026.1+). For SSE, select OpenCode 1.18 or later in the 1.x series.",
             )
     }
 }

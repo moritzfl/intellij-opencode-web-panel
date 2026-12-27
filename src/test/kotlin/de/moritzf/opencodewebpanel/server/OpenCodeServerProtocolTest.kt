@@ -417,10 +417,10 @@ class OpenCodeServerProtocolTest {
     @Test
     fun buildProjectUrlLoadsCurrentProjectSessionPage() {
         assertEquals(
-            "http://127.0.0.1:60482/L1VzZXJzL21vcml0ei9NeSBQcm9qZWN0/session",
+            "http://127.0.0.1:60482/L1VzZXJzL3NhbXBsZS9NeSBQcm9qZWN0/session",
             OpenCodeServerProtocol.buildProjectUrl(
                 "http://127.0.0.1:60482/",
-                "/Users/moritz/My Project",
+                "/Users/sample/My Project",
             ),
         )
     }
@@ -1326,7 +1326,7 @@ class OpenCodeServerProtocolTest {
 
     @Test
     fun routeDirectoryFromUrlDecodesOpenCodeProjectRoute() {
-        val directory = "/Users/moritz/Desktop/git/benjamin"
+        val directory = "/Users/sample/projects/demo"
         val url =
             "http://127.0.0.1:57099/${OpenCodeServerProtocol.encodeDirectory(directory)}/session/license.md"
 

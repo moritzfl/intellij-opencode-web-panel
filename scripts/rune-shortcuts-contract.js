@@ -1,12 +1,9 @@
 // Exercise the exported IDE dispatchers against Rune's real editor, including its shared textarea.
-async (page, { origin, workspace, authorization, snippets }) => {
+async (openContext, { origin, workspace, snippets }) => {
   const commands = snippets.runeCommands;
   for (const [platform, chord] of [['MacIntel', 'alt'], ['Win32', 'ctrl+alt']]) {
     for (const width of [1500, 480]) {
-      const context = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block',
-        viewport: { width, height: 980 }, locale: 'en-US',
-      });
+      const context = await openContext({ viewport: { width, height: 980 } });
       const tab = await context.newPage();
       let step = 'startup';
       let submitted = false;

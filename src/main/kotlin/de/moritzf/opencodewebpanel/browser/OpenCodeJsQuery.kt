@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser
 
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.util.Disposer
 import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.ui.jcef.JBCefJSQuery
 
@@ -19,9 +20,11 @@ import com.intellij.ui.jcef.JBCefJSQuery
  * IDE-integration features that need this particular channel stay off. [inject] returns `null`
  * then, which the script builders already treat as "do not inject this feature".
  */
-internal class OpenCodeJsQuery private constructor(private val delegate: JBCefJSQuery?) {
+internal class OpenCodeJsQuery private constructor(private val query: JBCefJSQuery?) {
+    private val delegate: JBCefJSQuery?
+        get() = query?.takeUnless { it.isDisposed }
 
-    /** False when the JCEF message router could not be created for this channel. */
+    /** False when the JCEF message router could not be created or has been released. */
     val isAvailable: Boolean
         get() = delegate != null
 
@@ -38,7 +41,10 @@ internal class OpenCodeJsQuery private constructor(private val delegate: JBCefJS
         fun create(browser: JBCefBrowserBase): OpenCodeJsQuery {
             val delegate =
                 try {
-                    JBCefJSQuery.create(browser)
+                    // JCEF registers queries on the client, which the browser disposes after
+                    // closing its native frame. Remote router removal still sends to that frame
+                    // and can crash the CEF process. Release each query before its browser closes.
+                    JBCefJSQuery.create(browser).also { Disposer.register(browser, it) }
                 } catch (e: ProcessCanceledException) {
                     throw e
                 } catch (e: Throwable) {

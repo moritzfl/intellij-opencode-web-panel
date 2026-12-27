@@ -17,6 +17,5 @@ class OpenCodeCompanionLinksTest {
     fun navigationContractUsesPublicIds() {
         assertEquals("de.moritzf.openai-usage-quota", OpenCodeCompanionLinks.PLUGIN_ID)
         assertEquals("openai.usage.quota.settings", OpenCodeCompanionLinks.CONFIGURABLE_ID)
-        assertEquals("MCP URL Sync", OpenCodeCompanionLinks.MCP_TAB)
     }
 }

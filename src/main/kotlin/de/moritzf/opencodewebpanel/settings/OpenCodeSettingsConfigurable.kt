@@ -89,13 +89,18 @@ internal constructor(
         }
 
     private val hostMcpSetupGeneration = AtomicLong(0)
+    private val openMcpServerSettingsLink =
+        ActionLink("MCP Server settings…") {
+            panel?.let { OpenCodeCompanionLinks.openMcpServerSettings(it) }
+        }
     private val copyHostMcpEndpointLink = ActionLink("Copy endpoint") { copyHostMcpEndpoint() }
-    private val refreshHostMcpSetupLink = ActionLink("Refresh status") { refreshHostMcpSetup() }
+    private val refreshHostMcpSetupLink =
+        ActionLink("Refresh status") { refreshHostMcpSetup() }.apply { autoHideOnDisable = false }
     private val copyHostMcpEndpointFeedbackTimer =
         Timer(1_500) { copyHostMcpEndpointLink.text = "Copy endpoint" }.apply { isRepeats = false }
     private val passwordField =
         JBPasswordField().apply {
-            columns = 40
+            columns = FIELD_COLUMNS
             toolTipText = "Password used for the local OpenCode web server"
         }
     private val showPasswordButton =
@@ -148,7 +153,7 @@ internal constructor(
     private var prefilledSbxPath: String? = null
     private val sbxPathField =
         TextFieldWithBrowseButton().apply {
-            textField.columns = 40
+            textField.columns = FIELD_COLUMNS
             toolTipText = "Path to the sbx executable"
             // The chooser stays usable in auto mode as a way to fill the path; only typing is
             // custom-only. Never disable the whole component: disabling hides the browse button
@@ -161,7 +166,7 @@ internal constructor(
     private val initSbxPolicyButton = JButton("Set Up Default Network Policy…")
     private val binaryPathField =
         TextFieldWithBrowseButton().apply {
-            textField.columns = 40
+            textField.columns = FIELD_COLUMNS
             toolTipText = "Path to the opencode executable"
             addCustomPathChooser(executableChooser("Select OpenCode Executable")) {
                 customBinaryRadioButton.isSelected = true
@@ -474,7 +479,7 @@ internal constructor(
                     row {
                         cell(sharedRadioButton)
                             .comment(
-                                "Share the local service with Desktop and the TUI. OpenCode manages its password, proxy and port.",
+                                "OpenCode manages the password, proxy and port for the panel, Desktop and TUI.",
                                 MAX_LINE_LENGTH_WORD_WRAP,
                             )
                     }
@@ -549,36 +554,44 @@ internal constructor(
             group("IntelliJ MCP") {
                 row { cell(hostMcpStatus).resizableColumn().align(AlignX.FILL) }
                 row {
+                        cell(openMcpServerSettingsLink)
                         cell(copyHostMcpEndpointLink)
                         cell(refreshHostMcpSetupLink)
-                        if (companion == OpenCodeCompanionLinks.Availability.INSTALLED) {
-                            link("Open MCP URL Sync") {
-                                panel?.let { OpenCodeCompanionLinks.openMcpUrlSync(it) }
-                            }
-                        } else if (companion == OpenCodeCompanionLinks.Availability.NOT_INSTALLED) {
-                            link("About LLM Subscription Usage") {
-                                OpenCodeCompanionLinks.openMarketplace()
-                            }
-                        }
                     }
                     .topGap(TopGap.SMALL)
-                    .rowComment(
-                        when (companion) {
-                            OpenCodeCompanionLinks.Availability.INSTALLED ->
-                                "LLM Subscription Usage detected. It syncs existing IntelliJ MCP URLs, but does not create missing OpenCode entries."
-                            OpenCodeCompanionLinks.Availability.NOT_INSTALLED ->
-                                "Optional companion: LLM Subscription Usage adds subscription tools and IntelliJ MCP URL sync (IDE 261+)."
-                            OpenCodeCompanionLinks.Availability.UNSUPPORTED_IDE ->
-                                "LLM Subscription Usage and its URL sync require IDE build 261 or newer. Core panel features remain available."
-                        },
-                        MAX_LINE_LENGTH_WORD_WRAP,
-                    )
                 row {
                         cell(waitForIntellijMcpServerCheckBox)
                             .comment(
                                 "Wait up to 30 seconds if the MCP server is enabled and still starting.",
                                 MAX_LINE_LENGTH_WORD_WRAP,
                             )
+                    }
+                    .topGap(TopGap.SMALL)
+                row {
+                        when (companion) {
+                            OpenCodeCompanionLinks.Availability.INSTALLED ->
+                                link("LLM Subscription Usage settings…") {
+                                        panel?.let { OpenCodeCompanionLinks.openUsageSettings(it) }
+                                    }
+                                    .comment(
+                                        "Select MCP URL Sync to follow port changes. Add missing entries in OpenCode first.",
+                                        MAX_LINE_LENGTH_WORD_WRAP,
+                                    )
+                            OpenCodeCompanionLinks.Availability.NOT_INSTALLED ->
+                                browserLink(
+                                        "About LLM Subscription Usage",
+                                        OpenCodeCompanionLinks.MARKETPLACE_URL,
+                                    )
+                                    .comment(
+                                        "This optional plugin keeps existing MCP URLs in sync when the IDE port changes.",
+                                        MAX_LINE_LENGTH_WORD_WRAP,
+                                    )
+                            OpenCodeCompanionLinks.Availability.UNSUPPORTED_IDE ->
+                                comment(
+                                    "LLM Subscription Usage requires IDE 2026.1 or later. Core panel features remain available.",
+                                    MAX_LINE_LENGTH_WORD_WRAP,
+                                )
+                        }
                     }
                     .topGap(TopGap.SMALL)
             }
@@ -614,7 +627,7 @@ internal constructor(
                 row {
                     cell(notifyOpenCodeUpdatesCheckBox)
                         .comment(
-                            "Click the lightning bolt to upgrade a sandbox or copy the Host CLI command for your major version.",
+                            "Use the lightning bolt to upgrade a sandbox or copy the Host CLI upgrade command.",
                             MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
@@ -669,7 +682,7 @@ internal constructor(
         val uiSettingsPanel = panel {
             row {
                 comment(
-                        "If an option conflicts with an OpenCode update, turn it off to reload the page without it.",
+                        "If an update breaks a feature, disable it to reload the panel.",
                         MAX_LINE_LENGTH_WORD_WRAP,
                     )
                     .resizableColumn()
@@ -684,7 +697,7 @@ internal constructor(
                 row {
                     cell(forceCompactLayoutCheckBox)
                         .comment(
-                            "OpenCode 2 fills the panel with chat and Home. OpenCode 1 uses the mobile layout at any width.",
+                            "OpenCode 2 expands chat and Home. OpenCode 1 uses the mobile layout.",
                             MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
@@ -762,7 +775,7 @@ internal constructor(
                 row {
                     cell(warnForeignSessionCheckBox)
                         .comment(
-                            "Show a notification and red border outside this project’s OpenCode directory or Git worktree.",
+                            "Show a notification and red border outside the OpenCode directory or worktree.",
                             MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
@@ -771,8 +784,8 @@ internal constructor(
                 row {
                     cell(autoContinueInterruptedSessionsCheckBox)
                         .comment(
-                            "After a restart or wake, send “Continue” to recent interrupted chats in each trusted project. " +
-                                "This can run tools on a Dedicated Server or in a Docker Sandbox.",
+                            "After a restart or wake, send “Continue” to recently interrupted chats.<br>" +
+                                "This can run tools in any trusted project using Dedicated Server or Docker Sandbox.",
                             MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
@@ -809,7 +822,22 @@ internal constructor(
             }
         reset()
         checkSbxPolicy()
-        refreshHostMcpSetup()
+        if (!buildingSearchIndex()) {
+            refreshHostMcpSetup()
+            // Settings keeps the page alive while the user changes MCP on another page.
+            // Recheck on return without resetting edits or repeating the initial probe.
+            var shown = false
+            panel!!.addHierarchyListener { event ->
+                if (
+                    event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L &&
+                        event.component === panel &&
+                        event.component.isShowing
+                ) {
+                    if (shown) refreshHostMcpSetup()
+                    shown = true
+                }
+            }
+        }
         return panel!!
     }
 
@@ -818,6 +846,7 @@ internal constructor(
         val app = ApplicationManager.getApplication()
         hostMcpSetup = null
         hostMcpStatus.show(OpenCodeStatusDot.ATTENTION, "Checking IntelliJ MCP setup…")
+        openMcpServerSettingsLink.isVisible = false
         copyHostMcpEndpointLink.isVisible = false
         copyHostMcpEndpointLink.isEnabled = false
         refreshHostMcpSetupLink.isEnabled = false
@@ -852,6 +881,8 @@ internal constructor(
         val setup = hostMcpSetup?.forHostVersion(hostMcpVersion) ?: return
         val view = hostMcpSetupView(setup)
         hostMcpStatus.show(view.dot, view.summary, view.detail)
+        openMcpServerSettingsLink.isVisible =
+            setup.server.state == IntellijMcpServerStartupState.DISABLED
         copyHostMcpEndpointFeedbackTimer.stop()
         copyHostMcpEndpointLink.text = "Copy endpoint"
         copyHostMcpEndpointLink.isVisible = setup.endpoint != null
@@ -1761,6 +1792,7 @@ internal constructor(
     }
 
     companion object {
+        private const val FIELD_COLUMNS = 36
         private const val PROBE_DELAY_MILLIS = 400
 
         /** plugin.xml `applicationConfigurable` id. */

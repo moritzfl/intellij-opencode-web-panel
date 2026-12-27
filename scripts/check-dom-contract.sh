@@ -17,13 +17,13 @@ set -euo pipefail
 export LC_ALL=C
 
 BASE_URL="${1:-http://127.0.0.1:4096}"
-PASSWORD="${OPENCODE_SERVER_PASSWORD:?set OPENCODE_SERVER_PASSWORD}"
-AUTH="opencode:${PASSWORD}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+get() { node "$SCRIPT_DIR/contract-get.mjs" "$BASE_URL$1"; }
 
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
-curl --connect-timeout 5 --max-time 30 -fsu "$AUTH" "$BASE_URL/" -o "$WORKDIR/index.html"
+get / > "$WORKDIR/index.html"
 
 CLI2X=0
 ASSET_PREFIX="assets"
@@ -32,7 +32,7 @@ if grep -q '/_assets/' "$WORKDIR/index.html"; then
   ASSET_PREFIX="_assets"
 fi
 
-export AUTH BASE_URL ASSET_PREFIX
+export BASE_URL ASSET_PREFIX
 # Fetch the graph over reused connections. CLI 2.4 has over 2,000 chunks; starting
 # a subprocess or storing a separate file per chunk can exhaust the gate's budget.
 node --input-type=module - "$WORKDIR" > "$WORKDIR/assets.count" <<'JS'
@@ -40,8 +40,8 @@ import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const root = process.argv[2];
-const { AUTH, BASE_URL, ASSET_PREFIX } = process.env;
-const authorization = `Basic ${Buffer.from(AUTH).toString('base64')}`;
+const { OPENCODE_SERVER_PASSWORD, BASE_URL, ASSET_PREFIX } = process.env;
+const authorization = `Basic ${Buffer.from(`opencode:${OPENCODE_SERVER_PASSWORD}`).toString('base64')}`;
 const asset = /_?assets\/([A-Za-z0-9._-]+\.js)/g;
 const imports = /(?:from\s*|import\s*\(?\s*)(["'`])\.\/([A-Za-z0-9._-]+\.js)\1/g;
 const lazy = /^(?:route|file|shell|screen|session|command|dialog|incompatible|composer|panel|home|titlebar|new-session|server|select|loader)-/;
@@ -223,7 +223,7 @@ MARKERS_V2=(
 # The first two 1.18 releases only bind tab.new to mod+t. The dispatcher tries it
 # when mod+n is unhandled. The alternate chord is present from 1.18.2 onwards.
 if [ "$CLI2X" = 0 ]; then
-  if ! curl -fsu "$AUTH" "$BASE_URL/global/health" | node --input-type=module -e '
+  if ! get /global/health | node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const health = JSON.parse(readFileSync(0, "utf8"));
 process.exit(health.healthy === true && /^v?1\.18\.[01](?:$|[-+])/.test(health.version) ? 0 : 1);
@@ -234,7 +234,7 @@ fi
 
 # Shared-service drafts, project selection and the 2.3 promotional queue.
 if [ "$CLI2X" = 1 ]; then
-  LEVEL=$(curl -fsu "$AUTH" "$BASE_URL/api/info" | node --input-type=module -e '
+  LEVEL=$(get /api/info | node --input-type=module -e '
 import { readFileSync } from "node:fs";
 try {
   const version = JSON.parse(readFileSync(0, "utf8")).version?.match(/(\d+)\.(\d+)\.(\d+)/);
@@ -322,11 +322,7 @@ fi
 
 # Persist keys: 1.18 minifies to .global("key"); CLI 2.x uses backticks. Classify every
 # direct Persist.global/window/workspace/server key; extras fail until allowlisted.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-set +e
 node "$SCRIPT_DIR/classify-persist-keys.mjs" "$WORKDIR/bundle.js" "$WORKDIR/persist.count"
-persist_rc=$?
-set -e
 read -r PERSIST_COUNT PERSIST_FAILED < "$WORKDIR/persist.count"
 MISSING=$((MISSING + PERSIST_FAILED))
 
