@@ -131,10 +131,11 @@ internal data class OpenCodeCommandSources(
 
     fun menuPresentation(
         preview: OpenCodeCustomCommandPreview,
+        contexts: Set<String>? = null,
     ): OpenCodeCustomCommandPresentation? {
         if (!preview.origin.markdown) return preview.presentation
         if (!allowsMarkdown(preview.name, preview.origin)) return null
-        return OpenCodeCustomCommandSource.markdownPresentation(preview)
+        return OpenCodeCustomCommandSource.markdownPresentation(preview, contexts)
     }
 
     fun rereadMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {

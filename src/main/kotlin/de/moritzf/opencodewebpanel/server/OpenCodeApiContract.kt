@@ -110,5 +110,5 @@ internal object OpenCodeApiContract {
     fun isCliCallId(value: String): Boolean = cliCallId.matches(value)
 
     fun isPermissionId(value: String): Boolean =
-        value.startsWith("per_") && isOpenCodeRecordId(value)
+        value.startsWith("per_") && value.length > 4 && isOpenCodeRecordId(value)
 }

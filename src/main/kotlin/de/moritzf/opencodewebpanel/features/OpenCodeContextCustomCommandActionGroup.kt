@@ -10,9 +10,51 @@ import com.intellij.openapi.actionSystem.DataKey
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import java.io.File
+
+private const val MAX_SHORTCUTS = 8
+private val SHORTCUTS = Key.create<CommandShortcuts>("OpenCodeWebPanel.commandShortcuts")
+
+private class CommandShortcuts(
+    val invocation: OpenCodeCommandInvocation?,
+    val commands: List<ApprovedCustomCommand> = emptyList(),
+) {
+    val children by lazy {
+        commands
+            .mapIndexed { index, command ->
+                OpenCodeRunCustomCommandAction(invocation, command.takeIf { index < MAX_SHORTCUTS })
+            }
+            .toTypedArray<AnAction>()
+    }
+}
+
+/** Expansion can start a new update. Recheck placement and revisions once per update. */
+private fun AnActionEvent.shortcuts(
+    target: OpenCodePromptTargetSnapshot,
+    invocation: (String) -> OpenCodeCommandInvocation?,
+): CommandShortcuts? {
+    val project = project ?: return null
+    val workspace = promptMenuWorkspace(target) ?: return null
+    // sharedData may suspend and restart an update. Resolve the workspace outside the supplier.
+    return updateSession
+        .sharedData(SHORTCUTS) {
+            val context =
+                invocation(workspace.directory.toString())
+                    ?: return@sharedData CommandShortcuts(null)
+            val commands =
+                target
+                    .commandSources(project, workspace)
+                    ?.approvedCommands(project, context.contexts)
+                    ?.take(MAX_SHORTCUTS + 1)
+                    ?.toList()
+                    .orEmpty()
+            CommandShortcuts(context, commands)
+        }
+        .takeIf { it.invocation?.target == target }
+}
 
 /** One popup owns the same selection and conversation for shortcuts and the full chooser. */
 internal class OpenCodeCommandInvocation(
@@ -20,7 +62,16 @@ internal class OpenCodeCommandInvocation(
     val contexts: Set<String>,
     val arguments: String,
     val file: OpenCodeProjectFile? = null,
-)
+) {
+    fun offers(e: AnActionEvent, preferred: ApprovedCustomCommand?): Boolean {
+        val menu = e.shortcuts(target) { this } ?: return false
+        if (menu.invocation !== this) return false
+        val commands = menu.commands
+        if (preferred == null) return commands.size > MAX_SHORTCUTS
+        return commands.indexOf(preferred) in 0 until MAX_SHORTCUTS &&
+            OpenCodeCustomCommandApprovalStore.getInstance().isApproved(preferred.approval)
+    }
+}
 
 internal class OpenCodeContextCustomCommandActionGroup :
     ActionGroup("OpenCode Custom Commands", true), DumbAware {
@@ -30,27 +81,9 @@ internal class OpenCodeContextCustomCommandActionGroup :
     }
 
     override fun getChildren(e: AnActionEvent?): Array<AnAction> {
-        val project = e?.project ?: return emptyArray()
-        val target = e.commandMenuTarget() ?: return emptyArray()
-        return e.updateSession.sharedData(CHILDREN) {
-            val sources = target.commandSources(project) ?: return@sharedData emptyArray()
-            val invocation =
-                invocation(e, target, sources.directory.toString())
-                    ?: return@sharedData emptyArray()
-            // Read only until we know the menu overflows. The dialog offers speed search over
-            // every eligible command and loads its own fresh definitions on the worker.
-            sources
-                .approvedCommands(project, invocation.contexts)
-                .take(MAX_SHORTCUTS + 1)
-                .mapIndexed { index, command ->
-                    OpenCodeRunCustomCommandAction(
-                        invocation,
-                        command.takeIf { index < MAX_SHORTCUTS },
-                    )
-                }
-                .toList()
-                .toTypedArray<AnAction>()
-        }
+        val target = e?.commandMenuTarget() ?: return emptyArray()
+        return e.shortcuts(target) { directory -> invocation(e, target, directory) }?.children
+            ?: emptyArray()
     }
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
@@ -123,9 +156,7 @@ internal class OpenCodeContextCustomCommandActionGroup :
     }
 
     private companion object {
-        const val MAX_SHORTCUTS = 8
         const val MAX_COMMITS = 100
-        val CHILDREN = Key.create<Array<AnAction>>("OpenCodeWebPanel.contextCommands")
     }
 }
 

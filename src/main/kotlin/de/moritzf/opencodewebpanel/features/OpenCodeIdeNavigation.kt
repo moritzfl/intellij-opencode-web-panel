@@ -45,6 +45,7 @@ internal class OpenCodeIdeNavigation(
         val directoryLink = targetHref.endsWith('/')
         if (tool != null && (!request.sessionScoped || directoryLink)) return
         val allowDirectory = directoryLink || payload.markdown
+        val recordMiss = navigationMissRecorder(OpenCodeNavigationMissKind.FILE_LINK, targetHref)
         // Resolution hits the filesystem and may fall back to a bounded project search, so it
         // must not run on the browser callback thread. Neither caller uses the result.
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -52,13 +53,6 @@ internal class OpenCodeIdeNavigation(
             val baseCandidates =
                 request.resolveBases(payload.basePath, projectBasePath, project.basePath)
                     ?: return@executeOnPooledThread
-            val recordMiss =
-                navigationMissRecorder(
-                    OpenCodeNavigationMissKind.FILE_LINK,
-                    targetHref,
-                    projectBasePath,
-                    baseCandidates.firstOrNull(),
-                )
             val target =
                 if (payload.literal) {
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
@@ -89,7 +83,8 @@ internal class OpenCodeIdeNavigation(
                     (directoryLink && !virtualFile.isDirectory) ||
                     (virtualFile.isDirectory && (!allowDirectory || target.line != null))
             ) {
-                if (request.isCurrent()) recordMiss?.invoke()
+                if (request.isCurrent())
+                    recordMiss?.invoke(projectBasePath, baseCandidates.firstOrNull())
                 return@executeOnPooledThread
             }
             if (virtualFile.isDirectory) {
@@ -136,6 +131,7 @@ internal class OpenCodeIdeNavigation(
         }
         val parsed = OpenCodeServerProtocol.parseCodeReference(text) ?: return
         val request = requests.begin() ?: return
+        val recordMiss = navigationMissRecorder(OpenCodeNavigationMissKind.CODE_REFERENCE, text)
         // Path resolve hits the filesystem and may best-guess an incomplete subpath; keep it
         // off the browser JS-query callback thread.
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -145,13 +141,6 @@ internal class OpenCodeIdeNavigation(
                     ?: return@executeOnPooledThread
             val prefixes = request.guestToHostPrefixes
             val home = pathHome()
-            val recordMiss =
-                navigationMissRecorder(
-                    OpenCodeNavigationMissKind.CODE_REFERENCE,
-                    text,
-                    projectBasePath,
-                    bases.firstOrNull(),
-                )
             val literal =
                 if (text != parsed.path || parsed.qualifiedName != null)
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
@@ -193,7 +182,7 @@ internal class OpenCodeIdeNavigation(
                     home,
                 ) != null
             ) {
-                if (request.isCurrent()) recordMiss?.invoke()
+                if (request.isCurrent()) recordMiss?.invoke(projectBasePath, bases.firstOrNull())
                 return@executeOnPooledThread
             }
             val hidden = OpenCodeHostPaths.shadowedRoots(prefixes)
@@ -219,7 +208,8 @@ internal class OpenCodeIdeNavigation(
                     if (target == null) {
                         if (recordMiss != null) {
                             ApplicationManager.getApplication().executeOnPooledThread {
-                                if (request.isCurrent()) recordMiss()
+                                if (request.isCurrent())
+                                    recordMiss(projectBasePath, bases.firstOrNull())
                             }
                         }
                         return@finishOnUiThread
@@ -235,17 +225,13 @@ internal class OpenCodeIdeNavigation(
         }
     }
 
+    /** Enabling logging must not capture a click that is already waiting for a session lookup. */
     private fun navigationMissRecorder(
         kind: OpenCodeNavigationMissKind,
         target: String?,
-        projectBasePath: String?,
-        referenceBasePath: String?,
-    ): (() -> Unit)? {
+    ): ((String?, String?) -> Unit)? {
         if (!OpenCodeSettingsState.getInstance().logNavigationMisses) return null
-        val ideBasePath = project.basePath
-        val runtime = formatOpenCodeServerRuntimeLabel(serverManager.backendId)
-        val version = serverManager.getServerVersion()
-        return {
+        return { projectBasePath, referenceBasePath ->
             if (
                 !project.isDisposed &&
                     !disposed() &&
@@ -255,10 +241,10 @@ internal class OpenCodeIdeNavigation(
                     .record(
                         kind,
                         target,
-                        ideBasePath,
+                        project.basePath,
                         projectBasePath,
-                        runtime,
-                        version,
+                        formatOpenCodeServerRuntimeLabel(serverManager.backendId),
+                        serverManager.getServerVersion(),
                         referenceDirectory = referenceBasePath,
                     )
             }

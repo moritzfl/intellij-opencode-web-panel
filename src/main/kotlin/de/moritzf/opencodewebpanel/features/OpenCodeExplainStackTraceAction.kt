@@ -42,13 +42,12 @@ internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
     }
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
         e.presentation.isEnabledAndVisible =
-            project != null &&
+            e.project != null &&
                 traceContext(e)?.let {
                     buildOpenCodeExplainStackTraceContext(it) is OpenCodeExplanation.Ready
                 } == true &&
-                e.promptMenuTarget()?.workingDirectory(project) != null
+                e.promptMenuTarget()?.let(e::promptMenuWorkspace) != null
     }
 
     private fun traceContext(e: AnActionEvent): String? {

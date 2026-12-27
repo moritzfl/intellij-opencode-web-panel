@@ -19,7 +19,7 @@ internal class OpenCodeCommandCatalog(
     private val project: Project,
     parent: Disposable,
     private val globalConfig: () -> Path,
-    private val backend: () -> OpenCodeServerBackend,
+    private val backend: (OpenCodeHostPaths.Workspace?) -> OpenCodeServerBackend,
 ) {
     private data class Snapshot(
         val key: OpenCodeCommandSources.Key,
@@ -38,20 +38,23 @@ internal class OpenCodeCommandCatalog(
         !alarm.isDisposed &&
             !project.isDisposed &&
             TrustedProjects.isProjectTrusted(project) &&
-            backend().getConnection() == null
+            backend(null).getConnection() == null
 
     /** Resolve the saved runtime and its mounted directory off the EDT, without starting it. */
-    fun current(): OpenCodeCommandSources? {
+    fun current(menu: OpenCodeHostPaths.Workspace? = null): OpenCodeCommandSources? {
         if (alarm.isDisposed || project.isDisposed || !TrustedProjects.isProjectTrusted(project))
             return null
-        val server = backend()
-        val connection = server.getConnection() ?: return null
         val directory =
             OpenCodeProjectSettingsState.getInstance(project)
                 .effectiveProjectDirectory(project.basePath) ?: return null
+        if (menu != null && menu.selected != directory) return null
+        val server = backend(menu)
+        val connection = server.getConnection() ?: return null
         val workspace =
-            OpenCodeHostPaths.connectedWorkspace(server.backendId, connection, directory)
+            menu
+                ?: OpenCodeHostPaths.configuredWorkspace(directory, connection.sandboxShadowedRoots)
                 ?: return null
+        if (!workspace.matches(server.backendId, connection)) return null
         return runCatching {
             val global =
                 when {

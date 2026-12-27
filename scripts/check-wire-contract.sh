@@ -193,7 +193,7 @@ if (!identity) {
   }
   if (!Array.isArray(load('vcs-diff'))) failures.push('/vcs/diff root is not array');
   const events = [
-    'session.status', 'session.idle', 'session.error', 'session.created',
+    'session.status', 'session.idle', 'session.error', 'session.created', 'session.updated', 'session.deleted',
     'permission.asked', 'permission.replied', 'question.asked', 'question.replied', 'question.rejected',
   ];
   const text = JSON.stringify(doc);
@@ -212,9 +212,18 @@ const encodedEvents = version && Number(version[1]) === 0 &&
 if (encodedEvents) {
   console.log('INFO: CLI 2.0 SSE schema covers the JSON envelope only; event fields unavailable');
 } else {
-  for (const type of ['session.created', 'session.moved']) {
+  const lifecycle = [
+    'session.created', 'session.moved', 'session.deleted',
+    'session.execution.started', 'session.execution.succeeded',
+    'session.execution.failed', 'session.execution.interrupted',
+  ];
+  if (Number(version?.[1]) >= 5) lifecycle.push('session.archived', 'session.unarchived');
+  for (const type of lifecycle) {
     const data = schemas?.[type]?.properties?.data;
     if (!data?.properties?.sessionID) failures.push(`${type} missing data.sessionID`);
+  }
+  if (!schemas?.['session.execution.failed']?.properties?.data?.properties?.error) {
+    failures.push('session.execution.failed missing data.error');
   }
 }
 if (rune) {

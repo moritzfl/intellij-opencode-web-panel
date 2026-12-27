@@ -22,7 +22,7 @@ internal class OpenCodeServiceEventRouter(
     /** Called on the reader thread, before execution events are normalized to session.status. */
     fun resolveLocation(type: String, data: JsonObject): String? {
         val id = OpenCodeGlobalEvent.sessionID(data) ?: return null
-        if (type == "session.moved" || type == "session.deleted") {
+        if (OpenCodeGlobalEvent.invalidatesSession(type, data)) {
             // An unlocated event with no cached binding will never reach eventReceived.
             return sessions.remove(id)
                 ?: run {
@@ -53,16 +53,12 @@ internal class OpenCodeServiceEventRouter(
     override fun eventReceived(event: OpenCodeGlobalEvent) {
         event.sessionID?.let { id ->
             when (event.type) {
-                "session.deleted",
-                "session.moved" -> {
-                    // CLI 2.5 sends only data.location (the destination). The old panel can
-                    // still be showing the session, even with no binding for the new Location.
-                    invalidate(id)
-                }
                 "session.created",
                 "session.status",
                 "permission.asked",
                 "question.asked" -> sessions[id] = event.directory
+                // CLI 2.5+ sends only the destination on move and no Location on archive/restore.
+                else -> if (event.invalidatesSession) invalidate(id)
             }
         }
         // The service already reports a Location. Do not look up an alias on each streaming

@@ -65,6 +65,7 @@ class OpenCodeChatInputService : Disposable {
         val draft: Draft?,
     ) {
         var attempts = 0
+        var waitingForRetry = false
     }
 
     internal data class Delivery(val attemptID: String, val batch: Batch)
@@ -78,7 +79,7 @@ class OpenCodeChatInputService : Disposable {
     private var nextBatchID = 0L
     private var nextAttemptID = 0L
     @Volatile private var draftGeneration = 0L
-    private val expiry by lazy { Alarm(Alarm.ThreadToUse.SWING_THREAD, this) }
+    private val timers by lazy { Alarm(Alarm.ThreadToUse.SWING_THREAD, this) }
     private val preparation by lazy {
         // A cold draft can outlive a disable/re-enable before the browser even exists.
         ApplicationManager.getApplication()
@@ -275,7 +276,7 @@ class OpenCodeChatInputService : Disposable {
         if (draft != null) {
             // Home or a failed startup may never trigger another dispatch. Keep only the ID in
             // the timer, so completed drafts and editor text can be collected immediately.
-            expiry.addRequest({ expireDraft(invocationID) }, draft.remainingMillis)
+            timers.addRequest({ expireDraft(invocationID) }, draft.remainingMillis)
         }
         return dispatchPending()
     }
@@ -309,18 +310,16 @@ class OpenCodeChatInputService : Disposable {
                     currentDispatcher to delivery
                 }
             val batch = delivery.batch
-            when (batch.draft?.status()) {
-                Status.WAITING -> {
-                    retryInFlight(delivery.attemptID)
-                    return false
-                }
-                Status.CANCELLED -> {
-                    synchronized(lock) { if (inFlight === delivery) inFlight = null }
-                    continue
-                }
-                else -> Unit
+            val status = batch.draft?.status()
+            if (status == Status.CANCELLED) {
+                synchronized(lock) { if (inFlight === delivery) inFlight = null }
+                continue
             }
-            if (batch.draft != null && ++batch.attempts > MAX_ATTEMPTS) {
+            if (status == Status.WAITING || batch.waitingForRetry) {
+                retryInFlight(delivery.attemptID)
+                return false
+            }
+            if (batch.draft != null && batch.attempts >= MAX_ATTEMPTS) {
                 batch.draft.cancel(
                     "OpenCode could not accept the context. Focus the chat input and try again.",
                 )
@@ -328,9 +327,7 @@ class OpenCodeChatInputService : Disposable {
                 continue
             }
             val submitted = runCatching { submit(delivery) }.getOrDefault(false)
-            if (!submitted) {
-                synchronized(lock) { if (inFlight === delivery) requeueInFlightLocked() }
-            }
+            if (submitted) batch.attempts++ else retryInFlight(delivery.attemptID)
             return submitted
         }
     }
@@ -357,7 +354,7 @@ class OpenCodeChatInputService : Disposable {
         acknowledge(delivery.attemptID, accepted = true)
     }
 
-    /** Only retry when the browser confirms no context was inserted. */
+    /** Returns true only for confirmed non-delivery with a scheduled retry. */
     internal fun handleDraftResult(attemptID: String, result: String): Boolean {
         val delivery =
             synchronized(lock) { inFlight?.takeIf { it.attemptID == attemptID } } ?: return false
@@ -367,19 +364,11 @@ class OpenCodeChatInputService : Disposable {
             if (home?.home == true && OpenCodeServerProtocol.validDraftId(id)) {
                 // Several actions can be waiting for the same first tab. Only the exact draft
                 // opened by our native click may accept them, never a tab restored by the SPA.
-                synchronized(lock) {
-                    if (inFlight !== delivery) return false
-                    requeueInFlightLocked()
-                    for (batch in pending) {
-                        val draft = batch.draft ?: continue
-                        if (draft.target == home) draft.openedID = id
-                    }
-                }
-                return true
+                return retryAfterDelay(delivery, id)
             }
         }
         when (result) {
-            "retry" -> return acknowledge(attemptID, accepted = false)
+            "retry" -> return retryAfterDelay(delivery)
             "accepted",
             "path" -> {
                 if (result == "path") delivery.batch.draft?.pathOnly()
@@ -417,6 +406,37 @@ class OpenCodeChatInputService : Disposable {
         return false
     }
 
+    /**
+     * Page loads, SPA redirects and another Add action can all flush the queue while the tab is
+     * still restoring. Only this batch's timer may release it for another insertion attempt.
+     */
+    private fun retryAfterDelay(delivery: Delivery, openedID: String? = null): Boolean {
+        val batchID = delivery.batch.id
+        synchronized(lock) {
+            if (inFlight !== delivery) return false
+            delivery.batch.waitingForRetry = true
+            requeueInFlightLocked()
+            if (openedID != null) {
+                val home = delivery.batch.draft?.target
+                for (batch in pending) {
+                    val draft = batch.draft ?: continue
+                    if (draft.target == home) draft.openedID = openedID
+                }
+            }
+        }
+        timers.addRequest({ resumeRetry(batchID) }, COMPOSER_DELAY_MILLIS)
+        return true
+    }
+
+    private fun resumeRetry(batchID: String) {
+        synchronized(lock) {
+            val batch = pending.firstOrNull() ?: return
+            if (batch.id != batchID) return
+            batch.waitingForRetry = false
+        }
+        dispatchPending()
+    }
+
     /** Completes an accepted batch, or requeues a rejected one for a later page-ready retry. */
     internal fun acknowledge(attemptID: String, accepted: Boolean): Boolean {
         val matched =
@@ -431,11 +451,7 @@ class OpenCodeChatInputService : Disposable {
     }
 
     internal fun retryInFlight(attemptID: String): Boolean =
-        synchronized(lock) {
-            if (inFlight?.attemptID != attemptID) return false
-            requeueInFlightLocked()
-            true
-        }
+        acknowledge(attemptID, accepted = false)
 
     internal fun requeueInFlight() {
         synchronized(lock) { requeueInFlightLocked() }
@@ -463,6 +479,7 @@ class OpenCodeChatInputService : Disposable {
     }
 
     companion object {
+        internal const val COMPOSER_DELAY_MILLIS = 1_500
         private const val MAX_ATTEMPTS = 12
         private const val EXPIRED =
             "OpenCode was not ready in time. Check the draft and add any missing context again."

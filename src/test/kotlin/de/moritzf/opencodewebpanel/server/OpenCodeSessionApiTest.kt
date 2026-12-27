@@ -178,6 +178,16 @@ class OpenCodeSessionApiTest {
             assertEquals("/actual ", fetch("ses_actual")?.directory)
             assertNull(fetch("ses_other"))
             assertNull(fetch("ses_redirect"))
+            assertEquals(
+                OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY),
+                OpenCodeSessionApi.fetchSessionInfoResult(
+                    "http://127.0.0.1:${server.address.port}",
+                    "",
+                    "/stale",
+                    "ses_other",
+                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                ),
+            )
             assertEquals(0, followed.get())
         } finally {
             server.stop(0)
@@ -447,6 +457,57 @@ class OpenCodeSessionApiTest {
             assertEquals(count, requests.size)
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun permissionReviewKeepsRequestedAndDurableRulesSeparateAcrossProtocols() {
+        val id = """"id":"per_req","sessionID":"ses_one""""
+        fun parse(fields: String, cli: Boolean) =
+            (OpenCodeSessionApi.parsePendingRequestsResult("""[{$id,$fields}]""", cli = cli)
+                    as OpenCodeProtocolResult.Success)
+                .value
+                .single()
+                .permission
+        for (cli in listOf(false, true)) {
+            val action = if (cli) "action" else "permission"
+            val resources = if (cli) "resources" else "patterns"
+            val save = if (cli) "save" else "always"
+            val once = """"$action":"read","$resources":[" a#?.txt ","src/foo"]"""
+            val fields = """$once,"$save":["*"]"""
+            val scope = OpenCodePermissionScope("read", listOf(" a#?.txt ", "src/foo"), listOf("*"))
+            assertEquals(scope, parse(fields, cli))
+            assertEquals(scope.copy(save = emptyList()), parse(once, cli))
+            assertEquals(scope.copy(save = emptyList()), parse("""$once,"$save":[]""", cli))
+            assertNull(parse(fields, !cli))
+            for (invalid in
+                listOf(
+                    """$once,"$save":null""",
+                    """$once,"$save":[true]""",
+                    """$once,"$save":["", "ok"]""",
+                    """$fields,"${if (cli) "patterns" else "resources"}":["other"]""",
+                    once.replace("\"read\"", "true"),
+                    once.replace("\"read\"", "\" \""),
+                    once.replace("\"src/foo\"", "42"),
+                    once.replace("\"src/foo\"", "\"\\u0000\""),
+                    once.replace("src/foo", "x".repeat(16 * 1024)),
+                    once.replace("src/foo", "é".repeat(8 * 1024)),
+                    """"$action":"read","$resources":[]""",
+                    """"$action":"read","$resources":[${List(129) { "\"path\"" }.joinToString()}]""",
+                )) assertNull(parse(invalid, cli))
+
+            for (changed in
+                listOf(fields.replace("read", "edit"), fields.replace("foo", "bar"), once)) {
+                assertEquals(
+                    OpenCodeProtocolResult.Failure(
+                        OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
+                    ),
+                    OpenCodeSessionApi.parsePendingRequestsResult(
+                        """[{$id,$fields},{$id,$changed}]""",
+                        cli = cli,
+                    ),
+                )
+            }
         }
     }
 

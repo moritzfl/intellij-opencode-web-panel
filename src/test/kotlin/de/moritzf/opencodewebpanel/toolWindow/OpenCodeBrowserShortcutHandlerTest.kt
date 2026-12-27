@@ -58,6 +58,16 @@ class OpenCodeBrowserShortcutHandlerTest {
         val session = OpenCodeSessionInfo("Test", null, "ses_test", "/project/nested", "project")
         val verified = OpenCodeAutoAcceptSession(session, service.generation)
         val url = OpenCodeServerProtocol.buildServerSessionUrl(service.browserUrl, session.id)
+        fun OpenCodeAutoAcceptSession.matchesSharedProject(
+            connection: OpenCodeServerConnection,
+            page: String,
+        ) =
+            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                connection,
+                page,
+                false,
+                this,
+            )
         assertTrue(verified.matchesSharedProject(service, url))
         assertFalse(verified.matchesSharedProject(service.copy(version = "2.0.17"), url))
         assertFalse(verified.matchesSharedProject(service.copy(generation = 3), url))
@@ -148,26 +158,58 @@ class OpenCodeBrowserShortcutHandlerTest {
             )
 
         assertTrue(allowed(sessionUrl, verified))
+        assertFalse(
+            allowed(
+                sessionUrl,
+                OpenCodeAutoAcceptSession(info.copy(archived = true), connection.generation),
+            ),
+        )
+        assertFalse(
+            allowed(
+                sessionUrl,
+                OpenCodeAutoAcceptSession(info.copy(directory = "/other"), connection.generation),
+            ),
+        )
+        assertFalse(
+            allowed(
+                sessionUrl,
+                OpenCodeAutoAcceptSession(info.copy(projectID = "other"), connection.generation),
+            ),
+        )
         assertFalse(allowed(sessionUrl, null))
         assertFalse(allowed(sessionUrl.replace("ses_test", "ses_other"), verified))
         assertFalse(
             allowed(sessionUrl, OpenCodeAutoAcceptSession(info, connection.generation + 1)),
         )
         assertTrue(allowed(homeUrl, null))
+        assertFalse(allowed("${connection.browserUrl}/?directory=%2Fother", null))
         assertFalse(allowed(homeUrl, verified))
         assertTrue(allowed(draftUrl, null))
         assertFalse(allowed(draftUrl, verified))
         assertFalse(allowed("$sessionUrl&session=ses_other", null))
         assertFalse(allowed("$draftUrl&session=ses_other", null))
+        assertFalse(allowed("$sessionUrl&location=other", verified))
+        assertFalse(allowed("$sessionUrl#settings", verified))
+        assertFalse(allowed("$draftUrl&directory=%2Fother", null))
+        assertFalse(allowed("$draftUrl&draftId=another", null))
+        assertFalse(allowed("${connection.browserUrl}/?settings=false&tab=other", null))
 
         // Shared Service never uses the owned global-toggle branch.
         assertTrue(allowed(sessionUrl, verified, owned = false))
+        // A restored Rune session can retain the draft directory after navigation.
+        assertTrue(
+            allowed(
+                "${connection.browserUrl}/?session=ses_test&directory=%2Fother",
+                verified,
+                owned = false,
+            ),
+        )
         assertFalse(allowed(sessionUrl, null, owned = false))
         assertFalse(allowed(homeUrl, null, owned = false))
     }
 
     @Test
-    fun ownedSolidAutoAcceptKeepsItsExistingSessionSemantics() {
+    fun ownedSolidAutoAcceptRequiresCurrentSessionOrIntentionalGlobalToggle() {
         val connection =
             OpenCodeServerConnection(
                 "http://127.0.0.1:4096",
@@ -196,22 +238,47 @@ class OpenCodeBrowserShortcutHandlerTest {
                 connection.locationDirectory,
             )
 
-        assertTrue(
-            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
-                connection,
-                sessionUrl,
-                ownsProcess = true,
-                verifiedSession = null,
-            ),
-        )
-        assertTrue(
-            OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
-                connection,
-                homeUrl,
-                ownsProcess = true,
-                verifiedSession = verified,
-            ),
-        )
+        fun allowed(
+            page: String,
+            session: OpenCodeAutoAcceptSession?,
+            server: OpenCodeServerConnection = connection,
+        ) = OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(server, page, true, session)
+        assertFalse(allowed(sessionUrl, null))
+        assertFalse(allowed(homeUrl, verified))
+        assertTrue(allowed(sessionUrl, verified))
+        assertTrue(allowed(homeUrl, null))
+        assertTrue(allowed("${connection.browserUrl}/new-session?draftId=example", null))
+        assertFalse(allowed("$sessionUrl?directory=%2Fother", verified))
+        assertFalse(allowed("$sessionUrl#other", verified))
+        assertFalse(allowed("${connection.browserUrl}/new-session?directory=%2Fother", null))
+        val redirect = OpenCodeServerProtocol.buildSessionRoute("/project/nested", info.id)
+        assertFalse(allowed("${connection.browserUrl}$redirect", verified))
+        assertFalse(allowed(sessionUrl, verified, connection.copy(projectID = "other")))
+        assertFalse(allowed(sessionUrl, verified, connection.copy(locationDirectory = null)))
+        assertTrue(allowed(sessionUrl, verified, connection.copy(version = "2.0.17")))
+        val global =
+            OpenCodeAutoAcceptSession(info.copy(projectID = "global"), connection.generation)
+        assertTrue(allowed(sessionUrl, global, connection.copy(projectID = "global")))
+        assertFalse(allowed(sessionUrl, global))
+    }
+
+    @Test
+    fun autoAcceptRechecksTheLiveSessionEvenWhenTheUrlHasNotChanged() {
+        val directory = java.nio.file.Path.of(".").toRealPath().toString()
+        val info = OpenCodeSessionInfo("Test", null, "ses_test", directory, "project")
+        val verified = OpenCodeAutoAcceptSession(info, 1)
+        assertTrue(verified.stillOwns("native", directory, info.copy(title = "Changed")))
+        for (invalid in
+            listOf(
+                null,
+                info.copy(id = "ses_other"),
+                info.copy(projectID = "global"),
+                info.copy(archived = true),
+                info.copy(directory = "$directory/.."),
+                info.copy(directory = null),
+            )) assertFalse(verified.stillOwns("native", directory, invalid))
+        assertTrue(verified.stillOwns("sbx", "/workspace", info.copy(directory = "/workspace/")))
+        assertFalse(verified.stillOwns("sbx", "/workspace", info.copy(directory = "/workspace/.")))
     }
 
     @Test
@@ -364,7 +431,7 @@ class OpenCodeBrowserShortcutHandlerTest {
                 frontend = OpenCodeRuneFrontend,
             ),
         )
-        assertTrue(
+        assertFalse(
             OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
                 connection,
                 OpenCodeServerProtocol.buildServerSessionUrl(origin, "ses_123"),

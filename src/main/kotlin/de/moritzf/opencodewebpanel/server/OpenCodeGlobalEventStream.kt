@@ -113,7 +113,7 @@ internal class OpenCodeGlobalEventStream(
                         payload != null &&
                         payload != envelope
             ) {
-                if (type == "session.moved" || type == "session.deleted") {
+                if (OpenCodeGlobalEvent.invalidatesSession(type, data)) {
                     OpenCodeGlobalEvent.sessionID(data)?.let { invalidateSession?.invoke(it) }
                 }
                 return null
@@ -155,6 +155,12 @@ internal class OpenCodeGlobalEventStream(
                 return JsonObject().apply {
                     form.get("id")?.let { add("id", it) }
                     form.get("sessionID")?.let { add("sessionID", it) }
+                    // The cue depends on the category. Never forward the form body or metadata.
+                    when (val kind = form.objectMember("metadata")?.stringMember("kind")) {
+                        "question",
+                        "mcp-elicitation",
+                        "websearch.provider" -> addProperty("formKind", kind)
+                    }
                 }
             }
             if (type == "form.replied" || type == "form.cancelled") {
@@ -174,6 +180,14 @@ internal class OpenCodeGlobalEventStream(
             val properties = JsonObject()
             data.get("sessionID")?.let { properties.add("sessionID", it) }
             properties.add("status", JsonObject().apply { addProperty("type", sessionStatus) })
+            if (sessionStatus == "idle") {
+                // Provider messages and response bodies may echo private input. Only keep the
+                // outcome and category for alerts; the conversation has the full diagnostic.
+                properties.addProperty("outcome", type.substringAfterLast('.'))
+                data.objectMember("error")?.stringMember("type")?.let {
+                    properties.addProperty("errorType", it)
+                }
+            }
             return properties
         }
     }

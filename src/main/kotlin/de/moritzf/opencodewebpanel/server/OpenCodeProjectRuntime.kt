@@ -16,16 +16,21 @@ internal class OpenCodeProjectRuntime
 internal constructor(
     private val project: Project,
     globalConfig: () -> Path = OpenCodeHostPaths::globalConfigDir,
-    private val backend: () -> OpenCodeServerBackend,
+    private val resolveBackend: (OpenCodeHostPaths.Workspace?) -> OpenCodeServerBackend,
 ) : Disposable {
     constructor(
         project: Project,
     ) : this(
         project,
-        backend = { OpenCodeServerBackendRegistry.getInstance().backendFor(project) },
+        resolveBackend = { menu ->
+            val registry = OpenCodeServerBackendRegistry.getInstance()
+            if (menu == null) registry.backendFor(project) else registry.backendForMenu(menu)
+        },
     )
 
-    val commands by lazy { OpenCodeCommandCatalog(project, this, globalConfig, backend) }
+    private fun backend() = resolveBackend(null)
+
+    val commands by lazy { OpenCodeCommandCatalog(project, this, globalConfig, resolveBackend) }
 
     private val panelRestart = AtomicReference<((OpenCodeServerBackend?) -> Boolean)?>(null)
     private var serviceBinding: OpenCodeSharedServiceBackend? = null

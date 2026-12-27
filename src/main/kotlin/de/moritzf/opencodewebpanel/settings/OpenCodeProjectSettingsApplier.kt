@@ -305,8 +305,13 @@ internal class OpenCodeProjectSettingsApplier(
 /** The path selected in Settings and the physical folder whose settings the form displays. */
 internal data class OpenCodeSettingsWorkspace(val selected: String, val root: Path) {
     fun isCurrent() =
-        runCatching { Path.of(selected).toRealPath() }.getOrNull() == root &&
-            Files.isDirectory(root)
+        try {
+            Path.of(selected).toRealPath() == root && Files.isDirectory(root)
+        } catch (_: IOException) {
+            false
+        } catch (_: java.nio.file.InvalidPathException) {
+            false
+        }
 
     fun checkCurrent() {
         if (!isCurrent())

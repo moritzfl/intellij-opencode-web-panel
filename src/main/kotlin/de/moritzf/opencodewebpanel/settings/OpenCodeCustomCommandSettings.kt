@@ -133,13 +133,15 @@ internal class OpenCodeCustomCommandSettings(
             )
         }
     val label = JBLabel("Command:").apply { labelFor = names }
-    val review = ActionLink("Review…") { reviewSelected() }
+    // Disabling Review during a read must not move Revoke under the pointer. Only render()
+    // and reload() decide whether there is a command to review.
+    val review = ActionLink("Review…") { reviewSelected() }.apply { autoHideOnDisable = false }
     val revoke =
         ActionLink("Revoke Approval") {
             val name = selectedName ?: return@ActionLink
             change(name, if (name in changes) existing[name] else null)
         }
-    val refresh = ActionLink("Refresh") { reload() }
+    val refresh = ActionLink("Refresh") { reload() }.apply { autoHideOnDisable = false }
     private val selectedName
         get() = (names.selectedItem as? String)?.removePrefix("/")
 

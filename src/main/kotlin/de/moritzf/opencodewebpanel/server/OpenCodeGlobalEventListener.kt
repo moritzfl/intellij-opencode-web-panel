@@ -22,7 +22,58 @@ data class OpenCodeGlobalEvent(
     internal val changesCommands: Boolean
         get() = type == "command.updated" || type == "config.updated"
 
+    /** A terminal execution always clears the busy badge. Only success merits a ready alert. */
+    internal enum class Activity {
+        BUSY,
+        IDLE,
+        FAILED,
+        INTERRUPTED,
+    }
+
+    internal val activity: Activity?
+        get() =
+            when (type) {
+                "session.idle" -> Activity.IDLE
+                "session.error" ->
+                    if (
+                        properties.objectMember("error")?.stringMember("name") ==
+                            "MessageAbortedError"
+                    )
+                        Activity.INTERRUPTED
+                    else Activity.FAILED
+                "session.status" ->
+                    when (properties.objectMember("status")?.stringMember("type")) {
+                        "busy",
+                        "retry" -> Activity.BUSY
+                        "idle" ->
+                            when (properties.stringMember("outcome")) {
+                                null,
+                                "succeeded" -> Activity.IDLE
+                                "failed" -> Activity.FAILED
+                                "interrupted" -> Activity.INTERRUPTED
+                                else -> null
+                            }
+                        else -> null
+                    }
+                else -> null
+            }
+
+    internal val invalidatesSession: Boolean
+        get() = invalidatesSession(type, properties)
+
     internal companion object {
+        /** The displayed URL can stay unchanged through any of these transitions. */
+        fun invalidatesSession(type: String, data: JsonObject): Boolean =
+            when (type) {
+                "session.moved",
+                "session.deleted",
+                "session.archived",
+                "session.unarchived" -> true
+                // Classic sends full session snapshots for title changes and normal turns too.
+                "session.updated" -> OpenCodeSessionApi.isArchived(data.objectMember("info"))
+                else -> false
+            }
+
         /** CLI events, unnormalized form requests, and 1.x session lifecycle payloads. */
         fun sessionID(data: JsonObject): String? =
             (data.stringMember("sessionID")
@@ -46,7 +97,7 @@ interface OpenCodeGlobalEventListener {
      */
     fun connected(backendId: String) {}
 
-    /** A moved or deleted session may be displayed outside its Location. Invalidate by ID only. */
+    /** A session can be displayed outside its Location. Invalidate access by ID only. */
     fun sessionInvalidated(backendId: String, sessionID: String) {}
 
     fun eventReceived(event: OpenCodeGlobalEvent)

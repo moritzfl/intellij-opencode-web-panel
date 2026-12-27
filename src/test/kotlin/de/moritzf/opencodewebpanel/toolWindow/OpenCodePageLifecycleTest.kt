@@ -14,6 +14,32 @@ class OpenCodePageLifecycleTest {
     private val page = OpenCodePageLifecycle { now }
 
     @Test
+    fun normalizedAddressStillInstallsTheSessionReporterOnceAfterEachLoad() {
+        repeat(2) {
+            val document = page.documentStarted()
+            page.addressChanged()
+            val initial = page.browserRevision
+            assertEquals(
+                OpenCodePageLifecycle.SessionUpdate.CHANGED_ONLY,
+                page.sessionUpdate(initial),
+            )
+            // Rune dropped a stale directory parameter before onLoadEnd reached the EDT.
+            page.addressChanged()
+            page.visible(document)
+            assertEquals(OpenCodePageLifecycle.SessionUpdate.STALE, page.sessionUpdate(initial))
+            assertEquals(
+                OpenCodePageLifecycle.SessionUpdate.REFRESH,
+                page.sessionUpdate(page.browserRevision),
+            )
+            page.addressChanged()
+            assertEquals(
+                OpenCodePageLifecycle.SessionUpdate.CHANGED_ONLY,
+                page.sessionUpdate(page.browserRevision),
+            )
+        }
+    }
+
+    @Test
     fun registrationRetriesBelongToOneLoadedDocumentAndServer() {
         val server =
             OpenCodeServerConnection(
@@ -26,7 +52,7 @@ class OpenCodePageLifecycleTest {
             )
         val document = page.documentStarted()
         assertNull(page.beginLocationCheck(document, server))
-        page.visible()
+        page.visible(document)
         assertNull(page.beginLocationCheck(document, server.copy(locationDirectory = "/project")))
         assertNull(
             page.beginLocationCheck(
@@ -50,7 +76,7 @@ class OpenCodePageLifecycleTest {
         assertTrue(page.checkingLocation(restarted))
         val reloaded = page.documentStarted()
         assertFalse(page.checkingLocation(restarted))
-        page.visible()
+        page.visible(reloaded)
         assertNull(page.beginLocationCheck(document, restarted))
         val latest = checkNotNull(page.beginLocationCheck(reloaded, restarted))
         assertFalse(page.finishLocationCheck(replacement))
@@ -143,9 +169,9 @@ class OpenCodePageLifecycleTest {
                 OpenCodeServerProtocol.promptRoute(connection, "$origin/$query"),
             )
         }
-        page.documentStarted()
+        val document = page.documentStarted()
         change("?directory=%2Fmy+project")
-        page.visible()
+        page.visible(document)
         val initial = page.promptRevision
         val browser = page.browserRevision
         val draft = "?directory=/my%20project"
@@ -207,7 +233,7 @@ class OpenCodePageLifecycleTest {
     @Test
     fun browserMustSubscribeBeforeItCanReceiveExternalReplies() {
         val revision = page.documentStarted()
-        page.visible()
+        page.visible(revision)
         assertFalse(page.receivesEvents(1))
         val first = checkNotNull(page.subscribing(revision, 1))
         assertFalse(page.receivesEvents(1))
@@ -242,8 +268,8 @@ class OpenCodePageLifecycleTest {
                 },
             )
         val document = lifecycle.documentStarted()
-        lifecycle.visible()
-        lifecycle.visible()
+        lifecycle.visible(document)
+        lifecycle.visible(document)
         val first = checkNotNull(lifecycle.subscribing(document, 1))
         first.response(200, "text/event-stream")
         first.response(200, "text/event-stream")
@@ -267,16 +293,24 @@ class OpenCodePageLifecycleTest {
         val old = checkNotNull(page.subscribing(revision, 1))
         val next = page.documentStarted()
         old.response(200, "text/event-stream")
+        assertFalse(page.visible(revision))
+        assertFalse(page.loadSucceeded)
+        assertFalse(page.painted)
         assertFalse(page.receivesEvents(1))
         val current = checkNotNull(page.subscribing(next, 1))
         current.response(200, "text/event-stream")
+        assertTrue(page.visible(next))
+        assertTrue(page.loadSucceeded)
         assertNull(page.subscribing(revision, 1))
         assertTrue(page.receivesEvents(1))
         page.willNavigate()
         assertFalse(page.receivesEvents(1))
-        val late = checkNotNull(page.subscribing(page.documentStarted(), 1))
+        val closing = page.documentStarted()
+        val late = checkNotNull(page.subscribing(closing, 1))
         page.reset()
         late.response(200, "text/event-stream")
+        assertFalse(page.visible(closing))
+        assertFalse(page.loadSucceeded)
         assertFalse(page.receivesEvents(1))
     }
 
@@ -318,12 +352,12 @@ class OpenCodePageLifecycleTest {
         page.begin("target")
         val pending = page.invalidatePendingLoad()
         assertTrue(page.acceptsPendingLoad(pending, revision))
-        page.visible()
+        page.visible(revision)
         assertFalse(page.acceptsPendingLoad(pending, revision))
-        page.documentStarted()
+        val next = page.documentStarted()
         assertFalse(page.acceptsPendingLoad(pending, revision))
         val token = page.armWatchdog()
-        page.visible()
+        page.visible(next)
         now += 20_000
         assertEquals(OpenCodePageLifecycle.Timeout.NONE, page.timeout(token))
     }

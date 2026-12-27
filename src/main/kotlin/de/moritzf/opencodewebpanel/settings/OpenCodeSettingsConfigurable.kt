@@ -206,7 +206,7 @@ internal constructor(
     private val enableSystemNotificationsCheckBox =
         JBCheckBox("Show OpenCode notifications in the IDE")
     private val enablePermissionNotificationActionsCheckBox =
-        JBCheckBox("With Allow and Deny buttons on permission requests")
+        JBCheckBox("Review and answer permission requests from notifications")
     private val showAgentStatusBadgeCheckBox =
         JBCheckBox("Show agent status on the tool window icon")
     private val warnForeignSessionCheckBox =
@@ -915,6 +915,7 @@ internal constructor(
         val editedPassword = password().takeIf { it != savedPassword }
         val oldUiZoomPercent = OpenCodeSettingsState.sanitizeUiZoomPercent(settings.uiZoomPercent)
         val oldSystemNotificationsEnabled = settings.enableSystemNotifications
+        val oldPermissionActionsEnabled = settings.enablePermissionNotificationActions
         val pendingBroadcasts = checkBoxSettingBindings.mapNotNull { binding ->
             val uiSetting = binding.uiSetting ?: return@mapNotNull null
             val newValue = binding.checkBox.isSelected
@@ -993,7 +994,11 @@ internal constructor(
                 publisher.uiSettingChanged(setting, enabled)
             }
         }
-        if (oldSystemNotificationsEnabled != settings.enableSystemNotifications) {
+        if (
+            oldSystemNotificationsEnabled != settings.enableSystemNotifications ||
+                settings.enableSystemNotifications &&
+                    oldPermissionActionsEnabled != settings.enablePermissionNotificationActions
+        ) {
             ApplicationManager.getApplication()
                 .messageBus
                 .syncPublisher(OpenCodeSettingsListener.TOPIC)

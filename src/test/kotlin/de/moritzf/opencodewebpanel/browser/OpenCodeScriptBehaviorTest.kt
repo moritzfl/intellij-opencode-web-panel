@@ -108,6 +108,175 @@ class OpenCodeScriptBehaviorTest {
     }
 
     @Test
+    fun notificationPreferencesStayOnTheirOwnOriginWithoutChangingSharedStorage() {
+        val sharedOrigin = "http://ocwp-abcd.localhost:4096"
+        fun sync(
+            version: String,
+            project: String? = "project",
+            browserUrl: String = "http://127.0.0.1:4096",
+        ) =
+            OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                "snapshots.push(JSON.parse(payload))",
+                OpenCodeServerConnection(
+                    "http://127.0.0.1:4096",
+                    "",
+                    version,
+                    if (version.startsWith("1.")) OpenCodeWireProtocol.V1_18
+                    else OpenCodeWireProtocol.V2_CLI,
+                    1,
+                    0,
+                    projectID = project,
+                    browserUrl = browserUrl,
+                ),
+                "alerts.push(JSON.parse(report))",
+            )
+        runJavaScript(
+            mapOf("sync" to sync("2.5.1"), "loading" to sync("2.5.1", project = null)),
+            """
+            const snapshots = [], alerts = [];
+            document.createElement = () => ({ canPlayType: () => '' });
+            const origin = window.location.origin;
+            const key = 'opencode.global.dat:session.preferences';
+            const tabsKey = 'opencode.window.browser.dat:tabs';
+            const settings = { sounds: {agentEnabled: false, permissions: 'yup-01', private: 'ignored'},
+              permissions: { autoApprove: true, autoApproveProjects: {'local\u0000project': false} } };
+            localStorage.setItem('settings.v3', JSON.stringify(JSON.stringify(settings)));
+            localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({sounds:{agentEnabled:true}}));
+            localStorage.setItem(key, JSON.stringify({muted:[origin + '\u0000ses_here','remote\u0000ses_other']}));
+            localStorage.setItem(tabsKey, JSON.stringify([
+              { type:'session', server:origin, sessionId:'ses_root', routeSessionId:'ses_child' },
+              { type:'session', server:'remote', sessionId:'ses_remote' },
+              { type:'draft', server:origin, draftID:'draft' },
+            ]));
+            // The first injection can precede Location registration.
+            eval(scripts.loading);
+            assert.equal(alerts.at(-1).auto, true);
+            eval(scripts.sync);
+            assert.deepEqual(alerts.at(-1), {
+              muted:['ses_here'], hidden:false, open:['ses_root','ses_child'], auto:false,
+              sounds:{agentEnabled:false, permissionsEnabled:true, permissions:'yup-01',
+                questionsEnabled:true, errorsEnabled:true}
+            });
+            assert.equal(key in snapshots[0] || tabsKey in snapshots[0], false);
+            assert.equal(JSON.stringify(snapshots[0]).includes('autoApprove'), false);
+            const initial = alerts.length;
+            localStorage.removeItem(key);
+            assert.equal(alerts.length, initial + 1);
+            assert.deepEqual(alerts.at(-1).muted, []);
+            assert.equal(alerts.at(-1).auto, false, 'A stale reporter kept the global permission scope');
+            const servers = 'opencode.global.dat:server';
+            const remote = 'https://other.invalid';
+            const hidden = { [origin]:true };
+            localStorage.setItem(servers, JSON.stringify({ hidden }));
+            assert.equal(alerts.at(-1).hidden, false, 'Home always shows at least its own server');
+            const invalid = [null, 1, '', '  ', {http:{url:remote}}, {type:'plugin',http:{url:remote}}, {url:1}];
+            localStorage.setItem(servers, JSON.stringify({list:[origin, ...invalid], hidden}));
+            assert.equal(alerts.at(-1).hidden, false, 'Invalid entries and duplicate keys do not count');
+            for (const entry of [remote, {url:remote}, {type:'http',http:{url:remote}}]) {
+              localStorage.setItem(servers, JSON.stringify({ list:[entry], hidden }));
+              assert.equal(alerts.at(-1).hidden, true);
+              localStorage.setItem(servers, JSON.stringify({ list:[entry], hidden:{...hidden, [remote]:true} }));
+              assert.equal(alerts.at(-1).hidden, false, 'all hidden falls back to the local server');
+            }
+            assert.equal(JSON.stringify(alerts).includes(remote), false);
+            flushTimers();
+            assert.equal(snapshots.length, 2, 'Transient writes persisted a new snapshot');
+            localStorage.setItem('settings.v3', '{');
+            assert.equal(alerts.at(-1).sounds, undefined);
+            localStorage.clear();
+            assert.equal(alerts.at(-1).hidden, false);
+            assert.deepEqual(alerts.at(-1).open, []);
+            const before = alerts.length;
+            window.location.origin = 'http://127.0.0.1:4097';
+            localStorage.setItem('settings.v3', JSON.stringify(settings));
+            assert.equal(alerts.length, before);
+            """,
+        )
+        runJavaScript(
+            mapOf("local" to sync("2.5.1"), "shared" to sync("2.5.1", browserUrl = sharedOrigin)),
+            """
+            const snapshots = [], alerts = [];
+            document.createElement = () => ({ canPlayType: () => '' });
+            const aliases = ['http://localhost:4096', 'http://[::1]:4096', 'http://localhost:4097',
+              'https://localhost:4096', 'sidecar', '$sharedOrigin'];
+            localStorage.setItem('opencode.global.dat:session.preferences', JSON.stringify({
+              muted: [...aliases.map((key,i) => key + '\u0000ses_' + i), 'sidecar\u0000ses_bad\u0000extra']
+            }));
+            eval(scripts.local);
+            assert.deepEqual(alerts.at(-1).muted, ['ses_4']);
+            localStorage.setItem('opencode.global.dat:server', JSON.stringify({list:aliases.slice(0,4)}));
+            assert.deepEqual(alerts.at(-1).muted, ['ses_0', 'ses_1', 'ses_4']);
+            localStorage.setItem('opencode.global.dat:server', '{');
+            assert.deepEqual(alerts.at(-1).muted, ['ses_4'], 'Removed aliases must expire');
+            assert.equal(alerts.at(-1).sounds, undefined, 'Broken storage should stay silent');
+            window.location.origin = '$sharedOrigin';
+            eval(scripts.shared);
+            assert.deepEqual(alerts.at(-1).muted, ['ses_5']);
+            """,
+        )
+        runJavaScript(
+            mapOf(
+                "classic" to sync("1.18.0"),
+                "early" to sync("2.0.17"),
+                "requests" to sync("2.2.3"),
+                "mute" to sync("2.3.0"),
+                "hidden" to sync("2.4.4"),
+                "rune" to sync("2.6.7"),
+                "solid" to sync("2.5.1"),
+            ),
+            """
+            const snapshots = [], alerts = [];
+            document.createElement = () => ({ canPlayType: () => '' });
+            localStorage.setItem('settings.v3', JSON.stringify({sounds:{questionsEnabled:true}}));
+            localStorage.setItem('opencode.global.dat:session.preferences', JSON.stringify({
+              muted:['sidecar\u0000ses_1', 'remote\u0000ses_2']
+            }));
+            localStorage.setItem('opencode.global.dat:server', JSON.stringify({
+              list: [{type:'http',http:{url:'https://other.invalid'}}],
+              hidden: { [window.location.origin]: true }
+            }));
+            eval(scripts.classic);
+            assert.equal(alerts.at(-1).sounds.questionsEnabled, undefined);
+            assert.equal(alerts.at(-1).sounds.permissionsEnabled, true);
+            assert.equal(alerts.at(-1).open, undefined);
+            assert.deepEqual(alerts.at(-1).muted, []);
+            eval(scripts.early);
+            assert.deepEqual(alerts.at(-1).open, []);
+            assert.equal(alerts.at(-1).sounds.permissionsEnabled, false);
+            assert.equal(alerts.at(-1).sounds.questionsEnabled, undefined);
+            eval(scripts.requests);
+            assert.equal(alerts.at(-1).sounds.permissionsEnabled, true);
+            assert.equal(alerts.at(-1).sounds.questionsEnabled, true);
+            assert.deepEqual(alerts.at(-1).muted, []);
+            eval(scripts.mute);
+            assert.deepEqual(alerts.at(-1).muted, ['ses_1']);
+            assert.equal(alerts.at(-1).hidden, false);
+            eval(scripts.hidden);
+            assert.equal(alerts.at(-1).hidden, true);
+            document.createElement = () => ({ canPlayType: () => 'probably' });
+            eval(scripts.solid);
+            assert.equal(alerts.at(-1).sounds, undefined, 'AAC support needs no JVM copy');
+            document.createElement = () => { throw Error('Rune owns its audio'); };
+            eval(scripts.rune);
+            assert.deepEqual(alerts.at(-1), { muted:['ses_1'], hidden:false });
+            const servers = 'opencode.global.dat:server';
+            const list = [{type:'http',http:{url:'other.invalid:4096/'}}];
+            localStorage.setItem(servers, JSON.stringify({
+              list:[null, ' ', {http:null, url:'other.invalid'}, {http:{url:1}}], hidden:{sidecar:true}
+            }));
+            assert.equal(alerts.at(-1).hidden, false);
+            localStorage.setItem(servers, JSON.stringify({list, hidden:{sidecar:true}}));
+            assert.equal(alerts.at(-1).hidden, true);
+            localStorage.setItem(servers, JSON.stringify({
+              list:[...list,' HTTPS://third.invalid/// '],
+              hidden:{sidecar:true, 'http://other.invalid:4096':true, 'https://third.invalid':true}
+            }));
+            assert.equal(alerts.at(-1).hidden, false);
+            """,
+        )
+    }
+
+    @Test
     fun storageRestoreTreatsBothSettingsGenerationsAsOneLogicalValue() {
         val bare = """{"general":{"locale":"bare-snapshot"}}"""
         val namespaced = """{"general":{"locale":"namespaced-snapshot"}}"""

@@ -12,6 +12,7 @@ import com.intellij.ide.browsers.WebBrowser
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.Notification
+import com.intellij.notification.NotificationType
 import com.intellij.notification.Notifications
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionGroup
@@ -56,11 +57,12 @@ import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
+import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
 import de.moritzf.opencodewebpanel.features.OpenCodeTraceLink
 import de.moritzf.opencodewebpanel.features.openCodePopupActions
 import de.moritzf.opencodewebpanel.features.openCodeTestEditor
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
-import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandApi
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
@@ -95,6 +97,8 @@ import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.requestOpenCodeSandboxAction
 import de.moritzf.opencodewebpanel.settings.submitOpenCodeSandboxAction
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptScope
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeBrowserRequestHandler
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeNavigationMissesAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
@@ -112,9 +116,13 @@ import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.URI
 import java.net.URLEncoder
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -127,6 +135,7 @@ import javax.swing.JList
 import javax.swing.JRadioButton
 import javax.swing.JTextArea
 import javax.swing.JTextField
+import org.cef.handler.CefRequestHandler.TerminationStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -182,8 +191,28 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     }
 
     @Test
+    fun verifiesPermissionScopeBeforeTogglingAutoAccept() {
+        smoke(sandbox = false, withPermissions = true)
+    }
+
+    @Test
+    fun reportsTurnOutcomesAndOpensTheNotifiedConversation() {
+        smoke(sandbox = false, withTurnNotifications = true)
+    }
+
+    @Test
+    fun reportsTurnOutcomesAndOpensTheNotifiedSharedConversation() {
+        smoke(sandbox = false, sharedService = true, withTurnNotifications = true)
+    }
+
+    @Test
     fun resumesOnlyTheCrashedTurnInThePanelHistory() {
         smoke(sandbox = false, withRecovery = true)
+    }
+
+    @Test
+    fun repeatedRendererCrashesOfferRetryWithoutRestartingTheServer() {
+        smoke(sandbox = false, withRendererCrashes = true)
     }
 
     @Test
@@ -256,6 +285,25 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     }
 
     @Test
+    fun connectsDedicatedServerToIntellijMcp() {
+        IntellijMcpTransportLiveTest().withMcpServer { status ->
+            smoke(sandbox = false, intellijMcp = status, withExplainSelection = true)
+        }
+    }
+
+    @Test
+    fun connectsSharedServiceToIntellijMcp() {
+        IntellijMcpTransportLiveTest().withMcpServer { status ->
+            smoke(
+                sandbox = false,
+                sharedService = true,
+                intellijMcp = status,
+                withExplainSelection = true,
+            )
+        }
+    }
+
+    @Test
     fun explainsSelectionAndStackTraceWithStreamableMcpInDisposableDockerSandbox() {
         assumeTrue(
             "Opt in to a disposable sandbox with -PsbxJcef",
@@ -267,7 +315,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             assertEquals("/stream", endpoint!!.rawPath)
             smoke(
                 sandbox = true,
-                intellijMcp = true,
+                intellijMcp = status,
                 withExplainSelection = true,
                 withExplainStackTrace = true,
             )
@@ -320,10 +368,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         sandbox: Boolean,
         liveModel: String? = null,
         sharedService: Boolean = false,
-        intellijMcp: Boolean = false,
+        intellijMcp: IntellijMcpServerStartupStatus? = null,
         withExplainSelection: Boolean = false,
         withDraft: Boolean = false,
+        withPermissions: Boolean = false,
+        withTurnNotifications: Boolean = false,
         withRecovery: Boolean = false,
+        withRendererCrashes: Boolean = false,
         withExplainStackTrace: Boolean = false,
         inlineTrace: Boolean = false,
         withApprovedCommand: Boolean = false,
@@ -341,23 +392,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 ) {
                     "Install OpenCode or set OPENCODE_JCEF_EXECUTABLE"
                 }
-        val versionText =
-            if (cli == null) "2"
-            else
-                ProcessBuilder(cli, "--version").start().inputStream.bufferedReader().use {
-                    it.readText()
-                }
-        val v2 =
-            if (cli == null) true
-            else Regex("""(?:^|\s)[vV]?2\.\d+\.\d+\b""").containsMatchIn(versionText)
-        val legacyProvider =
-            v2 && Regex("""(?:^|\s)[vV]?2\.0\.\d+\b""").containsMatchIn(versionText)
+        val version = cli?.let { checkNotNull(OpenCodeExecutableProbes.openCode(it).version) }
+        val v2 = sandbox || version?.startsWith("2.") == true
+        val legacyProvider = version?.startsWith("2.0.") == true
         if (liveModel != null) assertTrue("The live provider check uses OpenCode 2.x", v2)
         if (sharedService) {
             check(!sandbox && liveModel == null) {
                 "Shared Service smoke is an isolated fixture-model host lane"
             }
-            val version = OpenCodeExecutableProbes.openCode(checkNotNull(cli)).version
             if (delayRuneEvents)
                 assumeTrue("Requires Rune", OpenCodeServerProtocol.isRuneWebUi(version))
             assumeTrue(
@@ -461,7 +503,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             openCodeImage = sandboxImage,
                             workingDirectory = "./app",
                             extraMounts = listOfNotNull(docs?.copy(hostPath = "./linked docs")),
-                            enableIntellijMcp = intellijMcp,
+                            enableIntellijMcp = intellijMcp != null,
                             shareHostOpencodeConfig = sharedFixtureConfig != null,
                             protectSandboxFiles = false,
                             persistSandboxSessions = withDraft,
@@ -745,15 +787,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 check(sandbox && withApprovedCommand)
                 addGlobalCommands(sharedFixtureConfig)
             }
-            if (sharedFixtureConfig != null || intellijMcp || docs != null) {
+            if (sandbox && (sharedFixtureConfig != null || intellijMcp != null || docs != null)) {
                 val spec = checkNotNull(SbxLaunchSpec.load(root.toString()))
                 val exposure = SbxExposure.of(spec, root.toString())
-                if (intellijMcp) {
-                    val endpoint =
-                        checkNotNull(
-                            IntellijMcpServerStartup.currentStatus()
-                                .endpointFor(spec.openCodeVersion),
-                        )
+                if (intellijMcp != null) {
+                    val endpoint = checkNotNull(intellijMcp.endpointFor(spec.openCodeVersion))
                     assertTrue(exposure.items.single().startsWith("IntelliJ MCP:"))
                     assertTrue(exposure.items.single().contains("localhost:${endpoint.port} "))
                     ideTarget = "localhost:${endpoint.port}"
@@ -779,9 +817,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     if (sharedService) autoStartSharedService = false
                     if (cli != null) {
                         binaryMode = OpenCodeBinaryMode.CUSTOM.name
+                        fun configureHost(directory: Path) {
+                            intellijMcp?.configureFixtureHost(directory, checkNotNull(version))
+                            addGlobalCommands(directory)
+                        }
                         val config =
                             if (liveModel == null)
-                                modelConfig(v2, modelPort(checkNotNull(model)), legacyProvider)
+                                modelConfig(
+                                    v2,
+                                    modelPort(checkNotNull(model)),
+                                    legacyProvider,
+                                    withPermissions,
+                                )
                             else liveModelConfig(liveModel)
                         if (sharedService) {
                             val serviceRoot =
@@ -797,7 +844,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 serviceConfig.parent.resolve("opencode.json"),
                                 config,
                             )
-                            addGlobalCommands(serviceConfig.parent)
+                            configureHost(serviceConfig.parent)
                             val discovery =
                                 OpenCodeSharedServiceDiscovery(
                                     registration,
@@ -836,17 +883,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                         disableProjectConfig = !withApprovedCommand,
                                     )
                                     .also {
-                                        addGlobalCommands(
-                                            it.parent.resolve("XDG_CONFIG_HOME/opencode"),
-                                        )
+                                        configureHost(it.parent.resolve("XDG_CONFIG_HOME/opencode"))
                                     }
                                     .toString()
                         }
                     }
-                    waitForIntellijMcpServer = false
+                    waitForIntellijMcpServer = intellijMcp != null
                     enableServerLogs = sandbox && withDraft
                     notifyOpenCodeUpdates = false
-                    enableSystemNotifications = false
+                    enableSystemNotifications = withPermissions || withTurnNotifications
                 }
             app.replaceService(OpenCodeSettingsState::class.java, settings, disposable.disposable)
             sharedRegistry?.let {
@@ -996,17 +1041,24 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         docs.getAsJsonObject("headers").stringMember("X-New"),
                     )
                 }
-                if (intellijMcp) {
-                    assertEquals(
-                        1,
-                        sandboxMcpRules(checkNotNull(sbx), root, name, checkNotNull(ideTarget))
-                            .size,
-                    )
+                if (intellijMcp != null) {
+                    if (sandbox)
+                        assertEquals(
+                            1,
+                            sandboxMcpRules(checkNotNull(sbx), root, name, checkNotNull(ideTarget))
+                                .size,
+                        )
                     val directory = URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
                     OpenCodeJcefTestHelper.awaitCondition(
-                        "guest IntelliJ MCP connected after tools/list",
+                        "$runtime IntelliJ MCP connected after tools/list",
                         60,
                     ) {
+                        if (!v2) {
+                            val response = api(connection, "/mcp?directory=$directory").asJsonObject
+                            return@awaitCondition response
+                                .objectMember("idea")
+                                ?.stringMember("status") == "connected"
+                        }
                         val response =
                             api(connection, "/api/mcp?location[directory]=$directory").asJsonObject
                         val locationMatches =
@@ -1021,7 +1073,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             }
                     }
                     println(
-                        "Sandbox IntelliJ MCP connected after tools/list: OpenCode ${connection.version}",
+                        "$runtime IntelliJ MCP connected after tools/list: OpenCode ${connection.version}, ${intellijMcp.endpoint?.rawPath}",
                     )
                 }
                 val content = checkNotNull(controller.content())
@@ -1034,6 +1086,55 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val browser =
                     OpenCodeJcefTestHelper.awaitPanelBrowser(content, connection.browserUrl)
                 val lifecycle = field("pageLifecycle") as OpenCodePageLifecycle
+                if (withRendererCrashes) {
+                    // Deliver the native termination callback without killing a shared CEF process.
+                    fun terminate(panel: OpenCodeWebToolWindowContent) {
+                        val handler =
+                            field("requestHandler", panel) as OpenCodeBrowserRequestHandler
+                        val cef = (field("browser", panel) as JBCefBrowser).cefBrowser
+                        handler.onRenderProcessTerminated(
+                            cef,
+                            TerminationStatus.TS_PROCESS_CRASHED,
+                            1,
+                            null,
+                        )
+                    }
+                    val document = lifecycle.documentRevision
+                    val prompt = lifecycle.promptRevision
+                    terminate(content)
+                    assertTrue(lifecycle.documentRevision > document)
+                    assertTrue(lifecycle.promptRevision > prompt)
+                    assertFalse(lifecycle.loadSucceeded)
+                    await("automatic renderer replacement") {
+                        controller.content()?.let { it !== content } == true
+                    }
+                    val successor = checkNotNull(controller.content())
+                    terminate(successor)
+                    await("second termination handled") { !controller.isCurrent(successor) }
+                    app.invokeAndWait {
+                        assertNull(
+                            "Repeated renderer failure must stop automatic replacement",
+                            controller.content(),
+                        )
+                        val retry = controller.preferredFocus() as JButton
+                        assertEquals("Retry", retry.text)
+                        retry.doClick(0)
+                    }
+                    await("manual renderer retry") { controller.content() != null }
+                    val retried =
+                        OpenCodeJcefTestHelper.awaitPanelBrowser(
+                            checkNotNull(controller.content()),
+                            connection.browserUrl,
+                        )
+                    await("working OpenCode page after Retry") {
+                        js(
+                            retried,
+                            "document.readyState === 'complete' && !!window.__opencodeIntellijRendererHeartbeatInstalled",
+                        ) == "true"
+                    }
+                    assertTrue(connection.sameProcess(backend.getConnection()))
+                    return
+                }
                 if (withDraft) {
                     val chat = OpenCodeChatInputService.getInstance(project)
                     val snapshot =
@@ -1066,11 +1167,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val query =
                     "?directory=" + URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
                 val base = if (v2) "/api/session" else "/session"
-                fun createSession(title: String, directory: String): String {
+                fun createSession(
+                    title: String,
+                    directory: String,
+                    parentID: String? = null,
+                ): String {
                     val body =
                         JsonObject().apply {
                             addProperty("title", title)
-                            if (v2)
+                            if (parentID != null) addProperty("parentID", parentID)
+                            else if (v2)
                                 add(
                                     "location",
                                     JsonObject().apply { addProperty("directory", directory) },
@@ -1095,6 +1201,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         .get("id")
                         .asString
                 }
+                val turnNotifications =
+                    if (withTurnNotifications) OpenCodeNotificationFixture(project, projectFixtures)
+                    else null
                 val originalId = createSession("Original conversation", serverWorkspace)
                 val text =
                     if (docs != null) "Render navigation fixture with mounted docs"
@@ -1129,6 +1238,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         error,
                     )
                 }
+                // The transcript can arrive before the notification worker finishes its checks.
+                // Consume this first completion while the panel is still on Home.
+                if (turnNotifications != null) {
+                    val initial =
+                        turnNotifications.nextTurn("Response ready", NotificationType.INFORMATION)
+                    assertEquals("Original conversation", initial.content)
+                }
                 if (delayRuneEvents) holdRuneEvents(browser)
                 fun openSession(id: String, server: OpenCodeServerConnection = connection) =
                     app.invokeAndWait {
@@ -1147,13 +1263,22 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     withExplainSelection ||
                         withExplainStackTrace ||
                         withApprovedCommand ||
+                        withPermissions ||
+                        withTurnNotifications ||
                         withRecovery ||
                         withDraft
+                val runeUi = OpenCodeServerProtocol.isRuneWebUi(connection.version)
+                val navigationReady =
+                    if (runeUi)
+                        "!!window.__opencodeIntellijRuneLinkHandlers?.file && !!window.__opencodeIntellijRuneLinkHandlers?.code"
+                    else "!!window.__opencodeIntellijCodeNavInstalled"
                 val documentReady =
                     when {
+                        !conversationAction && runeUi ->
+                            "$navigationReady && !!document.querySelector('[data-rune-a11y] a[aria-description=\"src/MissingFile.kt\"]')"
                         !conversationAction ->
-                            "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled"
-                        OpenCodeServerProtocol.isRuneWebUi(connection.version) ->
+                            "!!document.querySelector('[data-component=markdown] code') && $navigationReady"
+                        runeUi ->
                             "!!document.getElementById('scroll-$originalId') && !!document.querySelector('#composer')"
                         else -> "!!document.querySelector('[data-component=markdown]')"
                     }
@@ -1171,11 +1296,28 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     return target
                 }
                 fun currentTarget() = captureTarget()?.sessionID
+                fun destination(): OpenCodeChatInputService.Destination? {
+                    var result: OpenCodeChatInputService.Destination? = null
+                    app.invokeAndWait {
+                        result = OpenCodeChatInputService.getInstance(project).destination()
+                    }
+                    return result
+                }
+                fun traceConsole(): ConsoleViewImpl {
+                    lateinit var console: ConsoleViewImpl
+                    app.invokeAndWait {
+                        console = fixtureConsole()
+                        console.component
+                        console.print("$EXAMPLE_TRACE\n", ConsoleViewContentType.ERROR_OUTPUT)
+                        console.flushDeferredText()
+                    }
+                    return console
+                }
                 lateinit var waitingConsole: ConsoleViewImpl
-                fun waitingLinks(): Int {
+                fun traceLinks(console: ConsoleViewImpl): Int {
                     var count = 0
                     app.invokeAndWait {
-                        val editor = checkNotNull(waitingConsole.editor)
+                        val editor = checkNotNull(console.editor)
                         count =
                             editor.inlayModel
                                 .getAfterLineEndElementsInRange(
@@ -1198,21 +1340,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "A fast reply could be lost before the event subscription",
                         currentTarget(),
                     )
-                    app.invokeAndWait {
-                        waitingConsole = fixtureConsole()
-                        waitingConsole.component
-                        waitingConsole.print(
-                            "$EXAMPLE_TRACE\n",
-                            ConsoleViewContentType.ERROR_OUTPUT,
-                        )
-                        waitingConsole.flushDeferredText()
-                    }
+                    waitingConsole = traceConsole()
                     js(browser, "void fetch('/api/event').then(r => { window.__probe = r; })")
                     await("unrelated fetch to the same URL") {
                         js(browser, "!!window.__probe") == "true"
                     }
                     assertNull("Only Rune's subscription counts", currentTarget())
-                    assertEquals(0, waitingLinks())
+                    assertEquals(0, traceLinks(waitingConsole))
                     js(browser, "void window.__probe.body.cancel()")
                     js(browser, "window.__releaseEvents()")
                 }
@@ -1244,7 +1378,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 if (delayRuneEvents) {
                     await("existing console gained its link after Rune subscribed") {
-                        waitingLinks() == 1
+                        traceLinks(waitingConsole) == 1
                     }
                     // The initial route can be normalized after Rune starts receiving events.
                     // An IDE action captured during that interval still targets the same session.
@@ -1283,7 +1417,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         )
                     }
                     await("conversation verified again after invalidation") {
-                        currentTarget() == originalId && waitingLinks() == 1
+                        currentTarget() == originalId && traceLinks(waitingConsole) == 1
                     }
                     assertTrue("The previous capture stayed valid", normalized != captureTarget())
                     js(
@@ -1291,14 +1425,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "history.replaceState(history.state, '', location.href + '#preview')",
                     )
                     await("leaving the chat hid the console action") {
-                        currentTarget() == null && waitingLinks() == 0
+                        currentTarget() == null && traceLinks(waitingConsole) == 0
                     }
                     js(
                         browser,
                         "history.replaceState(history.state, '', location.href.split('#')[0])",
                     )
                     await("returning to the chat restored the console action") {
-                        currentTarget() == originalId && waitingLinks() == 1
+                        currentTarget() == originalId && traceLinks(waitingConsole) == 1
                     }
                 }
                 fun awaitRendered(action: String, reply: String) {
@@ -1326,6 +1460,252 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                 }
                 val messagePath = "$base/$originalId/message" + if (v2) "" else query
+                if (turnNotifications != null) {
+                    check(!sandbox && liveModel == null)
+                    val alerts = field("systemNotifications") as OpenCodeSystemNotifications
+                    val rune = OpenCodeServerProtocol.isRuneWebUi(connection.version)
+                    val fallback =
+                        !rune &&
+                            js(browser, "new Audio().canPlayType('audio/aac') === ''") == "true"
+                    await("sound preferences from the panel's own document") {
+                        val local = alerts.alertPreferences() ?: return@await false
+                        (local.sounds != null) == fallback &&
+                            (!fallback || !v2 || originalId in local.open)
+                    }
+                    val stopped = createSession("Stopped turn", serverWorkspace)
+                    val other = createSession("Notification check", serverWorkspace)
+                    fun submit(id: String, input: String) {
+                        val payload =
+                            if (v2) """{"text":"$input"}"""
+                            else """{"parts":[{"type":"text","text":"$input"}]}"""
+                        api(
+                            connection,
+                            "$base/$id/" + if (v2) "prompt" else "prompt_async$query",
+                            JsonParser.parseString(payload).asJsonObject,
+                        )
+                    }
+                    submit(stopped, "Hold recovery fixture")
+                    await("streaming response before stop") {
+                        Files.readString(modelLog).contains("holding recovery request")
+                    }
+                    api(
+                        connection,
+                        "$base/$stopped/" + if (v2) "interrupt" else "abort$query",
+                        JsonObject(),
+                    )
+                    await("explicit interruption in history") {
+                        api(connection, "$base/$stopped/message" + if (v2) "" else query)
+                            .toString()
+                            .contains(if (v2) "\"interrupted\"" else "MessageAbortedError")
+                    }
+                    fun cliAtLeast(minimum: String) =
+                        v2 &&
+                            checkNotNull(
+                                OpenCodeServerProtocol.parseOpenCodeVersion(connection.version),
+                            ) >= checkNotNull(OpenCodeServerProtocol.parseOpenCodeVersion(minimum))
+                    if (cliAtLeast("2.3.0")) {
+                        val server = if (rune) "'sidecar'" else "location.origin"
+                        if (cliAtLeast("2.4.4"))
+                            verifyServerVisibility(
+                                browser,
+                                alerts,
+                                server,
+                                stopped,
+                                !rune && !sharedService,
+                            )
+                        js(
+                            browser,
+                            """(() => {
+                          localStorage.setItem('opencode.global.dat:session.preferences', JSON.stringify({
+                            muted: [$server + '\u0000$stopped'], hidden: []
+                          }));
+                          return true;
+                        })()""",
+                        )
+                        await("only the chosen conversation is muted") {
+                            alerts.alertPreferences()?.muted == setOf(stopped)
+                        }
+                        submit(stopped, "Render navigation fixture")
+                        await("muted conversation received the reply") {
+                            api(connection, "$base/$stopped/message")
+                                .toString()
+                                .contains("Existing file")
+                        }
+                        assertFalse(settings.localStorageSnapshot().contains(stopped))
+                    }
+                    // A subagent can wake its parent again. Keep it running until an unrelated
+                    // conversation has delivered both alerts, proving the suppression is scoped.
+                    val family =
+                        if (cliAtLeast("2.2.1")) {
+                            val parent = createSession("Waiting for a child", serverWorkspace)
+                            val id = createSession("Running child", serverWorkspace, parent)
+                            submit(id, "Hold recovery fixture")
+                            fun running() =
+                                api(connection, "$base/active").asJsonObject.getAsJsonObject("data")
+                            await("running subagent") { running().has(id) }
+                            submit(parent, "Render navigation fixture")
+                            await("idle parent with a running subagent") {
+                                api(connection, "$base/$parent/message")
+                                    .toString()
+                                    .contains("Existing file") &&
+                                    running().let { !it.has(parent) && it.has(id) }
+                            }
+                            parent to id
+                        } else null
+                    // Delivery is ordered. Any alert from Stop or a classic idle pair would
+                    // precede the next genuine result and fail these assertions.
+                    submit(other, "Reject notification fixture")
+                    val failure =
+                        turnNotifications.nextTurn("Session error", NotificationType.WARNING)
+                    assertTrue(failure.content.startsWith("Notification check: "))
+                    submit(other, "Render navigation fixture")
+                    val ready =
+                        turnNotifications.nextTurn("Response ready", NotificationType.INFORMATION)
+                    assertEquals("Notification check", ready.content)
+                    assertTrue("New work did not dismiss the previous error", failure.isExpired)
+                    if (family != null) {
+                        // Even cancellation sends a report to the parent and starts a second turn.
+                        val (parent, child) = family
+                        api(connection, "$base/$child/interrupt", JsonObject())
+                        val resumed =
+                            turnNotifications.nextTurn(
+                                "Response ready",
+                                NotificationType.INFORMATION,
+                            )
+                        assertEquals("Waiting for a child", resumed.content)
+                        val messages = api(connection, "$base/$parent/message").asJsonObject
+                        assertEquals(
+                            2,
+                            messages.getAsJsonArray("data").count {
+                                it.asJsonObject.stringMember("type") == "assistant"
+                            },
+                        )
+                    }
+                    assertEquals(originalId, currentTarget())
+                    turnNotifications.showInOpenCode(ready)
+                    await("the notified conversation became the verified target") {
+                        currentTarget() == other &&
+                            js(
+                                browser,
+                                if (rune) "!!document.getElementById('scroll-$other')"
+                                else documentReady,
+                            ) == "true"
+                    }
+                    return
+                }
+                if (withPermissions) {
+                    check(!sandbox && !sharedService && liveModel == null)
+                    val before = checkNotNull(captureTarget()).promptRevision
+                    val existing = traceConsole()
+                    lateinit var openedInSafeMode: ConsoleViewImpl
+                    await("Explain link in the trusted console") { traceLinks(existing) == 1 }
+                    verifyPermissionToggle(
+                        project,
+                        content,
+                        browser,
+                        connection,
+                        originalId,
+                        query,
+                    ) {
+                        openedInSafeMode = traceConsole()
+                        await("Safe Mode removed the existing Explain link") {
+                            traceLinks(existing) == 0
+                        }
+                        assertEquals(0, traceLinks(openedInSafeMode))
+                        assertNull(captureTarget())
+                    }
+                    await("both consoles follow the reverified conversation") {
+                        currentTarget() == originalId &&
+                            traceLinks(existing) == 1 &&
+                            traceLinks(openedInSafeMode) == 1
+                    }
+                    assertTrue(
+                        "A pre-revocation action is still valid",
+                        before != checkNotNull(captureTarget()).promptRevision,
+                    )
+                    val notifications = OpenCodeNotificationFixture(project, projectFixtures)
+                    val other =
+                        if (v2) {
+                            val body =
+                                JsonObject().apply {
+                                    add(
+                                        "location",
+                                        JsonObject().apply {
+                                            addProperty("directory", serverWorkspace)
+                                        },
+                                    )
+                                    add(
+                                        "permissions",
+                                        JsonParser.parseString(
+                                            """[{"action":"fixture","resource":"*","effect":"ask"}]""",
+                                        ),
+                                    )
+                                }
+                            api(connection, base, body)
+                                .asJsonObject
+                                .getAsJsonObject("data")
+                                .get("id")
+                                .asString
+                        } else createSession("Permission review", serverWorkspace)
+                    if (v2) {
+                        api(
+                            connection,
+                            "$base/$other/permission",
+                            JsonParser.parseString(
+                                    """{"action":"fixture","resources":["sample.txt"],"save":["sample.*"]}""",
+                                )
+                                .asJsonObject,
+                        )
+                    } else {
+                        api(
+                            connection,
+                            "$base/$other/prompt_async$query",
+                            JsonParser.parseString(
+                                    """{"parts":[{"type":"text","text":"Read the permission fixture"}]}""",
+                                )
+                                .asJsonObject,
+                        )
+                    }
+                    fun pendingPermission(): JsonObject? {
+                        val requests =
+                            if (v2)
+                                api(
+                                        connection,
+                                        "/api/permission/request" +
+                                            query.replace(
+                                                "?directory=",
+                                                "?location%5Bdirectory%5D=",
+                                            ),
+                                    )
+                                    .asJsonObject
+                                    .getAsJsonArray("data")
+                            else api(connection, "/permission$query").asJsonArray
+                        return requests
+                            .singleOrNull { it.asJsonObject.stringMember("sessionID") == other }
+                            ?.asJsonObject
+                    }
+                    await("pending permission in the other conversation") {
+                        pendingPermission() != null
+                    }
+                    // In non-Git workspaces 1.x sends a path relative to the filesystem root.
+                    val resource =
+                        if (v2) "sample.txt"
+                        else
+                            checkNotNull(pendingPermission())
+                                .getAsJsonArray("patterns")
+                                .single()
+                                .asString
+                                .also { assertTrue(it.replace('\\', '/').endsWith("/src/Main.kt")) }
+                    notifications.verifyTrustChanges(backend.backendId, serverWorkspace)
+                    notifications.allowOnce(other, resource, if (v2) "sample.*" else null) {
+                        pendingPermission() != null
+                    }
+                    assertEquals(
+                        originalId,
+                        OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url),
+                    )
+                    return
+                }
                 if (withRecovery) {
                     check(
                         !sandbox &&
@@ -1417,12 +1797,6 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     // Even with the optional warning disabled, neither action can use this chat.
                     val nested = createSession("Nested conversation", "$serverWorkspace/src")
                     openSession(nested)
-                    val chat = OpenCodeChatInputService.getInstance(project)
-                    fun destination(): OpenCodeChatInputService.Destination? {
-                        var result: OpenCodeChatInputService.Destination? = null
-                        app.invokeAndWait { result = chat.destination() }
-                        return result
-                    }
                     await("context actions unavailable in a nested working directory") {
                         lifecycle.loadSucceeded &&
                             OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
@@ -1634,13 +2008,29 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val before = messages()
                     val sensitiveArguments =
                         "HEAD token=[REDACTED:known:70ad812df9e1]:secret:live-fixture]"
-                    val originalSource = Files.readAllBytes(source.sourcePath)
+                    val actions = ActionManager.getInstance()
+                    val toolsMenu = actions.getAction("ToolsMenu") as ActionGroup
+                    val projectContext =
+                        SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project).build()
+                    fun toolsCommand() =
+                        openCodePopupActions(toolsMenu, projectContext, ActionPlaces.MAIN_MENU)[
+                            "RunCustomCommand"]
+                    // OpenCode publishes names and descriptions, not prompt bodies. Make both
+                    // revisions observable and let the catalog process each change before the
+                    // IDE opens the parent menu and its submenu in separate update sessions.
+                    fun awaitRevision(description: String, fingerprint: String) {
+                        OpenCodeJcefTestHelper.awaitCondition("command catalog: $description", 15) {
+                            catalog.forMenu(sources.key)[projectCommandName]?.fingerprint ==
+                                fingerprint &&
+                                OpenCodeCommandApi.registered(connection)
+                                    ?.get(projectCommandName) == description
+                        }
+                    }
                     try {
-                        Files.write(
+                        Files.writeString(
                             source.sourcePath,
-                            (source.source + "\nCHANGED AFTER APPROVAL\n").toByteArray(
-                                StandardCharsets.UTF_8,
-                            ),
+                            source.source.replace("approved fixture", "changed fixture") +
+                                "\nCHANGED AFTER APPROVAL\n",
                         )
                         assertEquals(
                             OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
@@ -1653,9 +2043,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 stillCurrent = { true },
                             ),
                         )
+                        val changed =
+                            checkNotNull(sources.rereadMarkdown(projectCommandName, source.origin))
+                        awaitRevision("changed fixture", changed.fingerprint)
+                        app.invokeAndWait {
+                            assertNull("Unapproved revision in Tools", toolsCommand())
+                        }
                     } finally {
-                        Files.write(source.sourcePath, originalSource)
+                        Files.writeString(source.sourcePath, source.source)
                     }
+                    awaitRevision("approved fixture", approval.fingerprint)
                     assertEquals(before, messages())
 
                     var preflightChecks = 0
@@ -1722,14 +2119,6 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                     workspace.resolve("README.md").toFile(),
                                 ),
                         )
-                    val actions = ActionManager.getInstance()
-                    val toolsMenu = actions.getAction("ToolsMenu") as ActionGroup
-                    val projectContext =
-                        SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project).build()
-                    fun toolsCommand() =
-                        openCodePopupActions(toolsMenu, projectContext, ActionPlaces.MAIN_MENU)[
-                            "RunCustomCommand"]
-                    // The file watcher can publish command.updated after the first menu opens.
                     // Wait for each real popup to become ready; never retry the action itself.
                     fun approvedAction(
                         place: String,
@@ -1985,6 +2374,63 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "Bearer token leaked: $explainedPrompt",
                         explainedPrompt.contains("abc.def"),
                     )
+                    // The 2.0.17 fixture has no archive option. Classic only accepts a timestamp.
+                    if (
+                        inlineTrace &&
+                            (!v2 ||
+                                checkNotNull(
+                                        OpenCodeServerProtocol.parseOpenCodeVersion(
+                                            connection.version,
+                                        ),
+                                    )
+                                    .minor >= 5)
+                    ) {
+                        val captured = checkNotNull(captureTarget())
+                        val path = "$base/$originalId" + if (v2) "" else query
+                        setArchived(connection, path, true)
+                        val rune = OpenCodeServerProtocol.isRuneWebUi(connection.version)
+                        await("archiving removed the prompt target, draft and inline links") {
+                            // Rune closes the tab on its own event stream. The JVM can revoke
+                            // access first, while Chromium still shows the old conversation.
+                            val closed =
+                                OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) !=
+                                    originalId
+                            currentTarget() == null &&
+                                traceLinks(console) == 0 &&
+                                (closed ||
+                                    (!rune &&
+                                        destination() == OpenCodeChatInputService.Unavailable &&
+                                        content.autoAcceptUnavailableReason() != null))
+                        }
+                        if (v2) {
+                            setArchived(connection, path, false)
+                            if (
+                                OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) !=
+                                    originalId
+                            ) {
+                                val previous = lifecycle.documentRevision
+                                openSession(originalId)
+                                OpenCodeJcefTestHelper.awaitCondition(
+                                    "reopening the archived tab started a new document before watchdog recovery",
+                                    timeoutSeconds = 15,
+                                ) {
+                                    lifecycle.documentRevision > previous
+                                }
+                            }
+                            await("restored conversation regained its inline links") {
+                                currentTarget() == originalId &&
+                                    traceLinks(console) == 3 &&
+                                    (destination() as? OpenCodeChatInputService.Target)
+                                        ?.route
+                                        ?.sessionID == originalId &&
+                                    content.autoAcceptUnavailableReason() == null
+                            }
+                            assertTrue(
+                                "An old capture survived archive and restore",
+                                captured != captureTarget(),
+                            )
+                        }
+                    }
                     println(
                         "Explain Stack Trace smoke passed: OpenCode ${connection.version}, inline=$inlineTrace",
                     )
@@ -2008,7 +2454,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 action.update(event)
                 assertFalse(settings.logNavigationMisses)
                 assertFalse(event.presentation.isVisible)
-                clickMarkdown(browser, "a", "Logging off")
+                fun clickMarkdown(tag: String, text: String) {
+                    if (runeUi) {
+                        OpenCodeJcefTestHelper.clickElement(
+                            browser,
+                            OpenCodeJcefTestHelper.runeMarkdownRange(text),
+                            hover = tag == "a",
+                        )
+                    } else clickSolidMarkdown(browser, tag, text)
+                }
+                clickMarkdown("a", "Logging off")
                 app.invokeAndWait {}
                 assertTrue(log.snapshot().isEmpty())
                 val logFile = checkNotNull(log.file)
@@ -2029,10 +2484,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                 }
                 assertTrue(settings.logNavigationMisses)
-                clickMarkdown(browser, "a", "Existing file")
-                clickMarkdown(browser, "a", "Missing file")
+                clickMarkdown("a", "Existing file")
+                await("existing file opened in the IDE") {
+                    var selected = false
+                    app.invokeAndWait {
+                        selected =
+                            FileEditorManager.getInstance(project).selectedFiles.any {
+                                it.toNioPath() == workspace.resolve(existingFile)
+                            }
+                    }
+                    selected
+                }
+                clickMarkdown("a", "Missing file")
                 await("unresolved file reaching the local log") { log.snapshot().size == 1 }
-                clickMarkdown(browser, "code", reference)
+                clickMarkdown("code", reference)
                 await("unresolved class reaching the local log") { log.snapshot().size == 2 }
                 val diskLog = OpenCodeNavigationMissLog(logFile)
                 assertTrue(Files.isRegularFile(logFile))
@@ -2115,6 +2580,46 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     clickDialogAction(dialog, "Close")
                 }
                 assertEquals(1, sessionCount())
+                if (!sandbox && liveModel == null) {
+                    val miss = log.snapshot().first()
+                    app.invokeAndWait {
+                        // Hold the log while the worker is preparing to re-read the selected row.
+                        // Regrant trust before it can check the workspace or create a conversation.
+                        synchronized(log) {
+                            content.analyzeNavigationMiss(miss)
+                            assertEquals(true, field("startingNavigationAnalysis"))
+                            try {
+                                TrustedProjects.setProjectTrusted(project, false)
+                                assertFalse(TrustedProjects.isProjectTrusted(project))
+                            } finally {
+                                TrustedProjects.setProjectTrusted(project, true)
+                            }
+                        }
+                    }
+                    await("Safe Mode cancelled the pending navigation analysis") {
+                        var complete = false
+                        app.invokeAndWait {
+                            complete = field("startingNavigationAnalysis") == false
+                        }
+                        complete
+                    }
+                    assertEquals("Stale analysis created a conversation", 1, sessionCount())
+                    try {
+                        app.invokeAndWait { TrustedProjects.setProjectTrusted(project, false) }
+                        useLog { dialog ->
+                            assertFalse(dialogAction(dialog, "Run Analysis").isEnabled)
+                            assertFalse(
+                                (dialogField(dialog, "addRepositoryButton") as JButton).isEnabled,
+                            )
+                            assertTrue(dialogAction(dialog, "Clear Log").isEnabled)
+                        }
+                    } finally {
+                        app.invokeAndWait { TrustedProjects.setProjectTrusted(project, true) }
+                    }
+                    await("original conversation after trust restoration") {
+                        currentTarget() == originalId
+                    }
+                }
                 useLog { dialog ->
                     val entries = dialogField(dialog, "misses") as JList<*>
                     assertEquals(2, entries.model.size)
@@ -2126,7 +2631,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 ) {
                     js(
                         browser,
-                        "[...document.querySelectorAll('[data-component=markdown]')].some(" +
+                        "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')].some(" +
                             "el => el.textContent.includes('$expectedMatch')" +
                             (if (publicRepo == null) ""
                             else " && el.textContent.includes('$publicRepo')") +
@@ -2188,6 +2693,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     OpenCodeJcefTestHelper.await(stopped, "Stop")
                     startAction.update(startEvent)
                     assertEquals("Start OpenCode Server", startEvent.presentation.text)
+                    val parkedDocument = lifecycle.documentRevision
                     app.invokeAndWait {
                         assertEquals("Start", (controller.preferredFocus() as JButton).text)
                         startAction.actionPerformed(startEvent)
@@ -2195,9 +2701,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     await("Start reuses the parked browser and delivers an interactive page") {
                         val url = backend.getConnection()?.url ?: return@await false
                         assertTrue(controller.content() === content)
+                        assertEquals("Start needed a watchdog retry", 0, lifecycle.retryCount)
                         lifecycle.loadSucceeded &&
+                            lifecycle.documentRevision > parkedDocument &&
                             browser.cefBrowser.url.orEmpty().startsWith("$url/") &&
-                            js(browser, "!!window.__opencodeIntellijCodeNavInstalled") == "true"
+                            js(browser, navigationReady) == "true"
                     }
                     startAction.update(startEvent)
                     assertEquals("Restart OpenCode Server", startEvent.presentation.text)
@@ -2212,7 +2720,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         (field("pageLifecycle", successor) as OpenCodePageLifecycle)
                             .loadSucceeded &&
                             next.cefBrowser.url.orEmpty().startsWith("$url/") &&
-                            js(next, "!!window.__opencodeIntellijCodeNavInstalled") == "true"
+                            js(next, navigationReady) == "true"
                     }
                     println("Dedicated Stop, Start and Restart verified")
                 }
@@ -2294,7 +2802,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 if (!it.waitFor(3, TimeUnit.SECONDS)) it.destroyForcibly()
             }
             if (sbx != null) {
-                if (sharedFixtureConfig != null || intellijMcp)
+                if (sharedFixtureConfig != null || intellijMcp != null)
                     SbxSandboxRecordStore.getInstance().acknowledgeExposure(root.toString(), "")
                 val owned = SbxSandboxRecordStore.getInstance().recordFor(root.toString())
                 val existing = sandboxInventory(sbx, root).singleOrNull { it.name == name }
@@ -2783,7 +3291,163 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             .map { it.get("id").asString }
     }
 
-    private fun modelConfig(v2: Boolean, port: Int, legacyProvider: Boolean = false): String {
+    private fun verifyServerVisibility(
+        browser: JBCefBrowser,
+        alerts: OpenCodeSystemNotifications,
+        server: String,
+        sessionID: String,
+        usesLoopbackAliases: Boolean,
+    ) {
+        val key = "'opencode.global.dat:server'"
+        val prefs = "'opencode.global.dat:session.preferences'"
+        js(
+            browser,
+            "window.__originalAlertStorage = [$key, $prefs].map(key => localStorage.getItem(key))",
+        )
+        try {
+            for (alternateHidden in listOf(false, true)) {
+                js(
+                    browser,
+                    """(() => {
+                      const alternate = new URL(location.origin);
+                      alternate.hostname = alternate.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+                      const alias = alternate.origin;
+                      localStorage.setItem($prefs, JSON.stringify({
+                        muted: [alias + '\u0000$sessionID'], hidden: []
+                      }));
+                      localStorage.setItem($key, JSON.stringify({
+                        list: [{type:'http', http:{url:alias}}],
+                        hidden: {[$server]:true, [alias]:$alternateHidden}
+                      }));
+                    })()""",
+                )
+                await("server visibility when alternate hidden=$alternateHidden") {
+                    val local = alerts.alertPreferences() ?: return@await false
+                    local.hidden == !alternateHidden &&
+                        (sessionID in local.muted) == usesLoopbackAliases
+                }
+            }
+        } finally {
+            js(
+                browser,
+                """(() => {
+                  [$key, $prefs].forEach((key, index) => {
+                    const original = window.__originalAlertStorage[index];
+                    if (original == null) localStorage.removeItem(key);
+                    else localStorage.setItem(key, original);
+                  });
+                  delete window.__originalAlertStorage;
+                })()""",
+            )
+        }
+    }
+
+    private fun verifyPermissionToggle(
+        project: Project,
+        panel: OpenCodeWebToolWindowContent,
+        browser: JBCefBrowser,
+        connection: OpenCodeServerConnection,
+        sessionID: String,
+        query: String,
+        checkSafeMode: () -> Unit,
+    ) {
+        val app = ApplicationManager.getApplication()
+        val native = connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
+        val scope =
+            when {
+                !native -> OpenCodeAutoAcceptScope.CONVERSATION
+                OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)!! <
+                    OpenCodeServerProtocol.parseOpenCodeVersion("2.0.28")!! ->
+                    OpenCodeAutoAcceptScope.GLOBAL
+                else -> OpenCodeAutoAcceptScope.PROJECT
+            }
+        fun ready() = panel.autoAcceptUnavailableReason() == null
+        await("verified permission scope") { ready() }
+        assertEquals(scope, panel.autoAcceptScope())
+        assertFalse(panel.isPermissionAutoAcceptEnabled())
+        app.invokeAndWait { TrustedProjects.setProjectTrusted(project, false) }
+        try {
+            app.invokeAndWait {
+                assertFalse(
+                    "IDE still trusts the test project",
+                    TrustedProjects.isProjectTrusted(project),
+                )
+                assertFalse(ready())
+                panel.togglePermissionAutoAccept()
+                assertFalse(panel.isPermissionAutoAcceptEnabled())
+            }
+            checkSafeMode()
+        } finally {
+            app.invokeAndWait { TrustedProjects.setProjectTrusted(project, true) }
+        }
+        fun pending() = api(connection, "/permission$query").asJsonArray
+        if (!native) {
+            api(
+                connection,
+                "/session/$sessionID/prompt_async$query",
+                JsonParser.parseString(
+                        """{"parts":[{"type":"text","text":"Read the permission fixture"}]}""",
+                    )
+                    .asJsonObject,
+            )
+            await("a real pending read in the displayed conversation") {
+                pending().singleOrNull()?.asJsonObject?.stringMember("sessionID") == sessionID
+            }
+        }
+        fun enabledInPage(): Boolean {
+            val key =
+                if (OpenCodeServerProtocol.isRuneWebUi(connection.version))
+                    "opencode.global.dat:settings.v3"
+                else "settings.v3"
+            val field =
+                if (scope == OpenCodeAutoAcceptScope.PROJECT) {
+                    "p?.autoApproveProjects?.[k] ?? p?.projects?.[k]"
+                } else "p?.autoApprove"
+            return js(
+                browser,
+                "(() => { const p = JSON.parse(localStorage.getItem('$key'))?.permissions;" +
+                    "const k = 'local\\u0000${connection.projectID}'; return ($field) === true; })()",
+            ) == "true"
+        }
+        fun toggle(enabled: Boolean) {
+            await("Auto-Accept available") { ready() }
+            app.invokeAndWait {
+                panel.togglePermissionAutoAccept()
+                assertEquals(
+                    "immediate menu update",
+                    enabled,
+                    panel.isPermissionAutoAcceptEnabled(),
+                )
+            }
+            if (native)
+                await("native permission change to $enabled") {
+                    enabledInPage() == enabled &&
+                        ready() &&
+                        panel.isPermissionAutoAcceptEnabled() == enabled
+                }
+        }
+        toggle(true)
+        if (!native) {
+            await("legacy permission answered") { pending().size() == 0 }
+            await("approved read completed") {
+                api(connection, "/session/$sessionID/message$query").asJsonArray.any { message ->
+                    message.asJsonObject.getAsJsonArray("parts").any { part ->
+                        val state = part.asJsonObject.objectMember("state")
+                        state?.stringMember("status") == "completed" &&
+                            state.stringMember("output")?.contains("fun main() = Unit") == true
+                    }
+                }
+            }
+        }
+        toggle(false)
+    }
+
+    private fun modelConfig(
+        v2: Boolean,
+        port: Int,
+        legacyProvider: Boolean = false,
+        withPermissions: Boolean = false,
+    ): String {
         val url = "http://127.0.0.1:$port/v1"
         val provider =
             if (v2 && !legacyProvider) {
@@ -2791,7 +3455,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             } else {
                 """"share":"disabled","provider":{"fixture":{"name":"Fixture","env":["FIXTURE_KEY"],"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"$url"},"models":{"fixture-model":{"name":"Fixture","limit":{"context":100000,"output":2000},"tool_call":true}}}}"""
             }
-        return """{"model":"fixture/fixture-model","enabled_providers":["fixture"],$provider}"""
+        val permissions = if (!v2 && withPermissions) ""","permission":{"read":"ask"}""" else ""
+        return """{"model":"fixture/fixture-model","enabled_providers":["fixture"],$provider$permissions}"""
     }
 
     private fun liveModelConfig(model: String): String =
@@ -2988,6 +3653,33 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         return wrapper
     }
 
+    /** Simulate a second client. The panel must learn about this change from its event stream. */
+    private fun setArchived(connection: OpenCodeServerConnection, path: String, archived: Boolean) {
+        val v2 = connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
+        val body =
+            if (v2) """{"archived":$archived}"""
+            else """{"time":{"archived":${System.currentTimeMillis()}}}"""
+        val request =
+            HttpRequest.newBuilder(URI(connection.url + path))
+                // 1.18.0 applies PATCH but hangs on the JDK client's h2c upgrade request.
+                .version(HttpClient.Version.HTTP_1_1)
+                .header(
+                    "Authorization",
+                    OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+                )
+                .header("Content-Type", "application/json")
+                .timeout(Duration.ofSeconds(10))
+                .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
+                .build()
+        HttpClient.newHttpClient().use { client ->
+            val status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+            assertTrue("PATCH $path returned $status", status in 200..299)
+        }
+        val response = api(connection, path).asJsonObject
+        val info = if (v2) response.getAsJsonObject("data") else response
+        assertEquals(archived, info.getAsJsonObject("time").has("archived"))
+    }
+
     private fun api(
         connection: OpenCodeServerConnection,
         path: String,
@@ -3016,7 +3708,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
     }
 
-    private fun clickMarkdown(browser: JBCefBrowser, tag: String, text: String) {
+    private fun clickSolidMarkdown(browser: JBCefBrowser, tag: String, text: String) {
         val clicked =
             js(
                 browser,

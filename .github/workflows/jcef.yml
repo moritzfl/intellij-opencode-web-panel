@@ -27,6 +27,8 @@ jobs:
             package: '@opencode/cli@2.5.1'
           - version: 2.x-rune
             package: '@opencode/cli@2'
+            # The default 253 platform only has SSE. OpenCode 2.x needs Streamable HTTP.
+            platform: 2026.1.5.3
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -48,6 +50,9 @@ jobs:
           npm install --global @playwright/cli@0.1.15 '${{ matrix.package }}'
           opencode --version
           echo "OPENCODE_JCEF_EXECUTABLE=$(command -v opencode)" >> "$GITHUB_ENV"
+          if [[ -n '${{ matrix.platform }}' ]]; then
+            echo 'ORG_GRADLE_PROJECT_platformVersion=${{ matrix.platform }}' >> "$GITHUB_ENV"
+          fi
           playwright-cli install-browser chrome --with-deps
       - name: Verify DOM, wire, and browser behavior
         run: |
@@ -57,17 +62,28 @@ jobs:
         run: |
           # Keep sandbox and live-provider tests opt-in. These sessions use the local fixture model.
           tests=(
+            --tests '*OpenCodeNavigationDiagnosticsSmokeTest.recordsOnlyOptedInMissesAndRunsOnePrivateSearchConversation'
             --tests '*OpenCodeNavigationDiagnosticsSmokeTest.explains*InVerifiedPanelSession'
             --tests '*OpenCodeNavigationDiagnosticsSmokeTest.addsSelectionAndFileToTheUnsentDraft'
             --tests '*OpenCodeNavigationDiagnosticsSmokeTest.resumesOnlyTheCrashedTurnInThePanelHistory'
+            --tests '*OpenCodeNavigationDiagnosticsSmokeTest.repeatedRendererCrashesOfferRetryWithoutRestartingTheServer'
+            --tests '*OpenCodeNavigationDiagnosticsSmokeTest.verifiesPermissionScopeBeforeTogglingAutoAccept'
+            --tests '*OpenCodeNavigationDiagnosticsSmokeTest.reportsTurnOutcomesAndOpensTheNotifiedConversation'
           )
-          if [[ '${{ matrix.version }}' != '1.x' ]]; then
+          if [[ '${{ matrix.version }}' == '1.x' ]]; then
+            tests+=(
+              --tests '*IntellijMcpTransportLiveTest.legacySseInitializeAndToolsList'
+              --tests '*IntellijMcpTransportLiveTest.restorePreservesEnabledButNotRunning'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.connectsDedicatedServerToIntellijMcp'
+            )
+          else
             tests+=(
               --tests '*OpenCodeSharedServiceLiveTest'
               --tests '*OpenCodeNavigationDiagnosticsSmokeTest.explains*InSharedServiceSession'
               --tests '*OpenCodeNavigationDiagnosticsSmokeTest.addsSelectionAndFileToTheSharedServiceDraft'
               --tests '*OpenCodeNavigationDiagnosticsSmokeTest.executesApprovedProjectCommandAfterSafetyPreflight'
               --tests '*OpenCodeNavigationDiagnosticsSmokeTest.executesApprovedProjectCommandInSharedServiceSession'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.reportsTurnOutcomesAndOpensTheNotifiedSharedConversation'
             )
           fi
           if [[ '${{ matrix.version }}' == '2.5.1-solid' ]]; then
@@ -75,6 +91,10 @@ jobs:
           fi
           if [[ '${{ matrix.version }}' == '2.x-rune' ]]; then
             tests+=(
+              --tests '*IntellijMcpTransportLiveTest.streamableHttpInitializeAndToolsList'
+              --tests '*IntellijMcpTransportLiveTest.restorePreservesEnabledButNotRunning'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.connectsDedicatedServerToIntellijMcp'
+              --tests '*OpenCodeNavigationDiagnosticsSmokeTest.connectsSharedServiceToIntellijMcp'
               --tests '*OpenCodeRuneSettingsLiveTest'
               --tests '*OpenCodeNavigationDiagnosticsSmokeTest.waitsForRuneEventSubscriptionBeforeOfferingTheConversation'
             )
@@ -99,7 +119,8 @@ jobs:
           const suites = version === '2.x-rune'
             ? { OpenCodeRuneSettingsLiveTest: 3 }
             : { OpenCodeJcefLiveRuntimeSwitchTest: 6 };
-          suites.OpenCodeNavigationDiagnosticsSmokeTest = version === '1.x' ? 5 : version === '2.x-rune' ? 12 : 11;
+          suites.OpenCodeNavigationDiagnosticsSmokeTest = version === '1.x' ? 10 : version === '2.x-rune' ? 19 : 16;
+          if (version !== '2.5.1-solid') suites.IntellijMcpTransportLiveTest = 2;
           if (version !== '1.x') suites.OpenCodeSharedServiceLiveTest = 1;
           if (version === '2.5.1-solid') suites.OpenCodeSolidNavigationLiveTest = 1;
           for (const [name, tests] of Object.entries(suites)) {

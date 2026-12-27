@@ -44,6 +44,7 @@ import java.awt.EventQueue
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
 
 class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
     private val trace = "java.lang.IllegalStateException: failed\n    at app.Main.run(Main.kt:10)"
@@ -449,7 +450,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     { submitted.isNotEmpty() },
                     5,
                 )
-                assertTrue(chat.acknowledge(submitted.single().attemptID, accepted = false))
+                assertTrue(chat.handleDraftResult(submitted.single().attemptID, "retry"))
                 assertEquals(2, chat.queuedCount())
                 displayed =
                     displayed.copy(route = route.copy(sessionID = "ses_other"), revision = 2)
@@ -556,6 +557,11 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertTrue(chat.handleDraftResult(opening.attemptID, result))
                     chat.dispatchPending()
                     if (destination == next && result == "opened:one") {
+                        PlatformTestUtil.waitWithEventsDispatching(
+                            "Waiting for the opened tab",
+                            { submitted.size == 2 },
+                            5,
+                        )
                         assertSame(opening.batch, submitted[1].batch)
                         assertFalse(opening.batch.draft.onHome)
                         displayed = next.copy(draftID = "two")
@@ -653,6 +659,45 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
         }
     }
 
+    fun testColdDraftCannotSurviveRevocationAndImmediateRetrust() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            chat.setActivator {}
+            try {
+                chat.prepareDraft(project) { listOf("queued") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for a cold draft",
+                    { chat.queuedCount() == 1 },
+                    5,
+                )
+                chat.prepareDraft(project) { listOf("preparing") }
+                TrustedProjects.setProjectTrusted(project, false)
+                TrustedProjects.setProjectTrusted(project, true)
+                assertEquals(0, chat.queuedCount())
+                chat.prepareDraft(project) { listOf("new") }
+                val submitted = mutableListOf<String>()
+                chat.setTargetProvider { draftTarget }
+                chat.setDispatcher { delivery ->
+                    submitted += delivery.batch.text
+                    chat.acknowledge(delivery.attemptID, true)
+                    true
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for the new draft",
+                    { "new" in submitted },
+                    5,
+                )
+                assertEquals(listOf("new"), submitted)
+            } finally {
+                TrustedProjects.setProjectTrusted(project, true)
+                chat.setActivator(null)
+                chat.setTargetProvider(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
     fun testUnavailableChatHidesDraftActionsAndCannotRedirectContext() {
         withProjectFiles { file ->
             val chat = OpenCodeChatInputService.getInstance(project)
@@ -704,6 +749,50 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
         }
     }
 
+    fun testPageReadyCallbacksCannotExhaustTheRetryBudgetWhileTheTabIsRestoring() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setActivator {}
+            chat.setTargetProvider { draftTarget }
+            chat.setDispatcher { false }
+            try {
+                chat.prepareDraft(project) { listOf("queued") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for a draft while the panel is loading",
+                    { chat.queuedCount() == 1 },
+                    5,
+                )
+                repeat(20) { chat.dispatchPending() }
+                chat.setDispatcher { submitted.add(it) }
+                chat.dispatchPending()
+                val first = submitted.single()
+                assertTrue(chat.handleDraftResult(first.attemptID, "retry"))
+                assertFalse(chat.handleDraftResult(first.attemptID, "accepted"))
+                assertFalse(chat.handleDraftResult(first.attemptID, "retry"))
+                repeat(20) { chat.dispatchPending() }
+                assertEquals("Retried before the composer could be ready", 1, submitted.size)
+                chat.prepareDraft(project) { listOf("later") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for the scheduled retry",
+                    { submitted.size == 2 && chat.queuedCount() == 2 },
+                    5,
+                )
+                assertSame(first.batch, submitted.last().batch)
+                assertFalse(chat.handleDraftResult(first.attemptID, "timeout"))
+                chat.handleDraftResult(submitted.last().attemptID, "accepted")
+                assertEquals(listOf("queued", "queued", "later"), submitted.map { it.batch.text })
+                chat.handleDraftResult(submitted.last().attemptID, "accepted")
+                assertEquals(0, chat.queuedCount())
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
     fun testDraftRetriesStopWhenTheComposerStaysUnavailable() {
         withProjectFiles {
             val chat = OpenCodeChatInputService.getInstance(project)
@@ -725,6 +814,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                         chat.dispatchPending()
                     }
                 }
+                assertEquals(12, submitted.count { it.batch.text == "cannot focus" })
                 assertEquals("new invocation", submitted.last().batch.text)
                 assertEquals(1, chat.queuedCount())
                 chat.discardPending()
@@ -824,6 +914,16 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertFalse(shown(group, editor, kotlin))
                     val child = group.getChildren(event(group, editor, markdown)).single()
                     assertTrue(shown(child, editor))
+                    Files.writeString(metadata, """{"contexts":["tools"]}""")
+                    assertFalse("A previous popup retained a hidden shortcut", shown(child, editor))
+                    Files.writeString(metadata, """{"contexts":["editor-markdown"]}""")
+                    val stamp = Files.getLastModifiedTime(source)
+                    Files.writeString(source, "Change $1")
+                    Files.setLastModifiedTime(source, stamp)
+                    assertFalse("A previous popup retained a changed command", shown(child, editor))
+                    Files.writeString(source, "Review $1")
+                    Files.setLastModifiedTime(source, stamp)
+                    assertTrue(shown(child, editor))
                     displayed = target.copy(sessionID = "ses_other")
                     assertFalse(shown(child, editor))
                     val hidden = listOf(markdown.toNioPath())
@@ -909,7 +1009,14 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             val server = OpenCodeCommandTestServer(root)
             Disposer.register(testRootDisposable) { server.close() }
             server.registry = all.associateWith { null }
-            val runtime = server.runtime(project)
+            val menuLookups = AtomicInteger()
+            val freshLookups = AtomicInteger()
+            val runtime =
+                OpenCodeProjectRuntime(project, { server.global }) { menu ->
+                    if (menu == null) freshLookups.incrementAndGet()
+                    else menuLookups.incrementAndGet()
+                    server.backend
+                }
             project.replaceService(OpenCodeProjectRuntime::class.java, runtime, testRootDisposable)
             val store = OpenCodeCustomCommandApprovalStore()
             ApplicationManager.getApplication()
@@ -950,7 +1057,17 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             val chat = OpenCodeChatInputService.getInstance(project)
             chat.setActivator {}
             try {
-                withEditor(markdown) { editor ->
+                withFileEditor(markdown) { editor ->
+                    freshLookups.set(0)
+                    menuLookups.set(0)
+                    val popup = editor.openCodePopupActions().keys
+                    assertEquals(
+                        names.take(8).map { "/$it…" } + "All Commands…",
+                        popup.filter { it.startsWith("/") || it == "All Commands…" },
+                    )
+                    // The editor menu and its expanded submenu each get one IDE update session.
+                    assertTrue("Menu lookups: $menuLookups", menuLookups.get() in 1..2)
+                    assertEquals(0, freshLookups.get())
                     val children = group.getChildren(event(group, editor, markdown))
                     assertEquals(
                         names.take(8).map { "/$it…" } + "All Commands…",
@@ -962,6 +1079,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertFalse(shown(chooser, editor))
                     displayed = target
                     assertEquals(discoveryRequests, server.requests.toList())
+                    assertEquals(0, freshLookups.get())
                     // The chooser must refresh even commands outside the eight shortcuts.
                     Files.writeString(
                         commands.resolve("review_item_09.md"),
@@ -998,6 +1116,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                         5,
                     )
                 }
+                assertTrue("Confirmation reused the popup's workspace", freshLookups.get() > 0)
                 val request = requests.single()
                 assertEquals(target, request.target)
                 assertEquals(names.last(), request.commandName)

@@ -1282,9 +1282,13 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     assert(await page.evaluate(() => window.__diffCalls.length) === modifiedReviewCount,
       'Modified Review header click opened an IDE diff instead of native behavior');
     await mode.press('Enter');
-    // Kobalte transfers focus after opening; sending Home before that loses the key.
-    await page.waitForFunction(() => document.querySelector('[data-slot="select-v2-listbox"]')?.contains(document.activeElement));
+    // Kobalte refocuses the selected option on the next frame, even after Home moved focus.
+    const focusedMode = key => page.waitForFunction(key =>
+      document.activeElement?.matches(`[data-slot="select-v2-listbox"] [data-key="${key}"]`), key);
+    await focusedMode('branch');
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.keyboard.press('Home');
+    await focusedMode('git');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-opencode-intellij-review-mode="git"]'))
       .catch(() => { throw new Error('Review mode did not follow keyboard selection'); });
@@ -1535,4 +1539,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       stream.closed - stream.firstByte >= 40_000 && streams[index + 1]?.firstByte);
   }, null, { timeout: 65_000, polling: 1000 });
   await stalled.close();
+  // Release the original tab's live event stream too. On 1.x, leaving the SPA running can
+  // stall later contexts while they fetch the Markdown worker or the Branch file list.
+  await page.goto('about:blank');
 }

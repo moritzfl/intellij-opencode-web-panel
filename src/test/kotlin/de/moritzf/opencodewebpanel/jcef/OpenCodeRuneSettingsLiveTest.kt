@@ -7,8 +7,6 @@ import com.intellij.diff.editor.ChainDiffVirtualFile
 import com.intellij.diff.editor.DiffEditorViewerFileEditor
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.impl.OpenProjectTask
-import com.intellij.ide.projectView.ProjectView
-import com.intellij.ide.projectView.impl.ProjectViewToolWindowFactory
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -18,49 +16,30 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
-import com.intellij.openapi.application.WriteAction
-import com.intellij.openapi.components.ComponentManagerEx
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
-import com.intellij.openapi.fileEditor.FileEditorState
-import com.intellij.openapi.fileEditor.NavigatableFileEditor
 import com.intellij.openapi.fileEditor.TextEditor
-import com.intellij.openapi.fileEditor.impl.FileEditorManagerImpl
-import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.progress.EmptyProgressIndicator
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
-import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
-import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.openapi.wm.RegisterToolWindowTask
-import com.intellij.openapi.wm.ToolWindowAnchor
-import com.intellij.openapi.wm.ToolWindowId
-import com.intellij.openapi.wm.ToolWindowManager
-import com.intellij.openapi.wm.impl.IdeGlassPaneImpl
-import com.intellij.openapi.wm.impl.ToolWindowManagerImpl
-import com.intellij.openapi.wm.impl.WindowInfoImpl
-import com.intellij.platform.util.coroutines.childScope
-import com.intellij.pom.Navigatable
-import com.intellij.psi.PsiManager
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
-import com.intellij.testFramework.ProjectViewTestUtil
 import com.intellij.testFramework.replaceService
-import com.intellij.toolWindow.ToolWindowPane
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.jcef.OpenCodeNavigationFixture.PreviewEditor
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
@@ -69,23 +48,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
-import java.awt.BorderLayout
-import java.awt.Desktop
-import java.awt.Dimension
-import java.awt.KeyboardFocusManager
-import java.beans.PropertyChangeListener
 import java.net.ServerSocket
-import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import javax.swing.JFrame
-import javax.swing.JPanel
-import javax.swing.SwingUtilities
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.runBlocking
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
@@ -160,7 +126,7 @@ class OpenCodeRuneSettingsLiveTest {
             OpenCodeSettingsState().apply {
                 useSharedService = shared
                 binaryMode = OpenCodeBinaryMode.CUSTOM.name
-                binaryPath = if (shared) cli else isolatedLauncher(cli, root).toString()
+                binaryPath = if (shared) cli else isolatedNavigationLauncher(cli, root).toString()
                 waitForIntellijMcpServer = false
                 enableServerLogs = false
                 notifyOpenCodeUpdates = false
@@ -207,108 +173,16 @@ class OpenCodeRuneSettingsLiveTest {
         }
         projects.openProject(ide, OpenProjectTask.build().withProject(project))
         val backend = registry.backendFor(project)
-        val controller = OpenCodePanelController.getInstance(project)
-        var frame: JFrame? = null
-        var editorFrame: JFrame? = null
-        val projectFixtures = Disposer.newDisposable(disposable.disposable)
+        val fixture =
+            OpenCodeNavigationFixture(
+                project,
+                workspace,
+                disposable.disposable,
+                projectViewFocusOnly,
+            )
+        val controller = fixture.controller
         try {
-            // Some platform test containers supply a headless manager even with AWT enabled.
-            val windows =
-                ToolWindowManager.getInstance(project) as? ToolWindowManagerImpl
-                    ?: ToolWindowManagerImpl(
-                            project,
-                            (project as ComponentManagerEx)
-                                .getCoroutineScope()
-                                .childScope("Rune tool windows"),
-                        )
-                        .also {
-                            project.replaceService(
-                                ToolWindowManager::class.java,
-                                it,
-                                projectFixtures,
-                            )
-                        }
-            lateinit var pane: ToolWindowPane
-            app.invokeAndWait {
-                val module =
-                    WriteAction.computeAndWait<
-                        com.intellij.openapi.module.Module,
-                        RuntimeException,
-                    > {
-                        ModuleManager.getInstance(project)
-                            .newModule(ide.resolve("fixture.iml"), "EMPTY_MODULE")
-                    }
-                ModuleRootModificationUtil.addContentRoot(module, workspace.toString())
-                // DiffManager hosts editor tabs in the real FileEditorManager. The application
-                // rule's default manager has no editor component for this standalone project.
-                val editorManager =
-                    FileEditorManagerImpl(
-                        project,
-                        (project as ComponentManagerEx)
-                            .getCoroutineScope()
-                            .childScope("Rune Settings"),
-                    )
-                project.replaceService(
-                    FileEditorManager::class.java,
-                    editorManager,
-                    projectFixtures,
-                )
-                Disposer.register(projectFixtures, editorManager)
-                editorFrame =
-                    JFrame("Rune Settings editors").apply {
-                        glassPane = IdeGlassPaneImpl(rootPane)
-                        setSize(1000, 750)
-                        setLocation(1010, 0)
-                        pane =
-                            ToolWindowPane.create(
-                                this,
-                                checkNotNull(WindowInfoImpl().toolWindowPaneId),
-                            )
-                        pane.setDocumentComponent(editorManager.component)
-                        add(pane)
-                        isVisible = true
-                    }
-            }
-            // Standalone test projects skip normal frame initialization. Use the platform test
-            // entry point to host a real Project View alongside the real editor.
-            runBlocking {
-                windows.doInit(
-                    pane,
-                    project.messageBus.connect(projectFixtures),
-                    CompletableDeferred(Unit),
-                    null,
-                )
-            }
-            app.invokeAndWait {
-                // Let the IDE create the tree during the first activation. An empty window
-                // without the factory gives focus to the content manager instead of the tree.
-                windows.registerToolWindow(
-                    RegisterToolWindowTask(
-                        id = ToolWindowId.PROJECT_VIEW,
-                        anchor = ToolWindowAnchor.LEFT,
-                        canCloseContent = false,
-                        contentFactory = ProjectViewToolWindowFactory(),
-                    ),
-                )
-                controller.ensurePanel()
-                if (projectViewFocusOnly) {
-                    // An IDE hosts the panel and Project View in one frame; focus moves within it.
-                    controller.toolWindowComponent.preferredSize = Dimension(1000, 750)
-                    checkNotNull(editorFrame).apply {
-                        add(controller.toolWindowComponent, BorderLayout.EAST)
-                        setBounds(0, 0, 1500, 800)
-                        validate()
-                    }
-                    return@invokeAndWait
-                }
-                frame =
-                    JFrame("Rune Settings live").apply {
-                        glassPane = IdeGlassPaneImpl(rootPane)
-                        setSize(1000, 750)
-                        add(controller.toolWindowComponent)
-                        isVisible = true
-                    }
-            }
+            fixture.show()
             OpenCodeJcefTestHelper.awaitCondition("Rune connection (shared=$shared)") {
                 assertEquals(null, backend.startFailureDetail())
                 backend.getConnection()?.version != null
@@ -330,10 +204,7 @@ class OpenCodeRuneSettingsLiveTest {
                 evaluate("new URLSearchParams(location.search).has('settings')") == "true"
 
             // A covered window never paints the Rune canvas and cannot own keyboard focus.
-            app.invokeAndWait {
-                Desktop.getDesktop().requestForeground(true)
-                checkNotNull(frame ?: editorFrame).toFront()
-            }
+            fixture.bringToFront()
             var home = "no response"
             try {
                 OpenCodeJcefTestHelper.awaitCondition("initial Rune Home") {
@@ -439,9 +310,11 @@ class OpenCodeRuneSettingsLiveTest {
                                 return 'ready';
                             })()""",
                         )
+                    // The page can install the reporter before the EDT receives its first value.
                     lastSessionState == "ready" &&
                         displayedSessionID() == diffSessionID &&
-                        field("nativeAutoAcceptSession") != null
+                        field("nativeAutoAcceptSession") != null &&
+                        panel.autoAcceptUnavailableReason() == null
                 }
             } catch (error: Throwable) {
                 // A failed renderer cannot answer another JS query. Keep the original error and
@@ -450,6 +323,7 @@ class OpenCodeRuneSettingsLiveTest {
                     "Rune session verification failed; last=$lastSessionState; " +
                         "displayed=${displayedSessionID() == diffSessionID}; " +
                         "verified=${field("nativeAutoAcceptSession") != null}; " +
+                        "reason=${panel.autoAcceptUnavailableReason()}; " +
                         "replaced=${controller.content() !== panel}",
                     error,
                 )
@@ -603,7 +477,7 @@ class OpenCodeRuneSettingsLiveTest {
                         "!!document.querySelector('canvas[data-rune-canvas]') && " +
                             "!!document.querySelector('#composer') && " +
                             "!!window.__opencodeIntellijAutoAcceptStateReport",
-                    ) == "true"
+                    ) == "true" && panel.autoAcceptUnavailableReason() == null
                 }
                 evaluate(
                     "(() => { window.__keyEvents = []; " +
@@ -703,72 +577,6 @@ class OpenCodeRuneSettingsLiveTest {
                 "[...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
                     ".find(row => /(?:^|\\/)ft:([^/]+)$/.exec(row._a11yPath || '')?.[1] === '$text')"
 
-            fun inlineRange(name: String) =
-                """(() => {
-                    const node = [...document.querySelectorAll('[data-rune-a11y] p')]
-                      .find(p => p._a11yPath?.includes('/t-msg_live_assistant-') && p.textContent.includes('$name'))?.firstChild;
-                    if (node?.nodeType !== Node.TEXT_NODE) return null;
-                    const start = node.nodeValue.indexOf('$name');
-                    if (start < 0) return null;
-                    const range = document.createRange();
-                    range.setStart(node, start);
-                    range.setEnd(node, start + '$name'.length);
-                    return range;
-                })()"""
-
-            fun assertDirectorySelected(relative: String) {
-                val directory =
-                    checkNotNull(
-                        LocalFileSystem.getInstance()
-                            .refreshAndFindFileByNioFile(workspace.resolve(relative)),
-                    )
-                var selected = false
-                var active = false
-                var focused = false
-                var focusOwnerClass = ""
-                var focusTargetClass = ""
-                try {
-                    OpenCodeJcefTestHelper.awaitCondition(
-                        "Project View selects $relative",
-                        15,
-                    ) {
-                        app.invokeAndWait {
-                            val pane =
-                                ProjectView.getInstance(project).currentProjectViewPane
-                                    ?: return@invokeAndWait
-                            val psi =
-                                PsiManager.getInstance(project).findDirectory(directory)
-                                    ?: return@invokeAndWait
-                            val path =
-                                ProjectViewTestUtil.getVisiblePath(psi, pane)
-                                    ?: return@invokeAndWait
-                            selected = pane.selectionPaths.orEmpty().any { it == path }
-                            val toolWindow =
-                                ToolWindowManager.getInstance(project)
-                                    .getToolWindow(ToolWindowId.PROJECT_VIEW)
-                            active = toolWindow?.isActive == true
-                            val focusOwner =
-                                KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
-                            val focusTarget = pane.componentToFocus
-                            focusOwnerClass = focusOwner?.javaClass?.name ?: "none"
-                            focusTargetClass = focusTarget.javaClass.name
-                            focused =
-                                focusOwner === focusTarget ||
-                                    (focusOwner != null &&
-                                        SwingUtilities.isDescendingFrom(focusOwner, focusTarget))
-                        }
-                        selected && (!projectViewFocusOnly || active && focused)
-                    }
-                } catch (error: Throwable) {
-                    throw AssertionError(
-                        "Project View state for $relative: selected=$selected active=$active " +
-                            "focused=$focused owner=$focusOwnerClass target=$focusTargetClass " +
-                            "window=${KeyboardFocusManager.getCurrentKeyboardFocusManager().focusedWindow}",
-                        error,
-                    )
-                }
-            }
-
             fun panelState(): String {
                 if (controller.content() !== panel) return "panel replaced"
                 return OpenCodeJcefTestHelper.diagnosticSnapshot(
@@ -778,7 +586,8 @@ class OpenCodeRuneSettingsLiveTest {
                         "(window.__opencodeIntellijRuneActivationState?.gesture), " +
                         "reads:performance.getEntriesByType('resource').filter(r=>r.name.includes('/fs/read/')).map(r=>[r.startTime,new URL(r.name).pathname])," +
                         "focus: document.activeElement?.tagName," +
-                        "rows: [...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"], #switcher-scroll button')]" +
+                        "rows: [...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"], #switcher-scroll button, " +
+                        "#scroll-$diffSessionID button[aria-expanded]')]" +
                         ".map(row => ({text: row.textContent, expanded: row.getAttribute('aria-expanded'), " +
                         "rect: row.getBoundingClientRect(), path: row._a11yPath?.split('/').pop()}))})",
                 )
@@ -789,10 +598,14 @@ class OpenCodeRuneSettingsLiveTest {
                 evaluate("!!document.querySelector('#switcher[role=\"dialog\"]')") == "true"
             }
             typeLetters("open file")
-            val browseOption =
+            fun fileCommand(command: String) =
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(" +
-                    "button => /\\/(?:sw|palette-row)-command:file\\.browse$/.test(button._a11yPath))"
-            clickElement(browseOption, 0)
+                    "button => /\\/(?:sw|palette-row)-command:file\\.$command$/.test(button._a11yPath))"
+            // Both commands appear while the switcher is still ranking a partial query.
+            OpenCodeJcefTestHelper.awaitCondition("final Rune file command ranking") {
+                evaluate("(${fileCommand("open")})?.getAttribute('aria-selected')") == "true"
+            }
+            clickElement(fileCommand("browse"), 0)
             val notesRow = fileRow("notes.md")
             val toolkitRow = fileRow("toolkit")
             try {
@@ -853,21 +666,9 @@ class OpenCodeRuneSettingsLiveTest {
                 assertOpensInIde("motion.md", "motion\n")
             }
 
-            if (projectViewFocusOnly) {
-                // Start with real OS focus in the panel, so the click must move it.
-                app.invokeAndWait {
-                    Desktop.getDesktop().requestForeground(true)
-                    checkNotNull(editorFrame).toFront()
-                    browser.cefBrowser.uiComponent.requestFocus()
-                }
-                OpenCodeJcefTestHelper.awaitCondition("OpenCode panel owns keyboard focus", 15) {
-                    val owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
-                    owner != null &&
-                        SwingUtilities.isDescendingFrom(owner, controller.toolWindowComponent)
-                }
-            }
+            if (projectViewFocusOnly) fixture.focusPanelBeforeFirstReveal(browser)
             clickElement(toolkitRow, 0)
-            assertDirectorySelected("toolkit")
+            fixture.assertDirectorySelected("toolkit")
             if (projectViewFocusOnly) return
             assertEquals(
                 "Plain directory click expanded or replaced the native tree: ${panelState()}",
@@ -880,7 +681,11 @@ class OpenCodeRuneSettingsLiveTest {
             }
             // Rune paints inline paths on the canvas. Its mirror contains plain text here.
             // Use a physical CDP press without a preceding hover, as in an embedded IDE panel.
-            clickElement(inlineRange("CHANGELOG.md"), 0, hover = false)
+            clickElement(
+                OpenCodeJcefTestHelper.runeMarkdownRange("CHANGELOG.md", "/t-msg_live_assistant-"),
+                0,
+                hover = false,
+            )
             assertOpensInIde("CHANGELOG.md", "release notes\n")
             clickElement(
                 "[...document.querySelectorAll('[data-rune-a11y] a[href=\"#\"]')]" +
@@ -952,17 +757,25 @@ class OpenCodeRuneSettingsLiveTest {
             assertNativeTab("Main.kt")
 
             loadSessionUrl()
-            val summaryRow =
-                "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
-                    "button.hasAttribute('aria-expanded') && button.textContent !== 'src/Main.kt' && " +
-                    "button.textContent.endsWith('Main.kt') && " +
-                    "button.getAttribute('aria-expanded') !== 'true')"
-            val fileRow =
-                "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
-                    "(button.firstElementChild || button).textContent === 'src/Main.kt' && " +
-                    "button.getAttribute('aria-expanded') !== 'true')"
-            clickElement(summaryRow, 1)
-            clickElement(fileRow, 0)
+            fun editRow(suffix: String) =
+                """[...document.querySelectorAll('#scroll-$diffSessionID button[aria-expanded]')]
+                    .find(row => row._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith('$suffix'))"""
+            val summaryRow = editRow("/timeline/c-call_live_edit/#0/trigger")
+            val fileRow = editRow("/head/tool-call_live_edit")
+            fun expanded(row: String) = evaluate("($row)?.getAttribute('aria-expanded')")
+            try {
+                OpenCodeJcefTestHelper.awaitCondition("collapsed edit in the restored session") {
+                    expanded(summaryRow) == "false" &&
+                        evaluate("!!document.querySelector('#composer')") == "true"
+                }
+                clickElement(summaryRow, 1)
+                OpenCodeJcefTestHelper.awaitCondition("Rune expanded the edit after Alt+Click") {
+                    expanded(summaryRow) == "true" && expanded(fileRow) == "false"
+                }
+                clickElement(fileRow, 0)
+            } catch (error: AssertionError) {
+                throw AssertionError("Rune edit navigation failed: ${panelState()}", error)
+            }
             lateinit var diffFile: ChainDiffVirtualFile
             lateinit var diffEditor: DiffEditorViewerFileEditor
             OpenCodeJcefTestHelper.awaitCondition("native diff editor", 20) {
@@ -980,7 +793,7 @@ class OpenCodeRuneSettingsLiveTest {
                     false
                 }
             }
-            assertEquals("true", evaluate("($fileRow)?.getAttribute('aria-expanded') !== 'true'"))
+            assertEquals("IDE diff also expanded the native row", "false", expanded(fileRow))
             assertTrue(diffEditor.isValid)
 
             val request =
@@ -996,119 +809,9 @@ class OpenCodeRuneSettingsLiveTest {
             assertEquals(listOf("old", "new"), texts)
         } finally {
             app.invokeAndWait {
-                frame?.dispose()
-                editorFrame?.dispose()
-                Disposer.dispose(projectFixtures)
+                fixture.dispose()
                 projects.forceCloseProject(project)
             }
         }
-    }
-
-    private class PreviewEditor(private val source: VirtualFile) :
-        UserDataHolderBase(), NavigatableFileEditor {
-        private val panel = JPanel()
-
-        override fun getComponent() = panel
-
-        override fun getPreferredFocusedComponent() = panel
-
-        override fun getName(): String = "Preview"
-
-        override fun getFile(): VirtualFile = source
-
-        override fun canNavigateTo(navigatable: Navigatable): Boolean = true
-
-        override fun navigateTo(navigatable: Navigatable) = Unit
-
-        override fun setState(state: FileEditorState) = Unit
-
-        override fun isModified(): Boolean = false
-
-        override fun isValid(): Boolean = source.isValid
-
-        override fun addPropertyChangeListener(listener: PropertyChangeListener) = Unit
-
-        override fun removePropertyChangeListener(listener: PropertyChangeListener) = Unit
-
-        override fun dispose() = Unit
-    }
-
-    private fun isolatedLauncher(cli: String, root: Path): Path {
-        val home = Files.createDirectories(root.resolve("home"))
-        val config = Files.createDirectories(root.resolve("config"))
-        val data = Files.createDirectories(root.resolve("data"))
-        val cache = Files.createDirectories(root.resolve("cache"))
-        val state = Files.createDirectories(root.resolve("state"))
-        Files.createDirectories(config.resolve("opencode"))
-        Files.writeString(config.resolve("opencode/opencode.json"), "{}")
-        if (SystemInfo.isWindows) {
-            val appData = Files.createDirectories(root.resolve("appdata"))
-            val localAppData = Files.createDirectories(root.resolve("local-appdata"))
-            val cloudSdk = Files.createDirectories(root.resolve("gcloud"))
-            val aws = Files.createDirectories(root.resolve("aws"))
-            val azure = Files.createDirectories(root.resolve("azure"))
-            val docker = Files.createDirectories(root.resolve("docker"))
-            val temp = Files.createDirectories(root.resolve("temp"))
-            fun envValue(value: Any) = value.toString().replace("%", "%%").replace("\"", "\"\"")
-            fun command(value: Any) = "\"" + envValue(value) + "\""
-            val wrapper = root.resolve("run-opencode.cmd")
-            Files.writeString(
-                wrapper,
-                """
-                @echo off
-                chcp 65001 >nul
-                setlocal
-                for /f "delims==" %%A in ('set') do echo %%A| findstr /i /x /c:"PATH" /c:"PATHEXT" /c:"ComSpec" /c:"SystemRoot" /c:"SystemDrive" /c:"windir" /c:"OS" /c:"PROCESSOR_ARCHITECTURE" /c:"PROCESSOR_IDENTIFIER" /c:"PROCESSOR_LEVEL" /c:"PROCESSOR_REVISION" /c:"NUMBER_OF_PROCESSORS" /c:"HOMEDRIVE" /c:"HOMEPATH" /c:"PROGRAMDATA" /c:"ALLUSERSPROFILE" /c:"PUBLIC" /c:"PROGRAMFILES" /c:"PROGRAMFILES(X86)" /c:"COMMONPROGRAMFILES" /c:"COMMONPROGRAMFILES(X86)" /c:"OPENCODE_SERVER_PASSWORD" /c:"OPENCODE_PASSWORD" >nul || set "%%A="
-                set "HOME=${envValue(home)}"
-                set "USERPROFILE=${envValue(home)}"
-                set "APPDATA=${envValue(appData)}"
-                set "LOCALAPPDATA=${envValue(localAppData)}"
-                set "TEMP=${envValue(temp)}"
-                set "TMP=${envValue(temp)}"
-                set "CLOUDSDK_CONFIG=${envValue(cloudSdk)}"
-                set "GOOGLE_APPLICATION_CREDENTIALS=${envValue(cloudSdk.resolve("application_default_credentials.json"))}"
-                set "AWS_CONFIG_FILE=${envValue(aws.resolve("config"))}"
-                set "AWS_SHARED_CREDENTIALS_FILE=${envValue(aws.resolve("credentials"))}"
-                set "AZURE_CONFIG_DIR=${envValue(azure)}"
-                set "DOCKER_CONFIG=${envValue(docker)}"
-                set "GIT_CONFIG_GLOBAL=${envValue(root.resolve("gitconfig"))}"
-                set "GIT_CONFIG_NOSYSTEM=1"
-                set "NPM_CONFIG_USERCONFIG=${envValue(root.resolve("npmrc"))}"
-                set "KUBECONFIG=${envValue(root.resolve("kubeconfig"))}"
-                set "OPENCODE_TEST_HOME=${envValue(home)}"
-                set "XDG_CONFIG_HOME=${envValue(config)}"
-                set "XDG_DATA_HOME=${envValue(data)}"
-                set "XDG_CACHE_HOME=${envValue(cache)}"
-                set "XDG_STATE_HOME=${envValue(state)}"
-                set "OPENCODE_SERVER_PASSWORD=%OPENCODE_SERVER_PASSWORD%"
-                set "OPENCODE_PASSWORD=%OPENCODE_PASSWORD%"
-                set "OPENCODE_DISABLE_PROJECT_CONFIG=1"
-                set "OPENCODE_DISABLE_MODELS_FETCH=1"
-                set "OPENCODE_DISABLE_AUTOUPDATE=1"
-                ${command(cli)} %*
-                exit /b %ERRORLEVEL%
-                """
-                    .trimIndent()
-                    .replace("\n", "\r\n"),
-                StandardCharsets.UTF_8,
-            )
-            return wrapper
-        }
-        fun quote(value: Any) = "'" + value.toString().replace("'", "'\\''") + "'"
-        val wrapper = root.resolve("run-opencode")
-        Files.writeString(
-            wrapper,
-            """
-            #!/bin/sh
-            exec env -i PATH="${'$'}PATH" HOME=${quote(home)} OPENCODE_TEST_HOME=${quote(home)} \
-            XDG_CONFIG_HOME=${quote(config)} XDG_DATA_HOME=${quote(data)} \
-            XDG_CACHE_HOME=${quote(cache)} XDG_STATE_HOME=${quote(state)} \
-            OPENCODE_SERVER_PASSWORD="${'$'}OPENCODE_SERVER_PASSWORD" OPENCODE_PASSWORD="${'$'}OPENCODE_PASSWORD" OPENCODE_DISABLE_PROJECT_CONFIG=1 \
-            OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 ${quote(cli)} "${'$'}@"
-            """
-                .trimIndent() + "\n",
-        )
-        assertTrue(wrapper.toFile().setExecutable(true))
-        return wrapper
     }
 }

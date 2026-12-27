@@ -79,8 +79,33 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeSessionInfo? {
-        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN || !isSessionId(sessionID)) return null
+    ): OpenCodeSessionInfo? =
+        (fetchSessionInfoResult(
+                serverUrl,
+                basicAuthHeader,
+                directory,
+                sessionID,
+                connectTimeoutMillis,
+                readTimeoutMillis,
+                wireProtocol,
+            )
+                as? OpenCodeProtocolResult.Success)
+            ?.value
+
+    /** A contradictory response must never be treated as a not-yet-visible child session. */
+    fun fetchSessionInfoResult(
+        serverUrl: String,
+        basicAuthHeader: String,
+        directory: String,
+        sessionID: String,
+        connectTimeoutMillis: Int = 3000,
+        readTimeoutMillis: Int = 3000,
+        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
+    ): OpenCodeProtocolResult<OpenCodeSessionInfo> {
+        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN || !isSessionId(sessionID))
+            return OpenCodeProtocolResult.Failure(
+                OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
+            )
         val url =
             if (usesCliHttpApi(wireProtocol)) {
                 // Session-by-ID routes use the session's own Location. The directory filter
@@ -94,14 +119,18 @@ internal object OpenCodeSessionApi {
                     java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
             }
         val body =
-            httpGet(
+            httpGetResult(
                 url,
                 basicAuthHeader,
                 connectTimeoutMillis,
                 readTimeoutMillis,
                 followRedirects = false,
-            ) ?: return null
-        return parseSessionInfo(body)?.takeIf { it.id == sessionID }
+            )
+        if (body is OpenCodeProtocolResult.Failure) return body
+        val info = parseSessionInfo((body as OpenCodeProtocolResult.Success).value)
+        if (info == null || info.id != sessionID)
+            return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
+        return OpenCodeProtocolResult.Success(info)
     }
 
     /** Direct prompts and commands must target the displayed project and working directory. */
@@ -120,7 +149,7 @@ internal object OpenCodeSessionApi {
         sameDirectory: (String, String) -> Boolean,
     ): OpenCodeSessionAccess {
         val path = info?.directory?.takeIf { it.isNotBlank() } ?: return OpenCodeSessionAccess.NONE
-        if (!sameDirectory(path, directory)) return OpenCodeSessionAccess.NONE
+        if (info.archived || !sameDirectory(path, directory)) return OpenCodeSessionAccess.NONE
         when (connection.wireProtocol) {
             OpenCodeWireProtocol.UNKNOWN -> return OpenCodeSessionAccess.NONE
             OpenCodeWireProtocol.V1_18,
@@ -130,9 +159,8 @@ internal object OpenCodeSessionApi {
                 if (!sameDirectory(path, location)) return OpenCodeSessionAccess.NONE
                 if (connection.projectID != null && connection.projectID != info.projectID)
                     return OpenCodeSessionAccess.NONE
-                return if (info.projectID.isNullOrBlank() || info.projectID == "global")
-                    OpenCodeSessionAccess.DRAFT_ONLY
-                else OpenCodeSessionAccess.PROMPT
+                return if (info.hasProject) OpenCodeSessionAccess.PROMPT
+                else OpenCodeSessionAccess.DRAFT_ONLY
             }
         }
     }
@@ -184,7 +212,10 @@ internal object OpenCodeSessionApi {
         }
     }
 
-    private fun parseSessionInfoObject(session: JsonObject): OpenCodeSessionInfo? {
+    fun isArchived(session: JsonObject?): Boolean =
+        session?.objectMember("time")?.get("archived")?.isJsonNull == false
+
+    fun parseSessionInfoObject(session: JsonObject): OpenCodeSessionInfo? {
         val id = session.stringMember("id")?.takeIf(::isSessionId) ?: return null
         val parent = session.stringMember("parentID")?.takeIf(::isSessionId)
         if (session.get("parentID")?.isJsonNull == false && parent == null) return null
@@ -195,7 +226,7 @@ internal object OpenCodeSessionApi {
             id = id,
             directory = sessionDirectory(session),
             projectID = session.stringMember("projectID")?.takeIf { it.isNotBlank() },
-            archived = session.objectMember("time")?.get("archived")?.isJsonNull == false,
+            archived = isArchived(session),
             hasRevert = session.get("revert")?.isJsonNull == false,
             interruptedByUser = session.stringMember("outcome") == "interrupted",
         )
@@ -806,6 +837,7 @@ internal object OpenCodeSessionApi {
                     response.value,
                     allowGlobalForms = locationScoped && path != CLI_PERMISSION_LIST_PATH,
                     directory = directory.takeIf { locationScoped },
+                    cli = usesCliHttpApi(wireProtocol),
                 )
             }
         }
@@ -818,9 +850,10 @@ internal object OpenCodeSessionApi {
         json: String,
         allowGlobalForms: Boolean = false,
         directory: String? = null,
+        cli: Boolean? = null,
     ): OpenCodeProtocolResult<List<OpenCodePendingRequestSummary>> {
         val parsed =
-            parsePendingRequestsBody(json, allowGlobalForms, directory)
+            parsePendingRequestsBody(json, allowGlobalForms, directory, cli)
                 ?: return OpenCodeProtocolResult.Failure(
                     OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                 )
@@ -834,11 +867,12 @@ internal object OpenCodeSessionApi {
         json: String,
         allowGlobalForms: Boolean = false,
         directory: String? = null,
+        cli: Boolean? = null,
     ): ParsedPendingRequests? {
         val requests =
             (if (directory == null) responseArray(json)
             else parseJsonObject(json)?.dataArray(directory)) ?: return null
-        val owners = mutableMapOf<String, String>()
+        val seen = mutableMapOf<String, OpenCodePendingRequestSummary>()
         var malformedEntry = false
         val summaries = requests.mapNotNull { request ->
             val value = request.takeIf { it.isJsonObject }?.asJsonObject
@@ -852,16 +886,55 @@ internal object OpenCodeSessionApi {
                 malformedEntry = true
                 return@mapNotNull null
             }
-            val previous = owners.putIfAbsent(id, sessionID)
+            val permission = isPermissionId(id)
+            val summary =
+                OpenCodePendingRequestSummary(
+                    id,
+                    sessionID,
+                    if (permission) permissionScope(value, cli) else null,
+                    required =
+                        permission &&
+                            value.objectMember("metadata")?.booleanMember("required") == true,
+                )
+            val previous = seen.putIfAbsent(id, summary)
             if (previous != null) {
-                if (previous != sessionID) malformedEntry = true
+                if (previous != summary) malformedEntry = true
                 return@mapNotNull null
             }
             // MCP elicitation owns the literal global sentinel, not a conversation.
             if (sessionID == "global") return@mapNotNull null
-            OpenCodePendingRequestSummary(id, sessionID)
+            summary
         }
         return ParsedPendingRequests(summaries, malformedEntry)
+    }
+
+    /** Keep unreviewable requests available for navigation. Never truncate a scope for approval. */
+    fun permissionScope(request: JsonObject, cli: Boolean?): OpenCodePermissionScope? {
+        val modern = cli ?: request.has("action")
+        val other =
+            if (modern) listOf("permission", "patterns", "always")
+            else listOf("action", "resources", "save")
+        if (other.any(request::has)) return null
+        val action = request.stringMember(if (modern) "action" else "permission") ?: return null
+        if (action.isBlank() || action.length > 256 || '\u0000' in action) return null
+        var remaining = 16 * 1024
+        fun patterns(name: String): List<String>? {
+            val array = request.get(name)?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+            if (array.size() > 128) return null
+            return array.map {
+                if (!it.isJsonPrimitive || !it.asJsonPrimitive.isString) return null
+                val value = it.asString
+                if (value.length > remaining || value.isBlank() || '\u0000' in value) return null
+                remaining -= value.toByteArray().size
+                if (remaining < 0) return null
+                value
+            }
+        }
+        val resources = patterns(if (modern) "resources" else "patterns") ?: return null
+        if (resources.isEmpty()) return null
+        val saved = if (modern) "save" else "always"
+        val save = if (request.has(saved)) patterns(saved) ?: return null else emptyList()
+        return OpenCodePermissionScope(action, resources, save)
     }
 
     fun fetchRecentSessionsResult(

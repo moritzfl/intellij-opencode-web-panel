@@ -202,6 +202,8 @@ tasks {
                 environment("OPENCODE_JCEF_EXECUTABLE", it)
             }
             systemProperty("java.awt.headless", "false")
+            // Since 263, implicit test-mode trust overrides even an explicit project revocation.
+            systemProperty("idea.trust.headless.disabled", "false")
             systemProperty("ide.browser.jcef.testMode.enabled", "true")
             systemProperty("openCode.jcefTests", "true")
             if (sandboxJcef) {

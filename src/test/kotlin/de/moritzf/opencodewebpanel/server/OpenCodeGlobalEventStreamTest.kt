@@ -70,6 +70,7 @@ class OpenCodeGlobalEventStreamTest {
         assertEquals("ses_1", event.sessionID)
         assertEquals("ses_1", event.properties.get("sessionID").asString)
         assertEquals("busy", event.properties.getAsJsonObject("status").get("type").asString)
+        assertEquals(OpenCodeGlobalEvent.Activity.BUSY, event.activity)
     }
 
     @Test
@@ -233,6 +234,37 @@ class OpenCodeGlobalEventStreamTest {
             )!!
         assertEquals("session.status", event.type)
         assertEquals("idle", event.properties.getAsJsonObject("status").get("type").asString)
+        assertEquals(OpenCodeGlobalEvent.Activity.IDLE, event.activity)
+    }
+
+    @Test
+    fun cliOutcomesClearBusyWithoutForwardingProviderResponses() {
+        fun terminal(type: String, data: String): OpenCodeGlobalEvent {
+            val event =
+                checkNotNull(
+                    OpenCodeGlobalEventStream.parseCliEvent(
+                        """{"id":"evt_done","type":"session.execution.$type","data":{"sessionID":"ses_1",$data}}""",
+                        "/tmp/project",
+                    ),
+                )
+            assertEquals("session.status", event.type)
+            assertEquals("idle", event.properties.objectMember("status")?.stringMember("type"))
+            assertEquals("ses_1", event.sessionID)
+            return event
+        }
+        val failure =
+            terminal(
+                "failed",
+                """"error":{"type":"provider.auth","message":"private","response":{"body":"private"}}""",
+            )
+        assertEquals(OpenCodeGlobalEvent.Activity.FAILED, failure.activity)
+        assertEquals("provider.auth", failure.properties.stringMember("errorType"))
+        assertEquals(
+            setOf("sessionID", "status", "outcome", "errorType"),
+            failure.properties.keySet(),
+        )
+        val interrupted = terminal("interrupted", """"reason":"shutdown"""")
+        assertEquals(OpenCodeGlobalEvent.Activity.INTERRUPTED, interrupted.activity)
     }
 
     @Test

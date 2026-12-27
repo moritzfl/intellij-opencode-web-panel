@@ -227,6 +227,24 @@ class OpenCodeInterruptedSessionRecoveryTest {
     }
 
     @Test
+    fun immediateRetrustCannotReviveQueuedRecoveryOrAnInFlightLookup() {
+        val harness = Harness()
+        var run = {}
+        val recovery = harness.recovery(execute = { run = it })
+        recovery.checkAndContinue()
+        recovery.revokeTrust()
+        run()
+        assertEquals(0, harness.listCalls)
+
+        harness.sessionResults.add(harness.sessions("ses_live"))
+        harness.fetchSession = { id -> harness.session(id).also { recovery.revokeTrust() } }
+        recovery.checkAndContinue()
+        run()
+        assertEquals(1, harness.listCalls)
+        assertEquals(emptyList<String>(), harness.sent)
+    }
+
+    @Test
     fun missingServerLaunchTimeNeverAuthorizesARestartPrompt() {
         val harness = Harness()
         harness.serverStartedAtMillis = 0L

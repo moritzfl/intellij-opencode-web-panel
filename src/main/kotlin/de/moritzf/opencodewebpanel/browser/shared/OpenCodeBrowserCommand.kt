@@ -90,7 +90,6 @@ internal enum class OpenCodeBrowserCommand(
 
 internal interface OpenCodeShortcutScripts {
     val autoAcceptPreviewMillis: Int
-    val verifyOwnedAutoAcceptSession: Boolean
 
     /** True when keymap changes may still be pending in the running document. */
     fun isSettingsRoute(pageUrl: String?): Boolean = false

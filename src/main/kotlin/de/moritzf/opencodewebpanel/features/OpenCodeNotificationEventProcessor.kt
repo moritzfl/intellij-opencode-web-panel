@@ -2,9 +2,11 @@ package de.moritzf.opencodewebpanel.features
 
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
-import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
+import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent.Activity
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.stringMember
 
@@ -13,12 +15,11 @@ import de.moritzf.opencodewebpanel.server.stringMember
  * global event into either an IDE notification to show or a dismissal key for notifications that
  * became obsolete (request answered anywhere, session picked up work).
  *
- * Whether the notification is actually shown stays with [OpenCodeSystemNotifications], which also
- * applies the focus check — dismissals, by contrast, are produced regardless of focus. [process]
- * may look up the session via [fetchSession]; call it off the EDT.
+ * The same verified outcome drives the IDE notification and Solid's audio fallback. Pending
+ * requests restored after a reconnect stay silent. [process] may call [fetchSession] off the EDT.
  */
 internal class OpenCodeNotificationEventProcessor(
-    private val fetchSession: (directory: String, sessionID: String) -> OpenCodeSessionInfo?,
+    private val fetchSession: (OpenCodeNotificationServerIdentity, String) -> OpenCodeSessionInfo?,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     companion object {
@@ -42,19 +43,47 @@ internal class OpenCodeNotificationEventProcessor(
         /** Dismiss the notifications registered under [key] (`request:<id>` / `session:<id>`). */
         data class Dismiss(val key: String) : Outcome
 
-        data class Notify(val payload: OpenCodeServerProtocol.SystemNotificationPayload) : Outcome
+        data class Notify(
+            val payload: OpenCodeServerProtocol.SystemNotificationPayload,
+            /** A newly asked request, failed turn, or completion we observed starting. */
+            val live: Boolean = false,
+            val rootID: String? = payload.sessionID,
+            val required: Boolean = false,
+            val formKind: String? = null,
+        ) : Outcome
     }
 
-    // Merges the paired session.idle/session.status events of one state change without
-    // suppressing a genuine re-idle shortly after; keyed by directory + session.
-    private data class IdleKey(val scope: Any, val directory: String, val sessionID: String)
+    // Classic emits paired idle events even after a failure or cancellation. A slow session
+    // lookup can outlast the merge window, so keep failures until the next busy/retry event.
+    private data class SessionKey(
+        val scope: OpenCodeNotificationServerIdentity,
+        val sessionID: String,
+    )
 
-    private val recentIdleAtMillis = mutableMapOf<IdleKey, Long>()
+    private data class Turn(val activity: Activity, val atMillis: Long)
 
-    fun process(event: OpenCodeGlobalEvent, idleScope: Any = Unit): Outcome? {
-        val directory = event.directory
+    private val turns =
+        object : LinkedHashMap<SessionKey, Turn>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SessionKey, Turn>) =
+                size > 512
+        }
+
+    fun invalidate(
+        identity: OpenCodeNotificationServerIdentity,
+        sessionID: String,
+    ): Outcome.Dismiss {
+        synchronized(turns) { turns.remove(SessionKey(identity, sessionID)) }
+        return Outcome.Dismiss("owner:$sessionID")
+    }
+
+    fun process(
+        event: OpenCodeGlobalEvent,
+        identity: OpenCodeNotificationServerIdentity,
+    ): Outcome? {
+        if (event.backendId != identity.backendId || !identity.owns(event.directory)) return null
+        val directory = identity.directory
         val properties = event.properties
-        var type = event.type
+        val type = event.type
 
         // An answered request makes its IDE notification obsolete everywhere.
         if (
@@ -66,85 +95,60 @@ internal class OpenCodeNotificationEventProcessor(
             if (!OpenCodeServerProtocol.isOpenCodeRecordId(requestID)) return null
             return Outcome.Dismiss("request:$requestID")
         }
-        // session.status is the successor of the deprecated session.idle event; current
-        // servers emit both for the same state change.
-        if (type == "session.status") {
-            val statusType = properties.objectMember("status")?.stringMember("type")
-            if (statusType == "busy" || statusType == "retry") {
-                // The session picked up work again (a prompt from any OpenCode client), so
-                // stale "response ready" / "session error" notifications no longer apply.
-                val sessionID = properties.stringMember("sessionID") ?: return null
-                if (!OpenCodeServerProtocol.isSessionId(sessionID)) return null
-                return Outcome.Dismiss("session:$sessionID")
-            }
-            if (statusType != "idle") return null
-            type = "session.idle"
-        }
-        if (
-            type != "session.idle" &&
-                type != "session.error" &&
-                type != "permission.asked" &&
-                type != "question.asked"
-        ) {
-            return null
-        }
-
         val sessionID = properties.stringMember("sessionID").orEmpty()
-        val session = if (sessionID.isNotBlank()) fetchSession(directory, sessionID) else null
-        if (type == "session.idle" && (session == null || session.parentID != null)) return null
-        if (type == "session.idle" && !markIdle(idleScope, event, sessionID)) return null
-        if (type == "session.error" && session?.parentID != null) return null
-
-        val sessionTitle = session?.title?.takeIf { it.isNotBlank() }
-        val title: String
-        val body: String
-        when (type) {
-            "session.idle" -> {
-                title = "Response ready"
-                body = sessionTitle ?: sessionID
-            }
-            "session.error" -> {
-                title = "Session error"
-                val error = sessionErrorMessage(properties)
-                body =
-                    when {
-                        error != null && sessionTitle != null -> "$sessionTitle: $error"
-                        error != null -> error
-                        sessionTitle != null -> sessionTitle
-                        else -> "An error occurred"
-                    }
-            }
-            "permission.asked" -> {
-                title = "Permission required"
-                body =
-                    (sessionTitle ?: "New session") +
-                        " in " +
-                        OpenCodeServerProtocol.projectDisplayName(directory) +
-                        " needs permission"
-            }
-            else -> {
-                title = "Question"
-                body =
-                    (sessionTitle ?: "New session") +
-                        " in " +
-                        OpenCodeServerProtocol.projectDisplayName(directory) +
-                        " has a question"
-            }
+        if (type == "permission.asked" || type == "question.asked") {
+            val id = properties.stringMember("id") ?: return null
+            val reviewable =
+                type == "permission.asked" &&
+                    OpenCodeSessionApi.permissionScope(
+                        properties,
+                        identity.wireProtocol == OpenCodeWireProtocol.V2_CLI,
+                    ) != null
+            return pending(
+                    OpenCodePendingNotificationRequest(type, id, sessionID, reviewable),
+                    identity,
+                )
+                ?.copy(
+                    live = true,
+                    formKind =
+                        properties.stringMember("formKind").takeIf { type == "question.asked" },
+                )
         }
-        if (body.isBlank()) return null
+        val activity = event.activity ?: return null
+        val globalError = type == "session.error" && !properties.has("sessionID")
+        if (!globalError && !OpenCodeServerProtocol.isSessionId(sessionID)) return null
+        val key = SessionKey(identity, sessionID)
+        val previous =
+            synchronized(turns) {
+                if (activity == Activity.IDLE || globalError) turns[key]
+                else turns.put(key, Turn(activity, nowMillis()))
+            }
+        when (activity) {
+            Activity.BUSY -> return Outcome.Dismiss("session:$sessionID")
+            Activity.INTERRUPTED -> return null
+            Activity.IDLE ->
+                if (properties.stringMember("outcome") != "succeeded" && skipIdle(previous))
+                    return null
+            Activity.FAILED -> Unit
+        }
+        val session =
+            if (globalError) null
+            else {
+                fetchSession(identity, sessionID)?.takeIf {
+                    it.id == sessionID && !it.archived && it.parentID == null
+                } ?: return null
+            }
+        // A failed lookup leaves the paired event free to retry.
+        if (activity == Activity.IDLE)
+            synchronized(turns) { turns[key] = Turn(activity, nowMillis()) }
+        val failed = activity == Activity.FAILED
+        val sessionTitle = session?.title?.takeIf { it.isNotBlank() }
+        val title = if (failed) "Session error" else "Response ready"
+        val body =
+            if (failed)
+                listOfNotNull(sessionTitle, sessionErrorMessage(properties)).joinToString(": ")
+            else sessionTitle ?: sessionID
 
-        val kind =
-            when (type) {
-                "permission.asked" -> "permission"
-                "question.asked" -> "question"
-                else -> "session"
-            }
-        val requestID =
-            if (kind == "permission" || kind == "question") {
-                properties.stringMember("id").orEmpty()
-            } else {
-                ""
-            }
         val id =
             event.recordId.ifBlank { listOf(type, directory, sessionID, body).joinToString("|") }
         return Outcome.Notify(
@@ -159,45 +163,114 @@ internal class OpenCodeNotificationEventProcessor(
                     ),
                 title = title,
                 body = body,
-                kind = kind,
+                kind = if (failed) "error" else "session",
                 sessionID = sessionID,
-                requestID = requestID,
             ),
+            // Startup/reconnect may report sessions that were idle before this panel opened.
+            live = failed || previous?.activity == Activity.BUSY,
         )
     }
 
-    fun reset() {
-        synchronized(recentIdleAtMillis) { recentIdleAtMillis.clear() }
+    /**
+     * A restored request follows the same checks as a live event, without retaining its resources.
+     */
+    fun pending(
+        request: OpenCodePendingNotificationRequest,
+        identity: OpenCodeNotificationServerIdentity,
+    ): Outcome.Notify? {
+        val permission =
+            when (request.type) {
+                "permission.asked" -> true
+                "question.asked" -> false
+                else -> return null
+            }
+        if (
+            !OpenCodeServerProtocol.isSessionId(request.sessionID) ||
+                !OpenCodeServerProtocol.isOpenCodeRecordId(request.id) ||
+                permission && !OpenCodeServerProtocol.isPermissionId(request.id)
+        )
+            return null
+        val session =
+            fetchSession(identity, request.sessionID)?.takeIf {
+                it.id == request.sessionID && !it.archived
+            } ?: return null
+        val subject =
+            session.title.ifBlank { "New session" } +
+                " in " +
+                OpenCodeServerProtocol.projectDisplayName(identity.directory)
+        return Outcome.Notify(
+            OpenCodeServerProtocol.SystemNotificationPayload(
+                id = request.id,
+                directory = identity.directory,
+                route = OpenCodeServerProtocol.buildSessionRoute(identity.directory, session.id),
+                title = if (permission) "Permission required" else "Question",
+                body = subject + if (permission) " needs permission" else " has a question",
+                kind = if (permission) "permission" else "question",
+                sessionID = session.id,
+                requestID = request.id,
+                canReviewPermission =
+                    permission &&
+                        request.reviewable &&
+                        (identity.wireProtocol != OpenCodeWireProtocol.V2_CLI ||
+                            session.hasProject),
+            ),
+            rootID = requestRoot(identity, session),
+        )
     }
 
-    private fun sessionErrorMessage(properties: JsonObject): String? {
-        properties
-            .stringMember("error")
-            ?.takeIf { it.isNotBlank() }
-            ?.let {
-                return it
-            }
-        val error = properties.objectMember("error") ?: return null
-        error
-            .objectMember("data")
-            ?.stringMember("message")
-            ?.takeIf { it.isNotBlank() }
-            ?.let {
-                return it
-            }
-        return error.stringMember("name")?.takeIf { it.isNotBlank() }
-    }
-
-    private fun markIdle(scope: Any, event: OpenCodeGlobalEvent, sessionID: String): Boolean {
-        val directoryKey =
-            OpenCodeHostPaths.serverDirectoryKey(event.backendId, event.directory) ?: return false
-        val idleKey = IdleKey(scope, directoryKey, sessionID)
-        val now = nowMillis()
-        synchronized(recentIdleAtMillis) {
-            recentIdleAtMillis.entries.removeIf { now - it.value >= IDLE_MERGE_WINDOW_MILLIS }
-            if (recentIdleAtMillis.containsKey(idleKey)) return false
-            recentIdleAtMillis[idleKey] = now
+    /**
+     * A nested request belongs to both its own tab and the root conversation for mute and sound.
+     */
+    private fun requestRoot(
+        identity: OpenCodeNotificationServerIdentity,
+        session: OpenCodeSessionInfo,
+    ): String? {
+        if (identity.wireProtocol != OpenCodeWireProtocol.V2_CLI || session.parentID == null)
+            return session.id
+        val seen = mutableSetOf(session.id)
+        var current = session
+        repeat(8) {
+            val parent = current.parentID ?: return current.id
+            if (!OpenCodeServerProtocol.isSessionId(parent) || !seen.add(parent)) return null
+            current =
+                fetchSession(identity, parent)?.takeIf { it.id == parent && !it.archived }
+                    ?: return null
         }
-        return true
+        return current.id.takeIf { current.parentID == null }
     }
+
+    fun reset() {
+        synchronized(turns) { turns.clear() }
+    }
+
+    /** Error text and response bodies can contain prompts, tokens and provider diagnostics. */
+    private fun sessionErrorMessage(properties: JsonObject): String =
+        when (
+            properties.stringMember("errorType")
+                ?: properties.objectMember("error")?.stringMember("name")
+        ) {
+            "provider.auth",
+            "ProviderAuthError" -> "Provider authentication failed"
+            "provider.rate-limit" -> "Provider rate limit reached"
+            "provider.quota" -> "Provider quota reached"
+            "provider.invalid-request" -> "The provider rejected the request"
+            "provider.timeout" -> "The provider timed out"
+            "provider.transport" -> "Could not reach the provider"
+            "provider.internal",
+            "APIError" -> "The provider returned an error"
+            "ContextOverflowError" -> "The conversation exceeded the model’s context limit"
+            "MessageOutputLengthError" -> "The response exceeded the model’s output limit"
+            "permission.rejected" -> "Permission was denied"
+            "tool.execution" -> "A tool failed"
+            else -> "See OpenCode for details"
+        }
+
+    private fun skipIdle(previous: Turn?): Boolean =
+        when (previous?.activity) {
+            Activity.FAILED,
+            Activity.INTERRUPTED -> true
+            Activity.IDLE -> nowMillis() - previous.atMillis < IDLE_MERGE_WINDOW_MILLIS
+            Activity.BUSY,
+            null -> false
+        }
 }

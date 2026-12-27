@@ -519,6 +519,47 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun commandLinksStayInPlaceDuringReadsAndHideStaleReviewsOnRefresh() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        val file = Files.writeString(commands.resolve("review.md"), "Review this project")
+        val command = OpenCodeCustomCommandSource.read(directory.toString(), "review")!!
+        val approval = command.approval(directory.toString())!!
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        store.approve(approval)
+        ApplicationManager.getApplication().invokeAndWait {
+            val panel = configurable.createComponent()
+            val ui = awaitCommands()
+            panel.setSize(550, panel.preferredSize.height)
+            // Wrapping status text measures its height after the first pass assigns its width.
+            layoutTree(panel)
+            layoutTree(panel)
+            val review = ui.review.bounds
+            val revoke = ui.revoke.bounds
+            assertFalse(review.isEmpty || revoke.isEmpty)
+            ui.review.doClick(0)
+            try {
+                layoutTree(panel)
+                assertTrue(ui.review.isVisible && !ui.review.isEnabled)
+                assertTrue(ui.revoke.isVisible)
+                assertEquals(review, ui.review.bounds)
+                assertEquals(revoke, ui.revoke.bounds)
+            } finally {
+                // Supersede the in-flight review before its result can reach the EDT.
+                Files.delete(file)
+                ui.refresh.doClick(0)
+            }
+            assertTrue(ui.refresh.isVisible && !ui.refresh.isEnabled)
+            assertFalse(ui.names.isVisible || ui.review.isVisible || ui.revoke.isVisible)
+            awaitCommands()
+            assertFalse(ui.review.isVisible)
+            assertTrue(ui.revoke.isVisible && ui.refresh.isVisible)
+            assertTrue(store.isApproved(approval))
+            assertFalse(configurable.isModified())
+        }
+    }
+
+    @Test
     fun offlineReviewRejectsANewHigherPriorityDefinitionBeforeApply() {
         val root = temp.root.toPath().toRealPath()
         val legacy = Files.createDirectories(root.resolve(".opencode/command/team"))
@@ -1701,7 +1742,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             configurable.createComponent()
             assertEquals("/new", awaitCommands().names.selectedItem)
             configurable.chooseFiles = { _, start ->
-                assertEquals(second, start)
+                assertEquals(second, start.toNioPath())
                 emptyList()
             }
             call("addKitFromChooser")
@@ -1769,7 +1810,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertEquals(SbxCli.LATEST_IMAGE, image.editor.item)
             image.editor.item = "1.18.31"
             val error = assertThrows(ConfigurationException::class.java) { configurable.apply() }
-            assertTrue(error.message!!.contains("Docker image"))
+            assertTrue(error.messageHtml.toString().contains("Docker image"))
             image.editor.item = "2.2.7"
             configurable.apply()
             awaitRestart(1)
@@ -2097,8 +2138,7 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
-    fun badMemoryAndMissingMountPathsAreMarkedBeforeApply() {
-        val existing = temp.newFolder("shared").toPath().toRealPath().toString()
+    fun badMemoryIsMarkedBeforeApply() {
         SwingUtilities.invokeAndWait {
             configurable.createComponent()
             val memory = field<JTextField>("sbxMemoryField")
@@ -2106,23 +2146,6 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertEquals("error", memory.getClientProperty("JComponent.outline"))
             memory.text = "8g"
             assertEquals(null, memory.getClientProperty("JComponent.outline"))
-            val problem =
-                OpenCodeProjectSettingsConfigurable::class
-                    .java
-                    .getDeclaredMethod("hostPathProblem", String::class.java, String::class.java)
-                    .apply { isAccessible = true }
-            val workspace = project.basePath!!
-            assertEquals(null, problem.invoke(configurable, existing, workspace))
-            assertEquals(null, problem.invoke(configurable, "$existing:ro", workspace))
-            assertTrue(
-                (problem.invoke(configurable, "./not-here", workspace) as String).startsWith(
-                    "Not on this computer:",
-                ),
-            )
-            assertTrue(
-                "An unset required variable explains itself",
-                problem.invoke(configurable, "\${OCWP_SURELY_UNSET_VARIABLE}", workspace) != null,
-            )
         }
     }
 
@@ -2299,7 +2322,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             var next = listOf(kit)
             configurable.chooseFiles = { descriptor, start ->
                 chooser = descriptor
-                starts += start
+                starts.add(start.toNioPath())
                 next
             }
             call("addKitFromChooser")
@@ -2310,7 +2333,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             val notes = virtual(Files.writeString(root.resolve("kits/notes.txt"), "x"))
             val descriptorFile = chooser!!
             for (path in listOf(kit, descriptor, archive)) {
-                assertTrue("$path", descriptorFile.isFileSelectable(virtual(path)))
+                assertTrue("$path", descriptorFile.isSelectable(virtual(path)))
                 descriptorFile.validateSelectedFiles(arrayOf(virtual(path)))
                 assertEquals(
                     "A ZIP is chosen as the file it is, not opened as a folder",
@@ -2468,7 +2491,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         val workspace = OpenCodeSettingsWorkspace(root.toString(), root)
         val chooser =
             SbxPathChooser(project, workspace) { _, start ->
-                assertEquals(before, start)
+                assertEquals(before, start.toNioPath())
                 listOf(after)
             }
         assertEquals(listOf("./after:ro"), chooser.hosts("./before:RO", multiple = false))
@@ -2503,7 +2526,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             var chooser: FileChooserDescriptor? = null
             configurable.chooseFiles = { descriptor, start ->
                 chooser = descriptor
-                starts += start
+                starts.add(start.toNioPath())
                 listOf(next)
             }
             val workdir = field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField")
@@ -2538,7 +2561,11 @@ class OpenCodeProjectSettingsConfigurableTest {
             val field = field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField")
             field.text = "./outside"
             configurable.chooseFiles = { descriptor, start ->
-                assertEquals("Never reopen the chooser outside the project", projectRoot, start)
+                assertEquals(
+                    "Never reopen the chooser outside the project",
+                    projectRoot,
+                    start.toNioPath(),
+                )
                 val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(outside)!!
                 assertThrows(ConfigurationException::class.java) {
                     descriptor.validateSelectedFiles(arrayOf(file))
@@ -2547,6 +2574,56 @@ class OpenCodeProjectSettingsConfigurableTest {
             }
             call("browseWorkingDirectory")
             assertEquals("Cancelling keeps the pending text", "./outside", field.text)
+        }
+    }
+
+    @Test
+    fun browsingMissingPathsFallsBackToTheProjectWithoutApplyingAnything() {
+        val root = temp.root.toPath().toRealPath()
+        val workspace = OpenCodeSettingsWorkspace(root.toString(), root)
+        ApplicationManager.getApplication().invokeAndWait {
+            val starts = mutableListOf<Path>()
+            val chooser =
+                SbxPathChooser(project, workspace) { _, start ->
+                    assertTrue(SwingUtilities.isEventDispatchThread())
+                    starts.add(start.toNioPath())
+                    emptyList()
+                }
+            assertTrue(chooser.hosts("./gone", false).isEmpty())
+            assertTrue(chooser.hosts("\${OCWP_SURELY_UNSET_VARIABLE}", false).isEmpty())
+            assertNull(chooser.kit("./missing"))
+            assertNull(chooser.workingDirectory("./gone"))
+            assertEquals(List(4) { root }, starts)
+        }
+    }
+
+    @Test
+    fun lateChooserResultsCannotOverwriteAResetOrNewerValueAndCancellationPropagates() {
+        val folder = temp.newFolder("next").toPath().toRealPath()
+        val app = ApplicationManager.getApplication()
+        app.invokeAndWait {
+            configurable.createComponent()
+            val workdir = field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField")
+            configurable.chooseFiles = { _, _ ->
+                workdir.text = "./newer"
+                listOf(folder)
+            }
+            call("browseWorkingDirectory")
+            assertEquals("./newer", workdir.text)
+            configurable.chooseFiles = { _, _ ->
+                configurable.reset()
+                listOf(folder)
+            }
+            call("addMountsFromChooser")
+            assertEquals(0, field<TableView<*>>("extraMountTable").rowCount)
+            val cancellation = com.intellij.openapi.progress.ProcessCanceledException()
+            configurable.chooseFiles = { _, _ -> throw cancellation }
+            val error =
+                assertThrows(java.lang.reflect.InvocationTargetException::class.java) {
+                    call("addKitFromChooser")
+                }
+            assertSame(cancellation, error.cause)
+            assertFalse(configurable.isModified())
         }
     }
 

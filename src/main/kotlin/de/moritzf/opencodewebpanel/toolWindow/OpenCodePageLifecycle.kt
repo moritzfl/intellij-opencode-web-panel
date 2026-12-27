@@ -55,6 +55,26 @@ internal class OpenCodePageLifecycle(
         private set
 
     private var lastPromptRoute: OpenCodeServerProtocol.PromptRoute? = null
+    private var checkedDocument = -1L
+
+    enum class SessionUpdate {
+        STALE,
+        CHANGED_ONLY,
+        REFRESH,
+    }
+
+    /**
+     * The SPA may normalize the URL while onLoadEnd is waiting for the EDT. The first current
+     * address after load must recheck the session and install its listeners in this document, even
+     * if the session ID is unchanged or was resolved before the page finished loading.
+     */
+    @Synchronized
+    fun sessionUpdate(revision: Long): SessionUpdate {
+        if (revision != browserRevision) return SessionUpdate.STALE
+        if (!loadSucceeded || checkedDocument == documentRevision) return SessionUpdate.CHANGED_ONLY
+        checkedDocument = documentRevision
+        return SessionUpdate.REFRESH
+    }
 
     // A Location is shared by every route in the document. A reload or a new serve on the same
     // port must not inherit the previous check, even if its HTTP response is still pending.
@@ -166,11 +186,16 @@ internal class OpenCodePageLifecycle(
         }
     }
 
-    fun visible() {
+    /** A CEF navigation or renderer exit can race an EDT load completion, even at the same URL. */
+    @Synchronized
+    fun visible(revision: Long): Boolean {
+        if (revision != documentRevision) return false
+        if (loadSucceeded) return true
         painted = true
         loadSucceeded = true
         gaveUp = false
         dismissOpening()
+        return true
     }
 
     /** SPA address changes hide the strip but are not proof of a loaded/healthy renderer. */

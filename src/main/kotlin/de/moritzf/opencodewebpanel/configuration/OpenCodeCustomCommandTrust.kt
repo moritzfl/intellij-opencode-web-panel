@@ -199,7 +199,7 @@ internal object OpenCodeCustomCommandSource {
         .map { path -> sha256(path.replace(File.separatorChar, '/')) }
         .getOrNull()
 
-    private fun markdownText(name: String, origin: OpenCodeCommandOrigin): String? {
+    private fun markdownFile(name: String, origin: OpenCodeCommandOrigin): Path? {
         val sourcePath = origin.path
         if (!validName(name) || !sourcePath.endsWith("$name.md")) return null
         // Check the whole path, including .opencode, command(s), and each nested directory.
@@ -209,6 +209,10 @@ internal object OpenCodeCustomCommandSource {
                 !Files.isRegularFile(real, LinkOption.NOFOLLOW_LINKS)
         )
             return null
+        return real
+    }
+
+    private fun markdownText(real: Path): String? {
         val bytes =
             runCatching {
                 Files.newInputStream(real, LinkOption.NOFOLLOW_LINKS).use { stream ->
@@ -222,17 +226,21 @@ internal object OpenCodeCustomCommandSource {
             ?.takeIf { it.isNotBlank() && '\u0000' !in it }
     }
 
-    /** Menu updates only need to verify the already parsed revision and reread its sidecar. */
+    /** Check placement before reading and hashing a potentially large, inapplicable prompt. */
     fun markdownPresentation(
         preview: OpenCodeCustomCommandPreview,
+        contexts: Set<String>?,
     ): OpenCodeCustomCommandPresentation? {
-        val source = markdownText(preview.name, preview.origin) ?: return null
+        val file = markdownFile(preview.name, preview.origin) ?: return null
+        val presentation = readPresentation(preview.origin.presentationPath)
+        if (contexts != null && contexts.none(presentation::visibleIn)) return null
+        val source = markdownText(file) ?: return null
         if (fingerprint(preview.origin, source) != preview.fingerprint) return null
-        return readPresentation(preview.origin.presentationPath)
+        return presentation
     }
 
     fun readMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
-        val source = markdownText(name, origin) ?: return null
+        val source = markdownText(markdownFile(name, origin) ?: return null) ?: return null
         val markdown = OpenCodeCommandMarkdown.parse(source) ?: return null
         return definition(
             name,

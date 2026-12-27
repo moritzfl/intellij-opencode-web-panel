@@ -18,6 +18,8 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import javax.swing.JButton
 import javax.swing.JPanel
 import org.junit.Assert.*
 import org.junit.ClassRule
@@ -236,6 +238,108 @@ class OpenCodePanelControllerTest {
     }
 
     @Test
+    fun repeatedRendererExitsStopAtRetryAndIgnoreStaleCallbacks() {
+        val first = TestPanel()
+        val second = TestPanel()
+        val retry = TestPanel()
+        val recovered = TestPanel()
+        val candidates = ArrayDeque(listOf(first, second, retry, recovered))
+        lateinit var controller: OpenCodePanelController
+        onEdt {
+            controller =
+                OpenCodePanelController(ProjectManager.getInstance().defaultProject) {
+                    candidates.removeFirst()
+                }
+            controller.ensurePanel()
+            controller.rendererTerminated(first)
+            controller.rendererTerminated(first)
+            assertTrue(controller.isCurrent(first))
+            assertEquals(2, candidates.size)
+        }
+        second.ready.complete(Unit)
+        onEdt {
+            controller.rendererTerminated(first)
+            assertTrue(controller.isCurrent(second))
+            controller.rendererTerminated(second)
+            assertEquals(1, second.disposals)
+            assertEquals(2, candidates.size)
+            assertNull(OpenCodeDirectPromptService.getInstance(controller.project).captureTarget())
+            (controller.preferredFocus() as JButton).doClick(0)
+        }
+        retry.ready.complete(Unit)
+        onEdt {
+            assertTrue(controller.isCurrent(retry))
+            controller.rendererTerminated(retry)
+            assertTrue(candidates.isEmpty())
+        }
+        recovered.ready.complete(Unit)
+        onEdt {
+            assertTrue(controller.isCurrent(recovered))
+            Disposer.dispose(controller)
+            controller.rendererTerminated(recovered)
+            assertEquals(1, recovered.disposals)
+        }
+    }
+
+    @Test
+    fun browserRecoveryLimitSurvivesReplacementAndExpiresAtTenSeconds() {
+        val first = TestPanel()
+        val second = TestPanel()
+        val candidates = ArrayDeque(listOf(first, second))
+        lateinit var controller: OpenCodePanelController
+        onEdt {
+            controller =
+                OpenCodePanelController(ProjectManager.getInstance().defaultProject) {
+                    candidates.removeFirst()
+                }
+            controller.ensurePanel()
+            assertTrue(controller.beginBrowserRecovery(first, 0))
+            controller.replacePanel()
+            assertFalse(controller.beginBrowserRecovery(first, TimeUnit.SECONDS.toNanos(11)))
+        }
+        second.ready.complete(Unit)
+        onEdt {
+            val expires = TimeUnit.SECONDS.toNanos(10)
+            assertFalse(controller.beginBrowserRecovery(second, expires - 1))
+            assertFalse(controller.beginBrowserRecovery(first, expires))
+            assertTrue(controller.beginBrowserRecovery(second, expires))
+            Disposer.dispose(controller)
+        }
+    }
+
+    @Test
+    fun failedSuccessorKeepsLivePanelButOffersRetryWhenBothRenderersDied() {
+        val first = TestPanel()
+        val failed = TestPanel()
+        val next = TestPanel()
+        val candidates = ArrayDeque(listOf(first, failed, next))
+        lateinit var controller: OpenCodePanelController
+        onEdt {
+            controller =
+                OpenCodePanelController(ProjectManager.getInstance().defaultProject) {
+                    candidates.removeFirst()
+                }
+            controller.ensurePanel()
+            controller.replacePanel()
+            controller.rendererTerminated(failed)
+            assertTrue(controller.isCurrent(first))
+            assertEquals(0, first.disposals)
+            assertEquals(1, failed.disposals)
+            controller.replacePanel()
+            controller.rendererTerminated(first)
+        }
+        failed.ready.complete(Unit)
+        next.ready.completeExceptionally(IllegalStateException("renderer creation failed"))
+        onEdt {
+            assertEquals(1, failed.disposals)
+            assertEquals(1, next.disposals)
+            assertEquals(1, first.disposals)
+            assertEquals("Retry", (controller.preferredFocus() as JButton).text)
+            Disposer.dispose(controller)
+        }
+    }
+
+    @Test
     fun disposalReleasesPendingBrowserOnceDespiteLateAcknowledgement() {
         val first = TestPanel()
         val next = TestPanel()
@@ -260,9 +364,12 @@ class OpenCodePanelControllerTest {
     @Test
     fun failureCardCanRecoverWithoutReplacingItsHostContainer() {
         val first = TestPanel()
+        val failed = TestPanel()
         val next = TestPanel()
-        val candidates = ArrayDeque(listOf(first, next))
+        val stale = TestPanel()
+        val candidates = ArrayDeque(listOf(first, failed, next, stale))
         lateinit var controller: OpenCodePanelController
+        lateinit var retry: JButton
         onEdt {
             controller =
                 OpenCodePanelController(ProjectManager.getInstance().defaultProject) {
@@ -272,12 +379,22 @@ class OpenCodePanelControllerTest {
             controller.showFailure()
             assertEquals(1, first.disposals)
             assertFalse(controller.component.getComponent(0) === first.component)
-            val retry = controller.preferredFocus() as javax.swing.JButton
+            retry = controller.preferredFocus() as JButton
             assertEquals("Retry", retry.text)
             retry.doClick(0)
+            assertFalse(retry.isEnabled)
+        }
+        failed.ready.completeExceptionally(IllegalStateException("renderer creation failed"))
+        onEdt {
+            assertSame(retry, controller.preferredFocus())
+            assertTrue(retry.isEnabled)
+            retry.doClick(0)
+            assertFalse(retry.isEnabled)
         }
         next.ready.complete(Unit)
         onEdt {
+            retry.doClick(0)
+            assertEquals(listOf(stale), candidates.toList())
             assertSame(next.component, controller.component.getComponent(0))
             assertSame(next.preferredFocus, controller.preferredFocus())
             Disposer.dispose(controller)

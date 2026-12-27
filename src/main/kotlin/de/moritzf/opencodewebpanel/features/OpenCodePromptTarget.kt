@@ -1,15 +1,37 @@
 package de.moritzf.opencodewebpanel.features
 
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import java.nio.file.Files
 import java.nio.file.Path
+
+/** Recheck the saved runtime and live path before a worker acts on the project's behalf. */
+internal fun Project.isCurrentOpenCodeWorkspace(
+    backend: OpenCodeServerBackend,
+    connection: OpenCodeServerConnection,
+    directory: String,
+): Boolean =
+    !isDisposed &&
+        (backend !is OpenCodeSharedServiceBackend || backend.verified(this)) &&
+        backend === OpenCodeServerBackendRegistry.getInstance().backendFor(this) &&
+        OpenCodeHostPaths.connectedWorkspace(
+                backend.backendId,
+                connection,
+                openCodeWorkspaceDirectory(),
+            )
+            ?.serverDirectory == directory &&
+        !isDisposed &&
+        TrustedProjects.isProjectTrusted(this) &&
+        connection == backend.getConnection()
 
 /** Resolve the project root and any sandbox working directory on the action's background thread. */
 internal fun OpenCodePromptTargetSnapshot.workingDirectory(project: Project): String? =

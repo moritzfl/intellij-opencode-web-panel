@@ -10,7 +10,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryMessage
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
-import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
@@ -20,11 +19,13 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionSummary
 import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResume
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 internal class OpenCodeRecoveryContext(
     val server: OpenCodeServerConnection,
     val directory: String,
     val claimKey: String,
+    val trustRevision: Long,
 ) {
     val authHeader = OpenCodeServerProtocol.buildBasicAuthHeader(server.password)
 }
@@ -151,13 +152,7 @@ internal constructor(
         isDisposed = { project.isDisposed || panelDisposed() },
         connection = serverManager::getConnection,
         workspaceCurrent = { context ->
-            serverManager === OpenCodeServerBackendRegistry.getInstance().backendFor(project) &&
-                OpenCodeHostPaths.connectedWorkspace(
-                        serverManager.backendId,
-                        context.server,
-                        project.openCodeWorkspaceDirectory(),
-                    )
-                    ?.serverDirectory == context.directory
+            project.isCurrentOpenCodeWorkspace(serverManager, context.server, context.directory)
         },
         fetchRecentSessions = { context, maxAgeMillis, limit ->
             OpenCodeServerProtocol.fetchRecentSessionsResult(
@@ -224,6 +219,13 @@ internal constructor(
     }
 
     @Volatile private var lastSuspendResume: OpenCodeSuspendResume? = null
+    private val trustRevision = AtomicLong()
+
+    /** A grant during a suspended poll must not revive work started before Safe Mode. */
+    fun revokeTrust() {
+        trustRevision.incrementAndGet()
+        lastSuspendResume = null
+    }
 
     /** Safe after every page load; only one valid pass runs per server generation and project. */
     fun checkAndContinue() = startRecovery(null)
@@ -232,6 +234,7 @@ internal constructor(
     fun onResumedFromSuspend(wake: OpenCodeSuspendResume) = startRecovery(wake)
 
     private fun startRecovery(wake: OpenCodeSuspendResume?) {
+        val revision = trustRevision.get()
         if (isDisposed() || !enabled()) return
         val server = connection() ?: return
         if (
@@ -250,11 +253,18 @@ internal constructor(
 
         executeAsync {
             // Page loads arrive on the EDT. Resolve the saved directory and host links here.
-            if (isDisposed() || !enabled() || connection() != server) return@executeAsync
+            if (
+                revision != trustRevision.get() ||
+                    isDisposed() ||
+                    !enabled() ||
+                    connection() != server
+            )
+                return@executeAsync
             val directory = projectDirectory() ?: return@executeAsync
             val key =
                 OpenCodeHostPaths.serverDirectoryKey(backendId, directory) ?: return@executeAsync
-            val context = OpenCodeRecoveryContext(server, directory, "$backendId\u0000$key")
+            val context =
+                OpenCodeRecoveryContext(server, directory, "$backendId\u0000$key", revision)
             if (!claims.reserve(context.claimKey, token)) return@executeAsync
             var completed = false
             try {
@@ -414,7 +424,13 @@ internal constructor(
     }
 
     private fun stillEligible(context: OpenCodeRecoveryContext): Boolean {
-        if (isDisposed() || !enabled() || connection() != context.server) return false
+        if (
+            context.trustRevision != trustRevision.get() ||
+                isDisposed() ||
+                !enabled() ||
+                connection() != context.server
+        )
+            return false
         return OpenCodeHostPaths.sameServerDirectory(
             backendId,
             projectDirectory(),

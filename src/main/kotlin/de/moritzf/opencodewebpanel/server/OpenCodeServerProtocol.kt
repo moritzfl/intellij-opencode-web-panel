@@ -894,6 +894,8 @@ internal object OpenCodeServerProtocol {
         val kind: String = "",
         val sessionID: String = "",
         val requestID: String = "",
+        /** Only a hint for action visibility. Review and reply each load the live request. */
+        val canReviewPermission: Boolean = false,
     )
 
     /**
@@ -915,8 +917,8 @@ internal object OpenCodeServerProtocol {
 
     fun isPermissionNotification(payload: SystemNotificationPayload): Boolean {
         return payload.kind == "permission" &&
-            isOpenCodeRecordId(payload.sessionID) &&
-            isOpenCodeRecordId(payload.requestID)
+            isSessionId(payload.sessionID) &&
+            isPermissionId(payload.requestID)
     }
 
     /**

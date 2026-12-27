@@ -16,7 +16,6 @@ internal data class OpenCodeResolvedKeybinds(val newLayout: List<String>, val cl
 /** Solid uses path routes and the mirrored bare settings.v3 keymap on both layouts. */
 internal object OpenCodeSolidShortcutScripts : OpenCodeShortcutScripts {
     override val autoAcceptPreviewMillis = 500
-    override val verifyOwnedAutoAcceptSession = false
 
     override fun isAvailable(
         command: OpenCodeBrowserCommand,

@@ -10,6 +10,7 @@ import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.ToolWindowManager
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
@@ -67,8 +68,37 @@ private fun AnActionEvent.draftWorkspace(): OpenCodeHostPaths.Workspace? {
         }
     if (target == OpenCodeChatInputService.Unavailable) return null
     val hidden = (target as? OpenCodeChatInputService.Target)?.sandboxShadowedRoots.orEmpty()
-    return project.openCodeDraftWorkspace(project.openCodeWorkspaceDirectory(), hidden)
+    return menuWorkspace(project.openCodeWorkspaceDirectory(), hidden)
 }
+
+private val MENU_WORKSPACE = Key.create<MenuWorkspace>("OpenCodeWebPanel.workspace")
+
+private class MenuWorkspace(val project: Project, val selected: String, val hidden: List<Path>) {
+    val value = project.openCodeDraftWorkspace(selected, hidden)
+}
+
+/**
+ * Share one physical root and YAML read within an IDE update, including negative results.
+ * Invocations and dispatch use fresh disk checks even for edits with an unchanged timestamp.
+ */
+private fun AnActionEvent.menuWorkspace(
+    selected: String?,
+    hidden: List<Path>,
+): OpenCodeHostPaths.Workspace? {
+    val project = project ?: return null
+    if (selected == null) return null
+    val snapshot =
+        updateSession.sharedData(MENU_WORKSPACE) { MenuWorkspace(project, selected, hidden) }
+    if (snapshot.project !== project || snapshot.selected != selected) return null
+    return if (snapshot.hidden == hidden) snapshot.value
+    else project.openCodeDraftWorkspace(selected, hidden)
+}
+
+internal fun AnActionEvent.promptMenuWorkspace(
+    target: OpenCodePromptTargetSnapshot,
+): OpenCodeHostPaths.Workspace? =
+    menuWorkspace(project?.openCodeWorkspaceDirectory(), target.connection.sandboxShadowedRoots)
+        ?.takeIf { it.matches(target.backendId, target.connection) }
 
 /** Even a cold draft cannot follow a link away from the project's existing backend. */
 internal fun Project.openCodeDraftWorkspace(
@@ -227,16 +257,16 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
     }
 
     private fun isApplicable(e: AnActionEvent): Boolean {
-        val project = e.project ?: return false
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return false
         val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return false
         val file = e.openCodeEditorFile(editor) ?: return false
         if (file.isOpenCodeDiagnosticFile(editor.document, text)) return false
         val target = e.promptMenuTarget() ?: return false
+        val workspace = e.promptMenuWorkspace(target) ?: return false
         return OpenCodeProjectFile.capture(
             File(file.path),
-            target.workingDirectory(project) ?: return false,
-            target.connection.sandboxShadowedRoots,
+            workspace.directory.toString(),
+            workspace.shadowed,
         ) != null
     }
 

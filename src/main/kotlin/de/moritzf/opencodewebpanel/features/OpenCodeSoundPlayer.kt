@@ -9,9 +9,8 @@ import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.LineEvent
 
 /**
- * Plays bundled OpenCode notification sounds (WAV copies of the SPA's AAC assets) on a background
- * thread. JetBrains' JCEF ships without proprietary codecs, so OpenCode's own `.aac` cues never
- * decode in the embedded page; playing WAV via Java Sound sidesteps that.
+ * Solid's AAC cues cannot decode in JCEF without proprietary codecs. Play bundled WAV copies on a
+ * background thread. Rune already serves WAV and owns its own playback and mute rules.
  */
 internal object OpenCodeSoundPlayer {
     private const val DEBOUNCE_MILLIS = 400L

@@ -6,6 +6,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.testFramework.ApplicationRule
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerWaitResult
 import de.moritzf.opencodewebpanel.server.IntellijMcpTestRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
@@ -14,6 +15,9 @@ import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import java.io.BufferedReader
 import java.net.HttpURLConnection
 import java.net.URI
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -285,7 +289,7 @@ class IntellijMcpTransportLiveTest {
         initialRunning: Boolean? = null,
         afterRestore: (IntellijMcpTestRuntime) -> Unit = {},
         afterEntryRestore: (IntellijMcpTestRuntime) -> Unit = {},
-        test: (de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus) -> Unit,
+        test: (IntellijMcpServerStartupStatus) -> Unit,
     ) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val loader = mcpClassLoader()
@@ -379,4 +383,25 @@ class IntellijMcpTransportLiveTest {
             }
         }
     }
+}
+
+/** Reproduce copying the endpoint into a new config in the disposable CLI home. */
+internal fun IntellijMcpServerStartupStatus.configureFixtureHost(directory: Path, version: String) {
+    val setup = OpenCodeHostMcpSetup.load(this, directory, directory).forHostVersion(version)
+    if (version.startsWith("2.") && endpoint?.rawPath == "/sse") {
+        assertEquals(OpenCodeHostMcpEntryState.SSE_ONLY, setup.entry)
+        assertEquals(null, setup.endpoint)
+        assumeTrue("OpenCode 2.x requires Streamable HTTP", false)
+    }
+    assertEquals(OpenCodeHostMcpEntryState.MISSING, setup.entry)
+    val url = checkNotNull(setup.endpoint)
+    val idea = """{"idea":{"type":"remote","url":"$url"}}"""
+    val mcp = if (version.startsWith("2.")) """{"servers":$idea}""" else idea
+    val text = """{"${'$'}schema":"https://opencode.ai/config.json","mcp":$mcp}"""
+    val file = directory.resolve("opencode.jsonc")
+    Files.writeString(file, text, StandardOpenOption.CREATE_NEW)
+    val current = OpenCodeHostMcpSetup.load(this, directory, directory).forHostVersion(version)
+    assertEquals(OpenCodeHostMcpEntryState.CURRENT, current.entry)
+    assertEquals(url, current.endpoint)
+    assertEquals(text, Files.readString(file))
 }

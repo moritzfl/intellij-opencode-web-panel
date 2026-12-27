@@ -13,6 +13,7 @@ internal class OpenCodeLocalStorageBridge(
      * Null when the page-to-JVM callback channel could not be created; no sync is installed then.
      */
     private val syncCallback: () -> String?,
+    private val alertCallback: () -> String?,
 ) {
     fun restore(frameUrl: String?) {
         val connection = serverManager.getConnection() ?: return
@@ -37,7 +38,11 @@ internal class OpenCodeLocalStorageBridge(
         val serverUrl = connection.browserUrl
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl)) return
         val script =
-            OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(syncCallback()) ?: return
+            OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
+                syncCallback(),
+                connection,
+                alertCallback(),
+            ) ?: return
         if (!connection.sameProcess(serverManager.getConnection())) return
         browser.cefBrowser.executeJavaScript(
             script,

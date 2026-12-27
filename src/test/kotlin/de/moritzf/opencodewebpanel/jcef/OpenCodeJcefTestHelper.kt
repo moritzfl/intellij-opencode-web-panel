@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.jcef
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.jcef.JBCefApp
@@ -195,6 +196,26 @@ internal object OpenCodeJcefTestHelper {
         return browser
     }
 
+    /** Locate inline text in an assistant Markdown paragraph on Rune's accessibility mirror. */
+    fun runeMarkdownRange(text: String, message: String = "") =
+        """(() => {
+            const needle = ${JsonPrimitive(text)};
+            for (const p of document.querySelectorAll('[data-rune-a11y] p')) {
+              if (!p._a11yPath?.includes('-markdown/') || !p._a11yPath.includes(${JsonPrimitive(message)})) continue;
+              const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT);
+              while (walker.nextNode()) {
+                const node = walker.currentNode;
+                const start = node.data.indexOf(needle);
+                if (start < 0) continue;
+                const range = document.createRange();
+                range.setStart(node, start);
+                range.setEnd(node, start + needle.length);
+                return range;
+              }
+            }
+            return null;
+        })()"""
+
     /** A single physical click in this browser, even after Swing has taken keyboard focus. */
     fun clickElement(
         browser: JBCefBrowserBase,
@@ -223,6 +244,13 @@ internal object OpenCodeJcefTestHelper {
                           if (style.overflow === 'visible') continue;
                           const box = node.getBoundingClientRect();
                           if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+                        }
+                        // Rune's mirror can reuse coordinates while replacing a row or unfolding
+                        // its children. The canvas must own the press at the settled location.
+                        if (target.closest?.('[data-rune-a11y]') && target.matches('button')) {
+                          if (!document.elementFromPoint(x, y)?.matches('canvas[data-rune-canvas]')) return null;
+                          return { x, y, width: rect.width, height: rect.height, path: target._a11yPath,
+                            expanded: target.getAttribute('aria-expanded') };
                         }
                         return { x, y };
                     })())""",

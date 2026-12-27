@@ -1,9 +1,11 @@
 package de.moritzf.opencodewebpanel.browser.shared
 
+import com.intellij.util.text.SemVer
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.PERSISTED_STORAGE_KEY_FILTER_JS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.escapeJavaScript
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.intellij.lang.annotations.Language
 
 /**
@@ -26,14 +28,7 @@ internal abstract class OpenCodeStorageScripts {
     protected val SETTINGS_READER_JS =
         """
         $SETTINGS_KEYS_JS
-        const readSettingsJson = key => {
-          const raw = window.localStorage.getItem(key);
-          if (raw === null) return undefined;
-          try {
-            const parsed = JSON.parse(raw);
-            return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
-          } catch (_) { return null; }
-        };
+        $READ_SETTINGS_JSON_JS
         """
             .trimIndent()
 
@@ -176,6 +171,25 @@ internal abstract class OpenCodeStorageScripts {
     }
 
     companion object {
+        private val requestSounds = requireNotNull(SemVer.parseFromText("2.2.3"))
+        private val sessionMute = requireNotNull(SemVer.parseFromText("2.3.0"))
+        private val hiddenServers = requireNotNull(SemVer.parseFromText("2.4.4"))
+
+        @Language("JavaScript")
+        private val READ_SETTINGS_JSON_JS =
+            """
+            const readSettingsJson = (key, limit = Infinity) => {
+              const raw = window.localStorage.getItem(key);
+              if (raw === null) return undefined;
+              if (raw.length > limit) return null;
+              try {
+                const parsed = JSON.parse(raw);
+                return typeof parsed === 'string' ? JSON.parse(parsed) : parsed;
+              } catch (_) { return null; }
+            };
+            """
+                .trimIndent()
+
         @Language("JavaScript")
         private val SETTINGS_KEYS_JS =
             """
@@ -242,8 +256,118 @@ internal abstract class OpenCodeStorageScripts {
             return script.trimIndent()
         }
 
-        fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? {
+        /**
+         * Only the panel that owns this origin may use its tabs and mute list. Send a separate,
+         * transient report, never a new entry in the shared settings snapshot.
+         */
+        private fun alertReporter(connection: OpenCodeServerConnection, callback: String): String {
+            val cli = connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
+            val version = OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)
+            val rune = OpenCodeServerProtocol.isRuneWebUi(connection.version)
+            val requests = cli && version != null && version >= requestSounds
+            val mute = cli && version != null && version >= sessionMute
+            val hide = cli && version != null && version >= hiddenServers
+            val origin = escapeJavaScript(OpenCodeServerProtocol.buildOrigin(connection.browserUrl))
+            val project = escapeJavaScript(connection.projectID.orEmpty())
+            @Language("JavaScript")
+            val script =
+                """
+                const serverKey = ${if (rune) "'sidecar'" else "window.location.origin"};
+                const prefsKey = 'opencode.global.dat:session.preferences';
+                const tabsKey = 'opencode.window.browser.dat:tabs';
+                const serverStore = 'opencode.global.dat:server';
+                const watchesAlerts = key => key == null ||
+                  ($mute && (key === prefsKey || key === serverStore)) ||
+                  (${!rune} && (key === bareSettingsKey || ($cli && key === tabsKey)));
+                const needsAudio = ${!rune} && !document.createElement('audio').canPlayType('audio/aac');
+                $READ_SETTINGS_JSON_JS
+                // Solid groups registered loopback aliases by protocol and port. A project's
+                // ocwp-*.localhost origin stays separate. Rune stores the literal sidecar key.
+                const loopback = value => {
+                  if (!URL.canParse(value)) return;
+                  const url = new URL(value);
+                  if (['localhost','127.0.0.1','[::1]'].includes(url.hostname)) return url.protocol + url.port;
+                };
+                const ownEndpoint = ${!rune && mute} && loopback(serverKey);
+                const storedServerKey = entry => {
+                  // Both clients also read legacy strings and bare {url} records.
+                  const base = $rune ? (entry && Object.hasOwn(entry, 'http') ? entry.http : entry)
+                    : (entry?.type === 'http' ? entry.http : entry);
+                  const url = typeof entry === 'string' ? entry : base?.url;
+                  if (typeof url !== 'string' || !url.trim()) return;
+                  if (!$rune) return url;
+                  const address = url.trim();
+                  const normalized = /^https?:\/\//i.test(address)
+                    ? address.replace(/^https?/i, scheme => scheme.toLowerCase()) : 'http://' + address;
+                  return normalized.replace(/(?<!\/)\/+$/, '');
+                };
+                const serverScope = servers => {
+                  const aliases = new Set([serverKey]);
+                  if (ownEndpoint) aliases.add('sidecar');
+                  let hidden = false;
+                  for (const entry of Array.isArray(servers?.list) ? servers.list : []) {
+                    const url = storedServerKey(entry);
+                    if (!url) continue;
+                    if (ownEndpoint && loopback(url) === ownEndpoint) aliases.add(url);
+                    // Home falls back to its own server when every server is flagged hidden.
+                    if ($hide && servers.hidden?.[serverKey] === true && servers.hidden[url] !== true) hidden = true;
+                  }
+                  return { aliases, hidden };
+                };
+                let lastAlertReport;
+                const reportAlerts = key => {
+                  if (window.location.origin !== '$origin' || !watchesAlerts(key)) return;
+                  let report;
+                  try {
+                    const prefs = $mute && readSettingsJson(prefsKey, MAX_VALUE_CHARS);
+                    const servers = $mute && readSettingsJson(serverStore, MAX_VALUE_CHARS);
+                    const { aliases, hidden } = serverScope(servers);
+                    const muted = (prefs?.muted ?? []).flatMap(value => {
+                      if (typeof value !== 'string') return [];
+                      const [server, id, extra] = value.split('\u0000', 3);
+                      return aliases.has(server) && id && extra === undefined ? [id] : [];
+                    });
+                    const state = { muted, hidden };
+                    const settings = needsAudio && readSettingsJson(bareSettingsKey, MAX_VALUE_CHARS);
+                    if (needsAudio && prefs !== null && servers !== null && settings !== null) {
+                      const sounds = settings?.sounds ?? {};
+                      state.sounds = {};
+                      for (const kind of ['agent', 'permissions', 'errors', ...($requests ? ['questions'] : [])]) {
+                        const id = sounds[kind];
+                        if (typeof id === 'string' && id.length <= 64) state.sounds[kind] = id;
+                        state.sounds[kind + 'Enabled'] = sounds[kind + 'Enabled'] !== false;
+                      }
+                      if (${cli && !requests}) state.sounds.permissionsEnabled = false;
+                      if ($cli) {
+                        state.open = (readSettingsJson(tabsKey, MAX_VALUE_CHARS) ?? []).flatMap(tab =>
+                          tab?.type === 'session' && tab.server === serverKey
+                            ? [tab.sessionId, tab.routeSessionId].filter(id => typeof id === 'string') : []);
+                        const permissions = settings?.permissions;
+                        const override = permissions?.autoApproveProjects?.['local\u0000$project'];
+                        state.auto = typeof override === 'boolean' ? override : permissions?.autoApprove === true;
+                      }
+                    }
+                    report = JSON.stringify(state);
+                    if (report.length > MAX_VALUE_CHARS) report = '{}';
+                  } catch (_) { report = '{}'; }
+                  if (report === lastAlertReport) return;
+                  lastAlertReport = report;
+                  $callback;
+                };
+                """
+            return script.trimIndent()
+        }
+
+        fun buildSyncOpenCodeLocalStorageScript(
+            openStorageCallback: String?,
+            connection: OpenCodeServerConnection? = null,
+            alertCallback: String? = null,
+        ): String? {
             if (openStorageCallback == null) return null
+            val alerts =
+                if (connection != null && alertCallback != null)
+                    alertReporter(connection, alertCallback)
+                else "const reportAlerts = () => {};"
             @Language("JavaScript")
             val script =
                 """
@@ -251,6 +375,11 @@ internal abstract class OpenCodeStorageScripts {
                   $STORAGE_MIRROR_JS
                   // Bound each mirrored value so a single oversized entry cannot bloat the IDE store.
                   const MAX_VALUE_CHARS = 131072;
+                  $alerts
+                  // Registration can complete after the first injection. Keep the one storage
+                  // observer, but replace its reporter with the newly scoped project and callback.
+                  window.__opencodeIntellijReportAlerts = reportAlerts;
+                  reportAlerts();
                   const snapshot = () => {
                     const entries = {};
                     for (let index = 0; index < window.localStorage.length; index += 1) {
@@ -273,6 +402,7 @@ internal abstract class OpenCodeStorageScripts {
                     return;
                   }
                   window.__opencodeIntellijLocalStorageSyncInstalled = true;
+                  window.addEventListener('storage', event => window.__opencodeIntellijReportAlerts(event.key));
                   let pending;
                   let flushing = false;
                   const queueSend = () => {
@@ -306,7 +436,11 @@ internal abstract class OpenCodeStorageScripts {
                     Storage.prototype[method] = function(key) {
                       const result = previous.apply(this, arguments);
                       try {
-                        if (this === window.localStorage && (method === 'clear' || shouldPersistKey(String(key)))) queueSend();
+                        if (this === window.localStorage) {
+                          const changed = method === 'clear' ? null : String(key);
+                          if (changed === null || shouldPersistKey(changed)) queueSend();
+                          window.__opencodeIntellijReportAlerts(changed);
+                        }
                       } catch (_) {}
                       return result;
                     };

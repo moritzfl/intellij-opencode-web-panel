@@ -9,6 +9,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -16,7 +17,7 @@ import java.nio.file.Path
 internal class SbxPathChooser(
     private val project: Project,
     private val workspace: OpenCodeSettingsWorkspace,
-    private val choose: (FileChooserDescriptor, Path?) -> List<Path>,
+    private val choose: (FileChooserDescriptor, VirtualFile) -> List<Path>,
 ) {
     private val root = workspace.root
     private val directory = root.toString()
@@ -26,6 +27,16 @@ internal class SbxPathChooser(
             workspace.checkCurrent()
             action()
         }
+
+    /**
+     * Refresh outside the EDT and any read action. A missing selection falls back to the project.
+     */
+    private fun initialFile(path: Path): VirtualFile {
+        val fs = LocalFileSystem.getInstance()
+        return fs.refreshAndFindFileByNioFile(path)
+            ?: (if (path != root) fs.refreshAndFindFileByNioFile(root) else null)
+            ?: throw ConfigurationException("Cannot open the OpenCode directory: $root")
+    }
 
     private fun portablePath(path: Path): String {
         val value =
@@ -42,19 +53,14 @@ internal class SbxPathChooser(
     fun hosts(current: String, multiple: Boolean): List<String> {
         val host = SbxCli.withoutReadOnlySuffix(current)
         val start = checked {
-            if (host.isBlank()) root
-            else
-                runCatching {
-                        Path.of(
-                            SbxCli.resolveExtraMounts(
-                                    listOf(SbxExtraMount(host, "", false)),
-                                    directory,
-                                )
-                                .single()
-                                .hostPath,
-                        )
-                    }
-                    .getOrDefault(root)
+            val path =
+                try {
+                    if (host.isBlank()) root else resolveHostPath(host, directory)
+                } catch (_: IllegalArgumentException) {
+                    // An invalid variable or path in the cell should still be replaceable.
+                    root
+                }
+            initialFile(path)
         }
         val descriptor =
             FileChooserDescriptor(true, true, true, true, false, multiple)
@@ -76,27 +82,25 @@ internal class SbxPathChooser(
 
     fun kit(current: String): String? {
         val start = checked {
-            SbxCli.localKitPath(current, directory)?.takeIf { current.isNotBlank() }
-                ?: SbxLaunchSpec.projectControlDir(directory).takeIf { Files.isDirectory(it) }
-                ?: root
+            val path =
+                SbxCli.localKitPath(current, directory)?.takeIf { current.isNotBlank() }
+                    ?: SbxLaunchSpec.projectControlDir(directory).takeIf { Files.isDirectory(it) }
+                    ?: root
+            initialFile(path)
         }
         val descriptor =
             object : FileChooserDescriptor(true, true, true, true, false, false) {
                     override fun validateSelectedFiles(files: Array<VirtualFile>) {
-                        for (file in files) {
-                            val usable =
-                                if (file.isDirectory)
-                                    SbxCli.KIT_SPEC_NAMES.any {
-                                        file.findChild(it)?.isDirectory == false
-                                    }
-                                else
-                                    file.name in SbxCli.KIT_SPEC_NAMES ||
-                                        SbxCli.isKitArchive(file.toNioPath())
-                            if (!usable)
-                                throw ConfigurationException(
-                                    "${file.name} is not a kit. Choose a kit folder, its spec.yaml or " +
-                                        "spec.yml, or a kit ZIP file.",
-                                )
+                        val paths = files.map { it.toNioPath() }
+                        checked {
+                            for (path in paths) {
+                                val kit = SbxCli.kitPathForChosenFile(path)
+                                if (SbxCli.localKitProblem(kit.toString(), directory) != null)
+                                    throw ConfigurationException(
+                                        "${path.fileName} is not a kit. Choose a kit folder, its spec.yaml or " +
+                                            "spec.yml, or a kit ZIP file.",
+                                    )
+                            }
                         }
                     }
                 }
@@ -117,9 +121,12 @@ internal class SbxPathChooser(
     }
 
     fun workingDirectory(current: String): String? {
-        val start = checked {
-            runCatching { OpenCodeHostPaths.workingDirectory(root, current) }.getOrNull()
-        }
+        val (folder, start) =
+            checked {
+                val folder = initialFile(root)
+                val path = workingDirectoryOrNull(current)
+                folder to if (path == null || path == root) folder else initialFile(path)
+            }
         val descriptor =
             object : FileChooserDescriptor(false, true, false, false, false, false) {
                     override fun validateSelectedFiles(files: Array<VirtualFile>) {
@@ -134,23 +141,27 @@ internal class SbxPathChooser(
                 )
                 .withShowHiddenFiles(true)
                 .apply { isForcedToUseIdeaFileChooser = true }
-        val folder =
-            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(root)
-                ?: throw ConfigurationException("Cannot open the OpenCode directory: $root")
         descriptor.withRoots(folder).withTreeRootVisible(true)
-        val chosen = choose(descriptor, start ?: root).firstOrNull() ?: return null
+        val chosen = choose(descriptor, start).firstOrNull() ?: return null
         return checked {
             val relative = relativeDirectory(chosen)
             // Even setting the same text sends a remove/insert pair to the approval listener.
             if (
-                start != null &&
-                    chosen.toRealPath() == start &&
-                    Path.of(current).normalize() == Path.of(relative).normalize()
+                OpenCodeHostPaths.relativeWorkingDirectory(current)?.normalize() ==
+                    Path.of(relative).normalize() &&
+                    workingDirectoryOrNull(current) == chosen.toRealPath()
             )
                 null
             else relative
         }
     }
+
+    private fun workingDirectoryOrNull(relative: String): Path? =
+        try {
+            OpenCodeHostPaths.workingDirectory(root, relative)
+        } catch (_: IOException) {
+            null
+        }
 
     private fun relativeDirectory(chosen: Path): String {
         val relative = SbxCli.portableHostPath(chosen.toString(), directory, home = "")
@@ -158,12 +169,16 @@ internal class SbxPathChooser(
             relative.startsWith("./") &&
                 '\n' !in relative &&
                 '\r' !in relative &&
-                runCatching {
-                        OpenCodeHostPaths.workingDirectory(root, relative) == chosen.toRealPath()
-                    }
-                    .getOrDefault(false)
+                workingDirectoryOrNull(relative) == chosen.toRealPath()
         )
             return relative
         throw ConfigurationException("Choose an existing folder inside $directory.")
     }
 }
+
+internal fun resolveHostPath(host: String, directory: String): Path =
+    Path.of(
+        SbxCli.resolveExtraMounts(listOf(SbxExtraMount(host, "", false)), directory)
+            .single()
+            .hostPath,
+    )

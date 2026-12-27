@@ -25,7 +25,7 @@ import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.CollectionComboBoxModel
 import com.intellij.ui.ColorUtil
 import com.intellij.ui.DocumentAdapter
@@ -86,7 +86,6 @@ import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import java.awt.event.HierarchyEvent
 import java.awt.event.ItemEvent
-import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletionStage
@@ -304,7 +303,7 @@ private constructor(
     private val sbxIntellijMcpCompatibilityHint =
         JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     /** Tests replace these: they cannot show a chooser or a dialog. */
-    internal var chooseFiles: (FileChooserDescriptor, Path?) -> List<Path> = ::chooseWithIde
+    internal var chooseFiles: (FileChooserDescriptor, VirtualFile) -> List<Path> = ::chooseWithIde
     internal var editKitSpec: (SbxKitSpecFile) -> Boolean = { spec ->
         panel?.let { SbxKitSpecDialog(it, spec).showAndGet() } ?: false
     }
@@ -363,10 +362,7 @@ private constructor(
             },
         )
     /** Marks host paths a start would skip, so a typo is visible before the sandbox starts. */
-    private val hostPathChecks = SbxPathChecks { text, workspace ->
-        val problem = hostPathProblem(text, workspace)
-        SbxPathState(problem, file = problem == null && hostPathIsFile(text, workspace))
-    }
+    private val hostPathChecks = SbxPathChecks(::hostPathState)
     private val hostPathRenderer =
         SbxPathCellRenderer(
             state = { text, table -> hostPathChecks.state(text, loadedSpec?.directory, table) },
@@ -397,31 +393,6 @@ private constructor(
                 }
             },
         )
-
-    private fun hostPathIsFile(raw: String, workspace: String): Boolean = runCatching {
-        val text = SbxCli.withoutReadOnlySuffix(raw)
-        val host =
-            SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
-                .single()
-                .hostPath
-        Files.isRegularFile(Path.of(host))
-    }
-        .getOrDefault(false)
-
-    private fun hostPathProblem(raw: String?, workspace: String): String? {
-        val text = SbxCli.withoutReadOnlySuffix(raw.orEmpty())
-        if (text.isEmpty()) return null
-        val host = runCatching {
-            SbxCli.resolveExtraMounts(listOf(SbxExtraMount(text, "", false)), workspace)
-                .single()
-                .hostPath
-        }
-            .getOrElse {
-                return it.message ?: "Cannot resolve this host path."
-            }
-        val exists = runCatching { Files.exists(Path.of(host)) }.getOrDefault(false)
-        return if (exists) null else "Not on this computer: $host. A start skips this mount."
-    }
 
     private val extraMountTable =
         TableView<ExtraMountRow>(extraMountTableModel).apply {
@@ -989,8 +960,6 @@ private constructor(
 
     override fun reset() {
         savedValues = OpenCodeProjectSettingsValues.saved(project)
-        hostPathChecks.clear()
-        kitChecks.clear()
         hydrating = true
         try {
             when (savedValues.directoryMode) {
@@ -1014,6 +983,8 @@ private constructor(
 
     override fun disposeUIResources() {
         customCommands.dispose()
+        hostPathChecks.clear()
+        kitChecks.clear()
         setupCheckSequence++
         setupCheckRunning = false
         observedLiveSettings = null
@@ -1358,6 +1329,8 @@ private constructor(
         // Another spelling of the same folder must not discard unsaved form edits.
         if (keepSameFolder && destination != null && destination.directory == loadedSpec?.directory)
             return
+        hostPathChecks.clear()
+        kitChecks.clear()
         loadedSpec = destination
         loadSpecIntoUi(destination?.spec)
         showSpecStatus(destination?.inspection ?: SbxLaunchSpecInspection.Missing)
@@ -1526,14 +1499,18 @@ private constructor(
             )
             return null
         }
+        val snapshot = loadedSpec
+        fun current() =
+            panel === parent &&
+                !project.isDisposed &&
+                loadedSpec === snapshot &&
+                formWorkspace() == workspace
         return try {
-            val result = action(workspace)
-            result.takeIf {
-                panel === parent && !project.isDisposed && formWorkspace() == workspace
-            }
+            action(workspace).takeIf { current() }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
+            if (!current()) return null
             Messages.showWarningDialog(
                 parent,
                 error.message ?: "Check the selected path and try again.",
@@ -1543,14 +1520,13 @@ private constructor(
         }
     }
 
-    private fun chooseWithIde(descriptor: FileChooserDescriptor, startAt: Path?): List<Path> {
-        // Looking the start folder up also shows the chooser what was just written to disk.
-        val start = startAt?.let {
-            runCatching { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it) }
-                .getOrNull()
-        }
-        return FileChooser.chooseFiles(descriptor, panel, project, start).mapNotNull {
-            runCatching { it.toNioPath() }.getOrNull()
+    private fun chooseWithIde(descriptor: FileChooserDescriptor, start: VirtualFile): List<Path> {
+        val parent = panel ?: return emptyList()
+        if (project.isDisposed) return emptyList()
+        return FileChooser.chooseFiles(descriptor, parent, project, start).map {
+            if (!it.isInLocalFileSystem)
+                throw ConfigurationException("Choose a local file or folder.")
+            it.toNioPath()
         }
     }
 
@@ -1625,7 +1601,11 @@ private constructor(
     }
 
     private fun browseWorkingDirectory() {
-        val relative = withWorkspace { chooser(it).workingDirectory(workingDirectory()) } ?: return
+        val relative =
+            withWorkspace {
+                val before = workingDirectory()
+                chooser(it).workingDirectory(before)?.takeIf { before == workingDirectory() }
+            } ?: return
         if (relative != workingDirectory()) sbxWorkingDirectoryField.text = relative
     }
 

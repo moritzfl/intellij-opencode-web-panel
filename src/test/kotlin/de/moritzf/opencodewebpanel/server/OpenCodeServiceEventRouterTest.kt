@@ -145,6 +145,52 @@ class OpenCodeServiceEventRouterTest {
     }
 
     @Test
+    fun archivingAndRestoringInvalidateVisibleSessionsEvenWithoutALocationOrCachedOwner() {
+        val received = mutableListOf<String>()
+        val listener =
+            object : OpenCodeGlobalEventListener {
+                override fun sessionInvalidated(backendId: String, sessionID: String) {
+                    received.add("invalidate:$backendId:$sessionID")
+                }
+
+                override fun eventReceived(event: OpenCodeGlobalEvent) {
+                    received.add("${event.type}:${event.backendId}")
+                }
+            }
+        val router =
+            OpenCodeServiceEventRouter(
+                { mapOf("/one" to "a", "/two" to "b") },
+                { error("Invalidation must not depend on a session lookup") },
+                { listener },
+            )
+        fun emit(type: String, extra: String = "") {
+            OpenCodeGlobalEventStream.parseCliEvent(
+                    """{"id":"evt_a","type":"$type","data":{"sessionID":"ses_1"}$extra}""",
+                    null,
+                    router::resolveLocation,
+                ) {
+                    router.sessionInvalidated("service", it)
+                }
+                ?.let(router::eventReceived)
+        }
+        emit("session.created", ""","location":{"directory":"/one"}""")
+        emit("session.archived")
+        emit("session.unarchived")
+        emit("session.archived", ""","location":null""")
+        emit("session.unarchived", ""","location":{"directory":"/other"}""")
+        val invalidate = listOf("invalidate:a:ses_1", "invalidate:b:ses_1")
+        assertEquals(
+            listOf("session.created:a") +
+                invalidate +
+                "session.archived:a" +
+                invalidate +
+                invalidate +
+                invalidate,
+            received,
+        )
+    }
+
+    @Test
     fun malformedMovesAndDeletionsRetireTheCachedOwnerWithoutRoutingToEitherProject() {
         var current = "/one"
         val received = mutableListOf<String>()

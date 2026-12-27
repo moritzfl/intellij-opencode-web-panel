@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import com.intellij.ide.trustedProjects.TrustedProjectsListener
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
@@ -27,6 +28,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import java.awt.Frame
 import java.awt.event.HierarchyEvent
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import javax.swing.JComponent
 import javax.swing.SwingUtilities
 
@@ -49,6 +51,23 @@ internal interface OpenCodePanel : Disposable {
     fun captureDirectPromptTarget(panelGeneration: Long): OpenCodePromptTargetSnapshot? = null
 
     fun onHostChanged()
+}
+
+/** A cold draft can predate the panel. Trust changes must never create a browser or a service. */
+internal class OpenCodeProjectTrustListener : TrustedProjectsListener {
+    override fun onProjectUntrusted(project: Project) = update(project, false)
+
+    override fun onProjectTrusted(project: Project) = update(project, true)
+
+    private fun update(project: Project, trusted: Boolean) {
+        if (project.isDisposed) return
+        if (!trusted)
+            project.getServiceIfCreated(OpenCodeChatInputService::class.java)?.discardPending()
+        project
+            .getServiceIfCreated(OpenCodePanelController::class.java)
+            ?.content()
+            ?.projectTrustChanged(trusted)
+    }
 }
 
 /** Owns the browser independently of its Swing host. UI mutations run on the EDT. */
@@ -74,6 +93,8 @@ internal constructor(
     @Volatile private var panelGeneration = 0L
     private var failureCard: OpenCodePanelFailureCard? = null
     private var pendingReplacement: OpenCodePanel? = null
+    private var currentRendererTerminated = false
+    private var lastBrowserRecoveryNanos: Long? = null
     private var toolWindow: ToolWindow? = null
     @Volatile private var disposed = false
     val isDisposed: Boolean
@@ -321,14 +342,59 @@ internal constructor(
             )
     }
 
+    /** Load failures, watchdog recreations and renderer exits share one limit across browsers. */
+    fun beginBrowserRecovery(source: OpenCodePanel, nowNanos: Long = System.nanoTime()): Boolean {
+        if (isDisposed || panel !== source || pendingReplacement != null) return false
+        val last = lastBrowserRecoveryNanos
+        if (last != null && nowNanos - last < TimeUnit.SECONDS.toNanos(10)) return false
+        lastBrowserRecoveryNanos = nowNanos
+        return true
+    }
+
+    fun resetBrowserRecovery() {
+        lastBrowserRecoveryNanos = null
+        OpenCodeRendererWatchdog.resetProcessRecreatesAfterStall()
+    }
+
+    fun rendererTerminated(source: OpenCodePanel) {
+        if (isDisposed) return
+        if (source === pendingReplacement) {
+            discardReplacement(source)
+            return
+        }
+        if (panel !== source || currentRendererTerminated) return
+        currentRendererTerminated = true
+        if (pendingReplacement != null) return
+        if (beginBrowserRecovery(source)) replacePanel() else showFailure()
+    }
+
+    private fun discardReplacement(replacement: OpenCodePanel) {
+        pendingReplacement = null
+        Disposer.dispose(replacement)
+        failureCard?.retryButton?.isEnabled = true
+        // Keep a working predecessor. A dead one would leave the user with a blank panel.
+        if (currentRendererTerminated) showFailure()
+    }
+
     /** Keep the predecessor until Chromium acknowledges the successor (especially OOP JCEF). */
     fun replacePanel(load: Boolean = true) {
         if (isDisposed || pendingReplacement != null) return
         val registry = OpenCodeServerBackendRegistry.getInstance()
-        if (registry.deferHostSelection(project) { replacePanel(load) }) return
+        val generation = panelGeneration
+        if (
+            registry.deferHostSelection(project) {
+                if (panelGeneration == generation) replacePanel(load)
+            }
+        )
+            return
         val backendId = registry.backendFor(project).backendId
-        val replacement = createPanel() ?: return
+        val replacement = createPanel()
+        if (replacement == null) {
+            if (currentRendererTerminated) showFailure()
+            return
+        }
         pendingReplacement = replacement
+        failureCard?.retryButton?.isEnabled = false
         val readiness = runCatching {
             replacement.prepareBrowserForReplacement()
         }
@@ -338,16 +404,13 @@ internal constructor(
                 // Disposal can already have released this browser while its acknowledgement was in
                 // flight.
                 if (pendingReplacement !== replacement) return@invokeLater
-                pendingReplacement = null
                 if (isDisposed || error != null) {
-                    if (error != null)
-                        LOG.warn(
-                            "JCEF replacement did not become ready; keeping current panel",
-                            error,
-                        )
-                    Disposer.dispose(replacement)
+                    if (error != null) LOG.warn("JCEF replacement did not become ready", error)
+                    discardReplacement(replacement)
                     return@invokeLater
                 }
+                pendingReplacement = null
+                failureCard?.retryButton?.isEnabled = true
                 if (
                     OpenCodeServerBackendRegistry.getInstance().backendFor(project).backendId !=
                         backendId
@@ -370,12 +433,16 @@ internal constructor(
         val previous = panel
         panelGeneration++
         panel = null
+        currentRendererTerminated = false
         refreshPromptAvailability()
         OpenCodeChatInputService.getInstance(project).requeueInFlight()
         previous?.let(Disposer::dispose)
         component.removeAll()
+        val generation = panelGeneration
         val card = OpenCodePanelFailureCard {
-            OpenCodeRendererWatchdog.resetProcessRecreatesAfterStall()
+            if (isDisposed || generation != panelGeneration || pendingReplacement != null)
+                return@OpenCodePanelFailureCard
+            resetBrowserRecovery()
             replacePanel()
         }
         failureCard = card
@@ -396,6 +463,7 @@ internal constructor(
 
     private fun install(created: OpenCodePanel) {
         failureCard = null
+        currentRendererTerminated = false
         panelGeneration++
         panel = created
         refreshPromptAvailability()

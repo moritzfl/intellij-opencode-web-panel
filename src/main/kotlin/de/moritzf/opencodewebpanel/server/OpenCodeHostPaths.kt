@@ -5,12 +5,26 @@ import java.nio.file.Path
 
 internal object OpenCodeHostPaths {
     data class Workspace(
+        val selected: String,
         val root: Path,
         val directory: Path,
         val sandbox: SbxLaunchSpec?,
         val shadowed: List<Path>,
     ) {
         val serverDirectory: String = mapDirectory(directory.toString(), sandbox != null)
+
+        fun matches(backendId: String, connection: OpenCodeServerConnection): Boolean {
+            if (connection.wireProtocol == OpenCodeWireProtocol.UNKNOWN) return false
+            if (OpenCodeServerBackend.isNative(backendId) != (sandbox == null)) return false
+            if (
+                shadowed != connection.sandboxShadowedRoots ||
+                    !connection.matchesHostDirectory(directory)
+            )
+                return false
+            val location = connection.locationDirectory
+            return if (location == null) connection.wireProtocol != OpenCodeWireProtocol.V2_CLI
+            else location == serverDirectory
+        }
     }
 
     /** Preserve ".." for the physical path check, including in unsaved Settings previews. */
@@ -63,17 +77,22 @@ internal object OpenCodeHostPaths {
         if (workspace.isNullOrBlank()) return null
         return runCatching {
             val root = Path.of(workspace).toRealPath()
-            val spec =
+            val sandbox =
                 when (
                     val inspection =
                         SbxLaunchSpec.inspectAtRoot(root.toString(), allowCached = false)
                 ) {
                     SbxLaunchSpecInspection.Missing -> null
                     is SbxLaunchSpecInspection.Invalid -> return null
-                    is SbxLaunchSpecInspection.Valid -> inspection.spec.takeIf { it.useSandbox }
+                    is SbxLaunchSpecInspection.Valid -> inspection.takeIf { it.spec.useSandbox }
                 }
-            val cwd = workingDirectory(root, spec?.workingDirectory, shadowed) ?: return null
-            Workspace(root, cwd, spec, shadowed)
+            // Fresh inspection already resolved the physical working directory. When there are
+            // mounts, also check whether either spelling is hidden in the running guest.
+            val cwd =
+                if (sandbox != null && shadowed.isEmpty()) sandbox.workingDirectory
+                else
+                    workingDirectory(root, sandbox?.spec?.workingDirectory, shadowed) ?: return null
+            Workspace(workspace, root, cwd, sandbox?.spec, shadowed)
         }
             .getOrNull()
     }
@@ -85,13 +104,9 @@ internal object OpenCodeHostPaths {
         workspace: String?,
     ): Workspace? {
         if (connection.wireProtocol == OpenCodeWireProtocol.UNKNOWN) return null
-        val current = configuredWorkspace(workspace, connection.sandboxShadowedRoots) ?: return null
-        if (OpenCodeServerBackend.isNative(backendId) != (current.sandbox == null)) return null
-        if (!connection.matchesHostDirectory(current.directory)) return null
-        val location = connection.locationDirectory
-        if (location == null && connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) return null
-        if (location != null && location != current.serverDirectory) return null
-        return current
+        return configuredWorkspace(workspace, connection.sandboxShadowedRoots)?.takeIf {
+            it.matches(backendId, connection)
+        }
     }
 
     /** The host CLI can override its config directory independently of sandbox sharing. */
@@ -126,6 +141,14 @@ internal object OpenCodeHostPaths {
 
     fun sameGuestDirectory(first: String, second: String): Boolean =
         guestDirectoryKey(first)?.let { it == guestDirectoryKey(second) } == true
+
+    /** Compare two already resolved server paths without disk access on the event reader or EDT. */
+    fun sameReportedDirectory(backendId: String, first: String?, second: String?): Boolean {
+        if (first.isNullOrBlank() || second.isNullOrBlank()) return false
+        if (!OpenCodeServerBackend.isNative(backendId)) return sameGuestDirectory(first, second)
+        return OpenCodeServerProtocol.directoryKey(first) ==
+            OpenCodeServerProtocol.directoryKey(second)
+    }
 
     fun sameServerDirectory(backendId: String, first: String?, second: String?): Boolean {
         if (first == second && OpenCodeServerBackend.isNative(backendId))

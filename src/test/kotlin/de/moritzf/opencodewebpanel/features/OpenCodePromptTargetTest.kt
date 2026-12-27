@@ -206,6 +206,7 @@ class OpenCodePromptTargetTest {
         for (invalid in
             listOf(
                 session.copy(id = "ses_other"),
+                session.copy(archived = true),
                 session.copy(directory = null),
                 session.copy(directory = app.toString()),
                 session.copy(projectID = "global"),
@@ -221,6 +222,7 @@ class OpenCodePromptTargetTest {
         )
         val classic = target(connection(null, OpenCodeWireProtocol.V1_18))
         assertEquals(OpenCodeSessionAccess.PROMPT, classic.accessTo(session.copy(projectID = null)))
+        assertEquals(OpenCodeSessionAccess.NONE, classic.accessTo(session.copy(archived = true)))
         assertEquals(
             OpenCodeSessionAccess.NONE,
             classic.accessTo(session.copy(directory = app.toString())),

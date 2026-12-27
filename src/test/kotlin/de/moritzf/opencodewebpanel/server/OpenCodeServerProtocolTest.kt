@@ -1138,6 +1138,11 @@ class OpenCodeServerProtocolTest {
                 OpenCodePendingRequestSummary(
                     "per_0ab82a936001Ab0k4zIgsRFD7a",
                     "ses_f547e1692ffelWnvCLl1OK8i4s",
+                    OpenCodePermissionScope(
+                        "external_directory",
+                        listOf("/tmp/*"),
+                        listOf("/tmp/*"),
+                    ),
                 ),
             ),
             pending,
@@ -1229,6 +1234,11 @@ class OpenCodeServerProtocolTest {
         assertTrue(OpenCodeServerProtocol.isPermissionNotification(base))
         assertFalse(OpenCodeServerProtocol.isPermissionNotification(base.copy(kind = "session")))
         assertFalse(OpenCodeServerProtocol.isPermissionNotification(base.copy(requestID = "")))
+        assertFalse(OpenCodeServerProtocol.isPermissionNotification(base.copy(requestID = "per_")))
+        assertFalse(OpenCodeServerProtocol.isPermissionNotification(base.copy(requestID = "que_1")))
+        assertFalse(
+            OpenCodeServerProtocol.isPermissionNotification(base.copy(sessionID = "global")),
+        )
         assertFalse(
             OpenCodeServerProtocol.isPermissionNotification(base.copy(sessionID = "ses/../evil")),
         )

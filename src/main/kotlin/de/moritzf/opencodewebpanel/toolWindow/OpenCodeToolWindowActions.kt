@@ -8,7 +8,6 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.PlatformDataKeys
 import com.intellij.openapi.actionSystem.ToggleAction
-import com.intellij.openapi.actionSystem.Toggleable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
@@ -505,6 +504,19 @@ internal class OpenCodeReloadPageAction :
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 }
 
+internal enum class OpenCodeAutoAcceptScope(val label: String, val description: String) {
+    UNKNOWN("Auto-Accept Permissions", "Automatically approve permission requests."),
+    CONVERSATION(
+        "Auto-Accept for Conversation",
+        "Applies to this conversation and its subagents until the panel closes.",
+    ),
+    PROJECT(
+        "Auto-Accept for OpenCode Project",
+        "Applies to all folders and worktrees with the same OpenCode project ID.",
+    ),
+    GLOBAL("Global Auto-Accept", "Changes OpenCode’s default for all projects on this server."),
+}
+
 /**
  * The panel's single auto-accept toggle, shared by the gear menu and the IDE shortcut. OpenCode 1.x
  * answers from the JVM for the displayed conversation and its subagents; OpenCode 2 runs its own
@@ -529,20 +541,11 @@ internal class OpenCodeAutoAcceptPermissionsAction :
         super.update(e)
         val content = openCodePanelContent(e)
         e.presentation.isVisible = content != null
-        val shared = content != null && OpenCodeServerBackend.isSharedService(content.backendId())
+        val scope = content?.autoAcceptScope() ?: OpenCodeAutoAcceptScope.UNKNOWN
         val reason = content?.autoAcceptUnavailableReason()
         e.presentation.isEnabled = content != null && reason == null
-        e.presentation.text =
-            if (shared) "Auto-Accept for OpenCode Project" else "Auto-Accept Permissions"
-        e.presentation.description =
-            reason
-                ?: if (shared) {
-                    "OpenCode 2.0.28+ only. Applies to every worktree and folder with the same OpenCode project ID."
-                } else if (Toggleable.isSelected(e.presentation)) {
-                    "Auto-allow is on. Click to ask again."
-                } else {
-                    "Auto-allow tool prompts."
-                }
+        e.presentation.text = scope.label
+        e.presentation.description = reason ?: scope.description
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT

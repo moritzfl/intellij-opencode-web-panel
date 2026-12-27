@@ -5,6 +5,7 @@ import com.google.gson.JsonParser
 import com.intellij.ide.DataManager
 import com.intellij.ide.IdeEventQueue
 import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.IdeActions
@@ -863,6 +864,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         // EditorWindow.closeFile has different selection semantics for closed projects.
         // Open the test project, but skip unrelated installed-IDE startup activities.
         project.putUserData(ProjectImpl.RUN_START_UP_ACTIVITIES, false)
+        TrustedProjects.setProjectTrusted(project, true)
         ProjectManagerEx.getInstanceEx()
             .openProject(Path.of(workspace), OpenProjectTask.build().withProject(project))
         Disposer.register(disposable.disposable) {
@@ -1170,8 +1172,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                         return
                     val revision = page.documentRevision
                     ApplicationManager.getApplication().invokeLater {
-                        if (revision != page.documentRevision) return@invokeLater
-                        page.visible()
+                        if (!page.visible(revision)) return@invokeLater
                         injections.injectedFeatures.forEach(injections::scheduleFeatureScript)
                     }
                 }

@@ -16,6 +16,7 @@ import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeLogPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
@@ -67,6 +68,45 @@ class OpenCodeSettingsConfigurableTest {
     private fun open() {
         configurable = OpenCodeSettingsConfigurable()
         configurable.createComponent()
+    }
+
+    @Test
+    fun permissionReviewRefreshesPendingActionsOnApplyOnly() {
+        val app = ApplicationManager.getApplication()
+        val changes = mutableListOf<Boolean>()
+        app.messageBus
+            .connect(disposable.disposable)
+            .subscribe(
+                OpenCodeSettingsListener.TOPIC,
+                object : OpenCodeSettingsListener {
+                    override fun systemNotificationsChanged(enabled: Boolean) {
+                        changes += enabled
+                    }
+                },
+            )
+        app.invokeAndWait {
+            open()
+            val notifications = field<AbstractButton>("enableSystemNotificationsCheckBox")
+            val review = field<AbstractButton>("enablePermissionNotificationActionsCheckBox")
+            assertTrue(notifications.isSelected && review.isEnabled && review.isSelected)
+            review.doClick()
+            configurable.reset()
+            assertTrue(changes.isEmpty())
+            assertTrue(review.isSelected)
+            review.doClick()
+            configurable.apply()
+            assertFalse(settings.enablePermissionNotificationActions)
+            assertEquals(listOf(true), changes)
+            configurable.apply()
+            notifications.doClick()
+            assertFalse(review.isEnabled)
+            configurable.apply()
+            notifications.doClick()
+            assertTrue(review.isEnabled)
+            assertFalse(review.isSelected)
+            configurable.apply()
+            assertEquals(listOf(true, false, true), changes)
+        }
     }
 
     @Test

@@ -28,6 +28,8 @@ import com.intellij.testFramework.replaceService
 import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
@@ -36,7 +38,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
-import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
@@ -176,7 +177,7 @@ class OpenCodeSharedServiceLiveTest {
                 },
             )
         val draftWarnings = ConcurrentLinkedQueue<String>()
-        fun open(name: String): Project {
+        fun open(name: String, location: String? = null): Project {
             val dir = Files.createDirectory(root.resolve(name))
             if (name == "beta") {
                 // A real project ID is required for the native project-scoped permission toggle.
@@ -202,6 +203,12 @@ class OpenCodeSharedServiceLiveTest {
                 )
             project.putUserData(ProjectImpl.RUN_START_UP_ACTIVITIES, false)
             TrustedProjects.setProjectTrusted(project, true)
+            if (location != null) {
+                OpenCodeProjectSettingsState.getInstance(project).apply {
+                    projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+                    openCodeProjectDirectory = location
+                }
+            }
             projects.openProject(dir, OpenProjectTask.build().withProject(project))
             val controller = OpenCodePanelController.getInstance(project)
             app.invokeAndWait {
@@ -271,7 +278,7 @@ class OpenCodeSharedServiceLiveTest {
                     "!!document.querySelector('canvas[data-rune-canvas]') && !!document.querySelector('#composer')"
                 else "!!document.querySelector('main [contenteditable=true]')"
             assertEquals("http://127.0.0.1:$port", a.getServerUrl())
-            for (project in listOf(alpha, beta)) {
+            fun awaitProjectDraft(project: Project) {
                 val backend = registry.backendFor(project)
                 OpenCodeJcefTestHelper.awaitCondition("authenticated draft in ${project.name}") {
                     assertNull(backend.startFailureMessage())
@@ -297,6 +304,17 @@ class OpenCodeSharedServiceLiveTest {
                     ),
                 )
             }
+            fun awaitDisconnected(project: Project) {
+                OpenCodeJcefTestHelper.awaitCondition("web client unloaded in ${project.name}") {
+                    browser(project)
+                        .cefBrowser
+                        .url
+                        .orEmpty()
+                        .startsWith("data:text/html,Disconnected")
+                }
+            }
+            awaitProjectDraft(alpha)
+            awaitProjectDraft(beta)
             val chat = OpenCodeChatInputService.getInstance(alpha)
             if (rune) {
                 // On a slow startup the Wasm client can normalize the project URL after the IDE
@@ -451,9 +469,8 @@ class OpenCodeSharedServiceLiveTest {
                     it.backendId == a.backendId && it.properties.toString().contains(id)
                 },
             )
-            close(alpha)
-            assertNull(a.getConnection())
-            assertTrue(process.isAlive)
+            val alphaPermissions = OpenCodeNotificationFixture(alpha, disposable.disposable)
+            val betaPermissions = OpenCodeNotificationFixture(beta, disposable.disposable)
             assertTrue(
                 OpenCodeHttpTransport.httpPostJson(
                     connection.url + "$path/$id/reply",
@@ -475,17 +492,47 @@ class OpenCodeSharedServiceLiveTest {
                     it.type == "permission.asked" && it.properties.toString().contains(requestID)
                 }
             }
-            assertTrue(
-                OpenCodeServerProtocol.replyToPermission(
-                    connection.url,
-                    auth,
-                    checkNotNull(beta.basePath),
-                    session,
-                    requestID,
-                    OpenCodePermissionResponse.ONCE,
-                    wireProtocol = connection.wireProtocol,
-                ),
-            )
+            betaPermissions.verifyActionSettings()
+            betaPermissions.verifyTrustChanges(b.backendId, checkNotNull(beta.basePath), alpha)
+            alphaPermissions.assertNoOtherRequests()
+            close(alpha)
+            assertNull(a.getConnection())
+            assertTrue(process.isAlive)
+            // Another IDE project can point at the same OpenCode Location. It must take over a
+            // pending review if the original panel loses trust, without duplicating notifications.
+            val originalDraft = evaluate(beta, draftText)
+            val sibling = open("sibling", checkNotNull(beta.basePath))
+            val siblingPermissions = OpenCodeNotificationFixture(sibling, disposable.disposable)
+            assertTrue(connected(sibling) === b)
+            // Solid leaves a new window on Home when this origin already has a draft.
+            val siblingPage =
+                if (rune) composer
+                else "!!document.querySelector('main [data-action=home-new-session]')"
+            OpenCodeJcefTestHelper.awaitCondition("verified panel for the same Location") {
+                b.verified(sibling) &&
+                    OpenCodeServerProtocol.isOpenCodeServerPage(
+                        connection.browserUrl,
+                        browser(sibling).cefBrowser.url,
+                    ) &&
+                    evaluate(sibling, siblingPage) == "true"
+            }
+            val siblingReview = betaPermissions.verifySharedReview(siblingPermissions)
+            close(sibling)
+            assertTrue(siblingReview.isExpired)
+            assertTrue(b.verified(beta))
+            assertEquals(connection, b.getConnection())
+            assertEquals(originalDraft, evaluate(beta, draftText))
+            betaPermissions.allowOnce(session, "sample.txt", pattern = null) {
+                val pending =
+                    OpenCodeServerProtocol.fetchPendingRequestsResult(
+                        connection.url,
+                        auth,
+                        OpenCodeServerProtocol.PERMISSION_LIST_PATH,
+                        checkNotNull(beta.basePath),
+                        wireProtocol = connection.wireProtocol,
+                    ) as OpenCodeProtocolResult.Success
+                pending.value.any { it.id == requestID }
+            }
             OpenCodeJcefTestHelper.awaitCondition("permission reply in beta") {
                 events.any {
                     it.type == "permission.replied" && it.properties.toString().contains(requestID)
@@ -710,9 +757,7 @@ class OpenCodeSharedServiceLiveTest {
             assertEquals("http://127.0.0.1:$port", b.getServerUrl())
             b.stopServer()
             assertNull(b.getConnection())
-            OpenCodeJcefTestHelper.awaitCondition("Disconnect unloaded the web client") {
-                browser(beta).cefBrowser.url.orEmpty().startsWith("data:")
-            }
+            awaitDisconnected(beta)
             app.invokeAndWait {
                 frames.getValue(beta).isVisible = false
                 frames.getValue(beta).isVisible = true
@@ -767,6 +812,7 @@ class OpenCodeSharedServiceLiveTest {
             OpenCodeJcefTestHelper.awaitCondition("reopening the panel starts the service") {
                 g.getConnection() != null
             }
+            awaitProjectDraft(gamma)
             assertEquals(5, launched.size)
             close(gamma)
             val cold = launched.last()
@@ -776,11 +822,15 @@ class OpenCodeSharedServiceLiveTest {
             OpenCodeSettingsState.getInstance().autoStartSharedService = false
             val delta = open("delta")
             val d = connected(delta)
+            // A published JVM connection can precede even the first browser request. Exercise
+            // loss of a running web client and its unload before disposing the project.
+            awaitProjectDraft(delta)
             assertEquals(5, launched.size)
             terminate(cold)
             OpenCodeJcefTestHelper.awaitCondition("passive checks offer manual start") {
                 d.canStartService
             }
+            awaitDisconnected(delta)
             close(delta)
             val epsilon = open("epsilon")
             val e = registry.backendFor(epsilon) as OpenCodeSharedServiceBackend
@@ -790,6 +840,7 @@ class OpenCodeSharedServiceLiveTest {
             assertEquals(5, launched.size)
             app.invokeAndWait { e.startService(epsilon) }
             connected(epsilon)
+            awaitProjectDraft(epsilon)
             assertEquals(6, launched.size)
             close(epsilon)
             registry.dispose()

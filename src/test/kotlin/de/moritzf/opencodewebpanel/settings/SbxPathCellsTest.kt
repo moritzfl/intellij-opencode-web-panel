@@ -4,8 +4,10 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.testFramework.ApplicationRule
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.ui.EditorTextField
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
@@ -13,6 +15,9 @@ import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.Action
 import javax.swing.JPanel
 import javax.swing.JTable
@@ -77,8 +82,8 @@ class SbxPathCellsTest {
                     "./kits/tools"
                 }
             val field =
-                editor.getTableCellEditorComponent(JTable(), "./old", false, 0, 0)
-                    as com.intellij.openapi.ui.TextFieldWithBrowseButton
+                editor.getTableCellEditorComponent(JTable(1, 1), "./old", false, 0, 0)
+                    as TextFieldWithBrowseButton
             var stopped = 0
             editor.addCellEditorListener(
                 object : javax.swing.event.CellEditorListener {
@@ -89,7 +94,7 @@ class SbxPathCellsTest {
                     override fun editingCanceled(event: javax.swing.event.ChangeEvent) = Unit
                 },
             )
-            field.button.doClick()
+            field.browse()
             assertEquals("The chooser starts from the cell's text", "./old", asked)
             assertEquals("./kits/tools", editor.cellEditorValue)
             assertEquals("Picking a path ends the edit", 1, stopped)
@@ -97,6 +102,142 @@ class SbxPathCellsTest {
             assertEquals("C:/kits/tools", editor.cellEditorValue)
             field.text = "~/kits/tools"
             assertEquals("~/kits/tools", editor.cellEditorValue)
+        }
+    }
+
+    // The test peer exposes its underlying button even when the real LAF uses an inline extension.
+    @Suppress("DEPRECATION") private fun TextFieldWithBrowseButton.browse() = button.doClick(0)
+
+    @Test
+    fun aChooserCannotCommitIntoAReplacementCellWithTheSameText() {
+        SwingUtilities.invokeAndWait {
+            val table = JTable(arrayOf(arrayOf("./old"), arrayOf("./old")), arrayOf("Host Path"))
+            lateinit var editor: SbxBrowsePathCellEditor
+            editor =
+                SbxBrowsePathCellEditor("Host path example") {
+                    editor.cancelCellEditing()
+                    assertTrue(table.editCellAt(1, 0))
+                    "./wrong"
+                }
+            table.columnModel.getColumn(0).cellEditor = editor
+            assertTrue(table.editCellAt(0, 0))
+            val field = table.editorComponent as TextFieldWithBrowseButton
+            assertEquals("Host Path", field.textField.accessibleContext.accessibleName)
+            assertEquals(
+                "Host path example",
+                field.textField.accessibleContext.accessibleDescription,
+            )
+            field.browse()
+            assertEquals(1, table.editingRow)
+            assertEquals("./old", field.textField.text)
+            assertEquals("./old", table.getValueAt(1, 0))
+            editor.cancelCellEditing()
+        }
+    }
+
+    @Test
+    fun missingMountsAndReadOnlyFilesAreIdentifiedBeforeApply() {
+        val folder = temp.newFolder("shared").toPath().toRealPath()
+        Files.createFile(folder.resolve("file.txt"))
+        val workspace = root.toString()
+        assertEquals(SbxPathState(), hostPathState(folder.toString(), workspace))
+        assertEquals(SbxPathState(file = true), hostPathState("./shared/file.txt:ro", workspace))
+        assertTrue(
+            hostPathState("./not-here", workspace).problem!!.startsWith("Not on this computer:"),
+        )
+        assertTrue(
+            hostPathState("\${OCWP_SURELY_UNSET_VARIABLE}", workspace)
+                .problem!!
+                .contains("is not set"),
+        )
+    }
+
+    @Test
+    fun clearingADiskCheckImmediatelyAllowsAFreshCheckOfTheSamePath() {
+        val count = AtomicInteger()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val checks = SbxPathChecks { text, workspace ->
+            check(!SwingUtilities.isEventDispatchThread())
+            if (count.incrementAndGet() == 1) {
+                started.countDown()
+                try {
+                    check(release.await(10, TimeUnit.SECONDS))
+                    SbxPathState("obsolete")
+                } finally {
+                    finished.countDown()
+                }
+            } else SbxPathState("$workspace/$text")
+        }
+        val app = ApplicationManager.getApplication()
+        app.invokeAndWait {
+            val table = JTable()
+            fun current() = checks.state("kit", "root", table)
+            try {
+                assertNull(current())
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Disk check never started",
+                    { started.count == 0L },
+                    5,
+                )
+                assertNull(current())
+                checks.clear()
+                assertNull(current())
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Reset waited on an obsolete check",
+                    { current() != null },
+                    5,
+                )
+                assertEquals(SbxPathState("root/kit"), current())
+                assertEquals(2, count.get())
+            } finally {
+                release.countDown()
+            }
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Obsolete check never returned",
+                { finished.count == 0L },
+                5,
+            )
+            assertNull(checks.state("kit", "other", table))
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Second workspace check",
+                { checks.state("kit", "other", table) != null },
+                5,
+            )
+            assertEquals(SbxPathState("other/kit"), checks.state("kit", "other", table))
+            assertEquals(SbxPathState("root/kit"), current())
+            assertEquals(3, count.get())
+        }
+    }
+
+    @Test
+    fun narrowCellsExposeTheFullPathAndProblemAndForgetThePreviousRow() {
+        SwingUtilities.invokeAndWait {
+            val table = JTable(3, 1)
+            val problem = "Missing file: <folder> & details"
+            val renderer =
+                SbxPathCellRenderer(
+                    state = { text, _ ->
+                        if (text.startsWith("./")) SbxPathState(problem) else null
+                    },
+                    icon = { _, _ -> null },
+                    placeholder = "Same as host path",
+                )
+            fun render(text: String) {
+                renderer.getTableCellRendererComponent(table, text, false, false, 0, 0)
+            }
+            val path = "./a/really/long/path/with/a/very/specific/name.txt"
+            render(path)
+            assertEquals("$path. $problem", renderer.accessibleContext.accessibleName)
+            assertTrue(renderer.toolTipText.contains(path))
+            assertTrue(renderer.toolTipText.contains("&lt;folder&gt; &amp; details"))
+            render("<html>kit")
+            assertEquals("<html>kit", renderer.accessibleContext.accessibleName)
+            assertTrue(renderer.toolTipText.contains("&lt;html&gt;kit"))
+            render("")
+            assertEquals("Same as host path", renderer.accessibleContext.accessibleName)
+            assertNull(renderer.toolTipText)
         }
     }
 
@@ -108,7 +249,22 @@ class SbxPathCellsTest {
         assertEquals(20, fitted.length)
         assertTrue(fitted, fitted.startsWith("/Users/ad") && fitted.endsWith("kits/tools"))
         assertTrue(fitted.contains("…"))
-        assertEquals("/U…ls", SbxPathCellRenderer.fitMiddle("/Users/ada/tools", 10, width))
+        assertEquals("…", SbxPathCellRenderer.fitMiddle("/Users/ada/tools", 10, width))
+        assertEquals("", SbxPathCellRenderer.fitEnd("Problem", 9, width))
+    }
+
+    @Test
+    fun fittingLongPathsTakesLogarithmicMeasurementsAndPreservesSurrogatePairs() {
+        var calls = 0
+        val path = "📁" + "a".repeat(100_000) + "📄"
+        val width = { text: String ->
+            calls++
+            check(text.toByteArray().toString(Charsets.UTF_8) == text)
+            text.codePointCount(0, text.length)
+        }
+        assertEquals("📁…📄", SbxPathCellRenderer.fitMiddle(path, 3, width))
+        assertEquals("📁a…", SbxPathCellRenderer.fitEnd(path, 3, width))
+        assertTrue("Unexpected number of measurements: $calls", calls < 46)
     }
 
     @Test

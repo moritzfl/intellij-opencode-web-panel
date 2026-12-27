@@ -31,6 +31,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalSt
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -61,8 +62,9 @@ internal fun AnActionEvent.commandMenuTarget(): OpenCodePromptTargetSnapshot? {
 /** A saved sharing change can revoke a command root without replacing the live connection. */
 internal fun OpenCodePromptTargetSnapshot.commandSources(
     project: Project,
+    menu: OpenCodeHostPaths.Workspace? = null,
 ): OpenCodeCommandSources? =
-    OpenCodeProjectRuntime.getInstance(project).commands.current()?.takeIf {
+    OpenCodeProjectRuntime.getInstance(project).commands.current(menu)?.takeIf {
         it.backendId == backendId && it.connection == connection
     }
 
@@ -89,7 +91,8 @@ internal fun OpenCodeCommandSources.approvedCommands(
         if (listed.fingerprint != approval.fingerprint) return@mapNotNull null
         // Changes to an IDE-only placement sidecar do not cause OpenCode registry events.
         val presentation =
-            if (refresh) listed.presentation else menuPresentation(listed) ?: return@mapNotNull null
+            if (refresh) listed.presentation
+            else menuPresentation(listed, contexts) ?: return@mapNotNull null
         if (!store.isApproved(approval)) return@mapNotNull null
         val context = contexts.firstOrNull(presentation::visibleIn) ?: return@mapNotNull null
         ApprovedCustomCommand(approval, context, listed.origin, listed.shell)
@@ -117,13 +120,16 @@ internal class OpenCodeRunCustomCommandAction(
         val target = e.commandMenuTarget()
         e.presentation.isEnabledAndVisible =
             target != null &&
-                (invocation == null || target == invocation.target) &&
-                if (preferred != null) {
-                    OpenCodeCustomCommandApprovalStore.getInstance().isApproved(preferred.approval)
+                if (invocation != null) {
+                    target == invocation.target && invocation.offers(e, preferred)
                 } else {
                     val project = e.project!!
-                    target.commandSources(project)?.approvedCommands(project, contexts)?.any() ==
-                        true
+                    e.promptMenuWorkspace(target)?.let { workspace ->
+                        target
+                            .commandSources(project, workspace)
+                            ?.approvedCommands(project, contexts)
+                            ?.any()
+                    } == true
                 }
     }
 

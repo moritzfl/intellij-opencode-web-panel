@@ -30,6 +30,11 @@
         <toolWindow factoryClass="de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowFactoryImpl" id="OpenCodeWebPanel" anchor="right" icon="/icons/opencode.svg"/>
     </extensions>
 
+    <applicationListeners>
+        <listener class="de.moritzf.opencodewebpanel.toolWindow.OpenCodeProjectTrustListener"
+                  topic="com.intellij.ide.trustedProjects.TrustedProjectsListener"/>
+    </applicationListeners>
+
     <actions>
         <group id="OpenCodeWebPanel.Shortcuts" text="OpenCode" popup="false">
             <action id="OpenCodeWebPanel.MovePanel"

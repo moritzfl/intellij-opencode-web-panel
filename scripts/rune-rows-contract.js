@@ -73,7 +73,12 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint, fileNest
     };
     await load(1400);
     await openSwitcher('CHANGELOG.md');
-    await click(switcherRow);
+    // Both files match an intermediate query too. Wait until ranking drops the earlier
+    // Settings hit; its row moves the nested file below the final dialog bounds.
+    await button(['/sw-file:CHANGELOG.md', '/palette-row-file:CHANGELOG.md'], true);
+    const result = await button(switcherRow);
+    const filePoint = await buttonPoint(tab, await result.evaluate(row => row._a11yPath));
+    await tab.mouse.click(filePoint.x, filePoint.y);
     await check([nested]);
     // A move may invalidate a gesture even when the file row survives unchanged.
     const pendingFile = await button(switcherRow);
@@ -91,6 +96,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint, fileNest
     await load(1400);
     await openSwitcher('open file');
     // Filtering the switcher moves this result while the canvas is still animating.
+    await button(['/sw-command:file.open', '/palette-row-command:file.open'], true);
     const browse = await button(['/sw-command:file.browse', '/palette-row-command:file.browse']);
     const point = await buttonPoint(tab, await browse.evaluate(row => row._a11yPath));
     await tab.mouse.click(point.x, point.y);

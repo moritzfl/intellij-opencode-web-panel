@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.features
 
-import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Document
@@ -38,8 +37,8 @@ internal class OpenCodeConsoleEditorListener : EditorFactoryListener {
         val editor = event.editor
         if (editor.editorKind != EditorKind.CONSOLE) return
         val project = editor.project ?: return
-        if (project.isDisposed || project.isDefault || !TrustedProjects.isProjectTrusted(project))
-            return
+        if (project.isDisposed || project.isDefault) return
+        // Consoles can outlive Safe Mode. The verified prompt target gates all scanning and links.
         val service = OpenCodeDirectPromptService.getInstance(project)
         val links = ConsoleTraceLinks(editor)
         Disposer.register(service, links)

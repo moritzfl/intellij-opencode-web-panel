@@ -13,11 +13,14 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.features.samePromptDirectory
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.net.URI
 import javax.swing.JComponent
 import org.cef.browser.CefFrame
 
@@ -37,29 +40,45 @@ internal class OpenCodeAutoAcceptSession(
             !info.directory.isNullOrBlank()
     }
 
-    fun matchesSharedProject(connection: OpenCodeServerConnection?, pageUrl: String?): Boolean =
-        connection != null &&
-            isCurrent(connection, pageUrl) &&
-            unavailableReason(connection) == null
-
-    fun unavailableReason(connection: OpenCodeServerConnection): String? =
+    fun unavailableReason(connection: OpenCodeServerConnection, owned: Boolean): String? =
         when {
-            info.projectID == "global" ->
+            info.archived -> "Open an active conversation first."
+            !owned && info.projectID == "global" ->
                 "OpenCode has no project-specific permission scope for this conversation."
-            info.projectID != connection.projectID ->
+            info.projectID != connection.projectID &&
+                !(owned && connection.projectID == null && info.projectID == "global") ->
                 "This conversation belongs to a different OpenCode project."
             // OpenCodeDisplayedSession already resolved aliases on the worker. Never
             // consult the path cache or touch the filesystem during an action update.
-            info.directory != connection.locationDirectory ->
-                "The conversation directory differs from this panel’s OpenCode directory."
-            OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
-                it >= MINIMUM
-            } != true -> "Project Auto-Accept requires OpenCode 2.0.28 or later."
+            info.directory != connection.locationDirectory &&
+                !(connection.sandboxMounts != null &&
+                    info.directory != null &&
+                    connection.locationDirectory != null &&
+                    OpenCodeHostPaths.sameGuestDirectory(
+                        info.directory,
+                        connection.locationDirectory,
+                    )) -> "The conversation directory differs from this panel’s OpenCode directory."
+            !owned && !supportsProjectScope(connection) ->
+                "Project Auto-Accept requires OpenCode 2.0.28 or later."
             else -> null
         }
 
+    /** A session can move without the SPA changing its address. Check the original path off EDT. */
+    fun stillOwns(backendId: String, directory: String, fresh: OpenCodeSessionInfo?): Boolean =
+        fresh != null &&
+            fresh.id == info.id &&
+            !fresh.archived &&
+            fresh.projectID == info.projectID &&
+            !fresh.directory.isNullOrBlank() &&
+            samePromptDirectory(backendId, fresh.directory, directory)
+
     companion object {
         private val MINIMUM = requireNotNull(OpenCodeServerProtocol.parseOpenCodeVersion("2.0.28"))
+
+        fun supportsProjectScope(connection: OpenCodeServerConnection) =
+            OpenCodeServerProtocol.parseOpenCodeVersion(connection.version)?.let {
+                it >= MINIMUM
+            } == true
     }
 }
 
@@ -179,7 +198,7 @@ internal class OpenCodeBrowserShortcutHandler(
     /** Every delayed command stays on the route and connection where the user invoked it. */
     fun dispatch(
         command: OpenCodeBrowserCommand,
-        verifiedSession: OpenCodeAutoAcceptSession? = null,
+        permissionTarget: PermissionTarget? = null,
     ): Boolean {
         val connection = serverManager.getConnection() ?: return false
         val pageUrl = browser.cefBrowser.url ?: return false
@@ -197,13 +216,16 @@ internal class OpenCodeBrowserShortcutHandler(
             return false
         if (
             command == OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT &&
-                !isAutoAcceptDispatchAllowed(
-                    connection,
-                    pageUrl,
-                    serverManager.ownsProcess,
-                    verifiedSession,
-                    frontend,
-                )
+                (permissionTarget == null ||
+                    connection != permissionTarget.connection ||
+                    pageUrl != permissionTarget.url ||
+                    !isAutoAcceptDispatchAllowed(
+                        connection,
+                        pageUrl,
+                        serverManager.ownsProcess,
+                        permissionTarget.session,
+                        frontend,
+                    ))
         )
             return false
         val script =
@@ -219,6 +241,12 @@ internal class OpenCodeBrowserShortcutHandler(
         )
         return true
     }
+
+    class PermissionTarget(
+        val connection: OpenCodeServerConnection,
+        val url: String,
+        val session: OpenCodeAutoAcceptSession?,
+    )
 
     internal companion object {
         fun isCommandAvailable(
@@ -244,7 +272,9 @@ internal class OpenCodeBrowserShortcutHandler(
             frontend: OpenCodeFrontend? = OpenCodeBrowserSnippets.knownFrontend(connection.version),
         ): Boolean {
             if (
-                frontend == null ||
+                connection.wireProtocol != OpenCodeWireProtocol.V2_CLI ||
+                    connection.needsLocation ||
+                    frontend == null ||
                     pageUrl == null ||
                     !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, pageUrl) ||
                     !frontend.shortcuts.isAvailable(
@@ -254,15 +284,35 @@ internal class OpenCodeBrowserShortcutHandler(
                     )
             )
                 return false
-            if (!ownsProcess)
-                return verifiedSession?.matchesSharedProject(connection, pageUrl) == true
-            if (!frontend.shortcuts.verifyOwnedAutoAcceptSession) return true
-            val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
+            val uri = URI(pageUrl)
+            if (uri.rawFragment != null || uri.rawUserInfo != null) return false
+            val parameters = OpenCodeServerProtocol.queryParameters(uri)
+            val route = OpenCodeServerProtocol.navigationRoute(uri, parameters) ?: return false
+            val path = uri.rawPath.removeSuffix("/")
             return if (route.sessionID != null) {
-                verifiedSession?.isCurrent(connection, pageUrl) == true
+                // A restored Rune session can retain its draft directory. Only the live session
+                // owns the scope. Solid project redirects must first reach the server route.
+                if (path.isEmpty()) {
+                    if (parameters.any { it.first != "session" && it.first != "directory" })
+                        return false
+                } else if (!path.startsWith("/server/") || uri.rawQuery != null) return false
+                verifiedSession?.isCurrent(connection, pageUrl) == true &&
+                    verifiedSession.unavailableReason(connection, ownsProcess) == null
             } else {
                 // Only an intentional global toggle may proceed on Home or in a draft.
-                verifiedSession == null
+                if (!ownsProcess || verifiedSession != null) return false
+                when (path) {
+                    "" ->
+                        parameters.all { (key, value) ->
+                            key == "directory" && value == connection.locationDirectory
+                        }
+                    "/new-session" ->
+                        uri.rawQuery == null ||
+                            parameters.singleOrNull()?.let { (key, id) ->
+                                key == "draftId" && OpenCodeServerProtocol.validDraftId(id)
+                            } == true
+                    else -> false
+                }
             }
         }
     }

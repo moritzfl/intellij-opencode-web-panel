@@ -184,6 +184,10 @@ private class OpenCodeNavigationMissesDialog(
 
     override fun doOKAction() {
         val miss = selectedMiss ?: return
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            updateSelection()
+            return
+        }
         super.doOKAction()
         if (isOK) runAnalysis(miss)
     }
@@ -221,14 +225,20 @@ private class OpenCodeNavigationMissesDialog(
 
     private fun updateSelection() {
         val miss = selectedMiss
+        val trusted = TrustedProjects.isProjectTrusted(project)
         details.text = miss?.details().orEmpty()
         details.caretPosition = 0
         repositoryStatus.text =
-            if (miss?.publicRepositoryUrl != null) "Public project repository added to this entry."
-            else ""
-        repositoryAction.isEnabled =
-            miss?.openCodeDirectory != null && miss.publicRepositoryUrl == null
-        setOKActionEnabled(miss?.openCodeDirectory != null)
+            when {
+                miss != null && !trusted ->
+                    "Analysis and repository checks require a trusted project."
+                miss?.publicRepositoryUrl != null ->
+                    "Public project repository added to this entry."
+                else -> ""
+            }
+        val available = trusted && miss?.openCodeDirectory != null
+        repositoryAction.isEnabled = available && miss.publicRepositoryUrl == null
+        setOKActionEnabled(available)
         clearAction.isEnabled = !model.isEmpty
     }
 }

@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 
 const report = "Found: src/Other.kt:2 (sample.Widget)";
 const fixture = [
@@ -31,14 +32,25 @@ const server = createServer(async (request, response) => {
     .map((message) => JSON.stringify(message.content).match(/https:\/\/(?:github|gitlab)\.com\/[\w./-]+/)?.[0])
     .find(Boolean);
   const search = analysis && !evidence && allowed;
+  const latestUser = [...messages].reverse().find((message) => message.role === "user");
+  const latestContent = JSON.stringify(latestUser?.content ?? "");
+  if (latestContent.includes("Reject notification fixture")) {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({
+      error: { message: "private fixture response", type: "invalid_request_error", code: "invalid_argument" },
+    }));
+    return;
+  }
+  const read = latestContent.includes("Read the permission fixture") && tools.includes("read") &&
+    !messages.slice(messages.lastIndexOf(latestUser)).some(message => message.role === "tool");
   if (analysis) console.log(`analysis tools=${tools.join(",")} evidence=${evidence}`);
   const call = {
     id: "call_navigation_fixture",
     type: "function",
-    function: { name: "grep", arguments: JSON.stringify({ pattern: "class Widget", include: "*.kt" }) },
+    function: read
+      ? { name: "read", arguments: JSON.stringify({ filePath: fileURLToPath(new URL("./src/Main.kt", import.meta.url)) }) }
+      : { name: "grep", arguments: JSON.stringify({ pattern: "class Widget", include: "*.kt" }) },
   };
-  const latestUser = [...messages].reverse().find((message) => message.role === "user");
-  const latestContent = JSON.stringify(latestUser?.content ?? "");
   const recovering = latestContent.includes("Continue") && messages.some((message) =>
     message.role === "user" && JSON.stringify(message.content).includes("Hold recovery fixture"),
   );
@@ -61,12 +73,12 @@ const server = createServer(async (request, response) => {
                     ? `${fixture}\n\n[Mounted file](/home/agent/ocwp-docs/Mounted.txt)`
                     : fixture)
                 : "Navigation fixture";
-  const message = search
+  const message = search || read
     ? { role: "assistant", content: null, tool_calls: [call] }
     : { role: "assistant", content };
   const common = { id: "chat-navigation-fixture", created: 1700000000, model: "fixture-model" };
   const usage = { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 };
-  const finish = search ? "tool_calls" : "stop";
+  const finish = search || read ? "tool_calls" : "stop";
   if (!body.stream) {
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({
@@ -85,7 +97,7 @@ const server = createServer(async (request, response) => {
     console.log("holding recovery request");
     return; // Stay in flight until the test stops this turn or closes its isolated server.
   }
-  const delta = search ? { role: "assistant", tool_calls: [{ index: 0, ...call }] } : message;
+  const delta = search || read ? { role: "assistant", tool_calls: [{ index: 0, ...call }] } : message;
   response.write(chunk([{ index: 0, delta, finish_reason: null }]));
   response.write(chunk([{ index: 0, delta: {}, finish_reason: finish }]));
   response.end(chunk([], { usage }) + "data: [DONE]\n\n");

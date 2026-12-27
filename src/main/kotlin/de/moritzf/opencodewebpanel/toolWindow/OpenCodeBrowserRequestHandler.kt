@@ -186,7 +186,9 @@ internal class OpenCodeBrowserRequestHandler(
         errorCode: Int,
         errorMsg: String?,
     ) {
-        page.willNavigate()
+        // Invalidate queued load completions and prompt targets before returning to CEF.
+        page.documentStarted()
+        thisLogger().warn("OpenCode renderer terminated (status=$status, code=$errorCode)")
         onRenderProcessCrash()
     }
 }

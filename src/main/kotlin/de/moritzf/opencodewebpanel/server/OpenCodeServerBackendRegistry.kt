@@ -119,8 +119,16 @@ internal constructor(
                 return nativeBackends.getOrPut("") { SharedOpenCodeServerManager("") }
             }
         }
+        return backendForDirectory(directory, SbxLaunchSpec.usesSandbox(directory))
+    }
+
+    /** A popup has already inspected the pinned root and YAML in this update session. */
+    internal fun backendForMenu(workspace: OpenCodeHostPaths.Workspace): OpenCodeServerBackend =
+        backendForDirectory(workspace.root.toString(), workspace.sandbox != null)
+
+    private fun backendForDirectory(directory: String, sandbox: Boolean): OpenCodeServerBackend {
         val key = OpenCodeServerProtocol.directoryKey(directory)
-        if (SbxLaunchSpec.usesSandbox(directory)) {
+        if (sandbox) {
             synchronized(lock) {
                 return sbxBackends.getOrPut(key) { SbxOpenCodeServerBackend(directory) }
             }

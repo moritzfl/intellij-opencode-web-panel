@@ -45,7 +45,7 @@ internal class OpenCodeDisplayedSession(
     // The event reader can invalidate a lookup before its result reaches the EDT. Identity
     // distinguishes returning to the same conversation from continuing the original lookup.
     private class Lookup(val server: OpenCodeServerConnection, val sessionID: String) {
-        var access: OpenCodeSessionAccess? = null // Set and read only on the EDT.
+        @Volatile var access: OpenCodeSessionAccess? = null // Action updates can run on a worker.
     }
 
     private val lookup = AtomicReference<Lookup?>()
@@ -56,12 +56,11 @@ internal class OpenCodeDisplayedSession(
 
     private var outlinedSessionID: String? = null
 
+    fun access(server: OpenCodeServerConnection, sessionID: String): OpenCodeSessionAccess? =
+        lookup.get()?.takeIf { it.sessionID == sessionID && it.server == server }?.access
+
     fun acceptsPrompt(server: OpenCodeServerConnection, sessionID: String): Boolean =
-        lookup.get()?.let {
-            it.sessionID == sessionID &&
-                it.server == server &&
-                it.access == OpenCodeSessionAccess.PROMPT
-        } == true
+        access(server, sessionID) == OpenCodeSessionAccess.PROMPT
 
     /** Navigation only. The new document needs its own lookup before it can receive context. */
     fun sessionForPortChange(next: OpenCodeServerConnection, pageUrl: String?): String? {

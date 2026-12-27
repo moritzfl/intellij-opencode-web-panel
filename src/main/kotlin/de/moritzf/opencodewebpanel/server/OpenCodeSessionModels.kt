@@ -5,12 +5,15 @@ internal data class OpenCodeSessionInfo(
     val parentID: String?,
     val id: String = "",
     val directory: String? = null,
-    /** CLI 2.x project ID; absent on 1.x and on sessions outside a project. */
+    /** A project may be missing or reported as the global sentinel on either protocol. */
     val projectID: String? = null,
     val archived: Boolean = false,
     val hasRevert: Boolean = false,
     val interruptedByUser: Boolean = false,
-)
+) {
+    val hasProject: Boolean
+        get() = !projectID.isNullOrBlank() && projectID != "global"
+}
 
 /** One file's diff returned by `GET /session/{id}/diff`; [patch] is a unified diff string. */
 internal data class OpenCodeSnapshotFileDiff(
@@ -31,7 +34,23 @@ internal data class OpenCodeToolPartChange(
     val recordedScript: Boolean = false,
 )
 
-internal data class OpenCodePendingRequestSummary(val id: String, val sessionID: String)
+internal data class OpenCodePendingRequestSummary(
+    val id: String,
+    val sessionID: String,
+    val permission: OpenCodePermissionScope? = null,
+    val required: Boolean = false,
+)
+
+/** A saved rule can be substantially broader than the resources in the current request. */
+internal data class OpenCodePermissionScope(
+    val action: String,
+    val resources: List<String>,
+    val save: List<String>,
+) {
+    // Commands and paths can contain secrets. Never include them in diagnostic output.
+    override fun toString() =
+        "OpenCodePermissionScope(resources=${resources.size}, save=${save.size})"
+}
 
 internal data class OpenCodeSessionSummary(
     val id: String,

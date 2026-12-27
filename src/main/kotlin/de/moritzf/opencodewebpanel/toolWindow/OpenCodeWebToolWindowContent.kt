@@ -62,6 +62,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
 import de.moritzf.opencodewebpanel.features.OpenCodeWorkspaceRefreshCoordinator
 import de.moritzf.opencodewebpanel.features.draftDestination
+import de.moritzf.opencodewebpanel.features.isCurrentOpenCodeWorkspace
 import de.moritzf.opencodewebpanel.features.notifyOpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.features.notifyOpenCodeDirectPrompt
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
@@ -135,14 +136,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         private const val BROWSER_CARD = "browser"
         private const val ERROR_CARD = "error"
         private const val IDLE_CARD = "idle"
-        private const val BROWSER_RECOVERY_THROTTLE_MILLIS = 10_000L
         private const val PAGE_LOAD_WATCHDOG_MILLIS =
             OpenCodePageLoadWatchdog.DEFAULT_TIMEOUT_MILLIS
         private const val DOCUMENT_START_INSTALL_TIMEOUT_MILLIS =
             OpenCodePageLoadWatchdog.DOCUMENT_START_INSTALL_TIMEOUT_MILLIS
 
-        // Give the SPA time to restore its tabs and initialize the composer.
-        private const val PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS = 1_500
         private val LOCATION_RETRY_DELAYS = intArrayOf(0, 1_000, 3_000)
         private const val VIEWPORT_RASTER_NUDGE_RETRY_MILLIS = 500
 
@@ -192,6 +190,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private lateinit var openFileLinkQuery: OpenCodeJsQuery
     private lateinit var openCodeReferenceQuery: OpenCodeJsQuery
     private lateinit var openCodeLocalStorageQuery: OpenCodeJsQuery
+    private lateinit var alertPreferencesQuery: OpenCodeJsQuery
     private lateinit var autoAcceptStateQuery: OpenCodeJsQuery
     private lateinit var openExternalLinkQuery: OpenCodeJsQuery
     private lateinit var browserCursorQuery: OpenCodeJsQuery
@@ -248,17 +247,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             browser,
             serverManager,
             syncCallback = { openCodeLocalStorageQuery.inject("payload") },
-        )
-    private val systemNotifications =
-        OpenCodeSystemNotifications(
-            project,
-            browser,
-            serverManager,
-            ::openCodeServerDirectory,
-            ::navigateFromNotification,
-            panelIsInView = { browser.component.isShowing && host.isPanelInView() },
-            activatePanel = host::activate,
-            this,
+            alertCallback = {
+                alertPreferencesQuery.inject("'${pageLifecycle.documentRevision}:' + report")
+            },
         )
     private val requestHandler =
         OpenCodeBrowserRequestHandler(
@@ -278,7 +269,25 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         OpenCodePermissionAutoResponder(
             ::openCodeServerDirectory,
             serverManager::getConnection,
+            workspaceCurrent = { connection, directory ->
+                !isContentDisposed() &&
+                    host.isCurrent(this) &&
+                    project.isCurrentOpenCodeWorkspace(serverManager, connection, directory)
+            },
             backendId = { serverManager.backendId },
+        )
+    private val systemNotifications =
+        OpenCodeSystemNotifications(
+            project,
+            browser,
+            serverManager,
+            { host.isCurrent(this) },
+            ::navigateFromNotification,
+            panelIsInView = { browser.component.isShowing && host.isPanelInView() },
+            activatePanel = host::activate,
+            documentRevision = { pageLifecycle.documentRevision },
+            legacyAutoAccept = permissionAutoResponder::isEffectivelyEnabled,
+            parentDisposable = this,
         )
     private var foreignSessionNotification: Notification? = null
     // Rune applies keymap edits immediately but persists them behind. Keep synthetic dispatch
@@ -428,6 +437,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             openFileLinkQuery,
             openCodeReferenceQuery,
             openCodeLocalStorageQuery,
+            alertPreferencesQuery,
             openExternalLinkQuery,
             browserCursorQuery,
             openDiffQuery,
@@ -459,7 +469,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     private var loadedServerRootUrl: String? = null
     private var pendingServerStart: Any? = null
-    private var lastBrowserRecoveryAttemptAtMillis = 0L
     private val rendererWatchdog =
         OpenCodeRendererWatchdog(
             parentDisposable = this,
@@ -478,10 +487,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             onRecreatePanel = {
                 ApplicationManager.getApplication().invokeLater {
                     if (isContentDisposed()) return@invokeLater
-                    // Share the browser-recovery throttle with renderer-crash recovery so the two
-                    // paths cannot interleave into a recreate storm.
-                    if (!markBrowserRecoveryAttempt()) return@invokeLater
-                    host.replacePanel()
+                    if (host.beginBrowserRecovery(this)) host.replacePanel()
                 }
             },
             onGiveUp = {
@@ -588,9 +594,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     }
                 ApplicationManager.getApplication().invokeLater {
                     if (isContentDisposed()) return@invokeLater
-                    if (completedRevision != pageLifecycle.documentRevision) return@invokeLater
+                    val liveUrl = serverManager.getBrowserUrl() ?: return@invokeLater
+                    if (!OpenCodeServerProtocol.isOpenCodeServerPage(liveUrl, completedUrl))
+                        return@invokeLater
                     synchronized(pageLifecycle) {
-                        if (completedRevision != pageLifecycle.documentRevision) return@invokeLater
+                        if (!pageLifecycle.visible(completedRevision)) return@invokeLater
                         val identity = knownFrontend()
                         if (OpenCodeBrowserSnippets.isSettingsRoute(identity, completedUrl)) {
                             settingsOpenedRevision =
@@ -604,10 +612,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             settingsBarrier = false
                         }
                     }
-                    noteOpenCodePageVisible(completedUrl)
-                    val liveUrl = serverManager.getBrowserUrl() ?: return@invokeLater
-                    if (!OpenCodeServerProtocol.isOpenCodeServerPage(liveUrl, completedUrl))
-                        return@invokeLater
+                    pageLoadWatchdogAlarm.cancelAllRequests()
+                    updateLifecycleIndicator()
 
                     // JBCef's own focus forwarding is transition-based and can be dropped around
                     // loads (e.g. before native browser init); re-sync so the text caret is
@@ -626,12 +632,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     retryMissingLocation(completedRevision)
                     scheduleFlushPendingChatInput()
                     interruptedSessionRecovery.checkAndContinue()
-                    // The SPA can already have replaced the completed document's initial URL.
-                    onDisplayedSessionChanged(
-                        currentPageUrl(),
-                        force = true,
-                        revision = completedBrowserRevision,
-                    )
+                    // Pair the current URL with its own revision, including SPA redirects.
+                    val revision = pageLifecycle.browserRevision
+                    if (completedRevision == pageLifecycle.documentRevision)
+                        onDisplayedSessionChanged(currentPageUrl(), revision = revision)
                 }
             }
 
@@ -832,9 +836,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         ) {
                             retrySessionLookup()
                         }
-                        val invalidated =
-                            event.type == "session.moved" || event.type == "session.deleted"
-                        if (invalidated && serverManager.ownsProcess) {
+                        if (event.invalidatesSession && serverManager.ownsProcess) {
                             sessionInvalidated(event.backendId, event.sessionID ?: return)
                             return
                         }
@@ -1018,6 +1020,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         openFileLinkQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openCodeReferenceQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openCodeLocalStorageQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
+        alertPreferencesQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         autoAcceptStateQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         openExternalLinkQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
         browserCursorQuery = OpenCodeJsQuery.create(browser as JBCefBrowserBase)
@@ -1087,13 +1090,16 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             val result = payload.substringAfter('\n', "")
             ApplicationManager.getApplication().invokeLater {
                 if (isContentDisposed()) return@invokeLater
-                val service = OpenCodeChatInputService.getInstance(project)
-                if (service.handleDraftResult(attemptID, result)) scheduleFlushPendingChatInput()
+                OpenCodeChatInputService.getInstance(project).handleDraftResult(attemptID, result)
             }
             null
         }
         openCodeLocalStorageQuery.addHandler { snapshot ->
             localStorageBridge.sync(snapshot)
+            null
+        }
+        alertPreferencesQuery.addHandler { report ->
+            systemNotifications.updateAlertPreferences(report)
             null
         }
         autoAcceptStateQuery.addHandler { report ->
@@ -1106,6 +1112,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         "$nativeAutoAcceptRevision:0" -> false
                         else -> return@invokeLater
                     }
+                // An unrelated settings write can report the old value during the REST check.
+                if (checkingAutoAccept != null && nativeAutoAcceptPreview != nativeAutoAcceptState)
+                    return@invokeLater
                 clearAutoAcceptPreview()
             }
             null
@@ -1322,7 +1331,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 }
                 if (!stillOnSamePage(pageUrl)) {
                     // A bare Rune session can be normalized while the worker is preparing text.
-                    if (service.retryInFlight(delivery.attemptID)) scheduleFlushPendingChatInput(0)
+                    service.handleDraftResult(delivery.attemptID, "retry")
                     return@invokeLater
                 }
                 try {
@@ -1682,7 +1691,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     private fun scheduleFlushPendingChatInput(
-        delayMillis: Int = PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS,
+        delayMillis: Int = OpenCodeChatInputService.COMPOSER_DELAY_MILLIS,
     ) {
         val service = OpenCodeChatInputService.getInstance(project)
         addAlarmRequest(openProjectAlarm, delayMillis) { service.dispatchPending() }
@@ -1718,6 +1727,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         return@invokeLater
                     }
                     if (!current.needsLocation) {
+                        localStorageBridge.installSync(currentPageUrl())
                         if (OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
                             OpenCodeProjectRuntime.getInstance(project).commands.warm()
                         recheckDisplayedSession(invalidateNavigation = false)
@@ -2086,7 +2096,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      * a transient failure, or triggers the regular restart recovery right away.
      */
     private fun recoverFromLoadError(reason: String) {
-        if (!markBrowserRecoveryAttempt()) return
+        if (!host.beginBrowserRecovery(this)) return
         notePanelRecovery("page failed to load ($reason)")
         thisLogger().warn("OpenCode page failed to load ($reason); verifying server health")
         reloadWhenHealthy()
@@ -2112,17 +2122,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     }
 
-    /**
-     * Recreates the panel after the JCEF renderer process crashed, which otherwise leaves a
-     * permanently blank panel. Throttled to avoid recreate loops on repeated crashes. Does not
-     * restart the server — Restart OpenCode Server is the heavier hammer.
-     */
+    /** Resolve ownership on the EDT: a callback can outlive its browser or precede installation. */
     private fun recoverFromRendererCrash() {
         ApplicationManager.getApplication().invokeLater {
-            if (isContentDisposed()) return@invokeLater
-            if (!markBrowserRecoveryAttempt()) return@invokeLater
-            thisLogger().warn("OpenCode panel renderer process terminated; recreating panel")
-            host.replacePanel()
+            if (!isContentDisposed()) host.rendererTerminated(this)
         }
     }
 
@@ -2133,12 +2136,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun schedulePanelReplacement(load: Boolean = true) {
         if (isContentDisposed() || panelReplacementScheduled) return
         panelReplacementScheduled = true
-        // Restart is the hammer: a spent auto-recreate budget must not make the new panel
-        // give up on its first stall.
-        OpenCodeRendererWatchdog.resetProcessRecreatesAfterStall()
         ApplicationManager.getApplication().invokeLater {
             try {
-                if (isContentDisposed()) return@invokeLater
+                if (isContentDisposed() || !host.isCurrent(this)) return@invokeLater
+                host.resetBrowserRecovery()
                 host.replacePanel(load)
             } finally {
                 panelReplacementScheduled = false
@@ -2188,14 +2189,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         host.showFailure()
     }
 
-    private fun markBrowserRecoveryAttempt(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastBrowserRecoveryAttemptAtMillis < BROWSER_RECOVERY_THROTTLE_MILLIS)
-            return false
-        lastBrowserRecoveryAttemptAtMillis = now
-        return true
-    }
-
     private fun loadProjectPage() {
         if (isContentDisposed()) return
         val connection = serverManager.getConnection() ?: return
@@ -2241,26 +2234,23 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 return@loadAfterDocumentStartScripts
             // Same host:port after Stop (fixed port) is a CEF no-op if we only loadURL again.
             // reloadIgnoreCache retries the dead document; a new port takes the loadURL path.
-            val current = safeBrowserUrl()
+            val current = currentPageUrl()
             thisLogger().info("jcef navigate target=$url current=$current")
-            if (
-                OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
-                    serverUrl,
-                    browser.cefBrowser.url,
-                    url,
-                )
-            ) {
+            if (OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(serverUrl, current, url)) {
                 browser.cefBrowser.reloadIgnoreCache()
-            } else if (!serverManager.ownsProcess) {
-                // The service often returns on the same port. JBCefBrowser can coalesce a
-                // second request for "/" even after the SPA changed its route in history.
-                browser.cefBrowser.loadURL(url)
             } else {
-                browser.loadURL(url)
+                loadBrowserUrl(url, current)
             }
             thisLogger().info("jcef navigate issued current=${safeBrowserUrl()}")
             armPageLoadWatchdog(serverUrl)
         }
+    }
+
+    private fun loadBrowserUrl(url: String, current: String? = currentPageUrl()) {
+        // Stop resets page readiness but keeps the browser. JBCefBrowser can still suppress a
+        // return to the original URL after a session change. Only a cold browser needs its queue.
+        if (serverManager.ownsProcess && current.isNullOrBlank()) browser.loadURL(url)
+        else browser.cefBrowser.loadURL(url)
     }
 
     private fun installDocumentStartScripts(serverUrl: String): CompletableFuture<Boolean> {
@@ -2368,17 +2358,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     private fun safeBrowserUrl(): String {
         return runCatching { browser.cefBrowser.url }.getOrDefault("<unavailable>")
-    }
-
-    private fun noteOpenCodePageVisible(pageUrl: String?) {
-        val serverUrl = serverManager.getBrowserUrl()
-        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return
-        // A previous document can already have painted, and onAddressChange can dismiss the
-        // opening strip before this document's onLoadEnd. Only the latter confirms success.
-        if (pageLifecycle.loadSucceeded) return
-        pageLifecycle.visible()
-        pageLoadWatchdogAlarm.cancelAllRequests()
-        updateLifecycleIndicator()
     }
 
     /**
@@ -2630,7 +2609,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         beginPageLoad(targetUrl)
         ensureCefBrowser()
         loadAfterDocumentStartScripts(serverUrl) {
-            browser.loadURL(targetUrl)
+            loadBrowserUrl(targetUrl)
             armPageLoadWatchdog(serverUrl)
         }
     }
@@ -2663,6 +2642,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     fun analyzeNavigationMiss(selection: OpenCodeNavigationMiss) {
         if (isContentDisposed() || startingNavigationAnalysis) return
+        val revision = pageLifecycle.promptRevision
         if (!TrustedProjects.isProjectTrusted(project)) {
             showNavigationAnalysisMessage("Navigation analysis requires a trusted IDE project.")
             return
@@ -2675,18 +2655,16 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val directory = selection.openCodeDirectory ?: return
         val serverDirectory =
             OpenCodeHostPaths.serverDirectory(serverManager.backendId, directory) ?: return
-        fun stillCurrent(): Boolean =
+        // A quick revoke/grant or tab switch can outlive a disk read or the session creation POST.
+        fun currentPanel() =
             !isContentDisposed() &&
                 !project.isDisposed &&
-                TrustedProjects.isProjectTrusted(project) &&
-                connection.sameProcess(serverManager.getConnection()) &&
-                serverManager === OpenCodeServerBackendRegistry.getInstance().backendFor(project) &&
-                OpenCodeHostPaths.connectedWorkspace(
-                        serverManager.backendId,
-                        connection,
-                        sandboxWorkspaceDirectory(),
-                    )
-                    ?.serverDirectory == serverDirectory
+                host.isCurrent(this) &&
+                revision == pageLifecycle.promptRevision
+        fun stillCurrent() =
+            currentPanel() &&
+                project.isCurrentOpenCodeWorkspace(serverManager, connection, serverDirectory) &&
+                currentPanel()
 
         startingNavigationAnalysis = true
         val log = OpenCodeNavigationMissLog.getInstance(project)
@@ -2707,14 +2685,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             }
             ApplicationManager.getApplication().invokeLater {
                 startingNavigationAnalysis = false
-                if (isContentDisposed() || project.isDisposed) return@invokeLater
+                if (!currentPanel() || !TrustedProjects.isProjectTrusted(project))
+                    return@invokeLater
                 when (result) {
                     null ->
                         showNavigationAnalysisMessage(
                             "The saved log entry could not be read or has changed. Reopen Navigation Misses and select it again.",
                         )
                     is OpenCodeNavigationAnalysisResult.Started -> {
-                        if (connection.sameProcess(serverManager.getConnection())) {
+                        if (connection == serverManager.getConnection()) {
                             loadProjectPageAt(connection, result.sessionID)
                         }
                     }
@@ -3024,8 +3003,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     internal fun isCommandAvailable(command: OpenCodeBrowserCommand): Boolean =
         shortcutHandler.isAvailable(command)
 
-    internal fun backendId(): String = serverManager.backendId
-
     private fun panelBackendIsStale(): Boolean {
         return OpenCodeServerBackendRegistry.getInstance().backendFor(project).backendId !=
             serverManager.backendId
@@ -3094,13 +3071,39 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         customCommandInFlight = false
     }
 
+    internal fun projectTrustChanged(trusted: Boolean) {
+        // Invalidate captured actions synchronously, including a revoke/grant between EDT turns.
+        pageLifecycle.invalidatePromptTarget()
+        displayedSession.displayedSessionID?.let(displayedSession::invalidate)
+        if (!trusted) {
+            navigationRequests.invalidate()
+            interruptedSessionRecovery.revokeTrust()
+            permissionAutoResponder.clearApprovals()
+        }
+        systemNotifications.projectTrustChanged(trusted)
+        val app = ApplicationManager.getApplication()
+        fun refresh() {
+            if (isContentDisposed() || !host.isCurrent(this)) return
+            if (!trusted) injections.invalidateNavigation()
+            clearDisplayedSession()
+            if (TrustedProjects.isProjectTrusted(project)) {
+                onDisplayedSessionChanged(
+                    currentPageUrl(),
+                    force = true,
+                    revision = pageLifecycle.browserRevision,
+                )
+            }
+        }
+        if (app.isDispatchThread) refresh() else app.invokeLater { refresh() }
+    }
+
     private fun clearDisplayedSession() {
         invalidateExplanation()
         sessionRetryAlarm.cancelAllRequests()
         clearAutoAcceptPreview()
         nativeAutoAcceptRevision++
         nativeAutoAcceptSession = null
-        nativeAutoAcceptState = false
+        nativeAutoAcceptState = null
         displayedSession.onDisplayedSessionChanged(null, force = true)
         if (!isContentDisposed()) host.refreshPromptAvailability()
     }
@@ -3123,15 +3126,21 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun onDisplayedSessionChanged(
         url: String?,
         force: Boolean = false,
-        revision: Long? = null,
+        revision: Long,
     ) {
-        if (revision != null && revision != pageLifecycle.browserRevision) return
-        if (noteSettingsRoute(url, revision ?: pageLifecycle.browserRevision)) {
+        val refresh =
+            when (pageLifecycle.sessionUpdate(revision)) {
+                OpenCodePageLifecycle.SessionUpdate.STALE -> return
+                OpenCodePageLifecycle.SessionUpdate.CHANGED_ONLY -> force
+                OpenCodePageLifecycle.SessionUpdate.REFRESH -> true
+            }
+        if (noteSettingsRoute(url, revision)) {
             clearAutoAcceptPreview()
         }
         val connection = serverManager.getConnection()
         if (
             connection == null ||
+                !TrustedProjects.isProjectTrusted(project) ||
                 !OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, url)
         ) {
             clearDisplayedSession()
@@ -3144,7 +3153,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val changed = sessionID != displayedSession.displayedSessionID
         if (changed) invalidateExplanation()
         // Returning from an unrelated tab to Home also restores the global permission report.
-        if (!changed && !force && sessionID != null) {
+        if (!changed && !refresh && sessionID != null) {
             // A Settings overlay may keep the underlying session ID.
             host.refreshPromptAvailability()
             return
@@ -3153,7 +3162,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         clearAutoAcceptPreview()
         nativeAutoAcceptRevision++
         nativeAutoAcceptSession = null
-        if (changed) nativeAutoAcceptState = false
+        nativeAutoAcceptState = null
         if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
             if (sessionID == null) refreshNativeAutoAcceptState()
             else if (changed && OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
@@ -3161,7 +3170,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         } else {
             sessionID?.let(permissionAutoResponder::prepareSession)
         }
-        displayedSession.onDisplayedSessionChanged(sessionID, force)
+        displayedSession.onDisplayedSessionChanged(sessionID, refresh)
         host.refreshPromptAvailability()
     }
 
@@ -3171,35 +3180,96 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      * state and stays in sync with the web app.
      */
     internal fun togglePermissionAutoAccept() {
-        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            if (autoAcceptUnavailableReason() != null) return
-            val frontend = knownFrontend() ?: return
+        val connection = serverManager.getConnection() ?: return
+        val url = currentPageUrl() ?: return
+        if (autoAcceptUnavailableReason() != null) return
+        if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) {
+            val id = OpenCodeServerProtocol.promptSessionId(connection, url) ?: return
             if (
-                !shortcutHandler.dispatch(
-                    OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT,
-                    nativeAutoAcceptSession,
-                )
+                connection == serverManager.getConnection() &&
+                    url == currentPageUrl() &&
+                    displayedSession.acceptsPrompt(connection, id)
             )
-                return
-            // IntelliJ may update the still-open menu in this very EDT turn. Preview only the
-            // check mark until the page reports its actual value or its write deadline expires.
-            nativeAutoAcceptPreview = !(nativeAutoAcceptPreview ?: nativeAutoAcceptState)
-            autoAcceptPreviewAlarm.cancelAllRequests()
-            addAlarmRequest(autoAcceptPreviewAlarm, frontend.shortcuts.autoAcceptPreviewMillis) {
-                nativeAutoAcceptPreview = null
+                permissionAutoResponder.setEffectivelyEnabled(
+                    id,
+                    !permissionAutoResponder.isEffectivelyEnabled(id),
+                )
+            return
+        }
+        val frontend = knownFrontend() ?: return
+        val directory = connection.locationDirectory ?: return
+        val enabled = nativeAutoAcceptPreview ?: nativeAutoAcceptState ?: return
+        val target =
+            OpenCodeBrowserShortcutHandler.PermissionTarget(
+                connection,
+                url,
+                nativeAutoAcceptSession,
+            )
+        val revision = pageLifecycle.browserRevision
+        // Preview the check mark in this EDT turn. The web client owns the actual setting.
+        checkingAutoAccept = target
+        nativeAutoAcceptPreview = !enabled
+        autoAcceptPreviewAlarm.cancelAllRequests()
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            val verified = runCatching {
+                !isContentDisposed() &&
+                    host.isCurrent(this) &&
+                    (target.session == null ||
+                        target.session.stillOwns(
+                            serverManager.backendId,
+                            directory,
+                            loadDisplayedSession(connection, target.session.info.id),
+                        )) &&
+                    project.isCurrentOpenCodeWorkspace(serverManager, connection, directory)
             }
-        } else {
-            setPermissionAutoAcceptEnabled(!isPermissionAutoAcceptEnabled())
+                .getOrDefault(false)
+            app.invokeLater {
+                if (checkingAutoAccept !== target) return@invokeLater
+                checkingAutoAccept = null
+                if (
+                    !verified ||
+                        revision != pageLifecycle.browserRevision ||
+                        target.session !== nativeAutoAcceptSession ||
+                        autoAcceptUnavailableReason() != null ||
+                        !shortcutHandler.dispatch(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT, target)
+                ) {
+                    clearAutoAcceptPreview()
+                    if (!isContentDisposed() && host.isCurrent(this)) {
+                        if (!verified) recheckDisplayedSession(invalidateNavigation = true)
+                        NotificationGroupManager.getInstance()
+                            .getNotificationGroup(OpenCodeServerProtocol.NOTIFICATION_GROUP_ID)
+                            ?.createNotification(
+                                "Auto-Accept unchanged",
+                                "Check the current project, conversation and OpenCode keymap, then try again.",
+                                NotificationType.INFORMATION,
+                            )
+                            ?.notify(project)
+                    }
+                    return@invokeLater
+                }
+                addAlarmRequest(
+                    autoAcceptPreviewAlarm,
+                    frontend.shortcuts.autoAcceptPreviewMillis,
+                ) {
+                    nativeAutoAcceptPreview = null
+                }
+            }
         }
     }
 
     /** Latest state OpenCode 2's page reported for the displayed conversation's project. */
-    @Volatile private var nativeAutoAcceptState: Boolean = false
+    // Unknown until this document reports the saved value for this selection. The native
+    // command inverts state, so treating an unread setting as "off" can invert user intent.
+    @Volatile private var nativeAutoAcceptState: Boolean? = null
     @Volatile private var nativeAutoAcceptPreview: Boolean? = null
     @Volatile private var nativeAutoAcceptSession: OpenCodeAutoAcceptSession? = null
+    @Volatile
+    private var checkingAutoAccept: OpenCodeBrowserShortcutHandler.PermissionTarget? = null
     private var nativeAutoAcceptRevision = 0L
 
     private fun clearAutoAcceptPreview() {
+        checkingAutoAccept = null
         autoAcceptPreviewAlarm.cancelAllRequests()
         nativeAutoAcceptPreview = null
     }
@@ -3212,7 +3282,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val script =
             frontend.storage.buildAutoAcceptStateScript(
                 autoAcceptStateQuery.inject("'$revision:' + state"),
-                projectID = nativeAutoAcceptSession?.info?.projectID,
+                projectID =
+                    nativeAutoAcceptSession?.info?.projectID?.takeIf {
+                        OpenCodeAutoAcceptSession.supportsProjectScope(connection)
+                    },
             ) ?: return
         if (connection != serverManager.getConnection()) return
         browser.cefBrowser.executeJavaScript(
@@ -3222,23 +3295,52 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
     }
 
-    private fun displayedPermissionAutoAcceptSessionID(): String? =
-        OpenCodeServerProtocol.sessionIdForPage(serverManager.getBrowserUrl(), currentPageUrl())
-
-    /** Session-scoped and includes subagent children through their parent lineage. */
     internal fun isPermissionAutoAcceptEnabled(): Boolean {
-        if (serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI) {
-            return nativeAutoAcceptPreview ?: nativeAutoAcceptState
+        val connection = serverManager.getConnection() ?: return false
+        val url = currentPageUrl()
+        if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
+            if (
+                !OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                    connection,
+                    url,
+                    serverManager.ownsProcess,
+                    nativeAutoAcceptSession,
+                    knownFrontend(),
+                )
+            )
+                return false
+            val id = nativeAutoAcceptSession?.info?.id
+            if (
+                id != null &&
+                    displayedSession.access(connection, id).let {
+                        it == null || it == OpenCodeSessionAccess.NONE
+                    }
+            )
+                return false
+            return nativeAutoAcceptPreview ?: nativeAutoAcceptState ?: false
         }
-        val sessionID = displayedPermissionAutoAcceptSessionID() ?: return false
+        val sessionID = OpenCodeServerProtocol.promptSessionId(connection, url) ?: return false
+        if (!displayedSession.acceptsPrompt(connection, sessionID)) return false
         permissionAutoResponder.prepareSession(sessionID)
         return permissionAutoResponder.isEffectivelyEnabled(sessionID)
     }
 
-    internal fun setPermissionAutoAcceptEnabled(enabled: Boolean) {
-        displayedPermissionAutoAcceptSessionID()?.let {
-            permissionAutoResponder.setEffectivelyEnabled(it, enabled)
-        }
+    internal fun autoAcceptScope(): OpenCodeAutoAcceptScope {
+        if (!serverManager.ownsProcess) return OpenCodeAutoAcceptScope.PROJECT
+        val connection = serverManager.getConnection() ?: return OpenCodeAutoAcceptScope.UNKNOWN
+        if (permissionAutoResponder.isAvailable()) return OpenCodeAutoAcceptScope.CONVERSATION
+        if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI)
+            return OpenCodeAutoAcceptScope.UNKNOWN
+        if (
+            !OpenCodeAutoAcceptSession.supportsProjectScope(connection) ||
+                OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl()) ==
+                    null
+        )
+            return OpenCodeAutoAcceptScope.GLOBAL
+        val projectID =
+            nativeAutoAcceptSession?.info?.projectID ?: return OpenCodeAutoAcceptScope.UNKNOWN
+        return if (projectID == "global") OpenCodeAutoAcceptScope.GLOBAL
+        else OpenCodeAutoAcceptScope.PROJECT
     }
 
     // Address callbacks can be missed, or a busy service can outlast the initial retry series.
@@ -3264,10 +3366,21 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     internal fun autoAcceptUnavailableReason(): String? {
+        if (isContentDisposed() || !host.isCurrent(this)) return "Open the current OpenCode panel."
+        if (!TrustedProjects.isProjectTrusted(project))
+            return "Auto-Accept requires a trusted IDE project."
+        val connection = serverManager.getConnection() ?: return "Connect to OpenCode first."
         if (
-            serverManager.getWireProtocol() == OpenCodeWireProtocol.V2_CLI &&
-                !shortcutHandler.isAvailable(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT)
-        ) {
+            !pageLifecycle.loadSucceeded ||
+                connection.needsLocation ||
+                (serverManager is OpenCodeSharedServiceBackend && !serverManager.verified(project))
+        )
+            return "Waiting for OpenCode to verify this workspace."
+        if (checkingAutoAccept != null) return "Checking the permission scope."
+        val url = currentPageUrl()
+        val owned = serverManager.ownsProcess
+        val native = connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
+        if (native && !shortcutHandler.isAvailable(OpenCodeBrowserCommand.TOGGLE_AUTO_ACCEPT)) {
             if (
                 settingsBarrier ||
                     OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), currentPageUrl())
@@ -3276,35 +3389,64 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             }
             return "Waiting for an OpenCode page with a known permission scope."
         }
-        val owned = serverManager.ownsProcess
-        if (owned && serverManager.getWireProtocol() != OpenCodeWireProtocol.V2_CLI) {
-            return if (displayedPermissionAutoAcceptSessionID() != null) null
-            else "Open a conversation first."
-        }
-        val connection = serverManager.getConnection() ?: return "Connect to OpenCode first."
-        val url = currentPageUrl()
+        val id =
+            if (native) OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url)
+            else OpenCodeServerProtocol.promptSessionId(connection, url)
         val session = nativeAutoAcceptSession
-        if (
-            owned &&
-                OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+        if (id == null) {
+            if (!native) return "Open a conversation first."
+            if (
+                owned &&
+                    displayedSession.displayedSessionID == null &&
+                    OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
+                        connection,
+                        url,
+                        owned,
+                        session,
+                        knownFrontend(),
+                    )
+            )
+                return nativeAutoAcceptStateUnavailableReason()
+            if (owned) return "Waiting for OpenCode to finish changing conversations."
+            return "Open a conversation first. On Home or a draft, OpenCode changes the global default."
+        }
+        val access = displayedSession.access(connection, id)
+        if (access == null || native && session?.isCurrent(connection, url) != true) {
+            retrySessionLookup()
+            return "Checking the conversation’s OpenCode project."
+        }
+        if (access == OpenCodeSessionAccess.NONE)
+            return "Open an active conversation in this project’s OpenCode directory."
+        if (native) {
+            checkNotNull(session).unavailableReason(connection, owned)?.let {
+                return it
+            }
+            if (
+                !OpenCodeBrowserShortcutHandler.isAutoAcceptDispatchAllowed(
                     connection,
                     url,
                     owned,
                     session,
                     knownFrontend(),
                 )
+            )
+                return "Open the conversation in this panel first."
+            return nativeAutoAcceptStateUnavailableReason()
+        }
+        permissionAutoResponder.prepareSession(id)
+        return if (
+            owned &&
+                permissionAutoResponder.isAvailable() &&
+                (permissionAutoResponder.isLineagePrepared(id) ||
+                    permissionAutoResponder.isEffectivelyEnabled(id))
         )
-            return null
-        if (OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url) == null) {
-            if (owned) return "Waiting for OpenCode to finish changing conversations."
-            return "Open a conversation first. On Home or a draft, OpenCode changes the global default."
-        }
-        if (session?.isCurrent(connection, url) != true) {
-            retrySessionLookup()
-            return "Checking the conversation’s OpenCode project."
-        }
-        return if (owned) null else session.unavailableReason(connection)
+            null
+        else "Waiting for OpenCode to verify this conversation and its parent."
     }
+
+    private fun nativeAutoAcceptStateUnavailableReason(): String? =
+        if (nativeAutoAcceptState == null) "Waiting for OpenCode’s current Auto-Accept setting."
+        else null
 
     private fun isContentDisposed(): Boolean {
         return disposed || host.isDisposed

@@ -7,6 +7,7 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeRecoveryScripts
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeStorageScripts
 import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 
@@ -47,8 +48,16 @@ internal object OpenCodeBrowserSnippets {
     fun buildClearOpenCodeWebStateScript(): String =
         OpenCodeStorageScripts.buildClearOpenCodeWebStateScript()
 
-    fun buildSyncOpenCodeLocalStorageScript(openStorageCallback: String?): String? =
-        OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(openStorageCallback)
+    fun buildSyncOpenCodeLocalStorageScript(
+        openStorageCallback: String?,
+        connection: OpenCodeServerConnection? = null,
+        alertCallback: String? = null,
+    ): String? =
+        OpenCodeStorageScripts.buildSyncOpenCodeLocalStorageScript(
+            openStorageCallback,
+            connection,
+            alertCallback,
+        )
 
     /**
      * Gives the SPA's `/global/event` reader the stall detection it does not have, so a socket the

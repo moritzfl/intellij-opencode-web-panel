@@ -12,7 +12,6 @@ import org.intellij.lang.annotations.Language
 internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
     // Settings writes can be deferred by two seconds, even after the surface closes.
     override val autoAcceptPreviewMillis = 4_000
-    override val verifyOwnedAutoAcceptSession = true
 
     private fun settingsOpen(parameters: List<Pair<String, String>>) =
         parameters.any { (key, value) ->
