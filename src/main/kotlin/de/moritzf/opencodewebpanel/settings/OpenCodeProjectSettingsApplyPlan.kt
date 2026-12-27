@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.settings
 
+import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
@@ -7,6 +8,8 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.SbxApplyEffect
 import de.moritzf.opencodewebpanel.server.SbxApplyPreview
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecSnapshot
 
 internal data class OpenCodeProjectSettingsValues(
     val directoryMode: OpenCodeProjectDirectoryMode,
@@ -20,6 +23,28 @@ internal data class OpenCodeProjectSettingsValues(
         settings.openCodeProjectDirectory = customDirectory
         settings.portMode = portMode.name
         settings.fixedPort = fixedPort
+    }
+
+    /** A project file owns the port. Only a missing file falls back to the project's XML. */
+    fun baseline(destination: SbxLaunchSpecSnapshot): SbxLaunchSpec =
+        destination.spec
+            ?: SbxLaunchSpec.defaults(
+                    destination.directory,
+                    fixedPort.takeIf { portMode == OpenCodePortMode.FIXED },
+                )
+                .copy(useSandbox = destination.inspection is SbxLaunchSpecInspection.Invalid)
+
+    companion object {
+        fun saved(project: Project): OpenCodeProjectSettingsValues {
+            val settings = OpenCodeProjectSettingsState.getInstance(project)
+            return OpenCodeProjectSettingsValues(
+                settings.projectDirectoryModeValue(),
+                settings.openCodeProjectDirectory,
+                settings.effectiveProjectDirectory(project.basePath),
+                settings.portModeValue(),
+                settings.fixedPort,
+            )
+        }
     }
 }
 

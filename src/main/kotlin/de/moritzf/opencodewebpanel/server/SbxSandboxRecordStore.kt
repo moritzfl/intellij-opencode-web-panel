@@ -80,6 +80,29 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
         synchronized(lock) { records[key] = SbxSandboxRecordBean.from(record) }
     }
 
+    /** A slow CLI completion must not overwrite ownership established in the meantime. */
+    fun replaceIfCurrent(
+        canonicalDirectory: String,
+        expected: SbxSandboxRecord?,
+        replacement: SbxSandboxRecord?,
+    ): Boolean {
+        val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
+        synchronized(lock) {
+            if (records[key]?.toRecord() != expected) return false
+            // Two projects can finish verifying the same unowned VM at the same time.
+            if (
+                replacement != null &&
+                    records.any { (directory, record) ->
+                        directory != key && record.sandboxId == replacement.sandboxId
+                    }
+            )
+                return false
+            if (replacement == null) records.remove(key)
+            else records[key] = SbxSandboxRecordBean.from(replacement)
+            return true
+        }
+    }
+
     fun remove(canonicalDirectory: String) {
         val key = OpenCodeServerProtocol.filesystemPathKey(canonicalDirectory) ?: canonicalDirectory
         synchronized(lock) { records.remove(key) }

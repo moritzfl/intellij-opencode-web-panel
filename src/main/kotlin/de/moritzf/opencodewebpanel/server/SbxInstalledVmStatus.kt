@@ -15,6 +15,11 @@ internal object SbxInstalledVmStatus {
         val persistHost = SbxCli.sandboxPersistDataHome(record?.name ?: spec.name)
         val persistInstalled = record?.let { SbxCli.recordHasPersistMount(it, persistHost) }
         return listOf(
+            SbxCreateSettingStatus(
+                "OpenCode kit",
+                spec.openCodeVersion.yamlValue(),
+                record?.kitVersion?.yamlValue(),
+            ),
             SbxCreateSettingStatus("Memory", spec.memory, snapshot?.memory),
             SbxCreateSettingStatus("CPUs", spec.cpus, snapshot?.cpus),
             SbxCreateSettingStatus(

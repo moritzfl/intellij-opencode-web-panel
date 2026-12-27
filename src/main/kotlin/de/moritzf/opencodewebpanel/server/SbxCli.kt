@@ -25,7 +25,11 @@ internal data class SbxPortMapping(
     val hostPort: Int,
     val sandboxPort: Int,
     val protocol: String,
-)
+) {
+    val acceptsIpv4Tcp: Boolean
+        get() =
+            protocol.equals("tcp4", ignoreCase = true) || protocol.equals("tcp", ignoreCase = true)
+}
 
 internal data class SbxSandboxListEntry(
     val name: String,
@@ -34,6 +38,8 @@ internal data class SbxSandboxListEntry(
     val status: String,
     val ports: List<SbxPortMapping>,
     val workspaces: List<String>,
+    /** A partial list is useful in diagnostics but cannot confirm the destination of a probe. */
+    val portsComplete: Boolean = true,
 )
 
 internal data class SbxSandboxRecord(
@@ -52,6 +58,17 @@ internal data class SbxSandboxRecord(
     fun matches(entry: SbxSandboxListEntry): Boolean {
         return sandboxId == entry.id
     }
+
+    /** A stopped VM has no live version. Only a recorded create argument identifies its kit. */
+    val kitVersion: SbxOpenCodeVersion?
+        get() =
+            when {
+                openCodeImage.isBlank() -> null
+                openCodeImage == SbxCli.V1_KIT -> SbxOpenCodeVersion.V1
+                else -> SbxOpenCodeVersion.V2
+            }
+
+    fun requiresKitChange(wanted: SbxOpenCodeVersion) = kitVersion?.let { it != wanted } == true
 }
 
 /**
@@ -385,6 +402,9 @@ internal object SbxCli {
     ): List<String> {
         if (record.adopted) return emptyList()
         val reasons = ArrayList<String>()
+        if (record.requiresKitChange(openCodeVersion)) {
+            reasons += "OpenCode ${openCodeVersion.yamlValue()} requires a different Docker kit"
+        }
         val legacyGuestOpenCode =
             openCodeVersion == SbxOpenCodeVersion.V2 &&
                 legacyGuestOpenCodePath != null &&
@@ -776,7 +796,7 @@ internal object SbxCli {
 
     /**
      * A changed 2.x image pin; the VM keeps the image it was created from until Reset. Version
-     * switches are left to [openCodeVersionMismatch], records of older releases are unknown.
+     * switches are checked separately against the recorded kit and live server version.
      */
     fun staleOpenCodeImageReason(
         record: SbxSandboxRecord,
@@ -1319,11 +1339,16 @@ internal object SbxCli {
         }
     }
 
-    fun parsePortsJson(json: String): List<SbxPortMapping> {
-        val root = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return emptyList()
-        if (!root.isJsonArray) return emptyList()
-        return parsePortArray(root.asJsonArray)
+    fun parsePortsJson(json: String): List<SbxPortMapping> =
+        parseJsonArray(json)?.let(::parsePortArray).orEmpty()
+
+    fun parseCompletePorts(json: String): List<SbxPortMapping>? {
+        val rows = parseJsonArray(json) ?: return null
+        return parsePortArray(rows).takeIf { rows.complete(it) }
     }
+
+    private fun JsonArray.complete(ports: List<SbxPortMapping>) =
+        ports.size == size() && ports.all { it.hostIp.isNotBlank() && it.protocol.isNotBlank() }
 
     fun publishSpec(
         hostPort: Int? = null,
@@ -1346,24 +1371,25 @@ internal object SbxCli {
         return ports.filter { it.sandboxPort == sandboxPort }
     }
 
-    /** IPv4 loopback mappings of the serve port: the only ones this plugin publishes or removes. */
+    /** A UDP mapping says nothing about the TCP listener on the same host port. */
     fun loopbackPortMappings(
         ports: List<SbxPortMapping>,
         sandboxPort: Int = OpenCodeServerProtocol.SANDBOX_SERVE_PORT,
     ): List<SbxPortMapping> =
-        sandboxPortMappings(ports, sandboxPort).filter { it.hostIp == "127.0.0.1" }
+        sandboxPortMappings(ports, sandboxPort).filter {
+            it.hostIp == "127.0.0.1" && it.hostPort in 1..65535 && it.acceptsIpv4Tcp
+        }
 
     fun publishedHostPorts(
         ports: List<SbxPortMapping>,
         sandboxPort: Int = OpenCodeServerProtocol.SANDBOX_SERVE_PORT,
         desiredHostPort: Int? = null,
     ): List<Int> {
-        val matching = sandboxPortMappings(ports, sandboxPort).filter { it.hostIp == "127.0.0.1" }
-        val preferred =
-            matching.filter { it.protocol.equals("tcp4", ignoreCase = true) }.ifEmpty { matching }
-        val hostPorts = preferred.map { it.hostPort }.distinct()
-        val pinned = desiredHostPort?.takeIf { it in 1..65535 }
-        return if (pinned == null) hostPorts else hostPorts.filter { it == pinned }
+        return loopbackPortMappings(ports, sandboxPort)
+            .filter { desiredHostPort == null || it.hostPort == desiredHostPort }
+            .sortedByDescending { it.protocol.equals("tcp4", ignoreCase = true) }
+            .map { it.hostPort }
+            .distinct()
     }
 
     fun publishedHostPort(
@@ -1454,12 +1480,8 @@ internal object SbxCli {
         val id = obj.stringMember("id")?.takeIf { it.isNotBlank() } ?: return null
         val agent = obj.stringMember("agent").orEmpty()
         val status = obj.stringMember("status").orEmpty()
-        val ports =
-            obj.get("ports")
-                ?.takeIf { it.isJsonArray }
-                ?.asJsonArray
-                ?.let { parsePortArray(it) }
-                .orEmpty()
+        val rows = obj.get("ports")?.takeIf { it.isJsonArray }?.asJsonArray
+        val ports = rows?.let(::parsePortArray).orEmpty()
         val workspaces =
             obj.get("workspaces")
                 ?.takeIf { it.isJsonArray }
@@ -1468,15 +1490,29 @@ internal object SbxCli {
                     element.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
                 }
                 .orEmpty()
-        return SbxSandboxListEntry(name, id, agent, status, ports, workspaces)
+        return SbxSandboxListEntry(
+            name,
+            id,
+            agent,
+            status,
+            ports,
+            workspaces,
+            portsComplete = !obj.has("ports") || rows?.complete(ports) == true,
+        )
     }
 
     private fun parsePortArray(array: JsonArray): List<SbxPortMapping> {
+        fun JsonObject.port(key: String) =
+            get(key)
+                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }
+                ?.asString
+                ?.toIntOrNull()
+                ?.takeIf { it in 1..65535 }
         return array.mapNotNull { element ->
             val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
             val hostIp = obj.stringMember("host_ip") ?: return@mapNotNull null
-            val hostPort = obj.longMember("host_port")?.toInt() ?: return@mapNotNull null
-            val sandboxPort = obj.longMember("sandbox_port")?.toInt() ?: return@mapNotNull null
+            val hostPort = obj.port("host_port") ?: return@mapNotNull null
+            val sandboxPort = obj.port("sandbox_port") ?: return@mapNotNull null
             val protocol = obj.stringMember("protocol").orEmpty()
             SbxPortMapping(hostIp, hostPort, sandboxPort, protocol)
         }

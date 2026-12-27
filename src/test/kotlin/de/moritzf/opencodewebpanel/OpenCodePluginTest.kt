@@ -32,6 +32,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.reflect.Proxy
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -441,7 +442,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         service.setServerRunning(true)
         val connection = service.getConnection()!!
 
-        service.stopServer()
+        service.awaitStop()
 
         assertTrue(process.destroyed)
         assertTrue(future.cancelled)
@@ -454,14 +455,18 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         assertEquals("http://127.0.0.1:60482", connection.url)
         assertEquals("secret-password", connection.password)
         assertNull(service.getServerProcess())
-        assertTrue(service.isServerReadyForAuth())
+        assertNotNull(service.getBrowserAuth())
     }
 
     fun testStopCannotBeOvertakenByReservedHealthRestartPublication() {
         val service = nativeManager()
+        // Hold the worker so the reservation can publish but never spawn a real CLI.
+        val releaseCleanup = CountDownLatch(1)
+        service.stopServer { check(releaseCleanup.await(10, TimeUnit.SECONDS)) }
         val url = "http://127.0.0.1:60482"
         service.installTestServerState(url = url, password = "secret-password")
         service.setServerRunning(true)
+        val target = checkNotNull(service.getConnection())
         val restartingPublished = CountDownLatch(1)
         val releasePublication = CountDownLatch(1)
         val connection = ApplicationManager.getApplication().messageBus.connect(testRootDisposable)
@@ -477,7 +482,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         )
         val executor = Executors.newFixedThreadPool(2)
         try {
-            val reserve = executor.submit<Boolean> { service.reserveHealthRestartForTests(url) }
+            val reserve = executor.submit<Boolean> { service.restartUnresponsiveServer(target) }
             assertTrue(restartingPublished.await(5, TimeUnit.SECONDS))
             val stop = executor.submit { service.stopServer() }
             assertFalse(
@@ -488,10 +493,84 @@ class OpenCodePluginTest : BasePlatformTestCase() {
             assertTrue(reserve.get(5, TimeUnit.SECONDS))
             stop.get(5, TimeUnit.SECONDS)
             assertEquals(OpenCodeServerLifecycleState.STOPPED, service.getLifecycleState())
+            releaseCleanup.countDown()
+            service.awaitStop()
+            assertFalse(service.restartUnresponsiveServer(target))
         } finally {
             releasePublication.countDown()
+            releaseCleanup.countDown()
             executor.shutdownNow()
         }
+    }
+
+    fun testStopSubscriberCannotOvertakePendingProcessCleanup() {
+        val service = nativeManager()
+        val process = RecordingProcess()
+        service.installTestServerState(process = process)
+        service.setServerRunning(true)
+        val stopped = CompletableFuture<Boolean>()
+        ApplicationManager.getApplication()
+            .messageBus
+            .connect(testRootDisposable)
+            .subscribe(
+                OpenCodeServerLifecycleListener.TOPIC,
+                object : OpenCodeServerLifecycleListener {
+                    override fun stateChanged(
+                        state: OpenCodeServerLifecycleState,
+                        backendId: String,
+                    ) {
+                        if (
+                            backendId == service.backendId &&
+                                state == OpenCodeServerLifecycleState.STOPPED
+                        ) {
+                            service.stopServer { stopped.complete(process.destroyed) }
+                        }
+                    }
+                },
+            )
+        service.stopServer()
+        assertTrue(
+            "A subsequent stop ran before the original process exited",
+            stopped.get(5, TimeUnit.SECONDS),
+        )
+    }
+
+    fun testFastStopCompletesOnlyAfterSynchronousSubscribersReturn() {
+        val service = nativeManager()
+        service.setServerRunning(true)
+        val completed = CountDownLatch(1)
+        val publishing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val bus = ApplicationManager.getApplication().messageBus.connect(testRootDisposable)
+        bus.subscribe(
+            OpenCodeServerLifecycleListener.TOPIC,
+            object : OpenCodeServerLifecycleListener {
+                override fun stateChanged(state: OpenCodeServerLifecycleState, backendId: String) {
+                    if (
+                        backendId != service.backendId ||
+                            state != OpenCodeServerLifecycleState.STOPPED
+                    )
+                        return
+                    publishing.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+            },
+        )
+        val stop =
+            ApplicationManager.getApplication().executeOnPooledThread {
+                service.stopServer(completed::countDown)
+            }
+        try {
+            assertTrue(publishing.await(5, TimeUnit.SECONDS))
+            assertFalse(
+                "Stop completed during STOPPED publication",
+                completed.await(200, TimeUnit.MILLISECONDS),
+            )
+        } finally {
+            release.countDown()
+            stop.get(5, TimeUnit.SECONDS)
+        }
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
     }
 
     fun testSharedServerManagerForceKillsStubbornServerProcess() {
@@ -504,7 +583,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         )
         service.setServerRunning(true)
 
-        service.stopServer()
+        service.awaitStop()
 
         assertTrue(process.destroyed)
         assertTrue(process.forceDestroyed)
@@ -538,7 +617,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         )
         service.setServerRunning(true)
 
-        assertTrue(service.isServerReadyForAuth())
+        assertNotNull(service.getBrowserAuth())
         assertFalse(service.getServerProcess()?.isAlive == true)
     }
 
@@ -547,7 +626,7 @@ class OpenCodePluginTest : BasePlatformTestCase() {
             OpenCodeServerBackendRegistry.getInstance()
                 .backendForCanonicalDirectory("/tmp/opencode-plugin-test-no-auth")
                 as SharedOpenCodeServerManager
-        assertFalse(service.isServerReadyForAuth())
+        assertNull(service.getBrowserAuth())
     }
 
     override fun tearDown() {
@@ -562,6 +641,12 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         return OpenCodeServerBackendRegistry.getInstance()
             .backendForCanonicalDirectory("/tmp/opencode-plugin-test")
             as SharedOpenCodeServerManager
+    }
+
+    private fun SharedOpenCodeServerManager.awaitStop() {
+        val stopped = CountDownLatch(1)
+        stopServer(stopped::countDown)
+        assertTrue("Server cleanup did not complete", stopped.await(5, TimeUnit.SECONDS))
     }
 
     private class RecordingProcess : Process() {

@@ -27,7 +27,7 @@ internal constructor(
 
     val commands by lazy { OpenCodeCommandCatalog(project, this, globalConfig, backend) }
 
-    private val panelRestart = AtomicReference<(() -> Boolean)?>(null)
+    private val panelRestart = AtomicReference<((OpenCodeServerBackend?) -> Boolean)?>(null)
     private var serviceBinding: OpenCodeSharedServiceBackend? = null
 
     /** Browser replacement must not detach a project that still uses the service. */
@@ -45,37 +45,42 @@ internal constructor(
     }
 
     /** The stable panel owner binds once; its handler chooses the currently installed browser. */
-    fun bindPanelRestart(owner: Disposable, handler: () -> Boolean) {
+    fun bindPanelRestart(owner: Disposable, handler: (OpenCodeServerBackend?) -> Boolean) {
         panelRestart.set(handler)
         Disposer.register(owner) { panelRestart.compareAndSet(handler, null) }
     }
 
-    fun restart() {
-        if (project.isDisposed) return
-        if (panelRestart.get()?.invoke() == true) return
-        if (OpenCodeServerBackendRegistry.getInstance().deferHostSelection(project, ::restart))
+    fun restart(expected: OpenCodeServerBackend? = null) {
+        if (project.isDisposed || (expected != null && backend() !== expected)) return
+        if (panelRestart.get()?.invoke(expected) == true) return
+        if (
+            OpenCodeServerBackendRegistry.getInstance().deferHostSelection(project) {
+                restart(expected)
+            }
+        )
             return
-        backend()
-            .restartServer(
-                project,
-                OpenCodeProjectSettingsState.getInstance(project)
-                    .effectiveProjectDirectory(project.basePath),
-                callbackActive = { !project.isDisposed },
-                onStarted = {},
-                onFailed = {},
-            )
-    }
-
-    fun resetSandbox() {
-        if (project.isDisposed) return
-        val sandbox = backend() as? SbxOpenCodeServerBackend ?: return
-        sandbox.resetSandbox(
+        (expected ?: backend()).restartServer(
             project,
+            OpenCodeProjectSettingsState.getInstance(project)
+                .effectiveProjectDirectory(project.basePath),
             callbackActive = { !project.isDisposed },
             onStarted = {},
             onFailed = {},
         )
-        restart()
+    }
+
+    fun performSandboxAction(
+        target: SbxSandboxTarget,
+        action: SbxSandboxAction,
+        backendChanged: Boolean = false,
+        onRefused: () -> Unit,
+    ): Boolean {
+        if (project.isDisposed || backend() !== target.backend) return false
+        if (!target.backend.performSandboxAction(project, target, action, onRefused)) return false
+        // The current panel observes the whole attempt, including early failures. Only a
+        // directory/runtime switch needs a new browser. Never queue a second Start after Reset.
+        if (backendChanged) panelRestart.get()?.invoke(target.backend)
+        return true
     }
 
     companion object {

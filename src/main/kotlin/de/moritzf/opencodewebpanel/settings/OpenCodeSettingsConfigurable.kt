@@ -898,7 +898,7 @@ internal constructor(
                 selection != settings.useSharedService ||
                     openCodeExecutableForLaunch() != settings.executablePath()
             )
-                resolveHostOnApply(selection, openCodeExecutableForLaunch())
+                resolveHostSelection(selection, openCodeExecutableForLaunch())
             else shared
         val switching = shared != nextShared
         val hostChanged = switching || (!shared && hostLaunchChanged(settings))

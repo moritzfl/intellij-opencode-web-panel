@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.intellij.mock.MockProject
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.impl.BackgroundableProcessIndicator
 import com.intellij.openapi.project.Project
@@ -11,18 +12,23 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
+import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Collections
+import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.SwingUtilities
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -47,12 +53,27 @@ class SbxOpenCodeServerBackendTest {
 
     @get:Rule val temp = TemporaryFolder()
 
-    private val executor = Executors.newSingleThreadExecutor()
+    private val workerFailure = AtomicReference<Throwable>()
+    private val executor = lifecycleWorker()
+
+    // Lifecycle tasks run via execute(). JUnit cannot see their uncaught assertions.
+    private fun lifecycleWorker() = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "Test sandbox lifecycle").apply {
+            uncaughtExceptionHandler = Thread.UncaughtExceptionHandler { _, error ->
+                workerFailure.compareAndSet(null, error)
+            }
+        }
+    }
+
     private val calls = Collections.synchronizedList(mutableListOf<String>())
     private val store = SbxSandboxRecordStore()
     private lateinit var directory: String
+    private var selectedDirectory: String? = null
     private lateinit var record: SbxSandboxRecord
     private lateinit var backend: SbxOpenCodeServerBackend
+    private var health: HttpServer? = null
+    private var serve: SandboxServe? = null
+    private val missNextHealthCheck = AtomicBoolean()
     private var createWorkingDirectory: Path? = null
     private var trusted = true
     private var behavior: (List<String>) -> SbxCommandResult = { command ->
@@ -80,6 +101,8 @@ class SbxOpenCodeServerBackendTest {
     @Before
     fun setUp() {
         directory = temp.root.toPath().toRealPath().toString()
+        selectedDirectory = directory
+        writeStampedSpec(directory, "useSandbox: true")
         record =
             SbxSandboxRecord(
                 "owned-id",
@@ -112,24 +135,331 @@ class SbxOpenCodeServerBackendTest {
                     assertFalse("CLI must never run on EDT", SwingUtilities.isEventDispatchThread())
                     if (command[1] == "create") createWorkingDirectory = cwd
                     calls += command[1]
-                    behavior(command)
+                    try {
+                        behavior(command)
+                    } catch (cancelled: ProcessCanceledException) {
+                        // Expected control flow. An uncaught cancellation still fails the worker.
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        workerFailure.compareAndSet(null, error)
+                        throw error
+                    }
                 },
                 { store },
                 executor,
                 trustCheck = { _, _ -> trusted },
+                projectDirectory = { selectedDirectory },
+                serverLogBuffer = OpenCodeServerLogBuffer(temp.root.toPath().resolve("logs")),
+                startProcess = { checkNotNull(serve) { "Unexpected sandbox launch" } },
             )
     }
 
     @After
     fun tearDown() {
+        // Disposal checks inventory again. One-shot edits and startup-only stubs end with the test.
+        behavior = { command ->
+            check(command[1] == "ls")
+            listed("stopped")
+        }
         backend.dispose()
         executor.shutdown()
-        assertTrue("Lifecycle worker leaked", executor.awaitTermination(10, TimeUnit.SECONDS))
+        try {
+            assertTrue("Lifecycle worker leaked", executor.awaitTermination(10, TimeUnit.SECONDS))
+        } finally {
+            health?.stop(0)
+        }
+        workerFailure.get()?.let { throw it }
     }
 
     @Test
     fun queuedStopCannotKillALaterStart() = assertStopBeforeStart {
         backend.ensureStarted(project, directory, { false }, {}, {})
+    }
+
+    @Test
+    fun queuedStopCannotFollowAReplacementSandboxRecord() {
+        val replacement = record.copy(sandboxId = "replacement-id")
+        behavior = { listed(id = replacement.sandboxId) }
+        val stopped = AtomicBoolean()
+        executor
+            .submit {
+                backend.stopServer { stopped.set(true) }
+                store.save(directory, replacement)
+            }
+            .get(5, TimeUnit.SECONDS)
+        drain()
+        assertTrue(stopped.get())
+        assertFalse("stop" in calls)
+        assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun lossOfOwnershipDuringLocationRegistrationNeverKillsTheReplacementServe() {
+        val changed = AtomicBoolean()
+        val process = startSandboxFixture {
+            store.save(directory, record.copy(sandboxId = "replacement-id"))
+            changed.set(true)
+            true
+        }
+        assertTrue(backend.startFailureMessage().orEmpty(), changed.get())
+        assertFalse(process.isAlive)
+        assertNull(backend.getConnection())
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertEquals("replacement-id", store.recordFor(directory)?.sandboxId)
+        assertEquals("Only the pre-launch cleanup may exec", 1, calls.count { it == "exec" })
+        assertFalse("stop" in calls)
+    }
+
+    @Test
+    fun aPortRemovedDuringRegistrationNeverBecomesTheBrowserOrigin() {
+        val published = AtomicBoolean(true)
+        val process =
+            startSandboxFixture(
+                ports = { _, port ->
+                    publishedPorts(if (published.get()) setOf(port) else emptySet())
+                },
+            ) {
+                published.set(false)
+                true
+            }
+        assertFalse(published.get())
+        assertFalse(process.isAlive)
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
+        assertNull(store.recordFor(directory)?.hostPort)
+        assertTrue(backend.startFailureMessage().orEmpty().contains("port"))
+    }
+
+    @Test
+    fun startupRetiresOnlyThePreviouslyRecordedPortAfterTheNewOriginIsReady() {
+        val oldPort = 4097
+        val otherPort = 4098
+        record = record.copy(hostPort = oldPort)
+        val events = mutableListOf<String>()
+        val published = mutableSetOf(oldPort, otherPort)
+        startSandboxFixture(
+            ports = { command, port ->
+                when {
+                    "--publish" in command -> {
+                        assertEquals(SbxCli.publishSpec(port), command.last())
+                        events += "publish"
+                        published += port
+                        SbxCommandResult(0, "")
+                    }
+                    "--unpublish" in command -> {
+                        assertEquals(SbxCli.publishSpec(oldPort), command.last())
+                        assertEquals(
+                            OpenCodeServerProtocol.publishedSandboxUrl(port),
+                            backend.getBrowserAuth()?.url,
+                        )
+                        assertEquals(port, store.recordFor(directory)?.hostPort)
+                        events += "retire"
+                        published -= oldPort
+                        SbxCommandResult(0, "")
+                    }
+                    else -> publishedPorts(published)
+                }
+            },
+        ) {
+            assertTrue(oldPort in published)
+            events += "register"
+            true
+        }
+        assertEquals(listOf("publish", "register", "retire"), events)
+        assertEquals(setOf(otherPort, health!!.address.port), published)
+    }
+
+    @Test
+    fun cancellingOldPortCleanupCannotFailAnAlreadyPublishedStart() {
+        val oldPort = 4097
+        record = record.copy(hostPort = oldPort)
+        val cancelled = AtomicBoolean()
+        val process =
+            startSandboxFixture(
+                ports = { command, port ->
+                    if ("--unpublish" in command) {
+                        assertEquals(
+                            OpenCodeServerLifecycleState.RUNNING,
+                            backend.getLifecycleState(),
+                        )
+                        cancelled.set(true)
+                        throw ProcessCanceledException()
+                    }
+                    publishedPorts(setOf(oldPort, port))
+                },
+            ) {
+                true
+            }
+        assertTrue(cancelled.get())
+        assertTrue(process.isAlive)
+        assertEquals(SbxFailureKind.NONE, backend.lastFailure())
+        assertEquals(OpenCodeServerLifecycleState.RUNNING, backend.getLifecycleState())
+        assertEquals(health!!.address.port, store.recordFor(directory)?.hostPort)
+        assertEquals(backend.getBrowserAuth()?.url, backend.getServerUrl())
+    }
+
+    @Test
+    fun revalidationRecoversTheSandboxLocationWithoutRestartingServe() {
+        val requests = AtomicInteger()
+        val process = startSandboxFixture { requests.incrementAndGet() > 1 }
+        val original =
+            checkNotNull(backend.getConnection()) { backend.startFailureMessage().orEmpty() }
+        assertTrue(original.needsLocation)
+        repeat(2) {
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            val recovered = checkNotNull(backend.getConnection())
+            assertTrue(original.sameProcess(recovered))
+            assertEquals(SbxCli.guestBindPath(directory), recovered.locationDirectory)
+            assertEquals("project", recovered.projectID)
+        }
+        assertTrue(process.isAlive)
+        assertEquals(2, requests.get())
+        assertEquals(1, calls.count { it == "exec" })
+    }
+
+    @Test
+    fun registrationRetryCannotPublishAfterASandboxStop() {
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requests = AtomicInteger()
+        val process = startSandboxFixture {
+            if (requests.incrementAndGet() == 1) false
+            else {
+                reading.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                true
+            }
+        }
+        val original = checkNotNull(backend.getConnection())
+        calls.clear() // Exclude the pre-launch cleanup of a leftover guest serve.
+        val retry =
+            ApplicationManager.getApplication().executeOnPooledThread {
+                backend.recoverLocation(original)
+            }
+        try {
+            assertTrue(reading.await(5, TimeUnit.SECONDS))
+            backend.stopServer()
+            assertNull(backend.getConnection())
+        } finally {
+            release.countDown()
+        }
+        retry.get(5, TimeUnit.SECONDS)
+        drain()
+        assertNull(backend.getConnection())
+        assertFalse(process.isAlive)
+        assertEquals(listOf("ls", "exec", "stop"), calls.toList())
+    }
+
+    @Test
+    fun transientHealthFailureStillCompletesTheSandboxLocationCheck() {
+        val requests = AtomicInteger()
+        val process = startSandboxFixture { requests.incrementAndGet() > 1 }
+        val original = checkNotNull(backend.getConnection())
+        missNextHealthCheck.set(true)
+        val verified = CountDownLatch(1)
+        backend.verifyServerNow { verified.countDown() }
+        drain()
+        val recovered = checkNotNull(backend.getConnection())
+        assertEquals(SbxCli.guestBindPath(directory), recovered.locationDirectory)
+        assertTrue(original.sameProcess(recovered))
+        assertTrue(verified.await(5, TimeUnit.SECONDS))
+        assertTrue(process.isAlive)
+        assertEquals(2, requests.get())
+    }
+
+    @Test
+    fun replacementDuringLocationRetryReceivesNeitherTheCallbackNorCleanup() {
+        val requests = AtomicInteger()
+        val process = startSandboxFixture {
+            if (requests.incrementAndGet() == 1) false
+            else {
+                store.save(directory, record.copy(sandboxId = "replacement-id"))
+                true
+            }
+        }
+        val verified = AtomicBoolean()
+        backend.verifyServerNow { verified.set(true) }
+        drain()
+        ApplicationManager.getApplication().invokeAndWait {}
+        assertEquals(2, requests.get())
+        assertFalse(verified.get())
+        assertNull(backend.getConnection()?.locationDirectory)
+        backend.stopServer()
+        drain()
+        assertFalse(process.isAlive)
+        assertEquals(1, calls.count { it == "exec" })
+        assertFalse("stop" in calls)
+    }
+
+    @Test
+    fun sameVmWithUpdatedSettingsStillStopsTheTrackedServe() {
+        val process = startSandboxFixture { true }
+        val current = checkNotNull(store.recordFor(directory))
+        store.save(directory, current.copy(kits = "extra"))
+        backend.stopServer()
+        drain()
+        assertFalse(process.isAlive)
+        assertEquals(listOf("ls", "exec", "stop"), calls.takeLast(3))
+    }
+
+    @Test
+    fun replacementWhileStartCallbackIsWaitingCannotOpenTheOldSandbox() {
+        startSandboxFixture { true }
+        val result = AtomicReference<String>()
+        val app = ApplicationManager.getApplication()
+        app.invokeAndWait {
+            backend.ensureStarted(
+                project,
+                directory,
+                { true },
+                { result.set("started") },
+                { result.set("failed") },
+            )
+            drain()
+            store.save(directory, record.copy(sandboxId = "replacement-id"))
+        }
+        app.invokeAndWait {}
+        assertEquals("failed", result.get())
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserUrl())
+        assertNull(backend.getBrowserAuth())
+    }
+
+    @Test
+    fun stopWithdrawsTheConnectionBeforeTheSandboxWorkerCanRun() {
+        val process = startSandboxFixture { true }
+        val original = checkNotNull(backend.getConnection())
+        executor
+            .submit {
+                backend.stopServer()
+                assertTrue(process.isAlive)
+                assertNull(backend.getConnection())
+                assertNull(backend.getBrowserUrl())
+                // The parked page can still authenticate while its own VM is shutting down.
+                val auth = checkNotNull(backend.getBrowserAuth())
+                assertEquals(original.browserUrl, auth.url)
+                assertTrue(original.password == auth.password)
+            }
+            .get(5, TimeUnit.SECONDS)
+        drain()
+        assertFalse(process.isAlive)
+        assertNotNull(backend.getBrowserAuth())
+        store.save(directory, record.copy(sandboxId = "replacement-id"))
+        assertNull(backend.getBrowserAuth())
+    }
+
+    @Test
+    fun revalidationNeverLaunchesTheReplacementWhenServeOwnershipWasLost() {
+        val process = startSandboxFixture { true }
+        store.save(directory, record.copy(sandboxId = "replacement-id"))
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertNull(backend.getConnection())
+        assertFalse(process.isAlive)
+        assertEquals(1, calls.count { it == "exec" })
+        assertFalse("stop" in calls)
     }
 
     @Test
@@ -183,7 +513,7 @@ class SbxOpenCodeServerBackendTest {
         assertStopBeforeStart(
             expected = listOf("ls", "stop", "ls", "rm", "version", "diagnose", "daemon"),
         ) {
-            backend.resetSandbox(project, { false }, {}, {})
+            resetSandbox()
         }
         assertNull(store.recordFor(directory))
     }
@@ -308,7 +638,7 @@ class SbxOpenCodeServerBackendTest {
                 original(command)
             }
         }
-        backend.upgradeOpenCodeBinary(project)
+        upgradeSandbox()
         drain()
         assertEquals("Upgrading OpenCode…", stageDuringUpgrade)
         assertTrue(calls.contains("exec"))
@@ -325,7 +655,7 @@ class SbxOpenCodeServerBackendTest {
                 original(command)
             }
         }
-        backend.upgradeOpenCodeBinary(project)
+        upgradeSandbox()
         drain()
         assertEquals(SbxFailureKind.UPGRADE_FAILED, backend.lastFailure())
         assertFalse(calls.contains("diagnose"))
@@ -354,7 +684,7 @@ class SbxOpenCodeServerBackendTest {
                 original(command)
             }
         }
-        backend.upgradeOpenCodeBinary(project)
+        upgradeSandbox()
         drain()
         assertTrue(upgraded)
         assertNotEquals(SbxFailureKind.UPGRADE_FAILED, backend.lastFailure())
@@ -391,7 +721,7 @@ class SbxOpenCodeServerBackendTest {
     @Test
     fun resetLeavesBackendAbleToStartAgain() {
         saveSandboxSpec()
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         calls.clear()
         backend.ensureStarted(project, directory, { false }, {}, {})
@@ -445,6 +775,9 @@ class SbxOpenCodeServerBackendTest {
         }
         start(SbxOpenCodeVersion.V2)
         assertEquals(SbxFailureKind.RECREATE_REQUIRED, backend.lastFailure())
+        val reviewed = target()
+        assertFalse(reviewed.canUpgrade)
+        assertFalse(backend.performSandboxAction(project, reviewed, SbxSandboxAction.UPGRADE))
         assertTrue(backend.pendingRecreateReasons().single().contains("Docker's sandbox kit"))
         assertFalse(calls.contains("rm"))
         assertFalse(calls.contains("create"))
@@ -585,6 +918,40 @@ class SbxOpenCodeServerBackendTest {
         assertEquals(spec, SbxLaunchSpec.load(directory))
         assertTrue(backend.startFailureMessage()!!.contains("Create sandbox failed (exit 21)"))
         assertTrue(backend.startFailureMessage()!!.contains("kit source not allowed"))
+        assertNull(backend.getStartupProgress()!!.portConflict)
+    }
+
+    @Test
+    fun createFailureIdentifiesOnlyTheRequestedHostPortWithLogsDisabled() {
+        store.remove(directory)
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory, hostPort = 49123)
+                .copy(useSandbox = true, enableIntellijMcp = false)
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        var failedPort = 49124
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> SbxCommandResult(0, "[]")
+                "create" ->
+                    SbxCommandResult(
+                        1,
+                        "error: publish host 127.0.0.1:$failedPort -> sandbox port 4096/tcp4: port not available: " +
+                            "mapping ports: failed to bind host port 127.0.0.1:$failedPort: address already in use",
+                    )
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertNull(backend.getStartupProgress()!!.portConflict)
+        failedPort = 49123
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+        assertEquals(49123, backend.getStartupProgress()!!.portConflict?.port)
+        assertNull(store.recordFor(directory))
     }
 
     @Test
@@ -650,6 +1017,8 @@ class SbxOpenCodeServerBackendTest {
         )
         lateinit var subject: SbxOpenCodeServerBackend
         var observedDuringCreate: OpenCodeStartupProgress? = null
+        var indicatorText: String? = null
+        var generationStartedAt: Long? = null
         val runner =
             object : SbxCommandRunner {
                 override fun run(
@@ -672,15 +1041,12 @@ class SbxOpenCodeServerBackendTest {
                         return run(command, env, timeoutMillis, workingDirectory)
                     onOutputLine("Downloaded base image layer")
                     observedDuringCreate = subject.getStartupProgress()
-                    assertEquals(
-                        "Creating sandbox…",
-                        ProgressManager.getGlobalProgressIndicator()?.text,
-                    )
-                    assertEquals(0L, subject.getServerGenerationStartedAtMillis())
+                    indicatorText = ProgressManager.getGlobalProgressIndicator()?.text
+                    generationStartedAt = subject.getServerGenerationStartedAtMillis()
                     return SbxCommandResult(21, "stop after progress probe")
                 }
             }
-        val worker = Executors.newSingleThreadExecutor()
+        val worker = lifecycleWorker()
         subject =
             SbxOpenCodeServerBackend(
                 directory,
@@ -688,17 +1054,24 @@ class SbxOpenCodeServerBackendTest {
                 { store },
                 worker,
                 trustCheck = { _, _ -> true },
+                projectDirectory = { selectedDirectory },
             )
+        // The disposed-project path uses EmptyProgressIndicator, which discards text.
+        val liveProject = MockProject(null, disposable.disposable)
         try {
-            subject.ensureStarted(project, directory, { false }, {}, {})
+            subject.ensureStarted(liveProject, directory, { false }, {}, {})
             worker.submit {}.get(10, TimeUnit.SECONDS)
             val progress = checkNotNull(observedDuringCreate)
+            assertEquals("Creating sandbox…", indicatorText)
+            assertEquals(0L, generationStartedAt)
+            assertEquals(SbxFailureKind.COMMAND_FAILED, subject.lastFailure())
             assertTrue(progress.stage.contains("Creating sandbox"))
             assertTrue(progress.recentOutput.contains("Downloaded base image layer"))
             assertTrue(progress.elapsedMillis < 10_000)
         } finally {
             subject.dispose()
             assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS))
+            ApplicationManager.getApplication().invokeAndWait { Disposer.dispose(liveProject) }
         }
     }
 
@@ -908,6 +1281,440 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun livePortChangeKeepsTheOriginalMappingUntilTheNewOneIsHealthy() =
+        withLivePortChange { ports ->
+            assertNull(ports.apply())
+            assertEquals(listOf("publish", "health", "remove:${ports.oldPort}"), ports.events)
+            assertEquals(setOf(ports.newPort, ports.otherPort), ports.published)
+            assertEquals(ports.newPort, store.recordFor(directory)?.hostPort)
+            val url = OpenCodeServerProtocol.publishedSandboxUrl(ports.newPort)
+            assertEquals(ports.original.copy(url = url, browserUrl = url), backend.getConnection())
+            assertEquals(url, backend.getBrowserAuth()?.url)
+            assertEquals(listOf(OpenCodeServerLifecycleState.RUNNING), ports.states)
+            assertTrue(ports.process.isAlive)
+        }
+
+    @Test
+    fun openingAnotherPanelDuringHealthCannotCancelTheLivePortChange() =
+        withLivePortChange { ports ->
+            val requested = AtomicBoolean()
+            ports.healthCheck = {
+                if (requested.compareAndSet(false, true))
+                    backend.ensureStarted(project, directory, { false }, {}, {})
+                true
+            }
+            assertNull(ports.apply())
+            drain()
+            assertTrue(requested.get())
+            assertEquals(ports.newPort, store.recordFor(directory)?.hostPort)
+            assertEquals(setOf(ports.newPort, ports.otherPort), ports.published)
+            assertEquals(
+                OpenCodeServerProtocol.publishedSandboxUrl(ports.newPort),
+                backend.getServerUrl(),
+            )
+            assertEquals(ports.original.generation, backend.getConnection()?.generation)
+        }
+
+    @Test
+    fun resetAndUpgradeCannotOvertakeAQueuedLiveChange() = withLivePortChange { ports ->
+        val reviewed = target()
+        try {
+            executor
+                .submit {
+                    backend.applyLiveSettings(project, reviewed)
+                    assertNull(backend.managementTarget(project))
+                    for (action in SbxSandboxAction.entries) {
+                        assertFalse(backend.performSandboxAction(project, reviewed, action))
+                    }
+                }
+                .get(5, TimeUnit.SECONDS)
+        } finally {
+            drain()
+        }
+        assertEquals(ports.newPort, target().record.hostPort)
+        assertTrue(ports.process.isAlive)
+    }
+
+    @Test
+    fun newerApplySupersedesAnInFlightRemapAndCompletesBothRequests() =
+        withLivePortChange { ports ->
+            val completed = mutableListOf<String?>()
+            lateinit var first: CompletionStage<Unit>
+            lateinit var second: CompletionStage<Unit>
+            ports.onPublish = {
+                first = checkNotNull(backend.pendingLiveSettings)
+                assertNotNull(SbxLaunchSpec.persist(ports.before.spec.copy(hostPort = null)))
+                val automatic =
+                    ports.before.copy(
+                        destination = checkNotNull(SbxLaunchSpecSnapshot.read(directory)),
+                    )
+                backend.applyLiveSettings(project, automatic) { completed += it }
+                second = checkNotNull(backend.pendingLiveSettings)
+            }
+            backend.applyLiveSettings(project, target()) {
+                completed += it
+                assertEquals(second, backend.pendingLiveSettings)
+            }
+            drain()
+            // The first task enqueues the second while publishing the candidate.
+            drain()
+            assertNotEquals(first, second)
+            assertTrue(first.toCompletableFuture().isDone)
+            assertTrue(second.toCompletableFuture().isDone)
+            assertEquals(listOf(null, null), completed)
+            assertNull(backend.pendingLiveSettings)
+            assertNull(target().record.hostPort)
+            assertEquals(ports.original, backend.getConnection())
+            assertEquals(listOf("publish", "remove:${ports.newPort}"), ports.events)
+            assertEquals(setOf(ports.oldPort, ports.otherPort), ports.published)
+            assertTrue(ports.states.isEmpty())
+        }
+
+    @Test
+    fun unhealthyLivePortLeavesTheRunningConnectionAndPreviousMappingIntact() =
+        withLivePortChange { ports ->
+            ports.healthCheck = { false }
+            assertTrue(ports.apply().orEmpty().contains("port"))
+            assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+            ports.assertUnchanged()
+        }
+
+    @Test
+    fun anUnhealthyMappingThatPredatesApplyIsNeverRemoved() = withLivePortChange { ports ->
+        ports.published.add(ports.newPort)
+        ports.healthCheck = { false }
+        assertNotNull(ports.apply())
+        assertEquals(listOf("health"), ports.events)
+        assertEquals(ports.original, backend.getConnection())
+        assertEquals(ports.before.record, store.recordFor(directory))
+    }
+
+    @Test
+    fun anExistingHealthyPortStillUpdatesThePanelAndPreservesOtherMappings() =
+        withLivePortChange { ports ->
+            ports.published.add(ports.newPort)
+            assertNull(ports.apply())
+            assertEquals(listOf("health", "remove:${ports.oldPort}"), ports.events)
+            assertEquals(setOf(ports.newPort, ports.otherPort), ports.published)
+            assertEquals(ports.newPort, store.recordFor(directory)?.hostPort)
+            assertEquals(listOf(OpenCodeServerLifecycleState.RUNNING), ports.states)
+            assertNull(ports.apply())
+            assertEquals(listOf("health", "remove:${ports.oldPort}"), ports.events)
+            assertEquals(1, ports.states.size)
+        }
+
+    @Test
+    fun liveRemapKeepsPreexistingPortsOnAnAdoptedVm() {
+        record = record.copy(adopted = true)
+        withLivePortChange { ports ->
+            assertNull(ports.apply())
+            assertEquals(listOf("publish", "health"), ports.events)
+            assertEquals(setOf(ports.oldPort, ports.otherPort, ports.newPort), ports.published)
+            assertEquals(ports.newPort, store.recordFor(directory)?.hostPort)
+            assertEquals(
+                OpenCodeServerProtocol.publishedSandboxUrl(ports.newPort),
+                backend.getServerUrl(),
+            )
+        }
+    }
+
+    @Test
+    fun aServeThatExitsBeforeRemappingNeverProbesTheCandidate() = withLivePortChange { ports ->
+        ports.process.destroy()
+        val warning = checkNotNull(ports.apply())
+        assertTrue(warning, warning.contains("stopped"))
+        assertTrue(ports.events.isEmpty())
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertEquals(ports.original.url, backend.getBrowserAuth()?.url)
+    }
+
+    @Test
+    fun aPortRemovedDuringHealthCannotReplaceTheOldOrigin() = withLivePortChange { ports ->
+        ports.healthCheck = {
+            ports.published.remove(ports.newPort)
+            true
+        }
+        assertNotNull(ports.apply())
+        assertEquals(listOf("publish", "health"), ports.events)
+        ports.assertUnchanged()
+    }
+
+    @Test
+    fun publishingToAReplacedVmCannotSendServeCredentialsOrRemoveAnyMapping() =
+        withLivePortChange { ports ->
+            ports.onPublish = { ports.inventoryId = "different-vm" }
+            assertNotNull(ports.apply())
+            assertEquals(listOf("publish"), ports.events)
+            assertEquals(ports.before.record, store.recordFor(directory))
+        }
+
+    @Test
+    fun oldPortCleanupFailureReportsBothPortsAndKeepsTheVerifiedConnection() =
+        withLivePortChange { ports ->
+            ports.removeFails = true
+            val warning = checkNotNull(ports.apply())
+            assertTrue(warning, warning.contains(ports.oldPort.toString()))
+            assertTrue(warning, warning.contains(ports.newPort.toString()))
+            assertEquals(listOf("publish", "health", "remove:${ports.oldPort}"), ports.events)
+            assertEquals(ports.newPort, store.recordFor(directory)?.hostPort)
+            assertEquals(
+                OpenCodeServerProtocol.publishedSandboxUrl(ports.newPort),
+                backend.getServerUrl(),
+            )
+            assertEquals(backend.getServerUrl(), backend.getBrowserAuth()?.url)
+            assertTrue(ports.process.isAlive)
+            assertEquals(listOf(OpenCodeServerLifecycleState.RUNNING), ports.states)
+        }
+
+    @Test
+    fun rollbackFailureReportsTheMappingThatMayStillBePublished() = withLivePortChange { ports ->
+        ports.removeFails = true
+        ports.healthCheck = { false }
+        val warning = checkNotNull(ports.apply())
+        assertTrue(warning, warning.contains("did not answer"))
+        assertTrue(warning, warning.contains(ports.newPort.toString()))
+        assertTrue(warning, warning.contains("remove"))
+        assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+        assertEquals(ports.original, backend.getConnection())
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertTrue(ports.states.isEmpty())
+    }
+
+    @Test
+    fun serveExitDuringPortHealthPreventsPublication() = withLivePortChange { ports ->
+        ports.healthCheck = {
+            ports.process.destroy()
+            true
+        }
+        assertNotNull(ports.apply())
+        assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertEquals(ports.original.url, backend.getBrowserAuth()?.url)
+        assertTrue(ports.states.isEmpty())
+    }
+
+    @Test
+    fun livePortChangeRechecksTheSavedProjectAfterHealth() = withLivePortChange { ports ->
+        ports.healthCheck = {
+            SbxLaunchSpec.persist(ports.before.spec)
+            true
+        }
+        assertNotNull(ports.apply())
+        assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+        ports.assertUnchanged()
+    }
+
+    @Test
+    fun livePortChangeCannotFollowAReplacementRecordDuringHealth() = withLivePortChange { ports ->
+        val replacement = ports.before.record.copy(sandboxId = "replacement")
+        ports.healthCheck = {
+            store.save(directory, replacement)
+            true
+        }
+        assertNotNull(ports.apply())
+        assertEquals(replacement, store.recordFor(directory))
+        assertEquals(listOf("publish", "health"), ports.events)
+        assertNull(backend.getBrowserAuth())
+        assertNull(backend.getConnection())
+        assertTrue(ports.states.isEmpty())
+    }
+
+    @Test
+    fun aReusedVmNameCannotReceivePortCleanupAfterHealth() = withLivePortChange { ports ->
+        ports.healthCheck = {
+            ports.inventoryId = "different-vm"
+            true
+        }
+        assertNotNull(ports.apply())
+        assertEquals(listOf("publish", "health"), ports.events)
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertTrue(ports.states.isEmpty())
+    }
+
+    @Test
+    fun stopDuringPortHealthNeverPublishesTheNewOriginOrRestarts() = withLivePortChange { ports ->
+        val stopped = CountDownLatch(1)
+        ports.healthCheck = {
+            backend.stopServer { stopped.countDown() }
+            true
+        }
+        ports.apply()
+        assertTrue(stopped.await(5, TimeUnit.SECONDS))
+        assertEquals(listOf(OpenCodeServerLifecycleState.STOPPED), ports.states)
+        assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertNull(backend.getConnection())
+        assertEquals(ports.original.url, backend.getBrowserAuth()?.url)
+        assertFalse(ports.process.isAlive)
+    }
+
+    @Test
+    fun aFailedHealthCheckAfterStopDoesNotClaimThePanelIsStillRunning() =
+        withLivePortChange { ports ->
+            ports.healthCheck = {
+                backend.stopServer()
+                false
+            }
+            assertNull(ports.apply())
+            drain()
+            assertEquals(listOf("publish", "health", "remove:${ports.newPort}"), ports.events)
+            assertEquals(listOf(OpenCodeServerLifecycleState.STOPPED), ports.states)
+            assertNull(backend.getConnection())
+        }
+
+    @Test
+    fun stopFromARemapListenerPreventsAnyFurtherMappingChanges() = withLivePortChange { ports ->
+        ports.onRunning = { backend.stopServer() }
+        assertNull(ports.apply())
+        drain()
+        assertEquals(listOf("publish", "health"), ports.events)
+        assertEquals(
+            listOf(OpenCodeServerLifecycleState.RUNNING, OpenCodeServerLifecycleState.STOPPED),
+            ports.states,
+        )
+        assertNull(backend.getConnection())
+        assertFalse(ports.process.isAlive)
+    }
+
+    @Test
+    fun stopBeforeQueuedLivePortChangePreventsAllPortCommands() = withLivePortChange { ports ->
+        val reviewed = target()
+        val done = CountDownLatch(1)
+        executor
+            .submit {
+                backend.applyLiveSettings(project, reviewed) { done.countDown() }
+                backend.stopServer()
+            }
+            .get(5, TimeUnit.SECONDS)
+        drain()
+        assertEquals(0L, done.count)
+        assertEquals(listOf(OpenCodeServerLifecycleState.STOPPED), ports.states)
+        assertTrue(ports.events.isEmpty())
+        assertEquals(ports.before.record, store.recordFor(directory))
+        assertFalse(ports.process.isAlive)
+    }
+
+    @Test
+    fun automaticPortReusesTheLiveOriginWithoutReloadingThePage() = withLivePortChange { ports ->
+        assertNotNull(SbxLaunchSpec.persist(ports.before.spec.copy(hostPort = null)))
+        assertNull(ports.apply())
+        assertEquals(ports.original, backend.getConnection())
+        assertNull(store.recordFor(directory)?.hostPort)
+        assertTrue(ports.events.isEmpty())
+        assertTrue(ports.states.isEmpty())
+    }
+
+    @Test
+    fun stoppedSandboxDefersTheSavedPortWithoutStartingTheVmOrClaimingAPublication() {
+        assertNotNull(
+            SbxLaunchSpec.persist(
+                SbxLaunchSpec.defaults(directory, hostPort = 49123)
+                    .copy(useSandbox = true, enableIntellijMcp = false),
+            ),
+        )
+        behavior = { command ->
+            assertEquals("ls", command[1])
+            listed("stopped")
+        }
+        var error: String? = "No completion"
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertNull(error)
+        assertEquals(49123, SbxLaunchSpec.load(directory)?.hostPort)
+        assertEquals(record, store.recordFor(directory))
+        assertNull(backend.getConnection())
+    }
+
+    private fun withLivePortChange(test: (LivePorts) -> Unit) {
+        LivePorts().use(test)
+    }
+
+    private inner class LivePorts : AutoCloseable {
+        val process = startSandboxFixture { true }
+        val original = checkNotNull(backend.getConnection())
+        val oldPort = checkNotNull(this@SbxOpenCodeServerBackendTest.health).address.port
+        val states = mutableListOf<OpenCodeServerLifecycleState>()
+        val before = target()
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        @Volatile var healthCheck: () -> Boolean = { true }
+        @Volatile var inventoryId = before.record.sandboxId
+        var onPublish: () -> Unit = {}
+        var onRunning: () -> Unit = {}
+        var removeFails = false
+        private val replacement =
+            startOpenCodeHealthFixture(SbxCli.guestBindPath(directory)) {
+                events += "health"
+                healthCheck()
+            }
+        val newPort = replacement.address.port
+        val otherPort = (49123..49125).first { it != oldPort && it != newPort }
+        val published = Collections.synchronizedSet(mutableSetOf(oldPort, otherPort))
+
+        init {
+            ApplicationManager.getApplication()
+                .messageBus
+                .connect(disposable.disposable)
+                .subscribe(
+                    OpenCodeServerLifecycleListener.TOPIC,
+                    object : OpenCodeServerLifecycleListener {
+                        override fun stateChanged(
+                            state: OpenCodeServerLifecycleState,
+                            backendId: String,
+                        ) {
+                            if (backendId != backend.backendId) return
+                            states += state
+                            if (state == OpenCodeServerLifecycleState.RUNNING) onRunning()
+                        }
+                    },
+                )
+            assertNotNull(SbxLaunchSpec.persist(before.spec.copy(hostPort = newPort)))
+            behavior = { command ->
+                when {
+                    command[1] == "ls" -> listed(id = inventoryId)
+                    command[1] == "stop" || command[1] == "exec" -> SbxCommandResult(0, "")
+                    "--publish" in command -> {
+                        assertEquals(SbxCli.publishSpec(newPort), command.last())
+                        events += "publish"
+                        published.add(newPort)
+                        onPublish()
+                        SbxCommandResult(0, "")
+                    }
+                    "--unpublish" in command -> {
+                        val port = published.single { SbxCli.publishSpec(it) == command.last() }
+                        events += "remove:$port"
+                        if (removeFails) SbxCommandResult(1, "cleanup failed")
+                        else {
+                            published.remove(port)
+                            SbxCommandResult(0, "")
+                        }
+                    }
+                    command[1] == "ports" -> publishedPorts(published)
+                    else -> error("Unexpected ${command[1]}")
+                }
+            }
+        }
+
+        fun apply(): String? {
+            var error: String? = "No completion"
+            backend.applyLiveSettings(project, target()) { error = it }
+            drain()
+            return error
+        }
+
+        fun assertUnchanged() {
+            assertEquals(setOf(oldPort, otherPort), published)
+            assertEquals(before.record, store.recordFor(directory))
+            assertEquals(original, backend.getConnection())
+            assertEquals(original.url, backend.getBrowserAuth()?.url)
+            assertNull(backend.startFailureMessage())
+            assertTrue(process.isAlive)
+            assertTrue(states.isEmpty())
+        }
+
+        override fun close() = replacement.stop(0)
+    }
+
+    @Test
     fun livePortApplyRemapsWithoutStoppingTheVm() {
         val settings = OpenCodeSettingsState.getInstance().apply { sbxNetworkPolicyConsent = true }
         val spec =
@@ -918,24 +1725,29 @@ class SbxOpenCodeServerBackendTest {
                     enableIntellijMcp = false,
                 )
         assertNotNull(SbxLaunchSpec.persist(spec))
+        var published = false
         behavior = { command ->
             when (command[1]) {
                 "ls" -> listed("running")
                 "ports" ->
                     when {
-                        command.contains("--unpublish") -> SbxCommandResult(0, "")
-                        command.contains("--publish") -> SbxCommandResult(0, "")
+                        command.contains("--unpublish") ->
+                            error("No active serve owns this mapping")
+                        command.contains("--publish") -> {
+                            published = true
+                            SbxCommandResult(0, "")
+                        }
                         else ->
                             SbxCommandResult(
                                 0,
-                                """[{"host_ip":"127.0.0.1","host_port":49161,"sandbox_port":4096,"protocol":"tcp4"}]""",
+                                """[{"host_ip":"127.0.0.1","host_port":${if (published) 49123 else 49161},"sandbox_port":4096,"protocol":"tcp4"}]""",
                             )
                     }
                 else -> SbxCommandResult(0, "")
             }
         }
         val done = CountDownLatch(1)
-        backend.applyLiveSettings { done.countDown() }
+        backend.applyLiveSettings(project, target()) { done.countDown() }
         assertTrue(done.await(5, TimeUnit.SECONDS))
         drain()
         assertFalse(calls.contains("stop"))
@@ -982,7 +1794,7 @@ class SbxOpenCodeServerBackendTest {
         }
         var error: String? = null
         val done = CountDownLatch(1)
-        backend.applyLiveSettings {
+        backend.applyLiveSettings(project, target()) {
             error = it
             done.countDown()
         }
@@ -996,6 +1808,401 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun startNeverRecreatesDeletedSettingsOrUsesAnOldSandboxChoice() {
+        val path = writeStampedSpec(directory, "useSandbox:  true")
+        assertTrue(SbxLaunchSpec.usesSandbox(directory))
+        path.editPreservingStamp(":  true", ": false")
+        fun start() {
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertEquals(emptyList<String>(), calls.toList())
+            assertEquals(record, store.recordFor(directory))
+            assertTrue(backend.startFailureMessage()!!.contains("no longer selected"))
+        }
+        start()
+        Files.delete(path)
+        start()
+        assertFalse(Files.exists(path))
+    }
+
+    @Test
+    fun replacementRechecksTheRuntimeAfterTheInventoryRead() {
+        val path = writeStampedSpec(directory, "useSandbox:  true")
+        behavior = { command ->
+            if (command[1] == "ls") path.editPreservingStamp(":  true", ": false")
+            listed()
+        }
+        resetSandbox()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage()!!.contains("no longer selected"))
+    }
+
+    @Test
+    fun resetRefusesToRemoveAnOldVmWhenItsRecordChangesDuringInventory() {
+        val replacement = record.copy(sandboxId = "different-id")
+        behavior = { command ->
+            if (command[1] == "ls") store.save(directory, replacement)
+            listed()
+        }
+        resetSandbox()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun removalCompletionCannotClearANewerOwnershipRecord() {
+        val replacement = record.copy(sandboxId = "different-id")
+        behavior = { command ->
+            if (command[1] == "rm") store.save(directory, replacement)
+            listed()
+        }
+        resetSandbox()
+        drain()
+        assertEquals(replacement, store.recordFor(directory))
+        assertEquals(listOf("ls", "rm"), calls.toList())
+    }
+
+    @Test
+    fun upgradeNeverFollowsAReplacementRecordDuringInventory() {
+        val replacement = record.copy(sandboxId = "different-id")
+        behavior = { command ->
+            if (command[1] == "ls") store.save(directory, replacement)
+            listed(id = replacement.sandboxId)
+        }
+        upgradeSandbox()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun upgradeDoesNotSwitchInstallersAfterConfirmation() {
+        val path = writeStampedSpec(directory, "useSandbox: true\nopenCodeVersion: 1.x")
+        behavior = { command ->
+            if (command[1] == "ls") path.editPreservingStamp("1.x", "2.x")
+            listed()
+        }
+        upgradeSandbox()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun stoppedVmCannotUpgradeWithAnInstallerForAnotherKit() {
+        for (created in SbxOpenCodeVersion.entries) {
+            store.save(directory, record.copy(openCodeImage = SbxCli.agentFor(created)))
+            for (requested in SbxOpenCodeVersion.entries) {
+                writeStampedSpec(
+                    directory,
+                    "useSandbox: true\nopenCodeVersion: ${requested.yamlValue()}",
+                )
+                val reviewed = target()
+                assertEquals(created == requested, reviewed.canUpgrade)
+                if (requested != created)
+                    assertFalse(
+                        backend.performSandboxAction(project, reviewed, SbxSandboxAction.UPGRADE),
+                    )
+            }
+        }
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun startingWithADifferentRecordedKitRequiresResetBeforeChangingTheGuest() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        store.save(directory, record.copy(openCodeImage = SbxCli.V1_KIT))
+        writeStampedSpec(directory, "useSandbox: true\nopenCodeVersion: 2.x")
+        behavior = { command ->
+            when (command[1]) {
+                "version",
+                "diagnose",
+                "daemon" -> SbxCommandResult(0, "")
+                "ls" -> listed()
+                else -> error("A different Docker kit requires an explicit Reset")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertEquals(SbxFailureKind.RECREATE_REQUIRED, backend.lastFailure())
+        assertTrue(backend.pendingRecreateReasons().single().contains("OpenCode 2"))
+        assertFalse(target().canUpgrade)
+        assertEquals(record.sandboxId, store.recordFor(directory)?.sandboxId)
+        calls.clear()
+        var refusal: String? = null
+        backend.applyLiveSettings(project, target()) { refusal = it }
+        drain()
+        assertTrue(refusal.orEmpty().contains("Reset Sandbox"))
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun sandboxControlsRequireTheCurrentOwnedVmAndAValidSavedSpec() {
+        val reviewed = target()
+        val replacement = record.copy(sandboxId = "replacement-id")
+        store.save(directory, replacement)
+        for (action in SbxSandboxAction.entries) {
+            assertFalse(backend.performSandboxAction(project, reviewed, action))
+        }
+        store.remove(directory)
+        assertNull(backend.managementTarget(project))
+        store.save(directory, replacement)
+        writeStampedSpec(directory, "useSandbox: broken")
+        assertNull(backend.managementTarget(project))
+        writeStampedSpec(directory, "useSandbox: false")
+        assertNull(backend.managementTarget(project))
+        saveSandboxSpec()
+        selectedDirectory = temp.newFolder().toString()
+        assertNull(backend.managementTarget(project))
+        selectedDirectory = directory
+        assertEquals(replacement, target().record)
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun aSecondActionCannotReplaceAnInProgressSandboxChange() {
+        val reviewed = target()
+        val release = CountDownLatch(1)
+        executor.execute { assertTrue(release.await(10, TimeUnit.SECONDS)) }
+        try {
+            assertTrue(backend.performSandboxAction(project, reviewed, SbxSandboxAction.UPGRADE))
+            assertNull(backend.managementTarget(project))
+            for (action in SbxSandboxAction.entries) {
+                assertFalse(backend.performSandboxAction(project, reviewed, action))
+            }
+        } finally {
+            release.countDown()
+        }
+        drain()
+        assertEquals(1, calls.count { it == "exec" })
+        assertFalse("rm" in calls)
+    }
+
+    @Test
+    fun queuedSandboxActionsRejectAnEditedSpecBeforeTouchingDocker() {
+        OpenCodeSettingsState.getInstance().enableServerLogs = true
+        var previousLog: Path? = null
+        for (action in SbxSandboxAction.entries) {
+            val path = writeStampedSpec(directory, "useSandbox: true\n# before")
+            val reviewed = target()
+            val release = CountDownLatch(1)
+            executor.execute { assertTrue(release.await(10, TimeUnit.SECONDS)) }
+            try {
+                assertTrue(
+                    backend.performSandboxAction(project, reviewed, action) {
+                        error("A stopped sandbox reports the refusal through the startup card")
+                    },
+                )
+                path.editPreservingStamp("before", "after!")
+            } finally {
+                release.countDown()
+            }
+            drain()
+            assertTrue(calls.isEmpty())
+            assertTrue(backend.startFailureMessage()!!.contains("changed"))
+            assertEquals(record, store.recordFor(directory))
+            val log = checkNotNull(backend.getCurrentServerLogFile())
+            assertNotEquals(previousLog, log)
+            assertTrue(Files.readString(log).contains("changed"))
+            previousLog = log
+        }
+    }
+
+    @Test
+    fun stopCancelsAQueuedSandboxActionWithoutAStaleWarningOrNewLog() {
+        OpenCodeSettingsState.getInstance().enableServerLogs = true
+        val reviewed = target()
+        val refused = AtomicBoolean()
+        executor
+            .submit {
+                assertTrue(
+                    backend.performSandboxAction(project, reviewed, SbxSandboxAction.RESET) {
+                        refused.set(true)
+                    },
+                )
+                writeStampedSpec(directory, "useSandbox: true\n# changed")
+                backend.stopServer()
+            }
+            .get(5, TimeUnit.SECONDS)
+        drain()
+        assertEquals(OpenCodeServerLifecycleState.STOPPED, backend.getLifecycleState())
+        assertFalse(refused.get())
+        assertNull(backend.getCurrentServerLogFile())
+        assertEquals(listOf("ls", "stop"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun changingProjectsDuringInventoryCancelsResetUpgradeAndLiveChanges() {
+        val other = temp.newFolder().toString()
+        behavior = { command ->
+            if (command[1] == "ls") selectedDirectory = other
+            listed()
+        }
+        for (action in SbxSandboxAction.entries) {
+            selectedDirectory = directory
+            assertTrue(backend.performSandboxAction(project, target(), action))
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertTrue(backend.startFailureMessage()!!.contains("changed"))
+            calls.clear()
+        }
+        selectedDirectory = directory
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertTrue(error.orEmpty().contains("changed"))
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun completedUpgradeCannotStartADifferentSandbox() {
+        val replacement = record.copy(sandboxId = "replacement-id")
+        behavior = { command ->
+            if (command[1] == "exec") store.save(directory, replacement)
+            listed()
+        }
+        upgradeSandbox()
+        drain()
+        assertEquals(listOf("ls", "exec"), calls.toList())
+        assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun upgradeNeverCreatesANewVmIfTheOriginalDisappearsBeforeRestart() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        behavior = { command ->
+            if (command[1] == "ls" && "exec" in calls) SbxCommandResult(0, """{"sandboxes":[]}""")
+            else listed()
+        }
+        upgradeSandbox()
+        drain()
+        assertTrue("exec" in calls)
+        assertFalse("create" in calls)
+        assertNull(backend.managementTarget(project))
+        assertEquals(record, store.recordFor(directory))
+        assertEquals(SbxFailureKind.FOREIGN_SANDBOX, backend.lastFailure())
+    }
+
+    @Test
+    fun resetDoesNotStartANewVmIfTheUserSelectedAnotherDirectoryDuringRemoval() {
+        behavior = { command ->
+            if (command[1] == "rm") selectedDirectory = null
+            listed()
+        }
+        resetSandbox()
+        drain()
+        assertEquals(listOf("ls", "rm"), calls.toList())
+        assertNull(store.recordFor(directory))
+    }
+
+    @Test
+    fun resetChecksProjectAgainAfterSlowNetworkPolicyLookup() {
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> if ("rm" in calls) SbxCommandResult(0, "[]") else listed()
+                "policy" -> {
+                    selectedDirectory = null
+                    SbxCommandResult(0, """{"rules":[{"scope":"global"}]}""")
+                }
+                "create" -> SbxCommandResult(1, "unexpected create")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        resetSandbox()
+        drain()
+        assertTrue("policy" in calls)
+        assertFalse("create" in calls)
+        assertTrue(backend.startFailureMessage()!!.contains("changed"))
+    }
+
+    @Test
+    fun aReplacedRecordCannotReceiveLiveKitsOrPorts() {
+        val replacement = record.copy(sandboxId = "different-id")
+        saveSandboxSpec(kits = listOf("./new-kit"))
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        acknowledge(spec)
+        behavior = { command ->
+            if (command[1] == "ls") store.save(directory, replacement)
+            listed()
+        }
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertNotNull(error)
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun changedKitOrLostTrustBlocksLiveInstallationAndPreservesTheRunningVm() {
+        saveSandboxSpec(kits = listOf("./new-kit"))
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        acknowledge(spec)
+        val kit = Path.of(directory).resolve("new-kit/spec.yaml")
+        fun applyBlocked() {
+            var error: String? = null
+            backend.applyLiveSettings(project, target()) { error = it }
+            drain()
+            assertNotNull(error)
+            assertFalse("kit" in calls)
+            assertFalse("ports" in calls)
+            assertFalse("stop" in calls)
+            assertEquals(record, store.recordFor(directory))
+        }
+        trusted = false
+        applyBlocked()
+        trusted = true
+        behavior = { command ->
+            if (command[1] == "ls") Files.writeString(kit, "kind: changed\n")
+            listed()
+        }
+        applyBlocked()
+    }
+
+    @Test
+    fun liveApplyNeverChangesPortsAfterSwitchingToHost() {
+        val path = writeStampedSpec(directory, "useSandbox:  true\nhostPort: 49123")
+        assertTrue(SbxLaunchSpec.usesSandbox(directory))
+        behavior = { command ->
+            if (command[1] == "ls") path.editPreservingStamp(":  true", ": false")
+            listed("stopped")
+        }
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertNotNull(error)
+        assertEquals(record, store.recordFor(directory))
+        assertEquals(listOf("ls"), calls.toList())
+    }
+
+    @Test
+    fun changedKitDuringInstallationStopsBeforeTheNextKit() {
+        saveSandboxSpec(kits = listOf("./first-kit", "./second-kit"))
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        acknowledge(spec)
+        behavior = { command ->
+            if (command[1] == "kit") {
+                Files.writeString(
+                    Path.of(directory).resolve("second-kit/spec.yaml"),
+                    "kind: changed\n",
+                )
+                SbxCommandResult(0, "kit added")
+            } else listed()
+        }
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertTrue(error.orEmpty().contains("access changed"))
+        assertEquals(listOf("ls", "kit", "ls"), calls.toList())
+        assertEquals("./first-kit", store.recordFor(directory)?.kits)
+    }
+
+    @Test
     fun liveKitApplyAppendsWithoutStoppingTheVm() {
         val settings = OpenCodeSettingsState.getInstance().apply { sbxNetworkPolicyConsent = true }
         val spec =
@@ -1006,6 +2213,7 @@ class SbxOpenCodeServerBackendTest {
                     enableIntellijMcp = false,
                 )
         assertNotNull(SbxLaunchSpec.persist(spec))
+        acknowledge(spec)
         store.save(directory, record.copy(kits = "./first-kit"))
         val added = mutableListOf<String>()
         behavior = { command ->
@@ -1019,7 +2227,7 @@ class SbxOpenCodeServerBackendTest {
             }
         }
         val done = CountDownLatch(1)
-        backend.applyLiveSettings { done.countDown() }
+        backend.applyLiveSettings(project, target()) { done.countDown() }
         assertTrue(done.await(5, TimeUnit.SECONDS))
         drain()
         assertEquals(listOf("./second-kit"), added)
@@ -1113,7 +2321,7 @@ class SbxOpenCodeServerBackendTest {
         backend.ensureStarted(project, directory, { false }, {}, {})
         drain()
         assertFalse(calls.contains("kit"))
-        backend.applyLiveSettings()
+        backend.applyLiveSettings(project, target())
         drain()
         assertFalse(calls.contains("kit"))
     }
@@ -1188,7 +2396,7 @@ class SbxOpenCodeServerBackendTest {
             }
         }
         acknowledge(SbxLaunchSpec.load(directory)!!)
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         assertTrue(calls.indexOf("rm") < calls.indexOf("create"))
     }
@@ -1311,6 +2519,19 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun onlyOneProjectCanClaimAnUnownedVmAfterCheckingTheSameInventory() {
+        val other = temp.newFolder("owner").canonicalPath
+        val shared = record.copy(sandboxId = "shared-id", adopted = true)
+        val first = shared.copy(workspace = other)
+        assertTrue(store.replaceIfCurrent(other, null, first))
+        assertFalse(store.replaceIfCurrent(directory, record, shared))
+        assertEquals(first, store.recordFor(other))
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(store.replaceIfCurrent(other, first, null))
+        assertTrue(store.replaceIfCurrent(directory, record, shared))
+    }
+
+    @Test
     fun replacementRequiresUnambiguousInventoryAndFreshConfirmation() {
         val conflict = startWithConflict()
         behavior = {
@@ -1331,6 +2552,61 @@ class SbxOpenCodeServerBackendTest {
         assertFalse("rm" in calls)
         assertFalse("create" in calls)
         assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun changedSettingsWhileCheckingAConflictCancelBothResolutions() {
+        for (resolution in SbxConflictResolution.entries) {
+            val conflict = startWithConflict()
+            val path = writeStampedSpec(directory, "useSandbox:  true")
+            calls.clear()
+            behavior = {
+                path.editPreservingStamp(":  true", ": false")
+                listed(id = conflict.id)
+            }
+            backend.resolveSandboxConflict(project, conflict, resolution)
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertEquals(record, store.recordFor(directory))
+            assertTrue(backend.startFailureMessage()!!.contains("no longer selected"))
+        }
+    }
+
+    @Test
+    fun conflictActionsDoNotFollowAProjectSwitchDuringInventory() {
+        for (resolution in SbxConflictResolution.entries) {
+            selectedDirectory = directory
+            val conflict = startWithConflict()
+            calls.clear()
+            behavior = { command ->
+                selectedDirectory = null
+                if (command[1] == "ls") listed(id = conflict.id)
+                else SbxCommandResult(1, "project changed")
+            }
+            backend.resolveSandboxConflict(project, conflict, resolution)
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertEquals(record, store.recordFor(directory))
+            assertTrue(backend.startFailureMessage()!!.contains("changed"))
+        }
+    }
+
+    @Test
+    fun conflictActionsPreserveOwnershipChangedWhileFetchingInventory() {
+        val replacement = record.copy(sandboxId = "new-owner")
+        for (resolution in SbxConflictResolution.entries) {
+            store.save(directory, record)
+            val conflict = startWithConflict()
+            calls.clear()
+            behavior = {
+                store.save(directory, replacement)
+                listed(id = conflict.id)
+            }
+            backend.resolveSandboxConflict(project, conflict, resolution)
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertEquals(replacement, store.recordFor(directory))
+        }
     }
 
     @Test
@@ -1469,9 +2745,23 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun resetRechecksTheSavedRuntimeEvenWhenAnExternalEditPreservedTheStamp() {
+        val path = writeStampedSpec(directory, "useSandbox:  true")
+        assertTrue(SbxLaunchSpec.usesSandbox(directory))
+        val reviewed = target()
+        path.editPreservingStamp(":  true", ": false")
+        resetSandbox(reviewed)
+        drain()
+        assertFalse("rm" in calls)
+        assertFalse("create" in calls)
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage()!!.contains("no longer selected"))
+    }
+
+    @Test
     fun resetKeepsTheCurrentVmWhenTheReplacementCannotBeProvisioned() {
         saveSandboxSpec(kits = listOf("./missing-kit"))
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         assertTrue(backend.startFailureMessage()!!.contains("missing-kit"))
         assertEquals(record, store.recordFor(directory))
@@ -1483,7 +2773,7 @@ class SbxOpenCodeServerBackendTest {
     fun resetRefusesAReusedNameAndStopsShowingThePreviousOwnersDetails() {
         saveSandboxSpec()
         behavior = { listed(id = "replacement-id") }
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         assertEquals(listOf("ls"), calls.toList())
         assertEquals(record, store.recordFor(directory))
@@ -1497,7 +2787,7 @@ class SbxOpenCodeServerBackendTest {
         behavior = { command ->
             if (command[1] == "ls") listed() else SbxCommandResult(9, "remove refused")
         }
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         assertEquals(record, store.recordFor(directory))
         assertEquals(listOf("ls", "rm"), calls.toList())
@@ -1508,7 +2798,7 @@ class SbxOpenCodeServerBackendTest {
     fun malformedListCannotEraseOwnership() {
         saveSandboxSpec()
         behavior = { SbxCommandResult(0, "not JSON") }
-        backend.resetSandbox(project, { false }, {}, {})
+        resetSandbox()
         drain()
         assertEquals(record, store.recordFor(directory))
         assertEquals(listOf("ls"), calls.toList())
@@ -1608,6 +2898,79 @@ class SbxOpenCodeServerBackendTest {
     }
 
     private fun drain() = executor.submit {}.get(10, TimeUnit.SECONDS)
+
+    private class SandboxServe : Process() {
+        private val alive = AtomicBoolean(true)
+
+        override fun getOutputStream() = ByteArrayOutputStream()
+
+        override fun getInputStream() = ByteArrayInputStream(byteArrayOf())
+
+        override fun getErrorStream() = ByteArrayInputStream(byteArrayOf())
+
+        override fun waitFor() = 0
+
+        override fun exitValue() = if (isAlive) throw IllegalThreadStateException() else 0
+
+        override fun destroy() = alive.set(false)
+
+        override fun isAlive() = alive.get()
+    }
+
+    private fun publishedPorts(ports: Set<Int>) =
+        SbxCommandResult(
+            0,
+            ports.joinToString(prefix = "[", postfix = "]") {
+                """{"host_ip":"127.0.0.1","host_port":$it,"sandbox_port":4096,"protocol":"tcp4"}"""
+            },
+        )
+
+    private fun startSandboxFixture(
+        ports: (List<String>, Int) -> SbxCommandResult = { _, port -> publishedPorts(setOf(port)) },
+        ready: () -> Boolean,
+    ): SandboxServe {
+        val server =
+            startOpenCodeHealthFixture(SbxCli.guestBindPath(directory), ready) {
+                !missNextHealthCheck.getAndSet(false)
+            }
+        health = server
+        val port = server.address.port
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec =
+            SbxLaunchSpec.defaults(directory, hostPort = port)
+                .copy(
+                    useSandbox = true,
+                    persistSandboxSessions = false,
+                    protectSandboxFiles = false,
+                    enableIntellijMcp = false,
+                    openCodeVersion = SbxOpenCodeVersion.V2,
+                )
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        record = record.copy(openCodeImage = SbxCli.agentFor(spec.openCodeVersion))
+        store.save(directory, record)
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed(id = checkNotNull(store.recordFor(directory)).sandboxId)
+                "ports" -> ports(command, port)
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        val process = SandboxServe()
+        serve = process
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        return process
+    }
+
+    private fun target() = checkNotNull(backend.managementTarget(project))
+
+    private fun resetSandbox(reviewed: SbxSandboxTarget = target()) {
+        assertTrue(backend.performSandboxAction(project, reviewed, SbxSandboxAction.RESET))
+    }
+
+    private fun upgradeSandbox() {
+        assertTrue(backend.performSandboxAction(project, target(), SbxSandboxAction.UPGRADE))
+    }
 
     private fun saveSandboxSpec(kits: List<String> = emptyList()) {
         assertNotNull(

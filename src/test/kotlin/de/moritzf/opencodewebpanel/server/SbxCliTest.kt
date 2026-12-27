@@ -1016,6 +1016,31 @@ class SbxCliTest {
     }
 
     @Test
+    fun onlyExplicitLoopbackTcpMappingsCanReceiveOpenCodeCredentials() {
+        val ports =
+            SbxCli.parsePortsJson(
+                """[
+                   {"host_ip":"127.0.0.1","host_port":49120,"sandbox_port":4096,"protocol":"udp4"},
+                   {"host_ip":"127.0.0.1","host_port":49121,"sandbox_port":4096},
+                   {"host_ip":"127.0.0.1","host_port":49122,"sandbox_port":4096,"protocol":"tcp6"},
+                   {"host_ip":"127.0.0.1","host_port":0,"sandbox_port":4096,"protocol":"tcp4"},
+                   {"host_ip":"127.0.0.1","host_port":4295016419,"sandbox_port":4096,"protocol":"tcp4"},
+                   {"host_ip":"127.0.0.1","host_port":49124,"sandbox_port":4294971392,"protocol":"tcp4"},
+                   {"host_ip":"127.0.0.1","host_port":49125.5,"sandbox_port":4096,"protocol":"tcp4"},
+                   {"host_ip":"127.0.0.1","host_port":49126,"sandbox_port":4096,"protocol":"tcp"}
+                ]""",
+            )
+        assertEquals(listOf(49126), SbxCli.publishedHostPorts(ports))
+        assertEquals(listOf(49126), SbxCli.loopbackPortMappings(ports).map { it.hostPort })
+        val requested = mutableListOf<String>()
+        healthyPublishedSandboxUrl(ports, null, "fixture") { url, _ ->
+            requested += url
+            false
+        }
+        assertEquals(listOf("http://127.0.0.1:49126"), requested)
+    }
+
+    @Test
     fun policyInitializationRequiresAGlobalRule() {
         assertFalse(SbxCli.policyIsInitialized("""{"rules":[]}"""))
         assertFalse(

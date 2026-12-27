@@ -13,7 +13,14 @@ import com.intellij.openapi.vfs.VirtualFile
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import java.io.File
-import java.nio.file.Path
+
+/** One popup owns the same selection and conversation for shortcuts and the full chooser. */
+internal class OpenCodeCommandInvocation(
+    val target: OpenCodePromptTargetSnapshot,
+    val contexts: Set<String>,
+    val arguments: String,
+    val file: OpenCodeProjectFile? = null,
+)
 
 internal class OpenCodeContextCustomCommandActionGroup :
     ActionGroup("OpenCode Custom Commands", true), DumbAware {
@@ -26,41 +33,49 @@ internal class OpenCodeContextCustomCommandActionGroup :
         val project = e?.project ?: return emptyArray()
         val target = e.commandMenuTarget() ?: return emptyArray()
         return e.updateSession.sharedData(CHILDREN) {
-            val directory = target.workingDirectory(project) ?: return@sharedData emptyArray()
+            val sources = target.commandSources(project) ?: return@sharedData emptyArray()
             val invocation =
-                invocation(e, directory, target.connection.sandboxShadowedRoots)
+                invocation(e, target, sources.directory.toString())
                     ?: return@sharedData emptyArray()
-            target
-                .approvedCommands(project, directory, invocation.contexts)
-                .map { command ->
+            // Read only until we know the menu overflows. The dialog offers speed search over
+            // every eligible command and loads its own fresh definitions on the worker.
+            sources
+                .approvedCommands(project, invocation.contexts)
+                .take(MAX_SHORTCUTS + 1)
+                .mapIndexed { index, command ->
                     OpenCodeRunCustomCommandAction(
-                        command,
-                        target,
-                        invocation.arguments,
-                        invocation.file,
+                        invocation,
+                        command.takeIf { index < MAX_SHORTCUTS },
                     )
                 }
+                .toList()
                 .toTypedArray<AnAction>()
         }
     }
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
-    private class Invocation(
-        val contexts: Set<String>,
-        val arguments: String,
-        val file: OpenCodeProjectFile? = null,
-    )
-
-    private fun invocation(e: AnActionEvent, directory: String, shadowed: List<Path>): Invocation? {
+    private fun invocation(
+        e: AnActionEvent,
+        target: OpenCodePromptTargetSnapshot,
+        directory: String,
+    ): OpenCodeCommandInvocation? {
         if (e.place != ActionPlaces.EDITOR_POPUP) {
             val hashes = vcsCommitArguments(e, directory) ?: return null
-            return Invocation(setOf(OpenCodeCustomCommandContext.VCS_HISTORY), hashes)
+            return OpenCodeCommandInvocation(
+                target,
+                setOf(OpenCodeCustomCommandContext.VCS_HISTORY),
+                hashes,
+            )
         }
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
         val file = e.openCodeEditorFile(editor) ?: return null
         val source =
-            OpenCodeProjectFile.capture(File(file.path), directory, shadowed) ?: return null
+            OpenCodeProjectFile.capture(
+                File(file.path),
+                directory,
+                target.connection.sandboxShadowedRoots,
+            ) ?: return null
         val arguments =
             if (editor.selectionModel.hasSelection(true)) {
                 editor.boundedSelection(OpenCodeSessionCommand.MAX_ARGUMENT_CHARS) ?: return null
@@ -71,7 +86,7 @@ internal class OpenCodeContextCustomCommandActionGroup :
                 add(OpenCodeCustomCommandContext.EDITOR_MARKDOWN)
             }
         }
-        return Invocation(contexts, arguments, source)
+        return OpenCodeCommandInvocation(target, contexts, arguments, source)
     }
 
     /**
@@ -108,6 +123,7 @@ internal class OpenCodeContextCustomCommandActionGroup :
     }
 
     private companion object {
+        const val MAX_SHORTCUTS = 8
         const val MAX_COMMITS = 100
         val CHILDREN = Key.create<Array<AnAction>>("OpenCodeWebPanel.contextCommands")
     }

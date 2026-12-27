@@ -7,6 +7,17 @@ import org.junit.Test
 
 class OpenCodeRuntimeDialogsTest {
     @Test
+    fun pinnedImagesNeverOfferResetAsAnUpdateEvenWithACachedNewerRelease() {
+        val upgradeOnly = listOf("Upgrade in Sandbox", "Cancel")
+        assertEquals(upgradeOnly, openCodeSandboxUpdateButtons("2.4.0", "2.3.1", "Cancel").toList())
+        assertEquals(upgradeOnly, openCodeSandboxUpdateButtons(null, null, "Cancel").toList())
+        assertEquals(
+            listOf("Upgrade in Sandbox", "Reset Sandbox", "Cancel"),
+            openCodeSandboxUpdateButtons("2.4.0", null, "Cancel").toList(),
+        )
+    }
+
+    @Test
     fun sandboxUpdateNamesWhatEachChoiceInstallsAndDrops() {
         assertEquals(
             "OpenCode 2.3.1 is available. This sandbox runs 2.2.7.\n\n" +

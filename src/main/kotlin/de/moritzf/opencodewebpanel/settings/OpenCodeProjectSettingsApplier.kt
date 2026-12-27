@@ -1,85 +1,187 @@
 package de.moritzf.opencodewebpanel.settings
 
-import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.options.ConfigurationException
+import com.intellij.openapi.options.ShowSettingsUtil
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.util.text.StringUtil
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
+import com.intellij.platform.ide.progress.ModalTaskOwner
+import com.intellij.platform.ide.progress.TaskCancellation
+import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecSnapshot
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
+import de.moritzf.opencodewebpanel.server.SbxSandboxAction
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
+import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
+import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Filesystem and runtime side effects of Apply. The configurable owns form binding and dialogs. */
 internal class OpenCodeProjectSettingsApplier(private val project: Project) {
+    data class Prepared(
+        val plan: OpenCodeProjectSettingsApplyPlan,
+        val destination: SbxLaunchSpecSnapshot,
+        val saved: OpenCodeProjectSettingsValues,
+        val workingDirectory: Path,
+        val backend: OpenCodeServerBackend,
+        val serverState: OpenCodeServerLifecycleState,
+        val sandbox: SbxSandboxRecord?,
+        val exposure: SbxExposure,
+        val exposureUnacknowledged: Boolean,
+    )
+
+    fun read(directory: String?): SbxLaunchSpecSnapshot? {
+        if (directory.isNullOrBlank() || buildingSearchIndex()) return null
+        return withProgress("Loading OpenCode Project Settings") {
+            SbxLaunchSpecSnapshot.read(directory)
+        }
+    }
+
     fun prepare(
         values: OpenCodeProjectSettingsValues,
         spec: SbxLaunchSpec,
-        historyNote: String,
-    ): OpenCodeProjectSettingsApplyPlan {
-        val validWorkingDirectory =
-            SbxLaunchSpec.parseYaml(spec.toYaml()) != null &&
-                runCatching {
-                        val root = Path.of(spec.canonicalDirectory).toRealPath()
-                        val workdir = Path.of(spec.hostWorkingDirectory()).toRealPath()
-                        workdir.startsWith(root) && Files.isDirectory(workdir)
-                    }
-                    .getOrDefault(false)
-        if (!validWorkingDirectory) {
+        destination: SbxLaunchSpecSnapshot,
+        saved: OpenCodeProjectSettingsValues,
+    ): Prepared =
+        withProgress("Checking OpenCode Project Settings", cancellable = true) {
+            prepareOnWorker(values, spec, destination, saved)
+        }
+
+    private fun prepareOnWorker(
+        values: OpenCodeProjectSettingsValues,
+        spec: SbxLaunchSpec,
+        destination: SbxLaunchSpecSnapshot,
+        saved: OpenCodeProjectSettingsValues,
+    ): Prepared {
+        if (
+            project.isDisposed ||
+                spec.canonicalDirectory != destination.directory ||
+                saved != OpenCodeProjectSettingsValues.saved(project) ||
+                SbxLaunchSpecSnapshot.read(values.effectiveDirectory) != destination
+        )
+            throw changed()
+        val inspection = destination.inspection
+        if (inspection is SbxLaunchSpecInspection.Invalid && inspection.revision == null) {
+            throw ConfigurationException(
+                "${inspection.reason} Check ${inspection.path} and reset this page.",
+            )
+        }
+        val workingDirectory = runCatching {
+            Path.of(spec.hostWorkingDirectory()).toRealPath()
+        }
+            .getOrNull()
+        if (
+            SbxLaunchSpec.parseYaml(spec.toYaml()) == null ||
+                workingDirectory == null ||
+                !workingDirectory.startsWith(Path.of(destination.directory)) ||
+                !Files.isDirectory(workingDirectory)
+        ) {
             throw ConfigurationException(
                 "OpenCode working directory must be an existing folder inside the mounted repository.",
             )
         }
-        val settings = OpenCodeProjectSettingsState.getInstance(project)
-        val oldDirectory = settings.effectiveProjectDirectory(project.basePath)
-        val stored = SbxLaunchSpec.load(spec.canonicalDirectory)
-        // Compare against the destination, not the project we are leaving. Missing YAML means Host
-        // CLI with the XML port fallback; legacy application sandbox options never seed a spec.
-        val baseline =
-            stored
-                ?: SbxLaunchSpec.defaults(
-                        spec.canonicalDirectory,
-                        hostPort = settings.hostPortOrNull(),
-                    )
-                    .copy(useSandbox = SbxLaunchSpec.usesSandbox(spec.canonicalDirectory))
-        return OpenCodeProjectSettingsApplyPlan.build(
-            values = values,
-            spec = stored?.let { spec.adoptStoredName(it) } ?: spec,
-            baselineSpec = baseline,
-            canonicalOldDirectory =
-                OpenCodeServerProtocol.canonicalOpenCodeDirectory(oldDirectory) ?: oldDirectory,
-            oldUsesSandbox =
-                OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-                    is SbxOpenCodeServerBackend,
-            hasVm = SbxSandboxRecordStore.getInstance().recordFor(spec.canonicalDirectory) != null,
-            historyNote = historyNote,
+        val exposure =
+            try {
+                if (spec.useSandbox) SbxExposure.of(spec, spec.canonicalDirectory)
+                else SbxExposure(emptyList(), "")
+            } catch (cancelled: ProcessCanceledException) {
+                throw cancelled
+            } catch (error: Exception) {
+                throw ConfigurationException(
+                    "Could not verify sandbox kit contents or mounts: ${error.message}",
+                )
+            }
+        val oldDirectory = saved.effectiveDirectory
+        val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+        val store = SbxSandboxRecordStore.getInstance()
+        val record = store.recordFor(destination.directory)
+        val baseline = saved.baseline(destination)
+        val plan =
+            OpenCodeProjectSettingsApplyPlan.build(
+                values = values,
+                spec = spec.adoptStoredName(baseline),
+                baselineSpec = baseline,
+                canonicalOldDirectory =
+                    OpenCodeServerProtocol.canonicalOpenCodeDirectory(oldDirectory) ?: oldDirectory,
+                oldUsesSandbox = backend is SbxOpenCodeServerBackend,
+                hasVm = record != null,
+                historyNote = sandboxSessionRetentionSummary(record),
+            )
+        return Prepared(
+            plan,
+            destination,
+            saved,
+            workingDirectory,
+            backend,
+            backend.getLifecycleState(),
+            record,
+            exposure,
+            !store.isExposureAcknowledged(destination.directory, exposure.fingerprint),
         )
     }
 
-    fun apply(plan: OpenCodeProjectSettingsApplyPlan, exposure: SbxExposure) {
+    fun apply(prepared: Prepared): SbxLaunchSpecSnapshot {
+        val plan = prepared.plan
         val registry = OpenCodeServerBackendRegistry.getInstance()
-        // Capture before persisting useSandbox: the registry subsequently selects the new runtime.
-        val oldBackend = registry.backendFor(project)
-        if (SbxLaunchSpec.persist(plan.spec) == null) {
-            throw ConfigurationException(
-                "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log.",
+        val (saved, backend) =
+            withProgress("Saving OpenCode Project Settings") {
+                // Confirmation and command approval can keep the form open across external edits.
+                if (
+                    prepareOnWorker(plan.values, plan.spec, prepared.destination, prepared.saved) !=
+                        prepared
+                )
+                    throw changed()
+                if (SbxLaunchSpec.persist(plan.spec, prepared.destination.inspection) == null) {
+                    if (
+                        SbxLaunchSpecSnapshot.read(plan.values.effectiveDirectory) !=
+                            prepared.destination
+                    )
+                        throw changed()
+                    throw ConfigurationException(
+                        "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log.",
+                    )
+                }
+                val written =
+                    SbxLaunchSpecSnapshot.read(plan.values.effectiveDirectory)?.takeIf {
+                        it.spec?.adoptStoredName(plan.spec) == plan.spec
+                    } ?: throw changed()
+                written to registry.backendForCanonicalDirectory(written.directory)
+            }
+        if (project.isDisposed || OpenCodeProjectSettingsValues.saved(project) != prepared.saved)
+            throw changed()
+        // The registry now selects the new runtime. Stop the one captured before saving.
+        val oldBackend = prepared.backend
+        val sandbox =
+            if (
+                backend is SbxOpenCodeServerBackend &&
+                    prepared.sandbox != null &&
+                    saved.spec?.useSandbox == true
             )
-        }
+                SbxSandboxTarget(backend, saved, prepared.sandbox)
+            else null
         if (plan.spec.useSandbox) {
             SbxSandboxRecordStore.getInstance()
-                .acknowledgeExposure(plan.spec.canonicalDirectory, exposure.fingerprint)
+                .acknowledgeExposure(plan.spec.canonicalDirectory, prepared.exposure.fingerprint)
         }
         plan.values.saveTo(OpenCodeProjectSettingsState.getInstance(project))
         val modality = ModalityState.defaultModalityState()
@@ -89,6 +191,46 @@ internal class OpenCodeProjectSettingsApplier(private val project: Project) {
                     { if (!project.isDisposed) action() },
                     modality,
                 )
+        }
+        fun afterStop(recreate: Boolean) {
+            // Stopping the previous VM may take a minute. Never redirect a reviewed operation
+            // to whatever directory or sandbox is selected when that worker finishes.
+            ApplicationManager.getApplication().executeOnPooledThread {
+                if (project.isDisposed) return@executeOnPooledThread
+                val unchanged =
+                    SbxLaunchSpecSnapshot.read(plan.values.effectiveDirectory) == saved &&
+                        registry.backendFor(project) === backend
+                onUi {
+                    if (OpenCodeProjectSettingsValues.saved(project) != plan.values) return@onUi
+                    if (
+                        unchanged &&
+                            registry.backendFor(project) === backend &&
+                            (!plan.spec.useSandbox ||
+                                SbxSandboxRecordStore.getInstance().recordFor(saved.directory) ==
+                                    prepared.sandbox)
+                    ) {
+                        if (!recreate) {
+                            OpenCodeProjectRuntime.getInstance(project).restart(backend)
+                            return@onUi
+                        }
+                        if (
+                            sandbox != null &&
+                                submitOpenCodeSandboxAction(
+                                    project,
+                                    sandbox,
+                                    SbxSandboxAction.RESET,
+                                    plan.backendChanged,
+                                )
+                        )
+                            return@onUi
+                    }
+                    warnOpenCodeProjectSettings(
+                        project,
+                        "OpenCode settings saved",
+                        "The server, project file or sandbox changed before OpenCode could restart. Review This Project and try again.",
+                    )
+                }
+            }
         }
         val shared =
             plan.backendChanged &&
@@ -103,34 +245,60 @@ internal class OpenCodeProjectSettingsApplier(private val project: Project) {
         plan.applyRuntime(
             leavingSharedBackend = shared,
             stop = oldBackend::stopServer,
-            restart = { onUi { OpenCodeProjectRuntime.getInstance(project).restart() } },
-            resetSandbox = { onUi { OpenCodeProjectRuntime.getInstance(project).resetSandbox() } },
+            restart = { afterStop(recreate = false) },
+            resetSandbox = { afterStop(recreate = true) },
             applyLive = {
-                val sandbox = oldBackend as? SbxOpenCodeServerBackend
-                if (sandbox != null) {
-                    val reload =
-                        plan.preview.reloadPage &&
-                            sandbox.getLifecycleState() == OpenCodeServerLifecycleState.RUNNING
-                    sandbox.applyLiveSettings { error ->
+                if (sandbox != null && sandbox.backend === oldBackend) {
+                    sandbox.backend.applyLiveSettings(project, sandbox) { error ->
+                        if (error == null) return@applyLiveSettings
                         onUi {
-                            if (error != null) {
-                                NotificationGroupManager.getInstance()
-                                    .getNotificationGroup("OpenCode Web Panel")
-                                    .createNotification(
-                                        "Sandbox settings not applied",
-                                        StringUtil.escapeXmlEntities(error).replace("\n", "<br>"),
-                                        NotificationType.WARNING,
-                                    )
-                                    .notify(project)
-                            } else if (reload) {
-                                project.messageBus
-                                    .syncPublisher(OpenCodeProjectSettingsListener.TOPIC)
-                                    .serverReloadRequested()
-                            }
+                            if (
+                                OpenCodeProjectSettingsValues.saved(project) != plan.values ||
+                                    registry.backendFor(project) !== oldBackend
+                            )
+                                return@onUi
+                            warnOpenCodeProjectSettings(project, "Check sandbox settings", error)
                         }
                     }
                 }
             },
         )
+        return saved
     }
+
+    private fun changed() =
+        ConfigurationException(
+            "The OpenCode project directory, settings or sandbox changed. Reset this page and review the current values before applying.",
+        )
+
+    private fun <T> withProgress(title: String, cancellable: Boolean = false, action: () -> T): T {
+        if (!ApplicationManager.getApplication().isDispatchThread) return action()
+        return runWithModalProgressBlocking(
+            ModalTaskOwner.project(project),
+            title,
+            if (cancellable) TaskCancellation.cancellable() else TaskCancellation.nonCancellable(),
+        ) {
+            withContext(Dispatchers.IO) { action() }
+        }
+    }
+}
+
+internal fun warnOpenCodeProjectSettings(project: Project, title: String, message: String) {
+    Notification(
+            OpenCodeServerProtocol.NOTIFICATION_GROUP_ID,
+            title,
+            StringUtil.escapeXmlEntities(message).replace("\n", "<br>"),
+            NotificationType.WARNING,
+        )
+        .addAction(
+            NotificationAction.createSimpleExpiring("Open project settings") {
+                if (!project.isDisposed)
+                    ShowSettingsUtil.getInstance()
+                        .showSettingsDialog(
+                            project,
+                            OpenCodeProjectSettingsConfigurable::class.java,
+                        )
+            },
+        )
+        .notify(project)
 }

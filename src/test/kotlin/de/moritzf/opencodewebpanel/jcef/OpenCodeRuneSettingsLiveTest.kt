@@ -89,6 +89,7 @@ import kotlinx.coroutines.runBlocking
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.CefLoadHandlerAdapter
+import org.jetbrains.ide.BuiltInServerManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -123,6 +124,8 @@ class OpenCodeRuneSettingsLiveTest {
                 ?: checkNotNull(OpenCodeServerProtocol.detectExecutablePath())
         val version = OpenCodeExecutableProbes.openCode(cli).version
         assumeTrue("Requires Rune 2.6+", OpenCodeServerProtocol.isRuneWebUi(version))
+        // Standalone test projects skip normal startup. Markdown editors load a JCEF preview.
+        BuiltInServerManager.getInstance().waitForStart()
 
         val root = temp.newFolder("rune-settings").toPath().toRealPath()
         val workspace = Files.createDirectory(root.resolve("workspace"))

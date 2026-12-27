@@ -230,6 +230,14 @@ class OpenCodeExplainStackTraceContextTest {
                 "at some point (yesterday)",
                 "at run(index.js:2:7)",
                 "at example.run(index.js:2:7)",
+                "at app.Main.run(yesterday)",
+                "at app.Main.Run(System.String name)",
+                "at /private/workspace/app.Main.run(Main.kt:10)",
+                "at dir/sub/path/app.Main.run(Main.kt:10)",
+                "at app../Main.run(Main.kt:10)",
+                "at app.Main..run(Main.kt:10)",
+                "at app.Main.<invalid>(Main.kt:10)",
+                "at app.Main.run!(Main.kt:10)",
                 "at Example.run(Example.java:15)extra",
             )) {
             assertTrue(text, build(text) is OpenCodeExplanation.Failed)
@@ -238,6 +246,22 @@ class OpenCodeExplainStackTraceContextTest {
             "Caused by: java.io.IOException: failed\n    at app//example.File.read(File.kt:27)"
         assertTrue(readyPrompt(cause).contains(cause))
         assertTrue(readyPrompt("    at a.B.<init>(B.java:2)").contains("a.B.<init>"))
+        assertTrue(readyPrompt("    at a.B.<clinit>(B.java)").contains("B.java"))
+        assertTrue(readyPrompt("    at a.B.read(SourceFile)").contains("SourceFile"))
+        assertTrue(readyPrompt("    at a.B.read(Generated:7)").contains("Generated:7"))
+        for (method in
+            listOf(
+                "app/java.base@21.0.5/java.io.File.read",
+                "java.base@17-ea/java.lang.Thread.run",
+                "a.B\$\$Lambda\$1/0x000000001abcdef0.run",
+                "a.B\$Companion.getValue-abc123",
+                "例.実行.呼出",
+            )) {
+            val line = "    at $method(SourceFile:1)"
+            assertTrue(method, isOpenCodeStackFrame(line))
+            assertTrue(readyPrompt(line).contains(line))
+        }
+        assertTrue(isOpenCodeStackFrame("at " + "x.".repeat(1_900) + "f(A.kt:1)"))
     }
 
     @Test
@@ -276,15 +300,7 @@ class OpenCodeExplainStackTraceContextTest {
         val fenced = readyPrompt("java.lang.RuntimeException: ```\n    at a.B(A.kt:1)")
         assertTrue(fenced.contains("````text\n"))
 
-        val cause = "Caused by: java.lang.Exception: "
-        val expandingLine = cause + "\t".repeat(4_000 - cause.length - 1) + "x"
-        // Tabs expand during normalization; the fence must also outgrow the longest backtick run.
-        val shorterLine = cause + "`".repeat(1_850)
-        val expandingTrace =
-            (listOf("java.lang.RuntimeException: x", "    at a.B(A.kt:1)") +
-                    List(12) { expandingLine } +
-                    shorterLine)
-                .joinToString("\n")
+        val expandingTrace = expandingStackTrace()
         assertTrue(expandingTrace.length <= OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS)
         assertEquals(
             OpenCodeExplainStackTraceContextError.PROMPT_TOO_LARGE,
@@ -315,4 +331,14 @@ class OpenCodeExplainStackTraceContextTest {
         } catch (_: SecurityException) {
             false
         }
+}
+
+// Tabs expand during normalization; the fence must also outgrow the longest backtick run.
+internal fun expandingStackTrace(): String {
+    val cause = "Caused by: java.lang.Exception: "
+    val expandingLine = cause + "\t".repeat(4_000 - cause.length - 1) + "x"
+    return (listOf("java.lang.RuntimeException: x", "    at a.B(A.kt:1)") +
+            List(12) { expandingLine } +
+            (cause + "`".repeat(1_850)))
+        .joinToString("\n")
 }

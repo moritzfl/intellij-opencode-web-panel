@@ -43,6 +43,22 @@ class OpenCodeProjectSettingsStatePersistenceTest {
         assertNotNull(loaded.getState())
     }
 
+    @Test
+    fun explicitAutomaticPortSurvivesReopeningWithALegacyFixedPort() {
+        val appSettings = OpenCodeSettingsState().apply { portMode = OpenCodePortMode.FIXED.name }
+        val loaded = getInstance(appSettings)
+        assertEquals(OpenCodePortMode.FIXED, loaded.portModeValue())
+        loaded.portMode = OpenCodePortMode.AUTO.name
+        val project = MockProject(null, disposable.disposable)
+        val restored = OpenCodeProjectSettingsState()
+        restored.loadState(checkNotNull(loaded.getState()))
+        project.registerService(OpenCodeProjectSettingsState::class.java, restored)
+        val reopened = OpenCodeProjectSettingsState.getInstance(project)
+        assertNull(reopened.hostPortOrNull())
+        assertNotNull(reopened.getState())
+        assertEquals(OpenCodePortMode.FIXED, appSettings.portModeValue())
+    }
+
     private fun getInstance(appSettings: OpenCodeSettingsState): OpenCodeProjectSettingsState {
         val app = ApplicationManager.getApplication()
         app.replaceService(OpenCodeSettingsState::class.java, appSettings, disposable.disposable)

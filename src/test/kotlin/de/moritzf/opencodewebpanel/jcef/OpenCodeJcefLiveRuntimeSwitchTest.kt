@@ -885,7 +885,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             controller =
                 OpenCodePanelController(project) {
                     object : OpenCodePanel {
-                        override fun restartServer() = Unit
+                        override fun restartServer(expected: OpenCodeServerBackend?) = Unit
 
                         override val component = browser.component
                         override val preferredFocus = browser.component

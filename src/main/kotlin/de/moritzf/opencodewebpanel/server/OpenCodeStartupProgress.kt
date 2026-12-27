@@ -2,6 +2,9 @@ package de.moritzf.opencodewebpanel.server
 
 import java.util.concurrent.TimeUnit
 
+/** Identity distinguishes retries of the same port, even on the same backend. */
+class OpenCodeHostPortConflict internal constructor(val port: Int)
+
 /** Immutable, in-memory progress; reading it on the EDT never touches a file or process. */
 data class OpenCodeStartupProgress(
     val stage: String,
@@ -11,6 +14,7 @@ data class OpenCodeStartupProgress(
     val quietMillis: Long,
     val expectedQuietMillis: Long,
     val recentOutput: List<String>,
+    val portConflict: OpenCodeHostPortConflict? = null,
 ) {
     val takingLonger: Boolean
         get() = stageElapsedMillis > expectedQuietMillis && quietMillis > 30_000L
@@ -27,6 +31,7 @@ internal class OpenCodeStartupProgressTracker(private val nanoTime: () -> Long =
     private var explanation = "Waiting for previous server work to finish."
     private var expectedQuietMillis = 60_000L
     private val output = ArrayDeque<String>()
+    private var portConflict: OpenCodeHostPortConflict? = null
 
     @Synchronized
     fun begin(id: Long) {
@@ -39,6 +44,29 @@ internal class OpenCodeStartupProgressTracker(private val nanoTime: () -> Long =
         explanation = "Waiting for previous server work to finish."
         expectedQuietMillis = 60_000L
         output.clear()
+        portConflict = null
+    }
+
+    /**
+     * `sbx create` and `sbx ports` publish host ports independently of the guest's serve output.
+     */
+    fun failedBind(id: Long, port: Int, publicationError: String? = null) {
+        if (port !in 1..65535) return
+        val conflict =
+            if (publicationError != null) {
+                publicationError.lineSequence().any {
+                    OpenCodeServerProtocol.addressInUse(it, port)
+                }
+            } else {
+                OpenCodeServerProtocol.logIndicatesPortConflict(
+                    snapshot()?.recentOutput.orEmpty(),
+                    port,
+                )
+            }
+        if (conflict)
+            synchronized(this) {
+                if (id == attempt && stopped == null) portConflict = OpenCodeHostPortConflict(port)
+            }
     }
 
     @Synchronized
@@ -80,6 +108,7 @@ internal class OpenCodeStartupProgressTracker(private val nanoTime: () -> Long =
             elapsed(lastActivity),
             expectedQuietMillis,
             output.toList(),
+            portConflict,
         )
     }
 

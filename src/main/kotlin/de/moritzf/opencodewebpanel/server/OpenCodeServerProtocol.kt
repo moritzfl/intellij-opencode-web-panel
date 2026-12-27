@@ -8,6 +8,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.isAbsoluteDirector
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResult
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpPostResult
 import java.io.File
+import java.io.IOException
+import java.net.BindException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -262,7 +266,13 @@ internal object OpenCodeServerProtocol {
                     parameters.any { (key, _) -> key != "session" && key != "directory" }
             )
                 return null
-            if (route.directory != null && route.directory != connection.locationDirectory)
+            // Keep the address stable while the server registers the project. Pending drafts
+            // bind to this literal route; neither insertion nor a direct prompt is allowed yet.
+            if (
+                route.directory != null &&
+                    !connection.needsLocation &&
+                    route.directory != connection.locationDirectory
+            )
                 return null
             return PromptRoute(route)
         }
@@ -278,7 +288,7 @@ internal object OpenCodeServerProtocol {
     }
 
     internal fun promptSessionId(connection: OpenCodeServerConnection, url: String?): String? =
-        promptRoute(connection, url)?.route?.sessionID
+        if (connection.needsLocation) null else promptRoute(connection, url)?.route?.sessionID
 
     private val SERVER_SESSION = Regex("/server/([\\w-]+)/session(?:/([\\w-]+))?")
     private val CLASSIC_PROJECT = Regex("/([\\w-]+)(?:/session(?:/([\\w-]+))?)?")
@@ -1746,9 +1756,9 @@ internal object OpenCodeServerProtocol {
         )
 
     fun parseServerUrl(line: String): String? {
-        val match = SERVER_LISTEN_URL.find(line)
-        val candidate = match?.groupValues?.get(1)?.trimEnd('/') ?: return null
-        return candidate.takeIf { isLoopbackServerUrl(it) }
+        val match = SERVER_LISTEN_URL.matchEntire(sanitizeCliOutputLine(line)) ?: return null
+        val candidate = match.groupValues[1]
+        return candidate.takeIf { isLoopbackServerUrl(it) }?.removeSuffix("/")
     }
 
     fun publishedSandboxUrl(hostPort: Int): String {
@@ -1761,7 +1771,12 @@ internal object OpenCodeServerProtocol {
             val uri = URI(serverUrl)
             val scheme = uri.scheme?.lowercase()
             if (scheme != "http" && scheme != "https") return false
-            isLoopbackHost(uri.host ?: return false)
+            isLoopbackHost(uri.host ?: return false) &&
+                uri.port in 1..65535 &&
+                uri.rawUserInfo == null &&
+                (uri.rawPath.isEmpty() || uri.rawPath == "/") &&
+                uri.rawQuery == null &&
+                uri.rawFragment == null
         } catch (_: Exception) {
             false
         }
@@ -1906,7 +1921,9 @@ internal object OpenCodeServerProtocol {
                 buildServerRootUrl(serverUrl) + OpenCodeApiContract.LOCATION_PATH + query,
                 basicAuthHeader,
                 connectTimeoutMillis = 1_000,
-                readTimeoutMillis = if (directory == null) 2_000 else 15_000,
+                // Both owned and shared servers may still be loading the project's configuration
+                // and MCP tools after the much cheaper health request has succeeded.
+                readTimeoutMillis = 15_000,
                 maxResponseChars = 64 * 1024,
                 followRedirects = false,
             )
@@ -2071,20 +2088,34 @@ internal object OpenCodeServerProtocol {
             OpenCodeProtocolResult.Success
     }
 
-    /**
-     * Heuristic: does the server log tail look like a failed attempt to bind the port? `ServeError`
-     * is the generic listen-failure marker of current OpenCode releases; the other patterns cover
-     * classic bind errors. Callers should only act on this in fixed-port mode, where switching to
-     * automatic port selection is a safe suggestion.
-     */
-    fun logIndicatesPortConflict(logLines: List<String>): Boolean {
-        val pattern =
-            Regex(
-                "EADDRINUSE|address already in use|is port .{0,16} in use|ServeError",
-                RegexOption.IGNORE_CASE,
-            )
-        return logLines.any { pattern.containsMatchIn(it) }
+    /** Only inspect the failed process's output, on its worker, before publishing FAILED. */
+    fun logIndicatesPortConflict(logLines: List<String>, port: Int): Boolean {
+        if (port !in 1..65535) return false
+        if (
+            logLines.any { line ->
+                line.contains("Is port $port in use", ignoreCase = true) || addressInUse(line, port)
+            }
+        )
+            return true
+        // 1.18/1.19 print just "ServeError". Verify that the actual port is unavailable
+        // without connecting to the other process or opening a listener.
+        if (logLines.none { it.trim() == "ServeError" }) return false
+        return try {
+            Socket().use { it.bind(InetSocketAddress(HOST, port)) }
+            false
+        } catch (_: BindException) {
+            true
+        } catch (_: IOException) {
+            false
+        }
     }
+
+    fun addressInUse(line: String, port: Int): Boolean =
+        (line.contains("EADDRINUSE", ignoreCase = true) ||
+            line.contains("address already in use", ignoreCase = true) ||
+            line.contains("port is already allocated", ignoreCase = true) ||
+            line.contains("host 127.0.0.1:$port is already in use", ignoreCase = true)) &&
+            Regex("""\b127\.0\.0\.1:$port\b""").containsMatchIn(line)
 
     fun startFailureBackoffMillis(consecutiveFailures: Int): Long {
         val exponent = (consecutiveFailures - 1).coerceIn(0, 4)

@@ -23,7 +23,6 @@ class SbxApplyPreviewTest {
                 "VM-only conversations will be deleted.",
             )
         assertEquals(SbxApplyEffect.LIVE, appended.effect)
-        assertFalse(appended.reloadPage)
         assertTrue(appended.message().contains("Append sandbox kit"))
         assertFalse(appended.message().contains("will be deleted"))
         val removed =
@@ -45,9 +44,6 @@ class SbxApplyPreviewTest {
         val sandbox =
             SbxApplyPreview.build("/tmp/p", base, base.copy(hostPort = 4096), false, true, "")
         assertEquals(SbxApplyEffect.LIVE, sandbox.effect)
-        assertTrue(
-            sandbox.copy(changes = sandbox.changes.map { it.copy(summary = "Port") }).reloadPage,
-        )
         val host =
             SbxApplyPreview.build(
                 "/tmp/p",

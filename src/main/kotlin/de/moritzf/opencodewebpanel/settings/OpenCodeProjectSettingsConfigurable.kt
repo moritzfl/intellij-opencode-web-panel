@@ -63,18 +63,17 @@ import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
-import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
-import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxInstalledVmStatus
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecSnapshot
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeImages
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
@@ -86,14 +85,12 @@ import de.moritzf.opencodewebpanel.server.formatOpenCodeServerStatusDetail
 import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
-import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
-import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.awt.event.HierarchyEvent
 import java.awt.event.ItemEvent
-import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletionStage
 import javax.swing.ButtonGroup
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -124,9 +121,13 @@ private constructor(
     private var controlListenersInstalled = false
     private var hydrating = false
     private var lifecycleConnection: MessageBusConnection? = null
+    private val applier = OpenCodeProjectSettingsApplier(project)
+    private var savedValues = OpenCodeProjectSettingsValues.saved(project)
     private var loadedSpecDirectory: String? = null
+    private var loadedSpec: SbxLaunchSpecSnapshot? = null
     private var setupCheckSequence = 0L
     private var setupCheckRunning = false
+    private var observedLiveSettings: CompletionStage<Unit>? = null
     private var directoryReloadQueued = false
     private var prefilledDirectory: String? = null
     private val serverStatusLabel =
@@ -814,32 +815,34 @@ private constructor(
     }
 
     /** Settings polls this after every edit, which keeps the "Apply first" hint current. */
-    override fun isModified(): Boolean =
-        formDiffersFromSavedSettings().also { modified ->
-            if (panel != null && modified != formModified) {
-                formModified = modified
-                updateSandboxControls()
-            }
-        } || customCommands.isModified
+    override fun isModified(): Boolean {
+        if (hydrating) return formModified
+        val modified = formDiffersFromSavedSettings() || customCommands.isModified
+        if (panel != null && modified != formModified) {
+            formModified = modified
+            updateSandboxControls()
+        }
+        return modified
+    }
 
     private fun formDiffersFromSavedSettings(): Boolean {
-        val settings = OpenCodeProjectSettingsState.getInstance(project)
         val directoryChanged =
-            selectedProjectDirectoryMode() != settings.projectDirectoryModeValue() ||
-                projectDirectory() != settings.openCodeProjectDirectory
+            selectedProjectDirectoryMode() != savedValues.directoryMode ||
+                projectDirectory() != savedValues.customDirectory
         if (directoryChanged) return true
         if (portControlsPanel.isVisible && invalidFixedPort()) return true
+        val destination = loadedSpec ?: return false
         if (
-            SbxLaunchSpec.inspect(effectiveDirectory())
-                is de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Invalid
+            destination.inspection is SbxLaunchSpecInspection.Invalid &&
+                destination.inspection.revision != null
         ) {
-            // Keep Apply reachable so the user can replace the invalid file with the form values.
+            // Only a readable file can be replaced with the form values after confirmation.
             return true
         }
         if (sbxRuntimeRadioButton.isSelected && SbxCli.parseMemory(sbxMemoryField.text) == null) {
             return true
         }
-        val loaded = loadedOrDefaultSpec() ?: return false
+        val loaded = savedValues.baseline(destination)
         val current = currentSpec() ?: return true
         // `name` is derived from the directory and has no form field; a hand-written name in
         // the spec must not keep Apply permanently enabled (every apply would rewrite it).
@@ -847,9 +850,11 @@ private constructor(
     }
 
     override fun apply() {
+        if (hydrating) throw ConfigurationException("Wait for the project settings to load.")
         // Local approvals alone must never create a sandbox spec or restart the server.
         if (customCommands.isModified && !formDiffersFromSavedSettings()) {
             customCommands.prepare().invoke()
+            isModified()
             return
         }
         val nextMode = selectedProjectDirectoryMode()
@@ -859,11 +864,6 @@ private constructor(
                 "OpenCode project directory must not be empty when custom mode is selected.",
             )
         }
-        if (nextMode == OpenCodeProjectDirectoryMode.CUSTOM && !File(nextDirectory).isDirectory) {
-            throw ConfigurationException(
-                "OpenCode project directory must be an existing directory.",
-            )
-        }
         commitTableEditors()
         // Enter in the directory field can apply before focus-lost loaded the new directory's
         // spec. Never write the previous directory's form into another project's YAML: load the
@@ -871,17 +871,22 @@ private constructor(
         if (!sameDirectory(effectiveDirectory(), loadedSpecDirectory)) {
             onDirectoryTargetChanged()
             // Replacing an invalid spec needs the user to have seen the values that replace it.
-            if (SbxLaunchSpec.inspect(effectiveDirectory()) is SbxLaunchSpecInspection.Invalid) {
+            if (loadedSpec?.inspection is SbxLaunchSpecInspection.Invalid) {
                 throw ConfigurationException(
                     "The new OpenCode directory has an invalid sandbox spec. Review the message " +
                         "under Runtime and the loaded values, then apply again.",
                 )
             }
         }
+        val destination =
+            loadedSpec
+                ?: throw ConfigurationException(
+                    "OpenCode project directory must be an existing directory.",
+                )
         val settings = OpenCodeSettingsState.getInstance()
         val connecting =
             !sbxRuntimeRadioButton.isSelected &&
-                resolveHostOnApply(settings.useSharedService, settings.executablePath())
+                resolveHostSelection(settings.useSharedService, settings.executablePath())
         if (!connecting && invalidFixedPort()) {
             throw ConfigurationException("Fixed port must be a number between 1 and 65535.")
         }
@@ -900,9 +905,24 @@ private constructor(
                 )
             }
         }
-        val targetDirectory = effectiveDirectory()
-        when (val inspection = SbxLaunchSpec.inspect(targetDirectory)) {
-            is de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Invalid -> {
+        val spec =
+            currentSpec()
+                ?: throw ConfigurationException("Set an OpenCode project directory first.")
+        val prepared =
+            applier.prepare(
+                OpenCodeProjectSettingsValues(
+                    nextMode,
+                    nextDirectory,
+                    effectiveDirectory(),
+                    selectedPortMode(),
+                    fixedPortOrDefault(),
+                ),
+                spec,
+                destination,
+                savedValues,
+            )
+        when (val inspection = destination.inspection) {
+            is SbxLaunchSpecInspection.Invalid -> {
                 if (
                     ApplicationManager.getApplication().isUnitTestMode ||
                         !MessageDialogBuilder.yesNo(
@@ -920,55 +940,11 @@ private constructor(
             }
             else -> Unit
         }
-        val spec =
-            currentSpec()
-                ?: throw ConfigurationException("Set an OpenCode project directory first.")
-        val applier = OpenCodeProjectSettingsApplier(project)
-        val plan =
-            applier.prepare(
-                OpenCodeProjectSettingsValues(
-                    nextMode,
-                    nextDirectory,
-                    effectiveDirectory(),
-                    selectedPortMode(),
-                    fixedPortOrDefault(),
-                ),
-                spec,
-                sandboxSessionRetentionSummary(spec.canonicalDirectory),
-            )
+        val plan = prepared.plan
         val preview = plan.preview
-        var exposure = SbxExposure(emptyList(), "")
-        if (spec.useSandbox) {
-            var failure: Exception? = null
-            val completed =
-                com.intellij.openapi.progress.ProgressManager.getInstance()
-                    .runProcessWithProgressSynchronously(
-                        Runnable {
-                            try {
-                                exposure = SbxExposure.of(spec, spec.canonicalDirectory)
-                            } catch (
-                                cancelled:
-                                    com.intellij.openapi.progress.ProcessCanceledException,) {
-                                throw cancelled
-                            } catch (error: Exception) {
-                                failure = error
-                            }
-                        },
-                        "Checking sandbox access",
-                        true,
-                        project,
-                    )
-            if (!completed) throw applyCancelled()
-            failure?.let {
-                throw ConfigurationException("Could not verify sandbox kit contents: ${it.message}")
-            }
-        }
-        val exposureUnacknowledged =
-            !exposure.isEmpty &&
-                !SbxSandboxRecordStore.getInstance()
-                    .isExposureAcknowledged(spec.canonicalDirectory, exposure.fingerprint)
-        val current = projectBackend()
-        val serverState = current.getLifecycleState()
+        val exposureUnacknowledged = prepared.exposureUnacknowledged
+        val current = prepared.backend
+        val serverState = prepared.serverState
         if (
             plan.needsConfirmation(serverState, exposureUnacknowledged) &&
                 (!connecting || (current.ownsProcess && serverState.isInterruptible())) &&
@@ -992,7 +968,7 @@ private constructor(
                 } +
                     if (exposureUnacknowledged) {
                         "\n\nThe sandbox gets access beyond the project:\n" +
-                            exposure.items.joinToString("\n") { "• $it" }
+                            prepared.exposure.items.joinToString("\n") { "• $it" }
                     } else {
                         ""
                     }
@@ -1006,42 +982,51 @@ private constructor(
                     else -> "Allow Sandbox Access" to "Allow and Apply"
                 }
             val confirmed =
-                MessageDialogBuilder.yesNo(title, message)
-                    .yesText(confirmText)
-                    .noText("Cancel")
-                    .icon(Messages.getWarningIcon())
-                    .ask(panel)
+                if (plan.recreate) {
+                    Messages.showDialog(
+                        project,
+                        message,
+                        title,
+                        arrayOf(confirmText, Messages.getCancelButton()),
+                        1,
+                        Messages.getWarningIcon(),
+                    ) == 0
+                } else {
+                    MessageDialogBuilder.yesNo(title, message)
+                        .yesText(confirmText)
+                        .noText("Cancel")
+                        .icon(Messages.getWarningIcon())
+                        .ask(panel)
+                }
             if (!confirmed) throw applyCancelled()
         }
         val saveApprovals = customCommands.prepare()
-        applier.apply(plan, exposure)
+        val written = applier.apply(prepared)
+        loadedSpec = written
+        loadedSpecDirectory = plan.values.effectiveDirectory
+        savedValues = plan.values
         saveApprovals()
         formModified = false
         clearSetupResult()
         fixedPortField.text = plan.values.fixedPort.toString()
         updateServerStatus()
-        showSpecStatus(SbxLaunchSpec.inspect(effectiveDirectory()))
+        showSpecStatus(written.inspection)
     }
 
     override fun reset() {
-        val settings = OpenCodeProjectSettingsState.getInstance(project)
+        savedValues = OpenCodeProjectSettingsValues.saved(project)
         hostPathChecks.clear()
         kitChecks.clear()
         hydrating = true
         try {
-            when (settings.projectDirectoryModeValue()) {
+            when (savedValues.directoryMode) {
                 OpenCodeProjectDirectoryMode.AUTO ->
                     autoProjectDirectoryRadioButton.isSelected = true
                 OpenCodeProjectDirectoryMode.CUSTOM ->
                     customProjectDirectoryRadioButton.isSelected = true
             }
-            projectDirectoryField.text = settings.openCodeProjectDirectory
-            loadSpecIntoUi(
-                loadedOrDefaultSpec(),
-                fromYaml = SbxLaunchSpec.load(effectiveDirectory()) != null,
-            )
-            loadedSpecDirectory = effectiveDirectory()
-            showSpecStatus(SbxLaunchSpec.inspect(loadedSpecDirectory))
+            projectDirectoryField.text = savedValues.customDirectory
+            loadDestination(effectiveDirectory())
             formModified = false
             clearSetupResult()
             updateProjectDirectoryControls()
@@ -1057,6 +1042,7 @@ private constructor(
         customCommands.dispose()
         setupCheckSequence++
         setupCheckRunning = false
+        observedLiveSettings = null
         openCodeImageTagsRequested = false
         prerequisitesRequested = false
         prerequisitesGeneration++
@@ -1073,8 +1059,7 @@ private constructor(
             // Back to Auto detect: drop an untouched prefill so the form is unmodified again.
             if (event.stateChange == ItemEvent.SELECTED && !hydrating) {
                 if (prefilledDirectory != null && projectDirectory() == prefilledDirectory) {
-                    projectDirectoryField.text =
-                        OpenCodeProjectSettingsState.getInstance(project).openCodeProjectDirectory
+                    projectDirectoryField.text = savedValues.customDirectory
                 }
                 prefilledDirectory = null
             }
@@ -1144,7 +1129,9 @@ private constructor(
                 override fun textChanged(e: DocumentEvent) = updatePortControls()
             },
         )
-        restartServerButton.addActionListener { restartThisProjectServer() }
+        restartServerButton.addActionListener {
+            if (!isModified()) requestOpenCodeServerRestart(project)
+        }
         upgradeOpenCodeButton.addActionListener { upgradeOpenCodeInSandbox() }
         resetSandboxButton.addActionListener { resetThisProjectSandbox() }
         // Selecting 2.x deselects 1.x before 2.x reads as selected; update on both events.
@@ -1249,30 +1236,20 @@ private constructor(
         updateSandboxControls(backend)
     }
 
-    private fun restartThisProjectServer() {
-        if (isModified()) return
-        if (!confirmOpenCodeServerRestart(project)) return
-        OpenCodeProjectRuntime.getInstance(project).restart()
-    }
-
     private fun upgradeOpenCodeInSandbox() {
         if (isModified()) return
         val backend = projectBackend() as? SbxOpenCodeServerBackend ?: return
-        // The backend upgrades according to the saved spec, not unapplied form changes.
-        val dockerKit =
-            OpenCodeProjectSettingsState.getInstance(project)
-                .effectiveProjectDirectory(project.basePath)
-                ?.let(SbxLaunchSpec::load)
-                ?.openCodeVersion == SbxOpenCodeVersion.V2
-        if (!confirmOpenCodeSandboxBinaryUpgrade(project, dockerKit)) return
-        backend.upgradeOpenCodeBinary(project)
+        requestOpenCodeSandboxAction(project, backend, loadedSpec ?: return) {
+            confirmOpenCodeSandboxBinaryUpgrade(project, it)
+        }
     }
 
     private fun resetThisProjectSandbox() {
         if (isModified()) return
-        if (projectBackend() !is SbxOpenCodeServerBackend) return
-        if (!confirmOpenCodeSandboxReset(project)) return
-        OpenCodeProjectRuntime.getInstance(project).resetSandbox()
+        val backend = projectBackend() as? SbxOpenCodeServerBackend ?: return
+        requestOpenCodeSandboxAction(project, backend, loadedSpec ?: return) {
+            confirmOpenCodeSandboxReset(project, it)
+        }
     }
 
     /** Settings lives in the dialog's data context; outside it, open a dialog for the page. */
@@ -1400,19 +1377,16 @@ private constructor(
         } ?: settings.effectiveProjectDirectory(project.basePath)
     }
 
-    private fun loadedOrDefaultSpec(): SbxLaunchSpec? {
-        val directory = effectiveDirectory() ?: return null
-        val canonical = OpenCodeServerProtocol.canonicalOpenCodeDirectory(directory) ?: directory
-        return SbxLaunchSpec.load(canonical)
-            ?: SbxLaunchSpec.defaults(
-                canonical,
-                hostPort = OpenCodeProjectSettingsState.getInstance(project).hostPortOrNull(),
-            )
+    private fun loadDestination(directory: String?) {
+        val destination = applier.read(directory)
+        loadedSpecDirectory = directory
+        loadedSpec = destination
+        loadSpecIntoUi(destination?.spec)
+        showSpecStatus(destination?.inspection ?: SbxLaunchSpecInspection.Missing)
     }
 
     private fun currentSpec(): SbxLaunchSpec? {
-        val directory = effectiveDirectory() ?: return null
-        val canonical = OpenCodeServerProtocol.canonicalOpenCodeDirectory(directory) ?: directory
+        val canonical = loadedSpec?.directory ?: return null
         return SbxLaunchSpec(
             canonicalDirectory = canonical,
             workingDirectory = SbxCli.posixPath(sbxWorkingDirectoryField.text).ifBlank { "./" },
@@ -1499,7 +1473,7 @@ private constructor(
         }
     }
 
-    private fun loadSpecIntoUi(spec: SbxLaunchSpec?, fromYaml: Boolean = spec != null) {
+    private fun loadSpecIntoUi(spec: SbxLaunchSpec?) {
         val sandbox = spec?.useSandbox ?: false
         if (sandbox) sbxRuntimeRadioButton.isSelected = true
         else hostRuntimeRadioButton.isSelected = true
@@ -1518,7 +1492,7 @@ private constructor(
         sbxEnableIntellijMcpCheckBox.isSelected = spec?.enableIntellijMcp ?: true
         sbxProtectSandboxFilesCheckBox.isSelected = spec?.protectSandboxFiles ?: true
         sbxPersistSandboxSessionsCheckBox.isSelected = spec?.persistSandboxSessions ?: true
-        loadPortIntoUi(if (fromYaml) spec else null)
+        loadPortIntoUi(spec)
         loadKits(spec?.kits.orEmpty())
         loadExtraMounts(spec?.extraMounts.orEmpty())
         // Collapsed while everything in it is a default, so a configured sandbox shows its setup.
@@ -1541,12 +1515,11 @@ private constructor(
             }
             return
         }
-        val settings = OpenCodeProjectSettingsState.getInstance(project)
-        when (settings.portModeValue()) {
+        when (savedValues.portMode) {
             OpenCodePortMode.AUTO -> autoPortRadioButton.isSelected = true
             OpenCodePortMode.FIXED -> fixedPortRadioButton.isSelected = true
         }
-        fixedPortField.text = OpenCodeSettingsState.sanitizePort(settings.fixedPort).toString()
+        fixedPortField.text = OpenCodeSettingsState.sanitizePort(savedValues.fixedPort).toString()
     }
 
     private fun loadKits(kits: List<String>) {
@@ -1825,6 +1798,24 @@ private constructor(
         projectDirectoryField.textField.isEnabled = customSelected
     }
 
+    /** A kit or port change can finish without a server lifecycle event. */
+    private fun observeLiveSettings(request: CompletionStage<Unit>?) {
+        if (request === observedLiveSettings) return
+        observedLiveSettings = request
+        request?.thenRun {
+            ApplicationManager.getApplication()
+                .invokeLater(
+                    {
+                        if (
+                            observedLiveSettings === request && panel != null && !project.isDisposed
+                        )
+                            updateServerStatus()
+                    },
+                    ModalityState.any(),
+                )
+        }
+    }
+
     private fun updateSandboxControls(backend: OpenCodeServerBackend = projectBackend()) {
         val sandbox = sbxRuntimeRadioButton.isSelected
         sandboxOnlyPanel.isVisible = sandbox
@@ -1836,14 +1827,22 @@ private constructor(
         val state = backend.getLifecycleState()
         val differentDirectory = !sameDirectory(directory, effectiveDirectory())
         val switching = sandbox != sandboxBackend || differentDirectory
-        val managedSandbox = sandbox && !switching && !conflict
-        val pending = switching || formModified
-        val applyFirst = "Apply first: server actions use the saved settings."
+        val invalid = loadedSpec?.inspection is SbxLaunchSpecInspection.Invalid
+        val managedSandbox =
+            sandbox && !switching && !conflict && loadedSpec?.spec?.useSandbox == true
+        val applying = (backend as? SbxOpenCodeServerBackend)?.pendingLiveSettings
+        observeLiveSettings(applying)
+        val pending = switching || formModified || invalid || applying != null
+        val applyFirst =
+            if (applying != null) "Wait for the sandbox settings to finish applying."
+            else "Apply first: server actions use the saved settings."
         actionsHintLabel.isVisible = pending
         actionsHintLabel.text =
             when {
                 differentDirectory -> "Apply the new OpenCode directory to see its server controls."
+                invalid -> "Fix the sandbox spec before using the server controls."
                 switching -> "Apply to switch to ${if (sandbox) "Docker Sandbox" else "Host CLI"}."
+                applying != null -> "Applying sandbox settings…"
                 formModified -> "Apply or revert your changes to use the server controls."
                 else -> ""
             }
@@ -1858,8 +1857,6 @@ private constructor(
         diagnosticsLabel.isVisible = !switching && diagnosticsLabel.text.isNotEmpty()
         serverLogPathButtons.copyButton.isVisible = backend.ownsProcess && !switching
         serverLogPathButtons.revealButton.isVisible = backend.ownsProcess && !switching
-        upgradeOpenCodeButton.isVisible = managedSandbox
-        resetSandboxButton.isVisible = managedSandbox
         sbxPrerequisitesLabel.isVisible = sandbox
         sbxPrerequisitesLink.isVisible = sandbox
         if (sandbox) loadSandboxPrerequisites()
@@ -1871,6 +1868,13 @@ private constructor(
             directory
                 ?.takeIf { managedSandbox }
                 ?.let { SbxSandboxRecordStore.getInstance().recordFor(it) }
+        val spec = if (managedSandbox) loadedSpec?.spec else null
+        upgradeOpenCodeButton.isVisible =
+            record != null &&
+                spec != null &&
+                backend is SbxOpenCodeServerBackend &&
+                backend.canUpgrade(spec, record)
+        resetSandboxButton.isVisible = record != null
         // Say why a sandbox action is unavailable instead of only greying it out.
         val vmBlocker =
             when {
@@ -1879,17 +1883,14 @@ private constructor(
                 record == null -> "Start OpenCode to create the sandbox first."
                 else -> null
             }
-        upgradeOpenCodeButton.isEnabled = vmBlocker == null
+        upgradeOpenCodeButton.isEnabled = upgradeOpenCodeButton.isVisible && vmBlocker == null
         upgradeOpenCodeButton.toolTipText =
             vmBlocker
                 ?: "Install the latest OpenCode release inside this sandbox. The VM and sessions stay; Reset Sandbox returns to Docker's image."
-        // Same rule as the gear action (any sandbox backend; Reset cancels a pending start), plus
-        // saved settings only: Reset recreates the VM from the saved YAML, never from this form.
-        resetSandboxButton.isEnabled = managedSandbox && !pending
+        resetSandboxButton.isEnabled = vmBlocker == null
         resetSandboxButton.toolTipText =
-            if (pending) applyFirst
-            else
-                "Recreate this sandbox from Docker's OpenCode kit and apply pending settings such as memory and CPUs."
+            vmBlocker
+                ?: "Recreate this sandbox from Docker's OpenCode kit and apply pending settings such as memory and CPUs."
         val checkBlocker =
             when {
                 pending || !sandboxBackend -> applyFirst
@@ -1903,7 +1904,6 @@ private constructor(
             checkBlocker
                 ?: "Check sandbox setup and guest network access using saved project settings"
         // What the next Reset would apply: the saved spec, not unapplied edits in this form.
-        val spec = if (managedSandbox) SbxLaunchSpec.load(directory) else null
         val installedHint =
             if (spec != null && !buildingSearchIndex()) {
                 SbxInstalledVmStatus.hint(
@@ -1919,6 +1919,8 @@ private constructor(
         setupChecklistLabel.text =
             when {
                 !setupChecklistLabel.isVisible -> ""
+                invalid -> "Fix the sandbox spec before checking sandbox setup."
+                applying != null -> applyFirst
                 pending -> "Apply your changes before checking sandbox setup."
                 conflict -> checkBlocker
                 else ->
@@ -1961,9 +1963,10 @@ private constructor(
         val hint =
             when {
                 invalid -> "Enter a port from 1 to 65535, or leave it empty for 4096."
+                sbxRuntimeRadioButton.isSelected && fixedPortRadioButton.isSelected ->
+                    "Maps this host port to port 4096 in the sandbox. Changing the host port reloads the panel. Copy any unsent text before applying."
                 sbxRuntimeRadioButton.isSelected ->
-                    "OpenCode listens on 4096 inside the sandbox; Auto publishes it on a free " +
-                        "loopback port, Fixed on yours. Changing it does not restart the sandbox."
+                    "Maps sandbox port 4096 to a free loopback port. Auto keeps the current port while OpenCode is running."
                 else ->
                     "Auto picks a free loopback port at each start; Fixed binds yours, e.g. " +
                         "for a bookmarked browser tab."
@@ -2006,27 +2009,13 @@ private constructor(
         if (hydrating) return
         val next = effectiveDirectory()
         if (sameDirectory(next, loadedSpecDirectory)) return
-        val inspection = SbxLaunchSpec.inspect(next)
-        val destination =
-            (inspection as? de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Valid)?.spec
-                ?: next?.let {
-                    SbxLaunchSpec.defaults(
-                        it,
-                        hostPort =
-                            OpenCodeProjectSettingsState.getInstance(project).hostPortOrNull(),
-                    )
-                }
-        // Project YAML is the source of truth. A destination with a spec always hydrates the
-        // form; a destination without one gets app defaults. Do not keep the previous form.
-        if (destination != null) {
-            loadSpecIntoUi(
-                destination,
-                fromYaml =
-                    inspection is de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Valid,
-            )
+        hydrating = true
+        try {
+            loadDestination(next)
+        } finally {
+            hydrating = false
         }
-        loadedSpecDirectory = next
-        showSpecStatus(inspection)
+        if (hostRuntimeRadioButton.isSelected) detectHostRuntime()
         clearSetupResult()
         updateSandboxControls()
         customCommands.updateFolder()
@@ -2036,16 +2025,15 @@ private constructor(
      * An invalid spec fails closed as a sandbox; show that instead of the Host defaults it
      * hydrates.
      */
-    private fun showSpecStatus(
-        inspection: de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection,
-    ) {
-        val invalid =
-            inspection as? de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection.Invalid
+    private fun showSpecStatus(inspection: SbxLaunchSpecInspection) {
+        val invalid = inspection as? SbxLaunchSpecInspection.Invalid
         specStatusLabel.isVisible = invalid != null
         if (invalid != null) {
             specStatusLabel.text =
-                "Invalid ${SbxCli.posixPath(invalid.path.toString())}: ${invalid.reason}. " +
-                    "Fix the file or replace it with these values on Apply before starting OpenCode."
+                "Invalid ${SbxCli.posixPath(invalid.path.toString())}: ${invalid.reason.trimEnd('.')}. " +
+                    if (invalid.revision == null) "Fix the file and reset this page."
+                    else
+                        "Fix the file or replace it with these values on Apply before starting OpenCode."
             specStatusLabel.caretPosition = 0
             sbxRuntimeRadioButton.isSelected = true
             // Apply can replace the file with this form: show everything it would write.

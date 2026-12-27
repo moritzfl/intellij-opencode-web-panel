@@ -2,6 +2,16 @@ package de.moritzf.opencodewebpanel.server
 
 import com.intellij.openapi.application.ApplicationManager
 
+/**
+ * Browser origin and credential from a single verified launch. Never include the password in logs.
+ */
+class OpenCodeBrowserAuth
+internal constructor(
+    val url: String,
+    val password: String,
+    internal val sandboxId: String? = null,
+)
+
 /** A single lock-consistent view of one running process. Never log its credentials. */
 data class OpenCodeServerConnection(
     val url: String,
@@ -25,6 +35,18 @@ data class OpenCodeServerConnection(
         get() = locationDirectory?.let {
             OpenCodeServerProtocol.ServerLocation(it, projectID, projectRoot)
         }
+
+    internal val needsLocation: Boolean
+        get() = wireProtocol == OpenCodeWireProtocol.V2_CLI && locationDirectory == null
+
+    /** A retry cannot reclassify a known server or fall back to a guessed directory. */
+    internal fun fetchMissingLocation(): OpenCodeServerProtocol.ServerLocation? {
+        if (!needsLocation) return null
+        return OpenCodeServerProtocol.fetchLocation(
+            url,
+            OpenCodeServerProtocol.buildBasicAuthHeader(password),
+        )
+    }
 
     internal fun matchesHostDirectory(real: java.nio.file.Path): Boolean =
         ownedHostDirectory == null || real.toString() == ownedHostDirectory
@@ -69,18 +91,20 @@ internal data class OpenCodeStartCallback(
 )
 
 /**
- * Recheck eligibility at delivery time: a panel may close while its completion waits on the EDT.
+ * A panel may close or a server may stop while completion waits on the EDT. Check each subscriber
+ * separately: an earlier callback can itself stop or restart the server.
  */
 internal fun notifyOpenCodeStartCallbacks(
     callbacks: List<OpenCodeStartCallback>,
     success: Boolean,
+    stillRunning: () -> Boolean = { true },
     dispatch: (() -> Unit) -> Unit = { ApplicationManager.getApplication().invokeLater(it) },
 ) {
     if (callbacks.isEmpty()) return
     dispatch {
         callbacks.forEach { callback ->
             if (callback.isActive()) {
-                if (success) callback.onStarted() else callback.onFailed()
+                if (success && stillRunning()) callback.onStarted() else callback.onFailed()
             }
         }
     }

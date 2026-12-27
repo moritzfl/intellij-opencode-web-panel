@@ -2,6 +2,13 @@ package de.moritzf.opencodewebpanel.settings
 
 import com.intellij.ide.trustedProjects.TrustedProjectsLocator
 import com.intellij.mock.MockProject
+import com.intellij.notification.Notification
+import com.intellij.notification.Notifications
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserFactory
@@ -29,7 +36,6 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalSt
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
@@ -40,18 +46,27 @@ import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.SharedOpenCodeServerManager
+import de.moritzf.opencodewebpanel.server.editPreservingStamp
+import de.moritzf.opencodewebpanel.server.writeStampedSpec
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeResetSandboxAction
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeUpgradeSandboxBinaryAction
 import java.awt.Component
 import java.awt.event.ActionEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.swing.AbstractButton
 import javax.swing.JComponent
 import javax.swing.JTextArea
@@ -87,7 +102,6 @@ class OpenCodeProjectSettingsConfigurableTest {
     private lateinit var project: MockProject
     private lateinit var configurable: OpenCodeProjectSettingsConfigurable
     private var restarts = 0
-    private var reloads = 0
 
     @Before
     fun setUp() {
@@ -128,16 +142,6 @@ class OpenCodeProjectSettingsConfigurableTest {
             restarts++
             true
         }
-        project.messageBus
-            .connect(disposable.disposable)
-            .subscribe(
-                OpenCodeProjectSettingsListener.TOPIC,
-                object : OpenCodeProjectSettingsListener {
-                    override fun serverReloadRequested() {
-                        reloads++
-                    }
-                },
-            )
         SwingUtilities.invokeAndWait {
             configurable = OpenCodeProjectSettingsConfigurable(project)
             configurable.reset()
@@ -443,10 +447,13 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertFalse(configurable.isModified())
             assertEquals(source, reviewCommand())
             assertTrue(configurable.isModified())
+            assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
+            assertTrue(field<JComponent>("actionsHintLabel").isVisible)
             assertTrue(ui.revoke.isVisible)
             assertEquals("Undo Approval", ui.revoke.text)
             ui.revoke.doClick()
             assertFalse(configurable.isModified())
+            assertTrue(field<AbstractButton>("restartServerButton").isEnabled)
             assertFalse(ui.revoke.isVisible)
             assertEquals(source, reviewCommand())
             assertFalse(store.isApproved(approval))
@@ -458,12 +465,12 @@ class OpenCodeProjectSettingsConfigurableTest {
             Files.writeString(commands.resolve("new.md"), "New command")
             configurable.apply()
             awaitCommands()
+            assertTrue(field<AbstractButton>("restartServerButton").isEnabled)
             assertEquals(listOf(approval), store.approvedAt(approval.locationKey))
             assertFalse(configurable.isModified())
             assertEquals("1 of 3 approved for IDE menus", ui.status.summary.text)
             assertFalse(Files.exists(root.resolve("opencode-sbx")))
             assertEquals(0, restarts)
-            assertEquals(0, reloads)
             assertEquals("Revoke Approval", ui.revoke.text)
             ui.revoke.doClick()
             assertTrue(store.isApproved(approval))
@@ -485,6 +492,33 @@ class OpenCodeProjectSettingsConfigurableTest {
             awaitCommands()
             assertFalse(store.isApproved(approval))
             assertEquals(2, ui.names.itemCount)
+        }
+    }
+
+    @Test
+    fun offlineReviewRejectsANewHigherPriorityDefinitionBeforeApply() {
+        val root = temp.root.toPath().toRealPath()
+        val legacy = Files.createDirectories(root.resolve(".opencode/command/team"))
+        Files.writeString(legacy.resolve("review.md"), "Review this project")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val ui = awaitCommands()
+            assertEquals("/team/review", ui.names.selectedItem)
+            assertTrue(ui.status.detail.text.contains("Offline"))
+            assertEquals("Review this project", reviewCommand())
+            val commands = Files.createDirectories(root.resolve(".opencode/commands/team"))
+            Files.writeString(commands.resolve("review.md"), "Review this project")
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            awaitCommands()
+            assertFalse(store.hasApprovals())
+            assertEquals("Review this project", reviewCommand())
+            configurable.apply()
+            awaitCommands()
+            val current = OpenCodeCustomCommandSource.read(root.toString(), "team/review")!!
+            assertTrue(store.isApproved(current.approval(root.toString())!!))
+            assertEquals(0, restarts)
+            assertFalse(Files.exists(root.resolve("opencode-sbx")))
         }
     }
 
@@ -547,7 +581,6 @@ class OpenCodeProjectSettingsConfigurableTest {
                 awaitCommands()
                 assertTrue(ui.revoke.isVisible)
                 assertEquals(0, restarts)
-                assertEquals(0, reloads)
                 assertFalse(Files.exists(directory.resolve("opencode-sbx")))
             }
         }
@@ -957,7 +990,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertFalse(expected.enableIntellijMcp)
             assertTrue(expected.useSandbox)
             assertFalse(configurable.isModified())
-            SbxLaunchSpec.persist(project.basePath!!, hostPort = appSettings.hostPortOrNull())
+            assertNotNull(SbxLaunchSpec.refreshLaunchers(expected))
             assertEquals(expected, SbxLaunchSpec.load(project.basePath))
 
             field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
@@ -979,8 +1012,143 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun delayedRestartRejectsAnExternalEditWhileTheOldServerStops() {
+        assertStaleEffectSkipped(recreate = false) { directory ->
+            val path = SbxLaunchSpec.projectSpecPath(directory)
+            path.editPreservingStamp("49123", "49124")
+        }
+        assertEquals(49124, SbxLaunchSpec.load(project.basePath)?.hostPort)
+    }
+
+    @Test
+    fun delayedRecreationNeverTargetsAReplacementOwnershipRecord() {
+        assertStaleEffectSkipped(recreate = true) { directory ->
+            val store = SbxSandboxRecordStore.getInstance()
+            val original = checkNotNull(store.recordFor(directory))
+            store.save(directory, original.copy(sandboxId = "replacement-id"))
+        }
+    }
+
+    private fun assertStaleEffectSkipped(recreate: Boolean, change: (String) -> Unit) {
+        val directory = project.basePath!!
+        val store = SbxSandboxRecordStore.getInstance()
+        if (recreate)
+            store.save(
+                directory,
+                SbxSandboxRecord("first", SbxCli.sandboxName(directory), SbxCli.AGENT, directory),
+            )
+        val app = ApplicationManager.getApplication()
+        try {
+            app.invokeAndWait {
+                val old = registry.backendFor(project) as SharedOpenCodeServerManager
+                old.setServerRunning(true)
+                var warning: Notification? = null
+                project.messageBus
+                    .connect(disposable.disposable)
+                    .subscribe(
+                        Notifications.TOPIC,
+                        object : Notifications {
+                            override fun notify(notification: Notification) {
+                                if (notification.title == "OpenCode settings saved")
+                                    warning = notification
+                            }
+                        },
+                    )
+                app.messageBus
+                    .connect(disposable.disposable)
+                    .subscribe(
+                        OpenCodeServerLifecycleListener.TOPIC,
+                        object : OpenCodeServerLifecycleListener {
+                            override fun stateChanged(
+                                state: OpenCodeServerLifecycleState,
+                                backendId: String,
+                            ) {
+                                if (
+                                    backendId == old.backendId &&
+                                        state == OpenCodeServerLifecycleState.STOPPED
+                                )
+                                    change(directory)
+                            }
+                        },
+                    )
+                if (recreate) {
+                    field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+                    field<AbstractButton>("sbxOpenCodeV2RadioButton").isSelected = true
+                }
+                field<AbstractButton>("fixedPortRadioButton").isSelected = true
+                field<JTextField>("fixedPortField").text = "49123"
+                configurable.apply()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "No warning for a changed target",
+                    { warning != null || restarts > 0 },
+                    5,
+                )
+                assertEquals("Open project settings", warning?.actions?.single()?.templateText)
+                assertEquals(0, restarts)
+                assertEquals(
+                    OpenCodeServerLifecycleState.STOPPED,
+                    registry.backendFor(project).getLifecycleState(),
+                )
+                if (recreate) assertEquals("replacement-id", store.recordFor(directory)?.sandboxId)
+            }
+        } finally {
+            store.remove(directory)
+        }
+    }
+
+    @Test
+    fun gearActionsNeedAValidSelectedSandboxWithAnOwnershipRecord() {
+        val directory = project.basePath!!
+        val store = SbxSandboxRecordStore.getInstance()
+        val data = SimpleDataContext.getSimpleContext(CommonDataKeys.PROJECT, project)
+        val actions = listOf(OpenCodeResetSandboxAction(), OpenCodeUpgradeSandboxBinaryAction())
+        fun assertAvailable(managed: Boolean, upgrade: Boolean = managed) {
+            for (action in actions) {
+                val expected =
+                    if (action is OpenCodeUpgradeSandboxBinaryAction) upgrade else managed
+                val event =
+                    AnActionEvent.createEvent(
+                        action,
+                        data,
+                        null,
+                        ActionPlaces.UNKNOWN,
+                        ActionUiKind.NONE,
+                        null,
+                    )
+                action.update(event)
+                assertEquals(expected, event.presentation.isVisible)
+                assertEquals(expected, event.presentation.isEnabled)
+            }
+        }
+        assertAvailable(false)
+        val path = writeStampedSpec(directory, "useSandbox: true")
+        assertAvailable(false)
+        try {
+            store.save(
+                directory,
+                SbxSandboxRecord("owned", SbxCli.sandboxName(directory), SbxCli.AGENT, directory),
+            )
+            assertAvailable(true)
+            path.editPreservingStamp("true", "oops")
+            assertAvailable(false)
+            path.editPreservingStamp("oops", "true")
+            assertAvailable(true)
+            val owned = checkNotNull(store.recordFor(directory))
+            store.save(directory, owned.copy(openCodeImage = SbxCli.AGENT))
+            assertAvailable(true, upgrade = false)
+            writeStampedSpec(directory, "useSandbox: true\nopenCodeVersion: 2.x")
+            assertAvailable(true)
+            writeStampedSpec(directory, "useSandbox: false")
+            assertAvailable(false)
+        } finally {
+            store.remove(directory)
+        }
+    }
+
+    @Test
     fun sandboxPortChangeDoesNotStopOrRestart() {
         ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             configurable.apply()
             PlatformTestUtil.waitWithEventsDispatching(
@@ -988,12 +1156,14 @@ class OpenCodeProjectSettingsConfigurableTest {
                 { restarts == 1 },
                 5,
             )
-            assertEquals(0, reloads)
+            val hint = field<javax.swing.JEditorPane>("portHint")
+            fun hintText() = hint.document.getText(0, hint.document.length)
+            assertTrue(hintText(), hintText().contains("keeps the current port"))
             field<AbstractButton>("fixedPortRadioButton").isSelected = true
             field<JTextField>("fixedPortField").text = "49123"
+            assertTrue(hintText(), hintText().contains("unsent text"))
             configurable.apply()
             assertEquals("LIVE port remap must not stop the VM or restart serve", 1, restarts)
-            assertEquals(0, reloads)
             assertEquals(49123, SbxLaunchSpec.load(project.basePath)!!.hostPort)
             assertTrue(
                 registry.backendFor(project)
@@ -1065,7 +1235,11 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertTrue(configurable.isModified())
                 configurable.apply()
                 assertEquals(shared, SbxLaunchSpec.load(project.basePath)!!.shareHostOpencodeConfig)
-                SbxLaunchSpec.persist(project.basePath!!, hostPort = appSettings.hostPortOrNull())
+                assertNotNull(
+                    SbxLaunchSpec.refreshLaunchers(
+                        checkNotNull(SbxLaunchSpec.load(project.basePath)),
+                    ),
+                )
                 configurable.disposeUIResources()
                 configurable = OpenCodeProjectSettingsConfigurable(project)
                 configurable.createComponent()
@@ -1099,6 +1273,167 @@ class OpenCodeProjectSettingsConfigurableTest {
             Files.writeString(specPath, "not a spec")
             configurable.reset()
             assertTrue("Apply can replace an invalid file with this form", group().expanded)
+        }
+    }
+
+    @Test
+    fun applyPreservesExternallyChangedSettingsAndResetLoadsTheNewValues() {
+        val directory = project.basePath!!
+        val path = writeStampedSpec(directory, "useSandbox: false\nhostPort: 49123")
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val native = registry.backendFor(project) as SharedOpenCodeServerManager
+            native.setServerRunning(true)
+            field<JTextField>("fixedPortField").text = "49125"
+            path.editPreservingStamp("49123", "49124")
+            val changed = Files.readString(path)
+            val error = assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertTrue(error.messageHtml.toString().contains("changed"))
+            assertEquals(changed, Files.readString(path))
+            assertEquals("49125", field<JTextField>("fixedPortField").text)
+            assertEquals(OpenCodePortMode.AUTO, projectSettings.portModeValue())
+            assertEquals(OpenCodeServerLifecycleState.RUNNING, native.getLifecycleState())
+            assertEquals(0, restarts)
+            configurable.reset()
+            assertEquals("49124", field<JTextField>("fixedPortField").text)
+            assertFalse(configurable.isModified())
+            field<JTextField>("fixedPortField").text = "49125"
+            configurable.apply()
+            assertEquals(49125, SbxLaunchSpec.load(directory)?.hostPort)
+            assertFalse(configurable.isModified())
+        }
+    }
+
+    @Test
+    fun anUnreadableSpecDoesNotTrapTheUserInSettingsOrOfferDestructiveActions() {
+        val path = SbxLaunchSpec.projectSpecPath(project.basePath!!)
+        Files.createDirectories(path)
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            assertTrue(field<JComponent>("specStatusLabel").isVisible)
+            assertFalse(configurable.isModified())
+            assertFalse(field<AbstractButton>("resetSandboxButton").isVisible)
+            assertFalse(field<AbstractButton>("upgradeOpenCodeButton").isVisible)
+            assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
+            assertFalse(field<AbstractButton>("checkSetupButton").isEnabled)
+            field<JTextField>("sbxMemoryField").text = "8g"
+            assertTrue(configurable.isModified())
+            val error = assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertTrue(error.messageHtml.toString().contains("reset this page"))
+            assertTrue(Files.isDirectory(path))
+            assertEquals(0, restarts)
+            Files.delete(path)
+            configurable.reset()
+            assertFalse(field<JComponent>("specStatusLabel").isVisible)
+            assertTrue(field<AbstractButton>("restartServerButton").isEnabled)
+            assertFalse(configurable.isModified())
+        }
+    }
+
+    @Test
+    fun anEditDuringCommandApprovalCancelsTheCombinedApply() {
+        val directory = temp.root.toPath().toRealPath()
+        val path = writeStampedSpec(directory.toString(), "useSandbox: false\nhostPort: 49123")
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "Check this change")
+        OpenCodeCommandTestServer(directory).use { server ->
+            commandServer = server
+            ApplicationManager.getApplication().invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                assertEquals("Check this change", reviewCommand())
+                field<JTextField>("fixedPortField").text = "49125"
+                server.beforeGet = {
+                    if (it == "/api/config") path.editPreservingStamp("49123", "49124")
+                }
+                val error =
+                    assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                assertTrue(error.messageHtml.toString().contains("changed"))
+                assertTrue(ui.isModified)
+                assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                assertTrue(Files.readString(path).endsWith("hostPort: 49124\n"))
+                assertEquals("49125", field<JTextField>("fixedPortField").text)
+                assertEquals(0, restarts)
+            }
+        }
+    }
+
+    @Test
+    fun anApprovedPlanCannotGrantAccessToAnEditedKitOrReplaceADifferentVm() {
+        val root = temp.root.toPath().toRealPath()
+        val kit = Files.createDirectories(root.resolve("kit")).resolve("spec.yaml")
+        Files.writeString(kit, "kind: mixin\n")
+        val settings = OpenCodeProjectSettingsApplier(project)
+        val directory = root.toString()
+        val saved = OpenCodeProjectSettingsValues.saved(project)
+        val destination = checkNotNull(settings.read(directory))
+        val spec =
+            SbxLaunchSpec.defaults(directory)
+                .copy(
+                    useSandbox = true,
+                    kits = listOf("./kit"),
+                    shareHostOpencodeConfig = true,
+                )
+        val store = SbxSandboxRecordStore.getInstance()
+        val record = SbxSandboxRecord("first", spec.name, SbxCli.AGENT, directory)
+        store.save(directory, record)
+        val prepared = settings.prepare(saved, spec, destination, saved)
+        assertTrue(prepared.plan.recreate)
+        assertTrue(prepared.exposureUnacknowledged)
+        Files.writeString(kit, "kind: changed\n")
+        assertThrows(ConfigurationException::class.java) { settings.apply(prepared) }
+        Files.writeString(kit, "kind: mixin\n")
+        store.save(directory, record.copy(sandboxId = "second"))
+        assertThrows(ConfigurationException::class.java) { settings.apply(prepared) }
+        assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(directory)))
+        assertTrue(store.state.acknowledgedExposure.isEmpty())
+        assertEquals(0, restarts)
+    }
+
+    @Test
+    fun anExternalSpecIsNotAFormEditAndCannotBeOverwrittenByTheOldForm() {
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val path = writeStampedSpec(project.basePath!!, "useSandbox: true\nmemory: 8g")
+            assertFalse(configurable.isModified())
+            field<AbstractButton>("fixedPortRadioButton").isSelected = true
+            field<JTextField>("fixedPortField").text = "49123"
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertTrue(Files.readString(path).contains("memory: 8g"))
+            configurable.reset()
+            assertTrue(field<AbstractButton>("sbxRuntimeRadioButton").isSelected)
+            field<JTextField>("sbxMemoryField").text = "4g"
+            Files.delete(path)
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            assertFalse(Files.exists(path))
+            assertEquals(0, restarts)
+        }
+    }
+
+    @Test
+    fun applyCannotWriteThroughARetargetedProjectDirectory() {
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val second = temp.newFolder("second").toPath().toRealPath()
+        val alias = temp.root.toPath().resolve("alias")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, first) }.isSuccess,
+        )
+        try {
+            projectSettings.projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+            projectSettings.openCodeProjectDirectory = alias.toString()
+            ApplicationManager.getApplication().invokeAndWait {
+                configurable.createComponent()
+                field<AbstractButton>("fixedPortRadioButton").isSelected = true
+                field<JTextField>("fixedPortField").text = "49123"
+                Files.delete(alias)
+                Files.createSymbolicLink(alias, second)
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(first.toString())))
+                assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(second.toString())))
+                assertEquals(0, restarts)
+            }
+        } finally {
+            Files.deleteIfExists(alias)
         }
     }
 
@@ -1483,6 +1818,60 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun reopenedSettingsWaitsForALiveChangeEvenWithoutALifecycleEvent() {
+        val directory = project.basePath!!
+        assertNotNull(
+            SbxLaunchSpec.persist(SbxLaunchSpec.defaults(directory).copy(useSandbox = true)),
+        )
+        val backend = registry.backendFor(project) as SbxOpenCodeServerBackend
+        val ready = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // Hold the worker before recording a VM. The stale target fails before any CLI call.
+        backend.stopServer {
+            ready.countDown()
+            release.await(15, TimeUnit.SECONDS)
+        }
+        try {
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            val record =
+                SbxSandboxRecord("owned", SbxCli.sandboxName(directory), SbxCli.AGENT, directory)
+            SbxSandboxRecordStore.getInstance().save(directory, record)
+            val target = checkNotNull(backend.managementTarget(project))
+            backend.applyLiveSettings(project, target.copy(record = record.copy(sandboxId = "old")))
+            SwingUtilities.invokeAndWait {
+                configurable.createComponent()
+                configurable.reset()
+                val hint = field<JTextArea>("actionsHintLabel")
+                val checklist = field<JTextArea>("setupChecklistLabel")
+                val controls =
+                    listOf(
+                            "restartServerButton",
+                            "resetSandboxButton",
+                            "upgradeOpenCodeButton",
+                            "checkSetupButton",
+                        )
+                        .map { field<AbstractButton>(it) }
+                assertTrue(hint.isVisible)
+                assertEquals("Applying sandbox settings…", hint.text)
+                assertEquals("Wait for the sandbox settings to finish applying.", checklist.text)
+                assertTrue(controls.all { it.isVisible && !it.isEnabled })
+                assertFalse(configurable.isModified)
+                release.countDown()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Sandbox controls stayed disabled after Apply finished",
+                    { !hint.isVisible && controls.all { it.isEnabled } },
+                    5,
+                )
+                assertFalse(checklist.text.contains("applying"))
+                assertFalse(configurable.isModified)
+            }
+        } finally {
+            release.countDown()
+            SbxSandboxRecordStore.getInstance().remove(directory)
+        }
+    }
+
+    @Test
     fun resetSandboxWaitsForApplyAndSaysWhy() {
         assertNotNull(
             SbxLaunchSpec.persist(
@@ -1495,13 +1884,25 @@ class OpenCodeProjectSettingsConfigurableTest {
             configurable = OpenCodeProjectSettingsConfigurable(project)
             configurable.createComponent()
             val reset = field<AbstractButton>("resetSandboxButton")
+            val upgrade = field<AbstractButton>("upgradeOpenCodeButton")
             val hint = field<JComponent>("actionsHintLabel")
             assertFalse(configurable.isModified())
-            assertTrue("Like the gear action: any sandbox backend", reset.isEnabled)
+            assertFalse("There is no VM to reset", reset.isVisible || reset.isEnabled)
+            assertFalse("There is no VM to upgrade", upgrade.isVisible || upgrade.isEnabled)
+            val root = project.basePath!!
+            SbxSandboxRecordStore.getInstance()
+                .save(
+                    root,
+                    SbxSandboxRecord("owned", SbxCli.sandboxName(root), SbxCli.AGENT, root),
+                )
+            configurable.reset()
+            assertTrue(reset.isVisible && reset.isEnabled)
+            assertTrue(upgrade.isVisible && upgrade.isEnabled)
             assertFalse(hint.isVisible)
             field<JTextField>("sbxMemoryField").text = "8g"
             assertTrue(configurable.isModified())
             assertFalse("Reset must not run on unsaved settings", reset.isEnabled)
+            assertFalse(upgrade.isEnabled)
             assertFalse(field<AbstractButton>("restartServerButton").isEnabled)
             assertFalse(field<AbstractButton>("checkSetupButton").isEnabled)
             assertTrue(reset.toolTipText, reset.toolTipText.startsWith("Apply first"))
@@ -1524,10 +1925,13 @@ class OpenCodeProjectSettingsConfigurableTest {
             // The folder chooser sets the text while focus is elsewhere.
             field<TextFieldWithBrowseButton>("projectDirectoryField").text = picked
             assertTrue(field<Boolean>("directoryReloadQueued"))
-        }
-        SwingUtilities.invokeAndWait {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "The folder chooser did not load the destination",
+                { field<String>("loadedSpecDirectory") == picked },
+                5,
+            )
             assertFalse(field<Boolean>("directoryReloadQueued"))
-            assertEquals(picked, field<String>("loadedSpecDirectory"))
+            assertFalse(field<Boolean>("hydrating"))
         }
     }
 

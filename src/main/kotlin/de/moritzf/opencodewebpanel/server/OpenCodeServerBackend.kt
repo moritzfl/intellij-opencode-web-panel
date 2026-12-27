@@ -47,12 +47,11 @@ interface OpenCodeServerBackend {
     fun getConnection(): OpenCodeServerConnection?
 
     /**
-     * Last origin that may receive Basic auth. Survives stop/restart so a parked JCEF document does
-     * not 401 into Chromium's login dialog.
+     * Read origin and password together. Owned servers keep the last verified pair for a parked
+     * document across Stop → Start. A disconnected Shared Service has no browser credentials.
      */
-    fun getAuthServerUrl(): String? = getBrowserUrl()
-
-    fun getAuthPassword(): String? = getServerPassword()
+    fun getBrowserAuth(): OpenCodeBrowserAuth? =
+        getConnection()?.let { OpenCodeBrowserAuth(it.browserUrl, it.password) }
 
     fun getServerVersion(): String?
 
@@ -67,9 +66,13 @@ interface OpenCodeServerBackend {
     /** Current attempt's elapsed time and output, not the previous process's uptime. */
     fun getStartupProgress(): OpenCodeStartupProgress? = null
 
-    fun isServerReadyForAuth(): Boolean
-
     fun verifyServerNow(callbackActive: () -> Boolean = { true }, onHealthy: () -> Unit)
+
+    /**
+     * Worker-only, read-only registration retry for an owned server. Never start, restart or
+     * navigate on failure. Shared Service connections already require a verified Location.
+     */
+    fun recoverLocation(target: OpenCodeServerConnection) = Unit
 
     /** In-memory availability for the startup strip. Resolve the file off the EDT on click. */
     fun hasCurrentServerLog(): Boolean = false

@@ -5,6 +5,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitOption
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
@@ -37,16 +38,19 @@ internal data class SbxExposure(
                 digest.update(extra.toByteArray(StandardCharsets.UTF_8))
                 digest.update(0)
             }
+            val root by lazy { Path.of(workspace).toRealPath() }
             SbxCli.resolveExtraMounts(spec.extraMounts, workspace, hostHome).forEach { mount ->
-                if (isInside(workspace, mount.hostPath)) return@forEach
+                val host = grantPath(Path.of(mount.hostPath))
+                if (host.startsWith(root)) return@forEach
+                val path = SbxCli.posixPath(host.toString())
                 add(
-                    if (mount.readOnly) "Host path mounted read-only: ${mount.hostPath}"
-                    else "Host path mounted read-write: ${mount.hostPath}",
+                    if (mount.readOnly) "Host path mounted read-only: $path"
+                    else "Host path mounted read-write: $path",
                 )
             }
             if (spec.shareHostOpencodeConfig) {
                 add(
-                    "Host OpenCode config shared read-only: ${SbxCli.posixPath(hostConfigDir.toString())}",
+                    "Host OpenCode config shared read-only: ${SbxCli.posixPath(grantPath(hostConfigDir).toString())}",
                 )
             }
             spec.kits.forEach { ref ->
@@ -58,13 +62,14 @@ internal data class SbxExposure(
             return SbxExposure(items, if (items.isEmpty()) "" else hex)
         }
 
-        private fun isInside(workspace: String, path: String): Boolean {
-            val root = SbxCli.posixPath(workspace).trimEnd('/')
-            val candidate = SbxCli.posixPath(path).trimEnd('/')
-            if (OpenCodeServerProtocol.isSameFilesystemPath(root, candidate)) return true
-            val rootKey = OpenCodeServerProtocol.filesystemPathKey(root) ?: root
-            val candidateKey = OpenCodeServerProtocol.filesystemPathKey(candidate) ?: candidate
-            return candidateKey.startsWith("$rootKey/")
+        // Optional mounts can be missing on this machine. Resolve the existing prefix each time;
+        // a dangling or unreadable link cannot establish that the grant is project-local.
+        private fun grantPath(path: Path): Path {
+            var prefix = path
+            while (Files.notExists(prefix, LinkOption.NOFOLLOW_LINKS)) {
+                prefix = prefix.parent ?: return path
+            }
+            return prefix.toRealPath().resolve(prefix.relativize(path))
         }
 
         internal fun localKitDigest(

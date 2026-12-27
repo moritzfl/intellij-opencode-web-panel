@@ -5,6 +5,7 @@ import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -30,6 +31,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalSt
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.preview
+import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -56,36 +58,39 @@ internal fun AnActionEvent.commandMenuTarget(): OpenCodePromptTargetSnapshot? {
     return promptMenuTarget()?.takeIf { it.connection.wireProtocol == OpenCodeWireProtocol.V2_CLI }
 }
 
-internal fun OpenCodePromptTargetSnapshot.approvedCommands(
+/** A saved sharing change can revoke a command root without replacing the live connection. */
+internal fun OpenCodePromptTargetSnapshot.commandSources(
     project: Project,
-    directory: String,
+): OpenCodeCommandSources? =
+    OpenCodeProjectRuntime.getInstance(project).commands.current()?.takeIf {
+        it.backendId == backendId && it.connection == connection
+    }
+
+/** A Tools update needs only the first match; context popups stop after the last shortcut. */
+internal fun OpenCodeCommandSources.approvedCommands(
+    project: Project,
     contexts: Set<String>,
     refresh: Boolean = false,
-): List<ApprovedCustomCommand> {
-    val key = OpenCodeCustomCommandSource.locationKey(directory) ?: return emptyList()
+): Sequence<ApprovedCustomCommand> {
+    val location =
+        OpenCodeCustomCommandSource.locationKey(directory.toString()) ?: return emptySequence()
     val store = OpenCodeCustomCommandApprovalStore.getInstance()
-    val approved = store.approvedAt(key)
-    if (approved.isEmpty()) return emptyList()
+    val approved = store.approvedAt(location)
+    if (approved.isEmpty()) return emptySequence()
     val catalog = OpenCodeProjectRuntime.getInstance(project).commands
     val previews =
         if (refresh) {
-            val sources =
-                catalog.current()?.takeIf {
-                    it.backendId == backendId &&
-                        it.connection == connection &&
-                        it.directory.toString() == directory
-                } ?: return emptyList()
-            catalog.refresh(sources, approved.mapTo(mutableSetOf()) { it.name })
-                ?: return emptyList()
-        } else catalog.forMenu(backendId, connection)
-    return approved.mapNotNull { approval ->
+            catalog.refresh(this, approved.mapTo(mutableSetOf()) { it.name })
+                ?: return emptySequence()
+        } else catalog.forMenu(key)
+    return approved.asSequence().mapNotNull { approval ->
+        ProgressManager.checkCanceled()
         val listed = previews[approval.name] ?: return@mapNotNull null
         if (listed.fingerprint != approval.fingerprint) return@mapNotNull null
         // Changes to an IDE-only placement sidecar do not cause OpenCode registry events.
         val source =
             if (!refresh && listed.origin.markdown)
-                OpenCodeCustomCommandSource.readMarkdown(approval.name, listed.origin)?.preview()
-                    ?: return@mapNotNull null
+                rereadMarkdown(approval.name, listed.origin)?.preview() ?: return@mapNotNull null
             else listed
         if (!store.isApproved(approval)) return@mapNotNull null
         if (source.fingerprint != approval.fingerprint) return@mapNotNull null
@@ -94,36 +99,33 @@ internal fun OpenCodePromptTargetSnapshot.approvedCommands(
     }
 }
 
-/** Tools offers a chooser. A popup action confirms just the revision selected from that menu. */
+/** Individual shortcuts confirm only their selected revision. Choosers retain the menu context. */
 internal class OpenCodeRunCustomCommandAction(
+    private val invocation: OpenCodeCommandInvocation? = null,
     private val preferred: ApprovedCustomCommand? = null,
-    private val menuTarget: OpenCodePromptTargetSnapshot? = null,
-    private val initialArguments: String = "",
-    private val file: OpenCodeProjectFile? = null,
 ) :
     DumbAwareAction(
-        preferred?.let { "/${it.approval.name}…" } ?: "Run OpenCode Custom Command…",
+        when {
+            preferred != null -> "/${preferred.approval.name}…"
+            invocation != null -> "All Commands…"
+            else -> "Run OpenCode Custom Command…"
+        },
         "Run a command approved for this project in the current OpenCode conversation",
         AllIcons.Actions.Execute,
     ) {
+    private val contexts = invocation?.contexts ?: setOf(OpenCodeCustomCommandContext.TOOLS)
+
     override fun update(e: AnActionEvent) {
         val target = e.commandMenuTarget()
         e.presentation.isEnabledAndVisible =
             target != null &&
+                (invocation == null || target == invocation.target) &&
                 if (preferred != null) {
-                    target == menuTarget &&
-                        OpenCodeCustomCommandApprovalStore.getInstance()
-                            .isApproved(preferred.approval)
+                    OpenCodeCustomCommandApprovalStore.getInstance().isApproved(preferred.approval)
                 } else {
-                    val directory = target.workingDirectory(e.project!!)
-                    directory != null &&
-                        target
-                            .approvedCommands(
-                                e.project!!,
-                                directory,
-                                setOf(OpenCodeCustomCommandContext.TOOLS),
-                            )
-                            .isNotEmpty()
+                    val project = e.project!!
+                    target.commandSources(project)?.approvedCommands(project, contexts)?.any() ==
+                        true
                 }
     }
 
@@ -138,20 +140,21 @@ internal class OpenCodeRunCustomCommandAction(
                 "Open this project’s conversation in OpenCode 2.x and try again. Nothing was sent.",
             )
         val target = project.commandTarget()
-        if (target == null || (menuTarget != null && menuTarget != target)) {
+        if (target == null || (invocation != null && invocation.target != target)) {
             unavailable()
             return
         }
         val app = ApplicationManager.getApplication()
         app.executeOnPooledThread {
             if (project.isDisposed) return@executeOnPooledThread
-            val directory = target.workingDirectory(project)
-            val context = preferred?.context ?: OpenCodeCustomCommandContext.TOOLS
+            val requested = preferred?.let { setOf(it.context) } ?: contexts
             val commands =
-                directory
-                    ?.let { target.approvedCommands(project, it, setOf(context), refresh = true) }
+                target
+                    .commandSources(project)
+                    ?.approvedCommands(project, requested, refresh = true)
                     .orEmpty()
                     .filter { preferred == null || it == preferred }
+                    .toList()
             app.invokeLater {
                 if (project.isDisposed) return@invokeLater
                 if (target != project.commandTarget()) {
@@ -165,7 +168,12 @@ internal class OpenCodeRunCustomCommandAction(
                     )
                     return@invokeLater
                 }
-                val dialog = OpenCodeRunCustomCommandDialog(project, commands, initialArguments)
+                val dialog =
+                    OpenCodeRunCustomCommandDialog(
+                        project,
+                        commands,
+                        invocation?.arguments.orEmpty(),
+                    )
                 if (!dialog.showAndGet() || project.isDisposed) return@invokeLater
                 val selected = dialog.selected() ?: return@invokeLater
                 val service = OpenCodeDirectPromptService.getInstance(project)
@@ -176,7 +184,7 @@ internal class OpenCodeRunCustomCommandAction(
                                 selected,
                                 dialog.arguments(),
                                 target,
-                                file,
+                                invocation?.file,
                                 shellConfirmed = dialog.shellConfirmed(),
                             ),
                         )

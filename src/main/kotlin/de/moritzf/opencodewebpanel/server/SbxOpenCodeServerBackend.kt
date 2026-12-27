@@ -14,11 +14,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.util.ui.EdtInvocationManager
 import de.moritzf.opencodewebpanel.configuration.OpenCodePasswordStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -91,11 +93,28 @@ internal data class SbxSandboxConflict(
     val id: String,
     val canAdopt: Boolean,
     val canReplace: Boolean,
+    val previousRecord: SbxSandboxRecord?,
 )
 
 internal enum class SbxConflictResolution {
     ADOPT,
     DELETE_AND_REPLACE,
+}
+
+internal enum class SbxSandboxAction {
+    UPGRADE,
+    RESET,
+}
+
+/** Everything the user reviewed before authorizing a change to an existing VM. */
+internal data class SbxSandboxTarget(
+    val backend: SbxOpenCodeServerBackend,
+    val destination: SbxLaunchSpecSnapshot,
+    val record: SbxSandboxRecord,
+) {
+    val spec = requireNotNull(destination.spec?.takeIf { it.useSandbox })
+    val canUpgrade: Boolean
+        get() = backend.canUpgrade(spec, record)
 }
 
 private fun defaultSandboxTrustCheck(project: Project?, directory: String): Boolean = runCatching {
@@ -115,25 +134,39 @@ internal class SbxOpenCodeServerBackend(
         Thread(runnable, "OpenCode-Sbx-Lifecycle").apply { isDaemon = true }
     },
     private val trustCheck: (Project?, String) -> Boolean = ::defaultSandboxTrustCheck,
+    private val projectDirectory: (Project) -> String? = { project ->
+        if (project.isDisposed) null
+        else
+            OpenCodeProjectSettingsState.getInstance(project)
+                .effectiveProjectDirectory(project.basePath)
+    },
+    private val serverLogBuffer: OpenCodeServerLogBuffer = OpenCodeServerLogBuffer(),
+    private val startProcess: (ProcessBuilder) -> Process = ProcessBuilder::start,
 ) : OpenCodeServerBackend {
 
     override val backendId: String = "sbx:${SbxCli.sandboxName(canonicalDirectory)}"
     override val offersHostPortControls: Boolean = true
 
-    private data class PendingBinaryUpgrade(val startId: Long, val sandboxName: String)
-
     private val lock = Any()
     private val pendingStarts = mutableListOf<OpenCodeStartCallback>()
     private var startSequence = 0L
+    // Opening another panel revalidates the running serve. Only a new Apply, Stop or restart
+    // supersedes a live change. Settings can observe completion even after reopening the page.
+    @Volatile
+    var pendingLiveSettings: CompletionStage<Unit>? = null
+        private set
+
     private var starting = false
     private var disposed = false
     private var allowHealthRestart = true
     private var lifecycleState = OpenCodeServerLifecycleState.STOPPED
     private var serverProcess: Process? = null
+    // The project record can be replaced while a health or Location request is in flight.
+    private var serveSandboxId: String? = null
     private var serverUrl: String? = null
     private var serverPassword: String? = null
-    private var authServerUrl: String? = null
-    private var authServerPassword: String? = null
+
+    private var browserAuth: OpenCodeBrowserAuth? = null
     private var serverVersion: String? = null
     private var location: OpenCodeServerProtocol.ServerLocation? = null
     private var sharedConfigDirectory: String? = null
@@ -147,7 +180,6 @@ internal class SbxOpenCodeServerBackend(
     private var lastFailureDetails: String? = null
     private var startupStage: String? = null
     private var unsupportedSbxVersion: String? = null
-    private var pendingBinaryUpgrade: PendingBinaryUpgrade? = null
     private var lastRecovery: OpenCodeRecoveryNotice? = null
     // A retry invalidates the card's actions immediately, but only a verified inventory or
     // successful resolution can make the old ownership record trustworthy again.
@@ -161,13 +193,9 @@ internal class SbxOpenCodeServerBackend(
     /** Indicator of the running start; cancelling it stops the current sbx command. */
     private var activeIndicator: ProgressIndicator? = null
 
-    /** Trust of the project that last asked for a start; health restarts have no project. */
-    @Volatile private var requesterTrusted: Boolean? = null
-
     private var checkScheduledFuture: ScheduledFuture<*>? = null
     private val globalEventStream = OpenCodeGlobalEventStream()
     private val processTerminator = OpenCodeProcessTerminator()
-    private val serverLogBuffer = OpenCodeServerLogBuffer()
     private val startupProgress = OpenCodeStartupProgressTracker()
 
     override fun getStartupProgress(): OpenCodeStartupProgress? = startupProgress.snapshot()
@@ -182,7 +210,51 @@ internal class SbxOpenCodeServerBackend(
 
     fun hasSandboxConflict(): Boolean = synchronized(lock) { unverifiedSandboxName != null }
 
-    private fun conflictFor(entry: SbxSandboxListEntry): SbxSandboxConflict {
+    /** Read on a worker. An invalid spec still selects this backend for diagnostics. */
+    fun managementTarget(project: Project): SbxSandboxTarget? {
+        val record = recordStore().recordFor(canonicalDirectory) ?: return null
+        if (!canManageSandbox()) return null
+        val destination = SbxLaunchSpecSnapshot.read(projectDirectory(project)) ?: return null
+        if (destination.directory != canonicalDirectory || destination.spec?.useSandbox != true)
+            return null
+        return SbxSandboxTarget(this, destination, record)
+    }
+
+    private fun canManageSandbox() =
+        synchronized(lock) {
+            !disposed &&
+                !starting &&
+                !lifecycleState.starting &&
+                pendingLiveSettings == null &&
+                unverifiedSandboxName == null
+        }
+
+    /** A different Docker kit needs a new VM. An in-place upgrade cannot switch kits. */
+    fun canUpgrade(spec: SbxLaunchSpec, record: SbxSandboxRecord): Boolean =
+        synchronized(lock) {
+            lastFailure != SbxFailureKind.RECREATE_REQUIRED &&
+                !record.requiresKitChange(spec.openCodeVersion) &&
+                SbxCli.openCodeVersionMismatch(spec.openCodeVersion, serverVersion) == null
+        }
+
+    private fun checkTarget(project: Project, target: SbxSandboxTarget) {
+        if (
+            target.backend !== this ||
+                target.destination.directory != canonicalDirectory ||
+                SbxLaunchSpecSnapshot.read(projectDirectory(project)) != target.destination
+        )
+            throw SbxCommandFailure(
+                "Check sandbox settings",
+                -1,
+                "The project directory or sandbox settings changed. Review This Project and try again.",
+                fromSbx = false,
+            )
+    }
+
+    private fun conflictFor(
+        entry: SbxSandboxListEntry,
+        record: SbxSandboxRecord?,
+    ): SbxSandboxConflict {
         val available =
             SbxCli.isValidSandboxName(entry.name) &&
                 recordStore().directoryForSandboxId(entry.id) == null
@@ -196,6 +268,7 @@ internal class SbxOpenCodeServerBackend(
                         OpenCodeServerProtocol.isSameFilesystemPath(it, canonicalDirectory)
                     },
             canReplace = available,
+            previousRecord = record,
         )
     }
 
@@ -225,13 +298,9 @@ internal class SbxOpenCodeServerBackend(
                 OpenCodeStartCallback({ false }, {}, {}),
                 OpenCodeServerLifecycleState.STARTING,
             ) { startId ->
-                // Check the prerequisites for the replacement before deleting a working VM.
-                val spec = sandboxSpecForChange()
-                if (
-                    resolution == SbxConflictResolution.DELETE_AND_REPLACE &&
-                        !gateSandboxProvisioning(startId, spec)
-                )
-                    return@enqueueStart false
+                val spec = sandboxSpecForChange(project)
+                val record = conflict.previousRecord
+                checkOwnership(record)
                 val executable = sbxExecutable()
                 val listed =
                     parseSandboxList(
@@ -241,7 +310,7 @@ internal class SbxOpenCodeServerBackend(
                             30_000L,
                         ),
                     )
-                val record = recordStore().recordFor(canonicalDirectory)
+                checkOwnership(record)
                 val entry =
                     SbxCli.conflictingSandbox(
                         listed,
@@ -251,27 +320,32 @@ internal class SbxOpenCodeServerBackend(
                     )
                 if (
                     entry == null ||
-                        conflictFor(entry) != conflict ||
+                        conflictFor(entry, record) != conflict ||
                         (record != null && SbxCli.findOwnedSandbox(listed, record) != null)
                 ) {
                     fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
                     return@enqueueStart false
                 }
                 if (!isCurrentStart(startId)) return@enqueueStart false
+                sandboxSpecForChange(project, spec)
                 when (resolution) {
                     SbxConflictResolution.ADOPT ->
-                        recordStore()
-                            .save(
+                        updateOwnership(
+                            record,
+                            SbxSandboxRecord(
+                                entry.id,
+                                entry.name,
+                                entry.agent,
                                 canonicalDirectory,
-                                SbxSandboxRecord(
-                                    entry.id,
-                                    entry.name,
-                                    entry.agent,
-                                    canonicalDirectory,
-                                    adopted = true,
-                                ),
-                            )
+                                adopted = true,
+                            ),
+                        )
                     SbxConflictResolution.DELETE_AND_REPLACE -> {
+                        if (!gateSandboxProvisioning(startId, spec, project))
+                            return@enqueueStart false
+                        checkOwnership(record)
+                        if (recordStore().directoryForSandboxId(entry.id) != null)
+                            ownershipChanged()
                         requiredCommand(
                             "Remove sandbox",
                             SbxCli.buildRmForceCommand(executable, entry.name),
@@ -279,7 +353,7 @@ internal class SbxOpenCodeServerBackend(
                         )
                         // The old record was absent from the verified inventory. If creation
                         // fails, Settings must not present that record as the new VM.
-                        if (record != null) recordStore().remove(canonicalDirectory)
+                        updateOwnership(record, null)
                     }
                 }
                 synchronized(lock) { unverifiedSandboxName = null }
@@ -432,27 +506,30 @@ internal class SbxOpenCodeServerBackend(
         )
     }
 
-    override fun isServerReadyForAuth(): Boolean =
-        synchronized(lock) { !authServerUrl.isNullOrBlank() && !authServerPassword.isNullOrBlank() }
-
-    override fun getAuthServerUrl(): String? = synchronized(lock) { authServerUrl }
-
-    override fun getAuthPassword(): String? = synchronized(lock) { authServerPassword }
+    // Keep a parked document authenticated across Stop → Start only for its own VM.
+    override fun getBrowserAuth() =
+        synchronized(lock) {
+            browserAuth?.takeIf {
+                it.sandboxId != null &&
+                    it.sandboxId == recordStore().recordFor(canonicalDirectory)?.sandboxId
+            }
+        }
 
     override fun verifyServerNow(callbackActive: () -> Boolean, onHealthy: () -> Unit) {
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val url = getServerUrl()
-            if (url != null && checkServerResponding(url)) {
-                ApplicationManager.getApplication().invokeLater {
-                    if (callbackActive()) onHealthy()
-                }
-                return@executeOnPooledThread
-            }
+        val target = getConnection() ?: return
+        runOnLifecycle {
+            if (!isRunningServe(target)) return@runOnLifecycle
             try {
-                checkServerHealth()
+                if (!checkServerResponding(target) && !checkServerHealth(target))
+                    return@runOnLifecycle
             } catch (e: Exception) {
                 thisLogger()
                     .warn("OpenCode SBX health check after browser failure failed: ${e.message}")
+                return@runOnLifecycle
+            }
+            if (target.needsLocation) recoverLocation(target)
+            ApplicationManager.getApplication().invokeLater {
+                if (callbackActive() && isRunningServe(target)) onHealthy()
             }
         }
     }
@@ -460,31 +537,39 @@ internal class SbxOpenCodeServerBackend(
     override fun getLifecycleState(): OpenCodeServerLifecycleState =
         synchronized(lock) { lifecycleState }
 
-    override fun getServerUrl(): String? = synchronized(lock) { serverUrl }
+    override fun getServerUrl(): String? = getConnection()?.url
 
-    override fun getServerPassword(): String? = synchronized(lock) { serverPassword }
+    override fun getServerPassword(): String? = getConnection()?.password
 
     override fun getConnection(): OpenCodeServerConnection? =
         synchronized(lock) {
-            OpenCodeServerConnection(
-                serverUrl ?: return@synchronized null,
-                serverPassword ?: return@synchronized null,
-                serverVersion,
-                wireProtocol,
-                serverGeneration,
-                serverGenerationStartedAtMillis,
-                location?.directory,
-                location?.projectID,
-                location?.projectRoot,
-                sandboxSharedConfig = sharedConfigDirectory,
-                sandboxShadowedRoots = shadowedRoots,
-                ownedHostDirectory = serveDirectory,
-            )
+            if (lifecycleState == OpenCodeServerLifecycleState.RUNNING) serveConnection() else null
         }
 
-    override fun getServerVersion(): String? = synchronized(lock) { serverVersion }
+    /** Caller holds [lock]. Only startup may inspect a connection before publishing RUNNING. */
+    private fun serveConnection(): OpenCodeServerConnection? {
+        val id = serveSandboxId ?: return null
+        if (id != recordStore().recordFor(canonicalDirectory)?.sandboxId) return null
+        return OpenCodeServerConnection(
+            serverUrl ?: return null,
+            serverPassword ?: return null,
+            serverVersion,
+            wireProtocol,
+            serverGeneration,
+            serverGenerationStartedAtMillis,
+            location?.directory,
+            location?.projectID,
+            location?.projectRoot,
+            sandboxSharedConfig = sharedConfigDirectory,
+            sandboxShadowedRoots = shadowedRoots,
+            ownedHostDirectory = serveDirectory,
+        )
+    }
 
-    override fun getWireProtocol(): OpenCodeWireProtocol = synchronized(lock) { wireProtocol }
+    override fun getServerVersion(): String? = getConnection()?.version
+
+    override fun getWireProtocol(): OpenCodeWireProtocol =
+        getConnection()?.wireProtocol ?: OpenCodeWireProtocol.UNKNOWN
 
     override fun consumeUnsupportedServerVersionWarning(): String? =
         synchronized(lock) { warnings.consumeUnsupportedVersion(serverVersion) }
@@ -554,11 +639,12 @@ internal class SbxOpenCodeServerBackend(
             }
             cancelPendingStarts()
             allowHealthRestart = false
+            val expected = recordStore().recordFor(canonicalDirectory)
             // Enqueue while holding the same lock as Start. A later Start cannot overtake this
             // stop.
             runOnLifecycle(onReject = onStopped) {
                 try {
-                    if (!stopOwnedServe(stopVm = true)) {
+                    if (!stopOwnedServe(stopVm = true, expected = expected)) {
                         setLifecycleState(OpenCodeServerLifecycleState.FAILED)
                     }
                 } finally {
@@ -571,24 +657,39 @@ internal class SbxOpenCodeServerBackend(
     }
 
     /** [onDone] receives an error message when a live change (kit add, port remap) failed. */
-    fun applyLiveSettings(onDone: (error: String?) -> Unit = {}) {
+    fun applyLiveSettings(
+        project: Project,
+        target: SbxSandboxTarget,
+        onDone: (error: String?) -> Unit = {},
+    ) {
         synchronized(lock) {
             if (disposed) {
                 onDone(null)
                 return
             }
-            runOnLifecycle(onReject = { onDone(null) }) {
+            val request = CompletableFuture<Unit>()
+            pendingLiveSettings = request
+            fun current() = pendingLiveSettings === request
+            fun finish(error: String?) {
+                val deliver =
+                    synchronized(lock) { current().also { if (it) pendingLiveSettings = null } }
+                request.complete(Unit)
+                onDone(error.takeIf { deliver })
+            }
+            runOnLifecycle(onReject = { finish(null) }) {
                 var error: String? = null
                 try {
-                    error = applyLiveOnWorker()
+                    if (current()) error = applyLiveOnWorker(project, target, ::current)
+                } catch (cancelled: ProcessCanceledException) {
+                    throw cancelled
                 } catch (e: SbxCommandFailure) {
-                    recordCommandFailure(e)
-                    error = synchronized(lock) { lastFailureDetails } ?: e.message
+                    // This is a Settings warning, not a failed server launch.
+                    error = commandFailureDetails(e)
                 } catch (e: Exception) {
                     thisLogger().warn("Live sandbox apply failed: ${e.message}")
                     error = e.message ?: e::class.java.simpleName
                 } finally {
-                    onDone(error)
+                    finish(error)
                 }
             }
         }
@@ -608,66 +709,38 @@ internal class SbxOpenCodeServerBackend(
         )
     }
 
-    /**
-     * Upgrades OpenCode inside the owned VM ([SbxCli.buildExecUpgradeCommand]), then restarts
-     * serve. The VM and its sessions stay; Reset Sandbox returns to Docker's image.
-     */
-    fun upgradeOpenCodeBinary(
+    /** Reset replaces the VM; Upgrade keeps it. Neither supersedes an in-progress operation. */
+    fun performSandboxAction(
         project: Project,
-        callbackActive: () -> Boolean = { true },
-        onStarted: () -> Unit = {},
-        onFailed: () -> Unit = {},
-    ) {
-        enqueueStart(
-            project,
-            OpenCodeStartCallback(callbackActive, onStarted, onFailed),
-            OpenCodeServerLifecycleState.RESTARTING,
-            replaceCurrent = true,
-        ) { startId ->
-            val executable = sbxExecutable()
-            val listed =
-                parseSandboxList(
-                    requiredCommand(
-                        "List sandbox before upgrade",
-                        SbxCli.buildLsCommand(executable),
-                        30_000L,
-                    ),
-                )
-            val record = recordStore().recordFor(canonicalDirectory)
-            val owned = record?.let { SbxCli.findOwnedSandbox(listed, it) }
-            if (owned == null) {
-                fail(
-                    startId,
-                    if (record == null) SbxFailureKind.UPGRADE_FAILED
-                    else SbxFailureKind.FOREIGN_SANDBOX,
-                )
-                return@enqueueStart false
-            }
-            synchronized(lock) { pendingBinaryUpgrade = PendingBinaryUpgrade(startId, owned.name) }
-            true
+        target: SbxSandboxTarget,
+        action: SbxSandboxAction,
+        onRefused: () -> Unit = {},
+    ): Boolean {
+        synchronized(lock) {
+            if (
+                target.backend !== this ||
+                    !canManageSandbox() ||
+                    (action == SbxSandboxAction.UPGRADE && !target.canUpgrade) ||
+                    recordStore().recordFor(canonicalDirectory) != target.record
+            )
+                return false
+            enqueueStart(
+                project,
+                OpenCodeStartCallback({ false }, {}, {}),
+                OpenCodeServerLifecycleState.RESTARTING,
+                change = SandboxChange(target, action, onRefused),
+            )
+            return true
         }
     }
 
-    /**
-     * Removes the owned VM and starts a fresh one from the current spec. Creation resolves Docker's
-     * selected OpenCode kit again, so a 2.x sandbox gets the kit's latest release and loses any
-     * in-VM upgrade.
-     */
-    fun resetSandbox(
-        project: Project,
-        callbackActive: () -> Boolean = { true },
-        onStarted: () -> Unit,
-        onFailed: () -> Unit,
+    private data class SandboxChange(
+        val target: SbxSandboxTarget,
+        val action: SbxSandboxAction,
+        val onRefused: () -> Unit,
     ) {
-        synchronized(lock) {
-            cancelPendingStarts()
-            enqueueStart(
-                project,
-                OpenCodeStartCallback(callbackActive, onStarted, onFailed),
-                OpenCodeServerLifecycleState.RESTARTING,
-                prepare = ::prepareSandboxReset,
-            )
-        }
+        // After Reset, creation may proceed only while nobody has claimed a replacement VM.
+        val recordAfterChange = target.record.takeIf { action == SbxSandboxAction.UPGRADE }
     }
 
     fun dispose() {
@@ -676,12 +749,12 @@ internal class SbxOpenCodeServerBackend(
             cancelPendingStarts()
             disposed = true
             allowHealthRestart = false
-            authServerUrl = null
-            authServerPassword = null
+            browserAuth = null
+            val expected = recordStore().recordFor(canonicalDirectory)
             setLifecycleState(OpenCodeServerLifecycleState.STOPPED)
             runOnLifecycle(onReject = { scheduler.shutdownNow() }) {
                 try {
-                    stopOwnedServe(stopVm = true)
+                    stopOwnedServe(stopVm = true, expected = expected)
                 } finally {
                     scheduler.shutdownNow()
                 }
@@ -692,11 +765,11 @@ internal class SbxOpenCodeServerBackend(
 
     private fun cancelPendingStarts() {
         if (starting) lastFailure = SbxFailureKind.CANCELLED
+        pendingLiveSettings = null
         startupProgress.finish(startSequence)
         startSequence++
         activeIndicator?.cancel()
         starting = false
-        pendingBinaryUpgrade = null
         val callbacks = pendingStarts.toList()
         pendingStarts.clear()
         notifyOpenCodeStartCallbacks(callbacks, success = false)
@@ -714,21 +787,13 @@ internal class SbxOpenCodeServerBackend(
         project: Project?,
         callback: OpenCodeStartCallback,
         state: OpenCodeServerLifecycleState,
-        replaceCurrent: Boolean = false,
+        change: SandboxChange? = null,
         prepare: (Long) -> Boolean = { true },
     ) {
         synchronized(lock) {
             if (disposed) {
                 notifyOpenCodeStartCallbacks(listOf(callback), success = false)
                 return
-            }
-            if (project != null && !project.isDisposed) {
-                requesterTrusted = trustCheck(project, canonicalDirectory)
-            }
-            if (replaceCurrent && starting) {
-                startSequence++
-                starting = false
-                activeIndicator?.cancel()
             }
             pendingStarts.add(callback)
             if (starting) return
@@ -741,9 +806,12 @@ internal class SbxOpenCodeServerBackend(
             val startId = ++startSequence
             startupProgress.begin(startId)
             startupStage = null
+            // Until the worker verifies a confirmed change, the running panel still owns its
+            // document, event stream and log, just as it does during an ensureStarted probe.
             val validating =
-                state == OpenCodeServerLifecycleState.STARTING &&
-                    lifecycleState == OpenCodeServerLifecycleState.RUNNING
+                lifecycleState == OpenCodeServerLifecycleState.RUNNING &&
+                    (state == OpenCodeServerLifecycleState.STARTING || change != null)
+            if (!validating || change != null) pendingLiveSettings = null
             if (!validating) serverLogBuffer.expectNewFile(startId)
             runOnLifecycle(
                 onReject = {
@@ -755,8 +823,21 @@ internal class SbxOpenCodeServerBackend(
             ) {
                 if (!isCurrentStart(startId)) return@runOnLifecycle
                 try {
+                    if (!validating) serverLogBuffer.startNewFile(startId = startId)
+                    val spec = sandboxSpecForChange(project)
+                    if (change != null) {
+                        checkTarget(checkNotNull(project), change.target)
+                        checkOwnership(change.target.record)
+                    }
                     if (validating) {
-                        if (getServerUrl()?.let(::checkServerResponding) == true) {
+                        val existing = getConnection()
+                        if (change == null && existing == null) ownershipChanged()
+                        if (change == null && existing != null && checkServerResponding(existing)) {
+                            if (!isCurrentStart(startId)) return@runOnLifecycle
+                            if (existing.needsLocation) recoverLocation(existing)
+                            if (!isCurrentStart(startId)) return@runOnLifecycle
+                            sandboxSpecForChange(project, spec)
+                            if (!isRunningServe(existing)) ownershipChanged()
                             finishStart(startId, success = true)
                             return@runOnLifecycle
                         }
@@ -765,22 +846,33 @@ internal class SbxOpenCodeServerBackend(
                             serverLogBuffer.expectNewFile(startId)
                             setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
                         }
+                        serverLogBuffer.startNewFile(startId = startId)
                     }
-                    // Reset and upgrade can fail in prepare, before serve is launched.
-                    serverLogBuffer.startNewFile(startId = startId)
-                    stopOwnedServe(stopVm = false)
                     if (!isCurrentStart(startId)) return@runOnLifecycle
-                    if (prepare(startId) && isCurrentStart(startId)) startServe(project, startId)
+                    stopOwnedServe(stopVm = false, expected = change?.target?.record)
+                    if (!isCurrentStart(startId)) return@runOnLifecycle
+                    if (
+                        change?.action == SbxSandboxAction.RESET &&
+                            !prepareSandboxReset(startId, checkNotNull(project), change.target)
+                    )
+                        return@runOnLifecycle
+                    if (prepare(startId) && isCurrentStart(startId))
+                        startServe(project, startId, change)
                 } catch (e: SbxCommandFailure) {
                     if (!isCurrentStart(startId)) return@runOnLifecycle
-                    recordCommandFailure(e)
-                    fail(startId, SbxFailureKind.COMMAND_FAILED)
+                    if (change != null && validating && getConnection() != null) {
+                        // Pending panel opens can still use this server. Only the management
+                        // request failed, so it needs separate feedback from the startup card.
+                        if (finishStart(startId, success = true)) change.onRefused()
+                    } else {
+                        recordCommandFailure(e)
+                        fail(startId, SbxFailureKind.COMMAND_FAILED)
+                    }
                 } catch (e: Exception) {
                     thisLogger().warn("Error starting OpenCode sandbox", e)
                     fail(startId, SbxFailureKind.SERVE_UNHEALTHY)
                 }
             }
-            // A healthy ensureStarted call should not interrupt the running page/event stream.
             if (!validating) setLifecycleState(state)
         }
     }
@@ -788,15 +880,15 @@ internal class SbxOpenCodeServerBackend(
     /**
      * Called only by the lifecycle worker; progress must not reschedule startup onto another pool.
      */
-    private fun startServe(project: Project?, startId: Long) {
+    private fun startServe(project: Project?, startId: Long, change: SandboxChange?) {
         if (project != null && !project.isDisposed) {
-            val upgrading = synchronized(lock) { pendingBinaryUpgrade?.startId == startId }
             val title =
-                if (upgrading) "Upgrading OpenCode in sandbox" else "Starting OpenCode sandbox"
+                if (change?.action == SbxSandboxAction.UPGRADE) "Upgrading OpenCode in sandbox"
+                else "Starting OpenCode sandbox"
             val task =
                 object : Backgroundable(project, title, true) {
                     override fun run(indicator: ProgressIndicator) {
-                        runStart(startId, indicator)
+                        runStart(startId, indicator, project, change)
                     }
                 }
             val indicator = progressIndicatorOnEdt(task)
@@ -814,7 +906,7 @@ internal class SbxOpenCodeServerBackend(
         val indicator = EmptyProgressIndicator()
         runWithCancellableIndicator(startId, indicator) {
             ProgressManager.getInstance()
-                .runProcess({ runStart(startId, indicator = null) }, indicator)
+                .runProcess({ runStart(startId, indicator = null, project, change) }, indicator)
         }
     }
 
@@ -847,11 +939,24 @@ internal class SbxOpenCodeServerBackend(
         return checkNotNull(indicator)
     }
 
-    private fun runStart(startId: Long, indicator: ProgressIndicator?) {
+    private fun runStart(
+        startId: Long,
+        indicator: ProgressIndicator?,
+        project: Project?,
+        change: SandboxChange?,
+    ) {
         try {
             if (!isCurrentStart(startId)) return
-            val upgrade = consumePendingBinaryUpgrade(startId)
-            if (upgrade != null && !runOpenCodeBinaryUpgrade(startId, upgrade, indicator)) return
+            if (change != null) {
+                checkNotNull(project)
+                if (
+                    change.action == SbxSandboxAction.UPGRADE &&
+                        !runOpenCodeBinaryUpgrade(startId, project, change.target, indicator)
+                )
+                    return
+                checkTarget(project, change.target)
+                checkOwnership(change.recordAfterChange)
+            }
             noteStartupStage("Checking Docker Sandboxes…")
             indicator?.text = "Checking Docker Sandboxes…"
             val sbx = OpenCodeServerProtocol.detectExecutablePath(sbxExecutable())
@@ -903,18 +1008,18 @@ internal class SbxOpenCodeServerBackend(
             val ls = requiredCommand("List sandboxes", SbxCli.buildLsCommand(sbx), 30_000L)
             if (!isCurrentStart(startId)) return
             val settings = OpenCodeSettingsState.getInstance()
+            if (change != null) checkTarget(checkNotNull(project), change.target)
             if (
-                SbxLaunchSpec.persist(canonicalDirectory, hostPort = settings.hostPortOrNull()) ==
-                    null
+                SbxLaunchSpec.refreshLaunchers(
+                    sandboxSpecForChange(project, change?.target?.spec),
+                ) == null
             ) {
-                val inspection = SbxLaunchSpec.inspect(canonicalDirectory)
-                val details =
-                    if (inspection is SbxLaunchSpecInspection.Invalid) {
-                        "Invalid ${inspection.path}: ${inspection.reason}"
-                    } else {
-                        "Could not read or write ${SbxLaunchSpec.PROJECT_SPEC_NAME} in $canonicalDirectory."
-                    }
-                throw SbxCommandFailure("Save sandbox settings", -1, details)
+                throw SbxCommandFailure(
+                    "Save sandbox settings",
+                    -1,
+                    "Could not read or write ${SbxLaunchSpec.PROJECT_SPEC_NAME} in $canonicalDirectory.",
+                    fromSbx = false,
+                )
             }
             if (!settings.sbxNetworkPolicyConsent) {
                 // A policy set up in a terminal or by the organisation counts as consent.
@@ -931,8 +1036,13 @@ internal class SbxOpenCodeServerBackend(
             }
             var name = SbxCli.sandboxName(canonicalDirectory)
             var record = recordStore().recordFor(canonicalDirectory)
+            if (change != null && record != change.recordAfterChange) ownershipChanged()
             val listed = parseSandboxList(ls)
             val owned = record?.let { SbxCli.findOwnedSandbox(listed, it) }
+            if (change?.action == SbxSandboxAction.UPGRADE && owned == null) {
+                fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
+                return
+            }
             if (owned != null) name = owned.name
             val conflicting =
                 SbxCli.conflictingSandbox(
@@ -942,29 +1052,14 @@ internal class SbxOpenCodeServerBackend(
                     ::ownedByAnotherDirectory,
                 )
             if (owned == null && conflicting != null) {
-                fail(startId, SbxFailureKind.FOREIGN_SANDBOX, conflictFor(conflicting))
+                fail(startId, SbxFailureKind.FOREIGN_SANDBOX, conflictFor(conflicting, record))
                 return
             }
             synchronized(lock) {
                 if (startId != startSequence) return
                 unverifiedSandboxName = null
             }
-            val spec =
-                when (val inspection = SbxLaunchSpec.inspect(canonicalDirectory)) {
-                    is SbxLaunchSpecInspection.Valid -> inspection.spec
-                    is SbxLaunchSpecInspection.Invalid ->
-                        throw SbxCommandFailure(
-                            "Read sandbox settings",
-                            -1,
-                            "Invalid ${inspection.path}: ${inspection.reason}",
-                        )
-                    SbxLaunchSpecInspection.Missing ->
-                        throw SbxCommandFailure(
-                            "Read sandbox settings",
-                            -1,
-                            "Invalid ${SbxLaunchSpec.PROJECT_SPEC_NAME} in $canonicalDirectory.",
-                        )
-                }
+            val spec = sandboxSpecForChange(project, change?.target?.spec)
             val shareHostConfig = spec.shareHostOpencodeConfig
             val sharedConfigMount =
                 if (shareHostConfig) SbxOpencodeConfigOverlay.hostConfigShareMount() else null
@@ -1027,22 +1122,22 @@ internal class SbxOpenCodeServerBackend(
                     fail(startId, SbxFailureKind.RECREATE_REQUIRED)
                     return
                 }
-                if (appendsKits(record, desiredKits) && !gateSandboxProvisioning(startId, spec))
-                    return
                 record =
                     try {
-                        appendUniqueKits(sbx, name, record, desiredKits, startId)
+                        appendUniqueKits(sbx, name, record, desiredKits) {
+                            if (!gateSandboxProvisioning(startId, spec, project)) return
+                        }
                     } catch (e: SbxKitNeedsRecreate) {
                         synchronized(lock) { pendingRecreateReasons = listOfNotNull(e.message) }
                         fail(startId, SbxFailureKind.RECREATE_REQUIRED)
                         return
                     }
             }
-            if ((record == null || owned == null) && !gateSandboxProvisioning(startId, spec)) return
             val createAgent = SbxCli.agentFor(spec.openCodeVersion, spec.openCodeImage)
             var createdNow = false
             if (record == null || owned == null) {
-                if (!isCurrentStart(startId)) return
+                if (!gateSandboxProvisioning(startId, spec, project)) return
+                checkOwnership(record)
                 noteStartupStage("Creating sandbox…")
                 indicator?.text = "Creating sandbox…"
                 requiredCommand(
@@ -1060,6 +1155,10 @@ internal class SbxOpenCodeServerBackend(
                     ),
                     FIRST_START_TIMEOUT_MILLIS,
                     Path.of(canonicalDirectory),
+                    onFailure = { output ->
+                        if (desiredHostPort != null)
+                            startupProgress.failedBind(startId, desiredHostPort, output)
+                    },
                 )
                 val afterCreate =
                     parseSandboxList(
@@ -1086,7 +1185,7 @@ internal class SbxOpenCodeServerBackend(
                     fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
                     return
                 }
-                record =
+                val createdRecord =
                     SbxSandboxRecord(
                         sandboxId = createdEntry.id,
                         name = createdEntry.name,
@@ -1104,7 +1203,8 @@ internal class SbxOpenCodeServerBackend(
                             ),
                         openCodeImage = createAgent,
                     )
-                recordStore().save(canonicalDirectory, record)
+                updateOwnership(record, createdRecord)
+                record = createdRecord
                 listedWorkspaces = createdEntry.workspaces
                 createdNow = true
             } else {
@@ -1124,6 +1224,8 @@ internal class SbxOpenCodeServerBackend(
                 failStartIfCurrent(startId)
                 return
             }
+            sandboxSpecForChange(project, spec)
+            checkOwnership(record)
             for (mount in extraMounts + persistMounts) {
                 if (!SbxCli.needsSandboxLink(mount)) continue
                 val replace = persistMounts.any {
@@ -1131,6 +1233,8 @@ internal class SbxOpenCodeServerBackend(
                 }
                 if (replace && !SbxCli.persistMountIsAttached(listedWorkspaces, mount)) continue
                 if (!isCurrentStart(startId)) return
+                sandboxSpecForChange(project, spec)
+                checkOwnership(record)
                 requiredCommand(
                     "Link extra mount",
                     SbxCli.buildLinkExtraMountCommand(
@@ -1165,6 +1269,9 @@ internal class SbxOpenCodeServerBackend(
                 thisLogger().warn(warning)
             }
             if (mcpPort != null && mcpTransport != null) {
+                if (!isCurrentStart(startId)) return
+                sandboxSpecForChange(project, spec)
+                checkOwnership(record)
                 requiredCommand(
                     "Allow IntelliJ MCP connection",
                     SbxCli.buildPolicyAllowCommand(sbx, name, "localhost:$mcpPort"),
@@ -1221,10 +1328,14 @@ internal class SbxOpenCodeServerBackend(
             if (!isCurrentStart(startId)) return
             // A serve from an earlier IDE session, superseded start, or host-side timeout can
             // outlive its `sbx exec` client. It would hold 4096 or answer health with stale env.
+            sandboxSpecForChange(project, spec)
+            checkOwnership(record)
             killLeftoverGuestServe(sbx, name)
+            sandboxSpecForChange(project, spec)
+            checkOwnership(record)
             if (!isCurrentStart(startId)) return
-            val process = processBuilder.start()
-            if (!setStartedProcess(startId, process, password)) {
+            val process = startProcess(processBuilder)
+            if (!setStartedProcess(startId, process, password, record.sandboxId)) {
                 processTerminator.destroy(process)
                 return
             }
@@ -1266,6 +1377,7 @@ internal class SbxOpenCodeServerBackend(
             var healthyUrl: String? = null
             var extraPublishes = 0
             var publishFailures = 0
+            val publishing = SbxServePorts(commandRunner, sbx, name, record.sandboxId)
             while (isCurrentStart(startId) && System.currentTimeMillis() < deadline) {
                 checkSbxServeAlive(process) {
                     outputReader.join(1_000L)
@@ -1275,8 +1387,13 @@ internal class SbxOpenCodeServerBackend(
                     fail(startId, SbxFailureKind.CANCELLED)
                     return
                 }
-                var ports = listPublishedPorts(sbx, name)
+                var ports = publishing.read()
+                if (ports == null) {
+                    Thread.sleep(1_000L)
+                    continue
+                }
                 if (!process.isAlive || !isCurrentStart(startId)) continue
+                checkOwnership(record)
                 healthyUrl = healthyPublishedSandboxUrl(ports, desiredHostPort, password)
                 if (healthyUrl != null) break
                 val known = SbxCli.publishedHostPorts(ports, desiredHostPort = desiredHostPort)
@@ -1291,18 +1408,27 @@ internal class SbxOpenCodeServerBackend(
                 // A mapping that exists but does not answer is usually serve still booting; only
                 // republish (a stale mapping can reset) once serve had time to listen.
                 val booting = System.currentTimeMillis() - launchedAt < REPUBLISH_GRACE_MILLIS
-                if (known.isEmpty() || (!booting && extraPublishes < 3)) {
+                // A successful CLI call may precede a visible mapping. Do not allocate a new
+                // ephemeral port on each poll or reset an adopted VM's original binding.
+                val repairLimit = if (desiredHostPort == null) 1 else 3
+                val repair = !booting && (!record.adopted || desiredHostPort == null)
+                if (extraPublishes < repairLimit && (known.isEmpty() || repair)) {
                     val result =
-                        ensurePublishedHostPort(
-                            sbx,
-                            name,
-                            desiredHostPort,
+                        publishing.publishIfMissing(
                             ports,
+                            desiredHostPort,
                             force = known.isNotEmpty(),
-                        )
-                    if (result.error != null && desiredHostPort != null && ++publishFailures >= 2) {
-                        // A taken fixed port does not free itself; do not wait out the full
-                        // timeout.
+                        ) {
+                            sandboxSpecForChange(project, spec)
+                            checkOwnership(record)
+                            process.isAlive &&
+                                isCurrentStart(startId) &&
+                                indicator?.isCanceled != true
+                        }
+                    if (!isCurrentStart(startId)) return
+                    if (result.error != null && ++publishFailures >= 2) {
+                        if (desiredHostPort != null)
+                            startupProgress.failedBind(startId, desiredHostPort, result.error)
                         recordCommandFailure(
                             SbxCommandFailure("Publish sandbox port", -1, result.error),
                         )
@@ -1311,7 +1437,9 @@ internal class SbxOpenCodeServerBackend(
                     }
                     if (result.published) {
                         extraPublishes++
-                        ports = listPublishedPorts(sbx, name)
+                        ports = publishing.read() ?: continue
+                        if (!process.isAlive || !isCurrentStart(startId)) continue
+                        checkOwnership(record)
                         healthyUrl = healthyPublishedSandboxUrl(ports, desiredHostPort, password)
                         if (healthyUrl != null) break
                     }
@@ -1331,11 +1459,8 @@ internal class SbxOpenCodeServerBackend(
                 fail(startId, SbxFailureKind.SERVE_UNHEALTHY)
                 return
             }
-            record
-                .takeIf { it.hostPort != desiredHostPort }
-                ?.let { current ->
-                    recordStore().save(canonicalDirectory, current.copy(hostPort = desiredHostPort))
-                }
+            sandboxSpecForChange(project, spec)
+            checkOwnership(record)
             val sharedRoot =
                 sharedConfigMount
                     ?.takeIf {
@@ -1343,26 +1468,79 @@ internal class SbxOpenCodeServerBackend(
                             SbxCli.hasReadOnlyWorkspace(listedWorkspaces, it.hostPath)
                     }
                     ?.hostPath
-            synchronized(lock) {
-                if (startId != startSequence) return
-                serverUrl = healthyUrl
-                sharedConfigDirectory = sharedRoot
-                shadowedRoots = hidden
-                serveDirectory = hostDirectory
-                rememberBrowserAuth(url = healthyUrl)
-            }
-            refreshServerConnection()
+            val target =
+                synchronized(lock) {
+                    if (startId != startSequence) return
+                    OpenCodeServerConnection(
+                        healthyUrl,
+                        password,
+                        null,
+                        OpenCodeWireProtocol.UNKNOWN,
+                        serverGeneration,
+                        serverGenerationStartedAtMillis,
+                    )
+                }
+            val stage = "Loading project configuration…"
+            noteStartupStage(stage)
+            indicator?.text = stage
+            val resolved = OpenCodeServerProtocol.probeServerConnection(target)
+            if (!isCurrentStart(startId)) return
+            indicator?.checkCanceled()
+            // Loading a Location can take seconds. Never hand a now-unmapped port to the browser.
+            val verifiedPorts = publishing.read().orEmpty()
+            val healthyPort =
+                verifiedPorts.singleOrNull {
+                    OpenCodeServerProtocol.publishedSandboxUrl(it.hostPort) == healthyUrl
+                }
+                    ?: throw SbxCommandFailure(
+                        "Verify sandbox ports",
+                        -1,
+                        "The sandbox port changed during startup. Check the sandbox ports and try again.",
+                        fromSbx = false,
+                    )
+            sandboxSpecForChange(project, spec)
+            indicator?.checkCanceled()
+            checkSbxServeAlive(process) { serveOutput.toString() }
             // Each version is a different Docker kit; switching an existing VM needs a new one.
             // Adopted VMs keep whatever their owner provisioned.
             val mismatch =
                 if (record.adopted) null
-                else SbxCli.openCodeVersionMismatch(spec.openCodeVersion, getServerVersion())
+                else SbxCli.openCodeVersionMismatch(spec.openCodeVersion, resolved.version)
             if (mismatch != null) {
                 synchronized(lock) { pendingRecreateReasons = listOf(mismatch) }
                 fail(startId, SbxFailureKind.RECREATE_REQUIRED)
                 return
             }
-            finishStart(startId, success = true)
+            val previousUrl =
+                if (record.adopted) null
+                else
+                    getBrowserAuth()?.url
+                        ?: record.hostPort?.let(OpenCodeServerProtocol::publishedSandboxUrl)
+            val updated = record.copy(hostPort = desiredHostPort)
+            synchronized(lock) {
+                if (startId != startSequence) return
+                checkOwnership(record)
+                if (updated != record) updateOwnership(record, updated)
+                serverUrl = healthyUrl
+                sharedConfigDirectory = sharedRoot
+                shadowedRoots = hidden
+                serveDirectory = hostDirectory
+                serverVersion = resolved.version
+                wireProtocol = resolved.wireProtocol
+                location = resolved.location
+                browserAuth = OpenCodeBrowserAuth(healthyUrl, password, record.sandboxId)
+                finishStart(startId, success = true)
+            }
+            publishing
+                .retirePrevious(verifiedPorts, previousUrl, healthyPort.hostPort) {
+                    sandboxSpecForChange(project, spec)
+                    isCurrentStart(startId) &&
+                        process.isAlive &&
+                        recordStore().recordFor(canonicalDirectory) == updated
+                }
+                ?.let { thisLogger().warn(it) }
+        } catch (e: ProcessCanceledException) {
+            throw e
         } catch (e: InterruptedException) {
             if (isCurrentStart(startId)) fail(startId, SbxFailureKind.CANCELLED)
             Thread.currentThread().interrupt()
@@ -1386,74 +1564,6 @@ internal class SbxOpenCodeServerBackend(
             thisLogger().warn("Error starting OpenCode sandbox: ${e.message}")
             fail(startId, SbxFailureKind.SERVE_UNHEALTHY)
         }
-    }
-
-    private fun listPublishedPorts(sbx: String, name: String): List<SbxPortMapping> {
-        val listed = commandRunner.run(SbxCli.buildPortsCommand(sbx, name), emptyMap(), 15_000L)
-        val fromPorts = SbxCli.parsePortsJson(listed.stdout)
-        if (fromPorts.isNotEmpty()) return fromPorts
-        val inventory = commandRunner.run(SbxCli.buildLsCommand(sbx), emptyMap(), 15_000L)
-        return SbxCli.parseLsJson(inventory.stdout).firstOrNull { it.name == name }?.ports.orEmpty()
-    }
-
-    private data class PublishResult(val published: Boolean, val error: String? = null)
-
-    /**
-     * Makes the VM's 4096 reachable on loopback. A new mapping is published before old ones are
-     * removed, so a taken fixed port leaves the running server on its previous mapping. [force]
-     * republishes when the current mappings do not answer (a stale mapping can reset).
-     */
-    private fun ensurePublishedHostPort(
-        sbx: String,
-        name: String,
-        desiredHostPort: Int?,
-        ports: List<SbxPortMapping>,
-        force: Boolean = false,
-    ): PublishResult {
-        val loopback = SbxCli.loopbackPortMappings(ports)
-        val desiredPresent =
-            desiredHostPort != null && loopback.any { it.hostPort == desiredHostPort }
-        if (!force && (if (desiredHostPort == null) loopback.isNotEmpty() else desiredPresent)) {
-            return PublishResult(false)
-        }
-        fun unpublish(mapping: SbxPortMapping): Boolean {
-            val result =
-                commandRunner.run(
-                    SbxCli.buildPortsUnpublishCommand(sbx, name, SbxCli.unpublishSpec(mapping)),
-                    emptyMap(),
-                    15_000L,
-                )
-            if (result.exitCode != 0) {
-                thisLogger()
-                    .warn(
-                        "Could not unpublish sandbox port ${SbxCli.unpublishSpec(mapping)}: ${result.output}",
-                    )
-            }
-            return result.exitCode == 0
-        }
-        fun publish(): SbxCommandResult =
-            commandRunner.run(
-                SbxCli.buildPortsPublishCommand(sbx, name, SbxCli.publishSpec(desiredHostPort)),
-                emptyMap(),
-                15_000L,
-            )
-        // The same fixed mapping cannot be published twice: reset it in place.
-        if (desiredPresent) loopback.filter { it.hostPort == desiredHostPort }.forEach(::unpublish)
-        val published = publish()
-        if (published.exitCode != 0) {
-            val spec = SbxCli.publishSpec(desiredHostPort)
-            thisLogger().warn("Could not publish sandbox port $spec: ${published.output}")
-            if (desiredPresent) publish()
-            return PublishResult(
-                false,
-                "Could not publish sandbox port $spec (exit ${published.exitCode}).\n${published.output}"
-                    .trim(),
-            )
-        }
-        loopback
-            .filter { desiredHostPort == null || it.hostPort != desiredHostPort }
-            .forEach(::unpublish)
-        return PublishResult(true)
     }
 
     /**
@@ -1497,35 +1607,48 @@ internal class SbxOpenCodeServerBackend(
             )
         }
 
-    /**
-     * Fails the start unless the project is trusted and the spec's host grants were acknowledged.
-     */
-    private fun gateSandboxProvisioning(startId: Long, spec: SbxLaunchSpec): Boolean {
-        val trusted = requesterTrusted ?: trustCheck(null, canonicalDirectory)
-        if (!trusted) {
+    private fun unacknowledgedExposure(spec: SbxLaunchSpec): SbxExposure? {
+        val exposure = checkSandboxInputs { SbxExposure.of(spec, canonicalDirectory) }
+        return exposure.takeUnless {
+            recordStore().isExposureAcknowledged(canonicalDirectory, it.fingerprint)
+        }
+    }
+
+    /** Recheck trust and kit contents on the worker, including between slow kit installations. */
+    private fun gateSandboxProvisioning(
+        startId: Long,
+        spec: SbxLaunchSpec,
+        project: Project?,
+    ): Boolean {
+        if (!isCurrentStart(startId)) return false
+        if (!trustCheck(project, canonicalDirectory)) {
             fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
             return false
         }
-        val exposure = checkSandboxInputs { SbxExposure.of(spec, canonicalDirectory) }
-        if (recordStore().isExposureAcknowledged(canonicalDirectory, exposure.fingerprint))
-            return true
-        synchronized(lock) { pendingExposure = exposure }
-        fail(startId, SbxFailureKind.EXPOSURE_UNCONFIRMED)
-        return false
+        val exposure = unacknowledgedExposure(spec)
+        sandboxSpecForChange(project, spec)
+        if (!isCurrentStart(startId)) return false
+        if (exposure != null) {
+            synchronized(lock) { pendingExposure = exposure }
+            fail(startId, SbxFailureKind.EXPOSURE_UNCONFIRMED)
+            return false
+        }
+        return true
     }
 
-    private fun appendUniqueKits(
+    private inline fun appendUniqueKits(
         sbx: String,
         name: String,
         record: SbxSandboxRecord,
         desiredKits: List<String>,
-        startId: Long? = null,
+        beforeAdd: () -> Unit,
     ): SbxSandboxRecord {
         if (!appendsKits(record, desiredKits)) return record
         val previousKits = SbxCli.parseLineList(record.kits)
         var current = record
         for (index in previousKits.size until desiredKits.size) {
-            if (startId != null && !isCurrentStart(startId)) return current
+            beforeAdd()
+            checkOwnership(current)
             val ref = SbxCli.parseKitRefs(desiredKits[index]).single()
             val added =
                 runStartupCommand(
@@ -1540,8 +1663,9 @@ internal class SbxOpenCodeServerBackend(
                 }
                 throw SbxCommandFailure("Add sandbox kit", added.exitCode, added.output)
             }
-            current = current.copy(kits = desiredKits.take(index + 1).joinToString("\n"))
-            recordStore().save(canonicalDirectory, current)
+            val updated = current.copy(kits = desiredKits.take(index + 1).joinToString("\n"))
+            updateOwnership(current, updated)
+            current = updated
             val refreshed =
                 parseSandboxList(
                     requiredCommand(
@@ -1564,13 +1688,18 @@ internal class SbxOpenCodeServerBackend(
     /**
      * Returns a user-facing error, or null when the live changes were applied (or nothing to do).
      */
-    private fun applyLiveOnWorker(): String? {
-        val spec =
-            when (val inspection = SbxLaunchSpec.inspect(canonicalDirectory)) {
-                is SbxLaunchSpecInspection.Valid -> inspection.spec
-                else -> return null
-            }
-        var record = recordStore().recordFor(canonicalDirectory) ?: return null
+    private fun applyLiveOnWorker(
+        project: Project,
+        target: SbxSandboxTarget,
+        stillCurrent: () -> Boolean,
+    ): String? {
+        checkTarget(project, target)
+        val spec = target.spec
+        var record = target.record
+        checkOwnership(record)
+        if (record.requiresKitChange(spec.openCodeVersion)) {
+            return "OpenCode ${spec.openCodeVersion.yamlValue()} requires a different Docker kit. Use Reset Sandbox to apply the saved settings."
+        }
         val sbx =
             OpenCodeServerProtocol.detectExecutablePath(sbxExecutable())
                 ?: return "The sbx CLI was not found."
@@ -1578,44 +1707,143 @@ internal class SbxOpenCodeServerBackend(
             parseSandboxList(
                 requiredCommand("List sandbox for live apply", SbxCli.buildLsCommand(sbx), 30_000L),
             )
-        val owned = SbxCli.findOwnedSandbox(listed, record) ?: return null
+        checkOwnership(record)
+        val owned = SbxCli.findOwnedSandbox(listed, record) ?: ownershipChanged()
+        if (!stillCurrent()) return null
         val desiredKits =
             SbxCli.parseLineList(SbxCli.normalizeLineList(spec.kits.joinToString("\n")))
         record =
             try {
-                appendUniqueKits(sbx, owned.name, record, desiredKits)
+                appendUniqueKits(sbx, owned.name, record, desiredKits) {
+                    if (!stillCurrent()) return null
+                    if (!trustCheck(project, canonicalDirectory))
+                        return "Trust this project before installing sandbox kits."
+                    if (unacknowledgedExposure(spec) != null)
+                        return "Sandbox access changed. Review Mounts and Kits in This Project, then restart OpenCode."
+                    checkTarget(project, target)
+                }
             } catch (e: SbxKitNeedsRecreate) {
                 return "The ${e.message}. The sandbox keeps running without it; " +
                     "restart OpenCode and choose Recreate Sandbox to apply it."
             }
-        if (owned.status != "running") {
-            // The next start publishes the spec's port.
-            if (record.hostPort != spec.hostPort)
-                recordStore().save(canonicalDirectory, record.copy(hostPort = spec.hostPort))
+        checkTarget(project, target)
+        checkOwnership(record)
+        if (!stillCurrent()) return null
+        return applyLivePort(project, target.copy(record = record), stillCurrent, sbx, owned)
+    }
+
+    private fun applyLivePort(
+        project: Project,
+        target: SbxSandboxTarget,
+        stillCurrent: () -> Boolean,
+        sbx: String,
+        owned: SbxSandboxListEntry,
+    ): String? {
+        val record = target.record
+        val active = getConnection()
+        val desired = target.spec.hostPort
+        val updated = record.copy(hostPort = desired)
+        // Caller holds lock. Stop supersedes Apply; a crashed process needs a recovery hint.
+        fun currentServe(): Boolean {
+            if (!stillCurrent()) return false
+            if (active == null) return true
+            if (!isRunningServe(active)) return false
+            if (serverProcess?.isAlive != true)
+                throw SbxCommandFailure(
+                    "Change sandbox port",
+                    -1,
+                    "OpenCode stopped during the port change. Start the server to use the saved port.",
+                    fromSbx = false,
+                )
+            return true
+        }
+        fun current(): Boolean {
+            if (!stillCurrent()) return false
+            checkTarget(project, target)
+            checkOwnership(record)
+            return synchronized(lock) { currentServe() }
+        }
+        // Auto can keep the live binding. Kit-only edits must not reset a working page either.
+        if (owned.status != "running") return null // Start will apply the saved YAML.
+        if (desired == null || active?.url == OpenCodeServerProtocol.publishedSandboxUrl(desired)) {
+            synchronized(lock) {
+                if (currentServe() && updated != record) updateOwnership(record, updated)
+            }
             return null
         }
-        val ports = listPublishedPorts(sbx, owned.name)
-        val published = ensurePublishedHostPort(sbx, owned.name, spec.hostPort, ports)
-        if (published.error != null) return published.error
-        if (record.hostPort != spec.hostPort)
-            recordStore().save(canonicalDirectory, record.copy(hostPort = spec.hostPort))
-        val password = getServerPassword() ?: return null
-        val healthy =
-            healthyPublishedSandboxUrl(listPublishedPorts(sbx, owned.name), spec.hostPort, password)
-                ?: return "OpenCode did not answer on the new sandbox port yet; Restart the server if the panel stays blank."
-        synchronized(lock) {
-            serverUrl = healthy
-            rememberBrowserAuth(url = healthy)
+        val publishing = SbxServePorts(commandRunner, sbx, owned.name, record.sandboxId)
+        val ports =
+            publishing.read()
+                ?: return "The sandbox stopped. The saved port will apply at the next start."
+        if (!current()) return null
+        val result = publishing.publishIfMissing(ports, desired)
+        if (result.error != null) {
+            if (!current()) return null
+            val detail = redactCommandOutput(result.error)
+            val kept = active?.let { "The panel kept ${it.url}. " }.orEmpty()
+            return "$detail\n${kept}Choose another port or Auto select in This Project."
         }
-        if (getLifecycleState() == OpenCodeServerLifecycleState.RUNNING) {
-            updateGlobalEventStream(OpenCodeServerLifecycleState.RUNNING)
+        var committed = false
+        fun activate(): String? {
+            val candidate = if (result.published) publishing.read().orEmpty() else ports
+            if (!current()) return null
+            if (candidate.none { it.hostPort == desired })
+                return "Docker Sandboxes did not publish port $desired. Check the sandbox ports."
+            // A running VM may have no IDE-owned serve. Never probe or retire its other bindings.
+            if (active != null) {
+                val healthy = healthyPublishedSandboxUrl(candidate, desired, active.password)
+                if (!current()) return null
+                if (healthy == null)
+                    return "OpenCode did not answer on port $desired. The panel kept ${active.url}. Choose another port in This Project."
+                val verified = publishing.read().orEmpty()
+                if (!current()) return null
+                if (verified.none { it.hostPort == desired })
+                    return "Port $desired is no longer published. Check the sandbox ports."
+            }
+            synchronized(lock) {
+                if (!currentServe()) return null
+                updateOwnership(record, updated)
+                committed = true
+                if (active == null) return null
+                val url = OpenCodeServerProtocol.publishedSandboxUrl(desired)
+                serverUrl = url
+                browserAuth = OpenCodeBrowserAuth(url, active.password, record.sandboxId)
+                publishLifecycleState(OpenCodeServerLifecycleState.RUNNING)
+            }
+            return null
         }
-        return null
+        var rollbackWarning: String? = null
+        val failure =
+            try {
+                activate()
+            } catch (e: SbxCommandFailure) {
+                commandFailureDetails(e)
+            } finally {
+                if (result.published && !committed) {
+                    rollbackWarning =
+                        publishing.rollback(desired) {
+                            recordStore().recordFor(canonicalDirectory) == record
+                        }
+                }
+            }
+        if (failure != null || rollbackWarning != null)
+            return listOfNotNull(failure, rollbackWarning).joinToString("\n")
+        if (!committed || record.adopted) return null
+        return publishing.retirePrevious(ports, active?.url, desired) {
+            checkTarget(project, target)
+            synchronized(lock) {
+                stillCurrent() &&
+                    serverProcess?.isAlive == true &&
+                    recordStore().recordFor(canonicalDirectory) == updated
+            }
+        }
     }
 
     private fun fail(startId: Long, kind: SbxFailureKind, conflict: SbxSandboxConflict? = null) {
         synchronized(lock) {
-            if (startId != startSequence) return
+            // Once RUNNING has been published, cancelling best-effort port cleanup must leave
+            // the new connection and its event reader intact.
+            if (startId != startSequence || !starting) return
             lastFailure = kind
             if (kind == SbxFailureKind.FOREIGN_SANDBOX) {
                 unverifiedSandboxName = conflict?.name ?: SbxCli.sandboxName(canonicalDirectory)
@@ -1631,9 +1859,13 @@ internal class SbxOpenCodeServerBackend(
         command: List<String>,
         timeoutMillis: Long,
         workingDirectory: Path? = null,
+        onFailure: (String) -> Unit = {},
     ): SbxCommandResult {
         val result = runStartupCommand(stage, command, timeoutMillis, workingDirectory)
-        if (result.exitCode != 0) throw SbxCommandFailure(stage, result.exitCode, result.output)
+        if (result.exitCode != 0) {
+            onFailure(result.output)
+            throw SbxCommandFailure(stage, result.exitCode, result.output)
+        }
         return result
     }
 
@@ -1676,7 +1908,7 @@ internal class SbxOpenCodeServerBackend(
     }
 
     private fun recordStartupOutput(startId: Long, line: String) {
-        val password = getAuthPassword()
+        val password = synchronized(lock) { serverPassword ?: browserAuth?.password }
         val safeLine = if (password.isNullOrBlank()) line else line.replace(password, "[redacted]")
         startupProgress.output(startId, safeLine)
         serverLogBuffer.append(safeLine, startId)
@@ -1709,12 +1941,14 @@ internal class SbxOpenCodeServerBackend(
         throw SbxCommandFailure("Start sandbox daemon", result.exitCode, result.output)
     }
 
-    private fun recordCommandFailure(error: SbxCommandFailure) {
-        val password = getServerPassword()
-        val output =
-            error.output.takeLast(8192).let {
-                if (password.isNullOrBlank()) it else it.replace(password, "[redacted]")
-            }
+    private fun redactCommandOutput(output: String): String {
+        val password = synchronized(lock) { serverPassword ?: browserAuth?.password }
+        val safe = if (password.isNullOrBlank()) output else output.replace(password, "[redacted]")
+        return safe.takeLast(8192)
+    }
+
+    private fun commandFailureDetails(error: SbxCommandFailure): String {
+        val output = redactCommandOutput(error.output)
         val hint =
             if (SbxCli.reportsLegacyKitFormat(output)) {
                 "Docker's OpenCode sandbox kit uses kit schemaVersion \"3\", and sbx cannot combine it with " +
@@ -1733,8 +1967,13 @@ internal class SbxOpenCodeServerBackend(
                     else -> null
                 }
             } else null
-        val details =
-            listOfNotNull(hint, error.message, output).filter { it.isNotBlank() }.joinToString("\n")
+        return listOfNotNull(hint, error.message, output)
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
+    }
+
+    private fun recordCommandFailure(error: SbxCommandFailure) {
+        val details = commandFailureDetails(error)
         synchronized(lock) {
             lastFailure = SbxFailureKind.COMMAND_FAILED
             lastFailureDetails = details
@@ -1743,27 +1982,62 @@ internal class SbxOpenCodeServerBackend(
         thisLogger().warn(details)
     }
 
-    /** A settings edit can invalidate a pending reset or conflict dialog. */
-    private fun sandboxSpecForChange(): SbxLaunchSpec {
-        val inspection = SbxLaunchSpec.inspect(canonicalDirectory)
-        if (inspection is SbxLaunchSpecInspection.Valid && inspection.spec.useSandbox)
-            return inspection.spec
+    /** The serial worker can outlive a runtime switch or an external edit to the project file. */
+    private fun sandboxSpecForChange(
+        project: Project?,
+        expected: SbxLaunchSpec? = null,
+    ): SbxLaunchSpec {
+        // Only automatic health recovery has no originating project.
+        val directory = if (project == null) canonicalDirectory else projectDirectory(project)
+        val current = SbxLaunchSpecSnapshot.read(directory)
+        val inspection = current?.inspection
+        val spec = current?.spec
         val problem =
-            if (inspection is SbxLaunchSpecInspection.Invalid)
-                "Invalid ${inspection.path}: ${inspection.reason}"
-            else "Docker Sandbox is no longer selected for this directory."
+            when {
+                current?.directory != canonicalDirectory ->
+                    "The OpenCode project directory changed."
+                inspection is SbxLaunchSpecInspection.Invalid ->
+                    "Invalid ${inspection.path}: ${inspection.reason}"
+                spec?.useSandbox != true ->
+                    "Docker Sandbox is no longer selected for this directory."
+                expected != null && spec != expected -> "The project sandbox settings changed."
+                else -> return spec
+            }
         throw SbxCommandFailure(
             "Check sandbox settings",
             -1,
-            "$problem\nNothing was removed. Review the runtime in Project Settings.",
+            "$problem\nReview the runtime in This Project and try again.",
             fromSbx = false,
         )
     }
 
+    private fun ownershipChanged(): Nothing =
+        throw SbxCommandFailure(
+            "Check sandbox ownership",
+            -1,
+            "The sandbox for this project changed. Review Docker Sandbox in This Project and try again.",
+            fromSbx = false,
+        )
+
+    private fun checkOwnership(expected: SbxSandboxRecord?) {
+        if (recordStore().recordFor(canonicalDirectory) != expected) ownershipChanged()
+    }
+
+    private fun updateOwnership(expected: SbxSandboxRecord?, replacement: SbxSandboxRecord?) {
+        if (!recordStore().replaceIfCurrent(canonicalDirectory, expected, replacement))
+            ownershipChanged()
+    }
+
     /** Check the replacement first. Keep the ownership record until removal succeeds. */
-    private fun prepareSandboxReset(startId: Long): Boolean {
-        if (!gateSandboxProvisioning(startId, sandboxSpecForChange())) return false
-        val record = recordStore().recordFor(canonicalDirectory) ?: return true
+    private fun prepareSandboxReset(
+        startId: Long,
+        project: Project,
+        target: SbxSandboxTarget,
+    ): Boolean {
+        val spec = target.spec
+        val record = target.record
+        checkTarget(project, target)
+        checkOwnership(record)
         val executable = sbxExecutable()
         val listed =
             parseSandboxList(
@@ -1773,6 +2047,9 @@ internal class SbxOpenCodeServerBackend(
                     30_000L,
                 ),
             )
+        if (!gateSandboxProvisioning(startId, spec, project)) return false
+        checkTarget(project, target)
+        checkOwnership(record)
         if (!isCurrentStart(startId)) return false
         val owned = SbxCli.findOwnedSandbox(listed, record)
         if (owned != null) {
@@ -1792,7 +2069,7 @@ internal class SbxOpenCodeServerBackend(
             fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
             return false
         }
-        recordStore().remove(canonicalDirectory)
+        updateOwnership(record, null)
         SbxCli.deleteLegacyGuestOpenCode(record.name)
         return true
     }
@@ -1843,20 +2120,26 @@ internal class SbxOpenCodeServerBackend(
         }
     }
 
-    private fun finishStart(startId: Long, success: Boolean) {
+    private fun finishStart(startId: Long, success: Boolean): Boolean {
         synchronized(lock) {
-            if (startId != startSequence) return
+            if (startId != startSequence) return false
             starting = false
             startupStage = null
             startupProgress.finish(startId)
             if (success) lastFailure = SbxFailureKind.NONE
             val callbacks = pendingStarts.toList().also { pendingStarts.clear() }
+            val target = serveConnection()
+            if (success) startPeriodicCheck() else cancelPeriodicCheck()
             setLifecycleState(
                 if (success) OpenCodeServerLifecycleState.RUNNING
                 else OpenCodeServerLifecycleState.FAILED,
             )
-            if (success) startPeriodicCheck() else cancelPeriodicCheck()
-            notifyOpenCodeStartCallbacks(callbacks, success)
+            notifyOpenCodeStartCallbacks(
+                callbacks,
+                success,
+                stillRunning = { target != null && isRunningServe(target) },
+            )
+            return true
         }
     }
 
@@ -1885,19 +2168,12 @@ internal class SbxOpenCodeServerBackend(
         future?.cancel(false)
     }
 
-    private fun checkServerHealth() {
-        val generation: Long
-        val url: String
+    private fun checkServerHealth(target: OpenCodeServerConnection? = getConnection()): Boolean {
+        if (target == null || !isRunningServe(target)) return false
+        if (checkServerResponding(target)) return true
         synchronized(lock) {
-            url = serverUrl ?: return
-            generation = serverGeneration
-            if (!allowHealthRestart || disposed) return
-        }
-        if (checkServerResponding(url)) return
-        thisLogger().warn("Sandbox OpenCode server is not responding, restarting serve")
-        synchronized(lock) {
-            if (starting || disposed || !allowHealthRestart) return
-            if (serverGeneration != generation || serverUrl != url) return
+            if (starting || disposed || !allowHealthRestart || !isRunningServe(target)) return false
+            thisLogger().warn("Sandbox OpenCode server is not responding, restarting serve")
             lastRecovery =
                 OpenCodeRecoveryNotice(
                     "sandbox serve was not responding",
@@ -1909,47 +2185,48 @@ internal class SbxOpenCodeServerBackend(
                 OpenCodeServerLifecycleState.RESTARTING,
             )
         }
+        return false
     }
 
-    private fun checkServerResponding(serverUrl: String): Boolean {
-        val password = getServerPassword() ?: return false
-        return OpenCodeServerProtocol.checkServerResponding(
-            serverUrl,
-            OpenCodeServerProtocol.buildBasicAuthHeader(password),
+    private fun checkServerResponding(target: OpenCodeServerConnection): Boolean =
+        OpenCodeServerProtocol.checkServerResponding(
+            target.url,
+            OpenCodeServerProtocol.buildBasicAuthHeader(target.password),
         )
-    }
 
-    private fun refreshServerConnection() {
-        val target = getConnection() ?: return
-        val resolved = OpenCodeServerProtocol.probeServerConnection(target)
-        synchronized(lock) {
-            if (target.sameProcess(getConnection())) {
-                serverVersion = resolved.version
-                wireProtocol = resolved.wireProtocol
-                location = resolved.location
-            }
-        }
+    private fun isRunningServe(target: OpenCodeServerConnection): Boolean =
+        target.sameProcess(getConnection())
+
+    override fun recoverLocation(target: OpenCodeServerConnection) {
+        if (target != getConnection()) return
+        val resolved = target.fetchMissingLocation() ?: return
+        synchronized(lock) { if (target == getConnection()) location = resolved }
     }
 
     /** Cleanup must finish even when it runs for a cancelled start. */
-    private fun stopOwnedServe(stopVm: Boolean): Boolean {
+    private fun stopOwnedServe(stopVm: Boolean, expected: SbxSandboxRecord? = null): Boolean {
         var ok = true
-        ProgressManager.getInstance().executeNonCancelableSection { ok = stopOwnedServeNow(stopVm) }
+        ProgressManager.getInstance().executeNonCancelableSection {
+            ok = stopOwnedServeNow(stopVm, expected)
+        }
         return ok
     }
 
-    private fun stopOwnedServeNow(stopVm: Boolean): Boolean {
+    private fun stopOwnedServeNow(stopVm: Boolean, expected: SbxSandboxRecord?): Boolean {
         cancelPeriodicCheck()
         val url: String?
         val password: String?
         val process: Process?
+        val sandboxId: String?
         val protocol: OpenCodeWireProtocol
         synchronized(lock) {
             url = serverUrl
             password = serverPassword
             process = serverProcess
+            sandboxId = serveSandboxId ?: expected?.sandboxId
             protocol = wireProtocol
             serverProcess = null
+            serveSandboxId = null
             serverUrl = null
             serverPassword = null
             serverVersion = null
@@ -1959,18 +2236,21 @@ internal class SbxOpenCodeServerBackend(
             serveDirectory = null
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
         }
-        if (!url.isNullOrBlank() && !password.isNullOrBlank()) {
-            OpenCodeServerProtocol.disposeServer(
-                url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
-                wireProtocol = protocol,
-            )
-        }
         var ok = true
         try {
+            val record = recordStore().recordFor(canonicalDirectory) ?: return true
+            // Only the local sbx exec handle is still ours if a different VM took its place.
+            if (record.sandboxId != sandboxId) return true
+            if (!url.isNullOrBlank() && !password.isNullOrBlank()) {
+                OpenCodeServerProtocol.disposeServer(
+                    url,
+                    OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                    wireProtocol = protocol,
+                )
+            }
             // exec auto-starts a stopped VM. A failed/dead launch must not boot it just to pkill.
             if (process?.isAlive != true && !stopVm) return true
-            val record = recordStore().recordFor(canonicalDirectory) ?: return true
+            if (!stopVm && expected != null) checkOwnership(expected)
             val executable = sbxExecutable()
             val listed =
                 requiredCommand(
@@ -1983,6 +2263,7 @@ internal class SbxOpenCodeServerBackend(
                     it.status == "running"
                 }
             if (owned == null) return true
+            checkOwnership(record)
             if (process?.isAlive == true) {
                 val killed =
                     commandRunner.run(
@@ -2000,6 +2281,7 @@ internal class SbxOpenCodeServerBackend(
             }
             if (stopVm) {
                 try {
+                    checkOwnership(record)
                     requiredCommand(
                         "Stop sandbox",
                         SbxCli.buildStopCommand(executable, owned.name),
@@ -2028,13 +2310,18 @@ internal class SbxOpenCodeServerBackend(
         }
     }
 
-    private fun setStartedProcess(startId: Long, process: Process, password: String): Boolean {
+    private fun setStartedProcess(
+        startId: Long,
+        process: Process,
+        password: String,
+        sandboxId: String,
+    ): Boolean {
         return synchronized(lock) {
             if (startId != startSequence) return@synchronized false
             serverProcess = process
+            serveSandboxId = sandboxId
             serverUrl = null
             serverPassword = password
-            rememberBrowserAuth(password = password)
             serverGeneration++
             // Interrupted-session recovery treats unfinished turns older than this as cut off;
             // it must be the launch of this serve, not the latest (possibly healthy) start request.
@@ -2053,19 +2340,22 @@ internal class SbxOpenCodeServerBackend(
                     true
                 }
             }
-        if (changed) {
-            updateGlobalEventStream(state)
-            try {
-                ApplicationManager.getApplication()
-                    .messageBus
-                    .syncPublisher(OpenCodeServerLifecycleListener.TOPIC)
-                    .stateChanged(state, backendId)
-            } catch (e: Exception) {
-                thisLogger()
-                    .warn(
-                        "Could not publish OpenCode sandbox lifecycle state ${state.name}: ${e.message}",
-                    )
-            }
+        if (changed) publishLifecycleState(state)
+    }
+
+    /** A verified live port change also needs a fresh reader and every panel on the new origin. */
+    private fun publishLifecycleState(state: OpenCodeServerLifecycleState) {
+        updateGlobalEventStream(state)
+        try {
+            ApplicationManager.getApplication()
+                .messageBus
+                .syncPublisher(OpenCodeServerLifecycleListener.TOPIC)
+                .stateChanged(state, backendId)
+        } catch (e: Exception) {
+            thisLogger()
+                .warn(
+                    "Could not publish OpenCode sandbox lifecycle state ${state.name}: ${e.message}",
+                )
         }
     }
 
@@ -2097,28 +2387,36 @@ internal class SbxOpenCodeServerBackend(
         return text.contains("No such file or directory", ignoreCase = true)
     }
 
-    private fun consumePendingBinaryUpgrade(startId: Long): PendingBinaryUpgrade? =
-        synchronized(lock) {
-            val pending =
-                pendingBinaryUpgrade?.takeIf { it.startId == startId } ?: return@synchronized null
-            pendingBinaryUpgrade = null
-            pending
-        }
-
     private fun runOpenCodeBinaryUpgrade(
         startId: Long,
-        pending: PendingBinaryUpgrade,
+        project: Project,
+        target: SbxSandboxTarget,
         indicator: ProgressIndicator?,
     ): Boolean {
         if (!isCurrentStart(startId)) return false
-        val version =
-            SbxLaunchSpec.load(canonicalDirectory)?.openCodeVersion ?: SbxOpenCodeVersion.V1
+        val executable = sbxExecutable()
+        val listed =
+            parseSandboxList(
+                requiredCommand(
+                    "List sandbox before upgrade",
+                    SbxCli.buildLsCommand(executable),
+                    30_000L,
+                ),
+            )
+        checkTarget(project, target)
+        checkOwnership(target.record)
+        if (!isCurrentStart(startId)) return false
+        val owned = SbxCli.findOwnedSandbox(listed, target.record)
+        if (owned == null) {
+            fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
+            return false
+        }
         val headline = "Upgrading OpenCode…"
         noteStartupStage(headline, UPGRADE_TIMEOUT_MILLIS)
         indicator?.text = headline
         val upgraded =
             commandRunner.run(
-                SbxCli.buildExecUpgradeCommand(sbxExecutable(), pending.sandboxName, version),
+                SbxCli.buildExecUpgradeCommand(executable, owned.name, target.spec.openCodeVersion),
                 emptyMap(),
                 UPGRADE_TIMEOUT_MILLIS,
                 null,
@@ -2149,12 +2447,6 @@ internal class SbxOpenCodeServerBackend(
                     quietBudgetMillis,
                 )
         }
-    }
-
-    /** Caller holds [lock]. Live URL/password may be nulled on stop; this snapshot must not. */
-    private fun rememberBrowserAuth(url: String? = null, password: String? = null) {
-        if (!url.isNullOrBlank()) authServerUrl = url
-        if (!password.isNullOrBlank()) authServerPassword = password
     }
 
     private fun isCurrentStart(startId: Long): Boolean =

@@ -1208,6 +1208,60 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun webProbesOnlyTheRequestedLoopbackTcpMappingForTheServePort() {
+        val project = directory("project")
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nhostPort: 49123\n",
+        )
+        runLauncher(
+            launcher(project),
+            project,
+            "--web",
+            serve = true,
+            portsJson =
+                """[
+                  {"host_ip":"0.0.0.0","host_port":49120,"sandbox_port":4096,"protocol":"tcp4"},
+                  {"host_ip":"127.0.0.1","host_port":49121,"sandbox_port":4096,"protocol":"udp4"},
+                  {"host_ip":"127.0.0.1","host_port":49122,"sandbox_port":8080,"protocol":"tcp4"},
+                  {"host_ip":"127.0.0.1","host_port":49124,"sandbox_port":4096,"protocol":"tcp4"},
+                  {"host_port":49125,"nested":{"host_ip":"127.0.0.1","sandbox_port":4096,"protocol":"tcp4"}},
+                  {"protocol":"tcp4","sandbox_port":4096,"host_port":49123,"host_ip":"127.0.0.1"}
+                ]""",
+        )
+        val log = temp.root.toPath().resolve("log")
+        assertEquals(
+            listOf("http://127.0.0.1:49123/global/health"),
+            Files.readAllLines(log.resolve("health-paths")),
+        )
+        assertFalse("A matching mapping already exists", Files.exists(log.resolve("port-changes")))
+    }
+
+    @Test
+    fun automaticWebHealthIgnoresUnrelatedMappings() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        runLauncher(
+            launcher(project),
+            project,
+            "--web",
+            serve = true,
+            portsJson =
+                """[
+                   {"host_port":49120,"host_ip":"127.0.0.1","protocol":"udp4","sandbox_port":4096},
+                   {"host_port":49121,"host_ip":"127.0.0.1","protocol":"tcp4","sandbox_port":8080},
+                   {"host_port":49122,"host_ip":"0.0.0.0","protocol":"tcp4","sandbox_port":4096},
+                   {"host_port":49124,"nested":{"host_ip":"127.0.0.1","sandbox_port":4096,"protocol":"tcp4"}},
+                   {"host_port":49123,"host_ip":"127.0.0.1","protocol":"tcp4","sandbox_port":4096}
+                ]""",
+        )
+        assertEquals(
+            listOf("http://127.0.0.1:49123/global/health"),
+            Files.readAllLines(temp.root.toPath().resolve("log/health-paths")),
+        )
+    }
+
+    @Test
     fun initDoesNotOverwriteExistingSpec() {
         val project = directory("existing spec project")
         val path = SbxLaunchSpec.projectSpecPath(project.toString())
@@ -1445,6 +1499,8 @@ class SbxLauncherTest {
         guestVersion: String = "",
         acpInput: String? = null,
         cliHealth: Boolean = false,
+        portsJson: String =
+            """[{"host_ip":"127.0.0.1","host_port":49123,"sandbox_port":4096,"protocol":"tcp4"}]""",
     ): List<String> {
         val bin = Files.createDirectories(temp.root.toPath().resolve("fake bin")).toRealPath()
         val log = Files.createDirectories(temp.root.toPath().resolve("log")).toRealPath()
@@ -1510,7 +1566,9 @@ class SbxLauncherTest {
                       done
                     fi
                     exit 37 ;;
-                  ports) printf '[{"host_port":49123}]\n' ;;
+                  ports)
+                    if [[ "${'$'}3" != --json ]]; then echo "${'$'}*" >> "${'$'}OCWP_TEST_LOG/port-changes"; fi
+                    printf '%s\n' "${'$'}OCWP_TEST_PORTS" ;;
                   version) printf '%s\n' "${'$'}OCWP_TEST_SBX_VERSION" ;;
                 esac
                 """
@@ -1579,6 +1637,7 @@ class SbxLauncherTest {
                                 "OCWP_TEST_GUEST_VERSION" to guestVersion,
                                 "OCWP_TEST_ACP" to (acpInput != null).toString(),
                                 "OCWP_TEST_CLI_HEALTH" to cliHealth.toString(),
+                                "OCWP_TEST_PORTS" to portsJson,
                                 "OCWP_TEST_LS" to
                                     (lsJson
                                         ?: if (owned) {

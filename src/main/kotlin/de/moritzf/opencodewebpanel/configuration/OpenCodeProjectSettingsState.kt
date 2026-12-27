@@ -21,6 +21,7 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
     var portMode: String = OpenCodePortMode.AUTO.name
     var fixedPort: Int = OpenCodeSettingsState.DEFAULT_FIXED_PORT
     var portImportedFromApplication: Boolean = false
+    private var legacyPortMode: OpenCodePortMode? = null
 
     override fun getState(): OpenCodeProjectSettingsState? {
         return if (hasShareableSettings()) this else null
@@ -28,7 +29,9 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
 
     private fun hasShareableSettings(): Boolean {
         return projectDirectoryModeValue() != OpenCodeProjectDirectoryMode.AUTO ||
-            portModeValue() != OpenCodePortMode.AUTO
+            portModeValue() != OpenCodePortMode.AUTO ||
+            // An explicit switch to Auto must survive the next legacy import, even for port 4096.
+            legacyPortMode == OpenCodePortMode.FIXED
     }
 
     override fun loadState(state: OpenCodeProjectSettingsState) {
@@ -38,6 +41,7 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
         portMode = OpenCodePortMode.fromStorageValue(state.portMode).name
         fixedPort = OpenCodeSettingsState.sanitizePort(state.fixedPort)
         portImportedFromApplication = state.portImportedFromApplication
+        legacyPortMode = null
     }
 
     fun projectDirectoryModeValue(): OpenCodeProjectDirectoryMode {
@@ -63,13 +67,15 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
 
     private fun importLegacyApplicationPortIfNeeded() {
         synchronized(this) {
+            if (legacyPortMode != null) return
+            val app = OpenCodeSettingsState.getInstance()
+            legacyPortMode = app.portModeValue()
             if (portImportedFromApplication) return
             if (
                 portModeValue() == OpenCodePortMode.AUTO &&
                     OpenCodeSettingsState.sanitizePort(fixedPort) ==
                         OpenCodeSettingsState.DEFAULT_FIXED_PORT
             ) {
-                val app = OpenCodeSettingsState.getInstance()
                 portMode = app.portMode
                 fixedPort = OpenCodeSettingsState.sanitizePort(app.fixedPort)
             }

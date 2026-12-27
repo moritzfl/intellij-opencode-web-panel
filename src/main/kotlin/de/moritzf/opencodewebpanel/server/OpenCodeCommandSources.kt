@@ -15,6 +15,14 @@ import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
 
+/** Match the CLI's spelling while binding approval and cached menus to the real config root. */
+internal data class OpenCodeCommandConfig(
+    val path: Path,
+    val resolved: Path = runCatching { path.toRealPath() }.getOrDefault(path),
+) {
+    fun isCurrent() = this == OpenCodeCommandConfig(path)
+}
+
 /**
  * OpenCode supplies the names and source order. The IDE only reads a named Markdown file under a
  * known root. A server path, particularly a guest path, is never itself a host read target.
@@ -24,7 +32,7 @@ internal data class OpenCodeCommandSources(
     val connection: OpenCodeServerConnection,
     val directory: Path,
     val sandboxWorkspace: Path? = null,
-    val globalConfig: Path? = null,
+    val globalConfig: OpenCodeCommandConfig? = null,
     private val shadowed: List<Path> = emptyList(),
 ) {
     /** Safe to retain in menu and settings snapshots. Never retain a client token there. */
@@ -34,20 +42,22 @@ internal data class OpenCodeCommandSources(
         val startedAt: Long,
         val directory: String?,
         val projectID: String?,
-    ) {
-        constructor(
-            backendId: String,
-            connection: OpenCodeServerConnection,
-        ) : this(
+        val sandboxWorkspace: Path?,
+        val globalConfig: OpenCodeCommandConfig?,
+        val shadowed: List<Path>,
+    )
+
+    val key =
+        Key(
             backendId,
             connection.generation,
             connection.startedAtMillis,
             connection.locationDirectory,
             connection.projectID,
+            sandboxWorkspace,
+            globalConfig,
+            shadowed,
         )
-    }
-
-    val key = Key(backendId, connection)
 
     private data class Root(val path: Path, val global: Boolean, val markdown: Boolean)
 
@@ -64,14 +74,9 @@ internal data class OpenCodeCommandSources(
                 val config = parent.resolve(".opencode")
                 put(serverPath(config), Root(config, false, true))
             }
-            globalConfig?.let { configured ->
-                // Global config may live under an alias such as /var on macOS. Match the CLI's
-                // spelling, and pin the review to the resolved root. Never resolve a supplied API
-                // path.
-                val real =
-                    if (sandboxWorkspace == null)
-                        runCatching { configured.toRealPath() }.getOrDefault(configured)
-                    else configured
+            globalConfig?.let { (configured, real) ->
+                // A host alias does not prove which directory was mounted in the guest.
+                if (sandboxWorkspace != null && configured != real) return@let
                 val global = Root(real, true, true)
                 put(serverPath(configured), global)
                 put(serverPath(real), global)
@@ -91,11 +96,16 @@ internal data class OpenCodeCommandSources(
         class Directory(val root: Root?) : Layer
     }
 
-    fun discover(only: Set<String>? = null): Map<String, OpenCodeCustomCommandPreview>? {
+    fun discover(
+        only: Set<String>? = null,
+        stillCurrent: () -> Boolean = { true },
+    ): Map<String, OpenCodeCustomCommandPreview>? {
         val registered = OpenCodeCommandApi.registered(connection) ?: return null
         val names = if (only == null) registered.keys else registered.keys.intersect(only)
         if (names.isEmpty()) return emptyMap()
         val layers = layers() ?: return null
+        // A mount or sharing change can arrive while either registry request is in flight.
+        if (!stillCurrent() || globalConfig?.isCurrent() == false) return null
         return buildMap {
             for (name in names) resolve(name, registered[name], layers)?.let {
                 put(name, it.preview())
@@ -103,10 +113,35 @@ internal data class OpenCodeCommandSources(
         }
     }
 
-    fun read(name: String): OpenCodeCustomCommand? {
+    fun read(name: String, stillCurrent: () -> Boolean = { true }): OpenCodeCustomCommand? {
         val registry = OpenCodeCommandApi.registered(connection) ?: return null
         if (name !in registry) return null
-        return prepareRegistered(name, registry[name])?.invoke()
+        val resolve = prepareRegistered(name, registry[name]) ?: return null
+        return if (stillCurrent()) resolve() else null
+    }
+
+    /** A menu or confirmation may still refer to a root the current workspace cannot read. */
+    fun rereadMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
+        if (!OpenCodeCustomCommandSource.validName(name)) return null
+        if (
+            globalConfig != null &&
+                origin.path.startsWith(globalConfig.resolved) &&
+                !globalConfig.isCurrent()
+        )
+            return null
+        if (shadowed.any { origin.path.startsWith(it) || origin.presentationPath.startsWith(it) })
+            return null
+        if (
+            roots.values.none { root ->
+                root.markdown &&
+                    root.global == origin.global &&
+                    OpenCodeCustomCommandSource.markdownFolders.any {
+                        root.path.resolve("$it/$name.md") == origin.path
+                    }
+            }
+        )
+            return null
+        return OpenCodeCustomCommandSource.readMarkdown(name, origin)
     }
 
     /**
@@ -114,7 +149,9 @@ internal data class OpenCodeCommandSources(
      */
     fun prepareRegistered(name: String, description: String?): (() -> OpenCodeCustomCommand?)? {
         val layers = layers() ?: return null
-        return { resolve(name, description, layers) }
+        return {
+            if (globalConfig?.isCurrent() == false) null else resolve(name, description, layers)
+        }
     }
 
     private fun layers(): List<Layer>? {
@@ -185,14 +222,11 @@ internal data class OpenCodeCommandSources(
                 is Layer.Directory -> {
                     // A higher-priority source we cannot inspect must never expose a lower one.
                     val root = layer.root ?: return null
-                    for (folder in listOf("commands", "command")) {
+                    for (folder in OpenCodeCustomCommandSource.markdownFolders) {
                         val file = root.path.resolve("$folder/$name.md")
                         if (shadowed.any(file::startsWith)) return null
                         if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) continue
-                        return OpenCodeCustomCommandSource.readMarkdown(
-                                name,
-                                OpenCodeCommandOrigin(file, root.global),
-                            )
+                        return rereadMarkdown(name, OpenCodeCommandOrigin(file, root.global))
                             ?.takeIf { matchesRegistration(it.source, description) }
                     }
                 }

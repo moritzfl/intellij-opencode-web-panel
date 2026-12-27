@@ -105,6 +105,7 @@ internal class OpenCodeCustomCommandSettings(
 
     private enum class Discovery {
         OFFLINE,
+        OFFLINE_FAILED,
         CONNECTED,
         UNSUPPORTED,
         FAILED,
@@ -263,18 +264,23 @@ internal class OpenCodeCustomCommandSettings(
                 { if (generation == revision) observedKey = liveKey },
                 ModalityState.any(),
             )
+            val offline = live == null && catalog.isOffline()
             val listed =
                 when {
                     !target.supported || directory == null || key == null -> emptyMap()
-                    live == null && !catalog.isOffline() -> null
-                    live == null ->
-                        OpenCodeCustomCommandSource.discover(directory).associateBy { it.name }
+                    offline ->
+                        OpenCodeCustomCommandSource.discover(directory) {
+                                revision == generation && !project.isDisposed
+                            }
+                            ?.associateBy { it.name }
+                    live == null -> null
                     live.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI -> emptyMap()
                     else -> catalog.refresh(live)
                 }
             val found = listed.orEmpty().filterValues { it.presentation.menus().isNotEmpty() }
             val mode =
                 when {
+                    listed == null && offline -> Discovery.OFFLINE_FAILED
                     listed == null -> Discovery.FAILED
                     live == null -> Discovery.OFFLINE
                     live.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI ->
@@ -384,15 +390,19 @@ internal class OpenCodeCustomCommandSettings(
                 discovery == Discovery.UNSUPPORTED -> "IDE commands require OpenCode 2.x."
                 discovery == Discovery.FAILED ->
                     "Could not load commands from OpenCode. Check the connection and refresh."
+                discovery == Discovery.OFFLINE_FAILED ->
+                    "Could not scan project commands. Check the command folders or connect to OpenCode 2.x."
                 previews.isEmpty() && discovery == Discovery.OFFLINE ->
-                    "No commands in .opencode/commands/. Connect to OpenCode 2.x for all project and global commands."
+                    "No commands available for offline review. Connect to OpenCode 2.x to check project and global commands."
                 previews.isEmpty() ->
                     "No reviewable commands. Add a project or global command and refresh."
                 else -> "$count of ${previews.size} approved for IDE menus"
             }
         status.show(
             when {
-                warning != null || discovery == Discovery.FAILED -> OpenCodeStatusDot.ATTENTION
+                warning != null ||
+                    discovery == Discovery.FAILED ||
+                    discovery == Discovery.OFFLINE_FAILED -> OpenCodeStatusDot.ATTENTION
                 count == 0 -> OpenCodeStatusDot.INACTIVE
                 else -> OpenCodeStatusDot.OK
             },
@@ -423,7 +433,10 @@ internal class OpenCodeCustomCommandSettings(
                             live?.key != expected -> null
                             live == null && !catalog.isOffline() -> null
                             live == null -> OpenCodeCustomCommandSource.read(directory, name)
-                            else -> live.read(name)?.takeIf { target.connected(directory) == live }
+                            else ->
+                                live
+                                    .read(name) { target.connected(directory) == live }
+                                    ?.takeIf { target.connected(directory) == live }
                         }
                     }
             app.invokeLater(
@@ -485,7 +498,9 @@ internal class OpenCodeCustomCommandSettings(
                         if (live?.key != expected) return@Runnable
                         if (live == null && !catalog.isOffline()) return@Runnable
                         val current =
-                            if (live != null) live.discover(approvals) ?: return@Runnable
+                            if (live != null)
+                                live.discover(approvals) { target.connected(directory) == live }
+                                    ?: return@Runnable
                             else
                                 approvals.associateWith {
                                     OpenCodeCustomCommandSource.read(directory, it)?.preview()

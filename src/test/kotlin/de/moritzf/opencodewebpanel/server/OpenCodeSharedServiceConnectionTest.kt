@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.server
 
+import com.google.gson.JsonPrimitive
 import com.intellij.mock.MockProject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.testFramework.ApplicationRule
@@ -9,6 +10,7 @@ import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.net.InetSocketAddress
 import java.nio.file.Files
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,11 +40,13 @@ class OpenCodeSharedServiceConnectionTest {
     private val pairs = AtomicInteger()
     private val locations = AtomicInteger()
     private val streams = AtomicInteger()
+    private val firstStream = CountDownLatch(1)
     private val probes = AtomicInteger()
     private val registrationProbes = AtomicInteger()
     @Volatile private var infoStatus = 200
     @Volatile private var reportedPid = owner
     @Volatile private var rejectClient = false
+    @Volatile private var onLocation: () -> Unit = {}
     private lateinit var connection: OpenCodeSharedServiceConnection
 
     @Before
@@ -79,10 +83,12 @@ class OpenCodeSharedServiceConnectionTest {
                     "/api/location" -> {
                         locations.incrementAndGet()
                         val directory = exchange.requestURI.query.substringAfter('=')
-                        """{"directory":"$directory","project":{"id":"fixture"}}"""
+                        onLocation()
+                        """{"directory":${JsonPrimitive(directory)},"project":{"id":"fixture"}}"""
                     }
                     "/api/event" -> {
                         streams.incrementAndGet()
+                        firstStream.countDown()
                         exchange.responseHeaders.add("Content-Type", "text/event-stream")
                         exchange.sendResponseHeaders(200, 0)
                         return@createContext
@@ -136,6 +142,121 @@ class OpenCodeSharedServiceConnectionTest {
     }
 
     @Test
+    fun disconnectDuringRunningPublicationDoesNotStartAnOrphanReader() {
+        infoStatus = 503
+        val backend = connect()
+        val disconnected = CountDownLatch(1)
+        ApplicationManager.getApplication()
+            .messageBus
+            .connect(disposable.disposable)
+            .subscribe(
+                OpenCodeServerLifecycleListener.TOPIC,
+                object : OpenCodeServerLifecycleListener {
+                    override fun stateChanged(
+                        state: OpenCodeServerLifecycleState,
+                        backendId: String,
+                    ) {
+                        if (
+                            backendId == backend.backendId &&
+                                state == OpenCodeServerLifecycleState.RUNNING
+                        ) {
+                            backend.stopServer(disconnected::countDown)
+                        }
+                    }
+                },
+            )
+        infoStatus = 200
+        assertTrue(disconnected.await(5, TimeUnit.SECONDS))
+        assertNull(backend.getConnection())
+        assertFalse("Reader opened after Disconnect", firstStream.await(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun disconnectInFirstSubscriberInvalidatesLaterSubscribers() {
+        infoStatus = 503
+        val backend = connect()
+        val project = MockProject(null, disposable.disposable)
+        val result = CompletableFuture<String>()
+        fun subscribe(onStarted: () -> Unit) {
+            connection.attach(
+                backend,
+                project,
+                OpenCodeStartCallback({ true }, onStarted) { result.complete("failed") },
+                reconnect = false,
+                start = null,
+            )
+        }
+        subscribe { backend.stopServer() }
+        subscribe { result.complete("started") }
+        infoStatus = 200
+        assertEquals("failed", result.get(5, TimeUnit.SECONDS))
+        assertNull(backend.getConnection())
+    }
+
+    @Test
+    fun disconnectBeforeEdtDeliveryCompletesThePendingPanelStart() {
+        infoStatus = 503
+        val backend = connect()
+        val result = CompletableFuture<String>()
+        ApplicationManager.getApplication().invokeAndWait {
+            connection.attach(
+                backend,
+                MockProject(null, disposable.disposable),
+                OpenCodeStartCallback(
+                    { true },
+                    { result.complete("started") },
+                    { result.complete("failed") },
+                ),
+                reconnect = false,
+                start = null,
+            )
+            infoStatus = 200
+            await("connected") { backend.getConnection() != null }
+            backend.stopServer()
+        }
+        ApplicationManager.getApplication().invokeAndWait {}
+        assertEquals("failed", result.getNow("no completion"))
+    }
+
+    @Test
+    fun aSandboxSelectionDuringPairingPreventsHostLocationLookup() {
+        val directory = temp.newFolder("repo").toPath().toRealPath().toString()
+        val path = writeStampedSpec(directory, "useSandbox: false")
+        infoStatus = 503
+        val host = connect()
+        val project = attach(directory)
+        await("service probe") { probes.get() > 0 }
+        path.editPreservingStamp(": false", ":  true")
+        infoStatus = 200
+        await("both projects resolved") {
+            host.getConnection() != null &&
+                project.getLifecycleState() != OpenCodeServerLifecycleState.STARTING
+        }
+        assertNull(project.getConnection())
+        assertTrue(project.startFailureMessage().orEmpty().contains("runtime"))
+        assertEquals(1, locations.get())
+        assertEquals(1, pairs.get())
+    }
+
+    @Test
+    fun aSandboxSelectionDuringLocationLookupDiscardsTheHostResponse() {
+        val directory = temp.newFolder("repo").toPath().toRealPath().toString()
+        val path = writeStampedSpec(directory, "useSandbox: false")
+        val host = connect()
+        await("host connection") { host.getConnection() != null }
+        onLocation = { path.editPreservingStamp(": false", ":  true") }
+        val project = attach(directory)
+        await("project refused") {
+            project.getLifecycleState() == OpenCodeServerLifecycleState.FAILED
+        }
+        assertNull(project.getConnection())
+        assertTrue(project.startFailureMessage().orEmpty().contains("runtime"))
+        assertEquals(2, locations.get())
+        assertEquals(1, pairs.get())
+        assertNotNull(host.getConnection())
+    }
+
+    @Test
     fun oneBusyServiceKeepsBothDocumentsAndOnlyResumesVerifiedCallbacksAfterRecovery() {
         val first = connect()
         val second = attach("/other")
@@ -174,12 +295,16 @@ class OpenCodeSharedServiceConnectionTest {
         val backend = connect()
         await("initial connection") { backend.getConnection() != null }
         val original = checkNotNull(backend.getConnection())
+        val auth = checkNotNull(backend.getBrowserAuth())
+        assertEquals(original.browserUrl, auth.url)
+        assertTrue(original.password == auth.password)
         infoStatus = 408
         val stale = AtomicInteger()
         backend.verifyServerNow { stale.incrementAndGet() }
         await("retry") { backend.state.retrying }
         backend.stopServer()
         assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
         infoStatus = 200
         val restarted = CountDownLatch(1)
         connection.attach(

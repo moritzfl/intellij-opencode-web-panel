@@ -13,6 +13,7 @@ internal fun assertStoppedBackend(
     assertNull(backend.getConnection())
     assertNull(backend.getServerUrl())
     assertNull(backend.getServerPassword())
-    assertEquals(authUrl, backend.getAuthServerUrl())
-    assertEquals(authPassword, backend.getAuthPassword())
+    val auth = backend.getBrowserAuth()
+    assertEquals(authUrl, auth?.url)
+    assertEquals(authPassword, auth?.password)
 }

@@ -5,7 +5,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionPrompt
 import java.nio.file.Path
 
 internal const val OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS = 50_000
-private const val MAX_STACK_TRACE_FRAMES = 80
+internal const val MAX_STACK_TRACE_FRAMES = 80
 internal const val MAX_STACK_TRACE_LINE_CHARS = 4_000
 private const val REDACTED_CREDENTIAL = "[REDACTED:known:f6db5f5c1e76]"
 
@@ -41,6 +41,12 @@ internal fun buildOpenCodeExplainStackTraceContext(
         )
     }
 
+    val aliases =
+        redactions
+            .filter { it.length >= 3 }
+            .flatMap(::rootVariants)
+            .distinct()
+            .sortedByDescending { it.length }
     val blocks = mutableListOf<List<String>>()
     var currentBlock: MutableList<String>? = null
     var currentFrames = 0
@@ -70,11 +76,10 @@ internal fun buildOpenCodeExplainStackTraceContext(
             if (currentBlock == null && firstSignificant) currentBlock = mutableListOf()
             val block = currentBlock
             if (block != null) {
-                val method = frame.groupValues[1].trim()
+                val method = frame.groupValues[1]
                 val location = normalizeFrameLocation(frame.groupValues[2]) ?: return invalidTrace()
-                if (method.isEmpty()) return invalidTrace()
                 block +=
-                    "    at ${sanitizeTraceText(method, redactions)}(${sanitizeTraceText(location, redactions)})"
+                    "    at ${sanitizeTraceText(method, aliases)}(${sanitizeTraceText(location, aliases)})"
                 currentFrames++
                 totalFrames++
                 if (totalFrames > MAX_STACK_TRACE_FRAMES) {
@@ -86,14 +91,14 @@ internal fun buildOpenCodeExplainStackTraceContext(
             firstSignificant = false
             continue
         }
-        if (trimmed.startsWith("at ") && trimmed.contains('(')) return invalidTrace()
+        if (looksLikeOpenCodeFrame(trimmed)) return invalidTrace()
         when {
             isNestedExceptionHeader(trimmed) -> {
                 val block = currentBlock
                 if (block != null && currentFrames > 0) {
-                    block += sanitizeTraceText(trimmed, redactions)
+                    block += sanitizeTraceText(trimmed, aliases)
                 } else if (firstSignificant) {
-                    currentBlock = mutableListOf(sanitizeTraceText(trimmed, redactions))
+                    currentBlock = mutableListOf(sanitizeTraceText(trimmed, aliases))
                 } else {
                     finishBlock()
                 }
@@ -104,7 +109,7 @@ internal fun buildOpenCodeExplainStackTraceContext(
             }
             isExceptionHeader(trimmed) -> {
                 finishBlock()
-                currentBlock = mutableListOf(sanitizeTraceText(trimmed, redactions))
+                currentBlock = mutableListOf(sanitizeTraceText(trimmed, aliases))
             }
             else -> finishBlock()
         }
@@ -165,6 +170,9 @@ internal fun isOpenCodeStackFrame(line: String): Boolean =
     line.length <= MAX_STACK_TRACE_LINE_CHARS &&
         STACK_FRAME.matchEntire(line)?.let { normalizeFrameLocation(it.groupValues[2]) } != null
 
+internal fun looksLikeOpenCodeFrame(trimmed: String): Boolean =
+    trimmed.startsWith("at") && trimmed.getOrNull(2)?.isWhitespace() == true && '(' in trimmed
+
 private fun normalizeFrameLocation(raw: String): String? {
     val location = raw.trim()
     if (location == "Native Method" || location == "Unknown Source") return location
@@ -194,7 +202,15 @@ private fun normalizeFrameLocation(raw: String): String? {
             normalized.split('/').any { it == ".." } -> normalized.substringAfterLast('/')
             else -> normalized.trim('/')
         }
-    return safeFile.takeIf { it.isNotEmpty() }?.let { it + (line?.let { ":$it" } ?: "") }
+    if (safeFile.isEmpty()) return null
+    if (line != null) return "$safeFile:$line"
+    // Without a line number, a .NET argument list or ordinary prose can look like a JVM frame.
+    // Keep recognizable source names, including the SourceFile marker used by obfuscators.
+    val name = safeFile.substringAfterLast('/')
+    return safeFile.takeIf {
+        name == "SourceFile" ||
+            name.substringAfterLast('.', "").lowercase() in JVM_SOURCE_EXTENSIONS
+    }
 }
 
 internal fun isExceptionHeader(line: String): Boolean =
@@ -204,25 +220,15 @@ private fun isNestedExceptionHeader(trimmed: String): Boolean =
     (trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:")) &&
         isExceptionHeader(trimmed.substringAfter(':').trimStart())
 
-internal fun isOpenCodeTraceContinuation(line: String): Boolean {
-    val trimmed = line.trim()
-    return isOpenCodeStackFrame(line) ||
-        ELIDED_FRAMES.matches(trimmed) ||
-        isNestedExceptionHeader(trimmed)
-}
+internal fun isOpenCodeTraceDetail(trimmed: String): Boolean =
+    ELIDED_FRAMES.matches(trimmed) || isNestedExceptionHeader(trimmed)
 
-private fun sanitizeTraceText(value: String, redactions: List<String>): String {
+private fun sanitizeTraceText(value: String, aliases: List<String>): String {
     val sanitized = openCodeSingleLineMetadata(value.trim())
     // Credential-like lines fail closed as a whole. This covers quoted spaces, escaped JSON, and
     // assignment formats that a value-only regular expression cannot safely parse.
     if (CREDENTIAL_ASSIGNMENT.containsMatchIn(sanitized)) return REDACTED_CREDENTIAL
     var result = sanitized
-    val aliases =
-        redactions
-            .filter { it.length >= 3 }
-            .flatMap(::rootVariants)
-            .distinct()
-            .sortedByDescending { it.length }
     for (alias in aliases) {
         result =
             if (isWindowsRoot(alias)) {
@@ -240,8 +246,17 @@ private fun rootVariants(root: String): Set<String> =
 private fun isWindowsRoot(path: String): Boolean =
     WINDOWS_DRIVE.containsMatchIn(path) || path.startsWith("\\\\") || path.startsWith("//")
 
-// Require a qualified JVM method, including module/class-loader prefixes and constructors.
-private val STACK_FRAME = Regex("""^\s*at\s+([^\s()]+[.][^\s().]+)\(([^()]*)\)(?:\s+.*)?$""")
+// StackTraceElement prints [loader/][module[@version]/]class.method. An unnamed module
+// after a loader leaves a double slash. Possessive repeats keep deep names off the JVM stack.
+private const val JVM_NAME = """[\p{L}\p{M}\p{N}_$-]++"""
+private const val JVM_QUALIFIED_NAME = """$JVM_NAME(?:\.$JVM_NAME)*+"""
+private const val JVM_MODULE = """$JVM_QUALIFIED_NAME(?:@[\w.+-]++)?"""
+private const val JVM_PREFIX = """(?:$JVM_QUALIFIED_NAME/(?:$JVM_MODULE)?/|$JVM_MODULE/)?"""
+private const val JVM_METHOD =
+    """(?:$JVM_NAME(?:/0x[\da-fA-F]++)?\.)++(?:$JVM_NAME|<init>|<clinit>)"""
+private val STACK_FRAME = Regex("""^\s*at\s+($JVM_PREFIX$JVM_METHOD)\(([^()]*)\)(?:\s+.*)?$""")
+private val JVM_SOURCE_EXTENSIONS =
+    setOf("java", "kt", "kts", "scala", "sc", "groovy", "gradle", "clj", "cljc", "jsp", "aj")
 private val FRAME_LINE = Regex("^(.*):([+-]?\\d+)$")
 private val WINDOWS_ABSOLUTE = Regex("^[A-Za-z]:/")
 private val WINDOWS_DRIVE = Regex("^[A-Za-z]:")

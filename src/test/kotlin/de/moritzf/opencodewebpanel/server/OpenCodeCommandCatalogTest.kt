@@ -98,31 +98,28 @@ class OpenCodeCommandCatalogTest {
                         }
                 } else third.countDown()
             }
-            val connection = server.connection
-            repeat(25) { assertTrue(catalog.forMenu(server.backendId, connection).isEmpty()) }
+            val key = server.sources().key
+            repeat(25) { assertTrue(catalog.forMenu(key).isEmpty()) }
             val complete = third.await(8, TimeUnit.SECONDS)
             assertTrue("No follow-up read after startup: ${server.requests}", complete)
             ApplicationManager.getApplication().invokeAndWait {
                 PlatformTestUtil.waitWithEventsDispatching(
                     "connected menu",
-                    {
-                        catalog.forMenu(server.backendId, connection)["review"]?.fingerprint ==
-                            command.fingerprint
-                    },
+                    { catalog.forMenu(key)["review"]?.fingerprint == command.fingerprint },
                     3,
                 )
             }
             assertEquals(3, calls.get())
             assertEquals(1, server.requests.count { it == "/api/config" })
-            assertTrue(catalog.forMenu("service:another", connection).isEmpty())
-            assertTrue(
-                catalog.forMenu(server.backendId, connection.copy(projectID = "another")).isEmpty(),
-            )
-            assertTrue(catalog.forMenu(server.backendId, connection.copy(generation = 2)).isEmpty())
+            assertTrue(catalog.forMenu(key.copy(backendId = "service:another")).isEmpty())
+            assertTrue(catalog.forMenu(key.copy(projectID = "another")).isEmpty())
+            assertTrue(catalog.forMenu(key.copy(generation = 2)).isEmpty())
+            assertTrue(catalog.forMenu(key.copy(shadowed = listOf(root))).isEmpty())
+            assertTrue(catalog.forMenu(key.copy(globalConfig = null)).isEmpty())
             OpenCodeCommandTestServer(other).use { second ->
                 val otherCatalog = second.catalog()
-                assertTrue(otherCatalog.forMenu(server.backendId, connection).isEmpty())
-                assertTrue(otherCatalog.forMenu(second.backendId, second.connection).isEmpty())
+                assertTrue(otherCatalog.forMenu(key).isEmpty())
+                assertTrue(otherCatalog.forMenu(second.sources().key).isEmpty())
                 assertTrue(second.requests.isEmpty())
             }
         }
@@ -158,11 +155,11 @@ class OpenCodeCommandCatalogTest {
                 server.registry = emptyMap()
                 assertEquals(emptySet<String>(), catalog.refresh(sources, setOf("review"))?.keys)
             }
-            assertTrue(catalog.forMenu(server.backendId, server.connection).isEmpty())
+            assertTrue(catalog.forMenu(sources.key).isEmpty())
             server.registry = mapOf("review" to null)
             assertEquals(setOf("review"), catalog.refresh(sources)?.keys)
             assertNull(blockedRefresh { Disposer.dispose(runtime) })
-            assertTrue(catalog.forMenu(server.backendId, server.connection).isEmpty())
+            assertTrue(catalog.forMenu(sources.key).isEmpty())
             server.requests.clear()
             assertNull(catalog.refresh(sources))
             assertNull(catalog.current())
@@ -206,9 +203,8 @@ class OpenCodeCommandCatalogTest {
                 PlatformTestUtil.waitWithEventsDispatching(
                     "refreshed command",
                     {
-                        catalog
-                            .forMenu(server.backendId, server.connection)["review"]
-                            ?.fingerprint == newFingerprint
+                        catalog.forMenu(server.sources().key)["review"]?.fingerprint ==
+                            newFingerprint
                     },
                     3,
                 )
@@ -226,7 +222,7 @@ class OpenCodeCommandCatalogTest {
             val original = server.connection
             val sources = checkNotNull(catalog.current())
             assertNotNull(catalog.refresh(sources))
-            assertFalse(catalog.forMenu(server.backendId, original).isEmpty())
+            assertFalse(catalog.forMenu(sources.key).isEmpty())
             val started = CountDownLatch(1)
             val resume = CountDownLatch(1)
             server.beforeGet = { path ->
@@ -239,20 +235,48 @@ class OpenCodeCommandCatalogTest {
             try {
                 assertTrue(started.await(5, TimeUnit.SECONDS))
                 catalog.warm(invalidate = true)
-                assertTrue(catalog.forMenu(server.backendId, original).isEmpty())
+                assertTrue(catalog.forMenu(sources.key).isEmpty())
             } finally {
                 resume.countDown()
             }
             assertNull(pending.get(5, TimeUnit.SECONDS))
-            assertTrue(catalog.forMenu(server.backendId, original).isEmpty())
+            assertTrue(catalog.forMenu(sources.key).isEmpty())
             server.beforeGet = { path ->
                 if (path == "/api/config") server.connection = original.copy(generation = 2)
             }
             assertNull(catalog.refresh(sources))
-            assertTrue(catalog.forMenu(server.backendId, original).isEmpty())
-            assertTrue(catalog.forMenu(server.backendId, server.connection).isEmpty())
+            assertTrue(catalog.forMenu(sources.key).isEmpty())
+            assertTrue(catalog.forMenu(server.sources().key).isEmpty())
             server.connection = original.copy(locationDirectory = root.parent.toString())
             assertNull(catalog.current())
+        }
+    }
+
+    @Test
+    fun revokingSandboxConfigSharingInvalidatesMenuAndDiscoveryEvenWithTheSameStamp() {
+        val root = temp.root.toPath().toRealPath()
+        val path = writeStampedSpec(root.toString(), "shareHostOpencodeConfig:  true")
+        OpenCodeCommandTestServer(root).use { server ->
+            server.backendId = "sbx:fixture"
+            server.connection =
+                server.connection.copy(sandboxSharedConfig = server.global.toString())
+            val shared = Files.createDirectories(server.global.resolve("commands"))
+            Files.writeString(shared.resolve("review.md"), "Shared")
+            server.config = JsonArray().apply { add(server.folder(server.global)) }
+            val catalog = server.catalog()
+            val before = checkNotNull(catalog.current())
+            fun menu() = catalog.forMenu(checkNotNull(catalog.current()).key).keys
+            assertEquals(setOf("review"), catalog.refresh(before)?.keys)
+            assertEquals(setOf("review"), menu())
+            server.requests.clear()
+            path.editPreservingStamp(":  true", ": false")
+            assertTrue(menu().isEmpty())
+            assertNull(catalog.refresh(before))
+            assertTrue(server.requests.isEmpty())
+            val after = checkNotNull(catalog.current())
+            assertNotEquals(before.key, after.key)
+            assertNull(after.globalConfig)
+            assertNull(after.read("review"))
         }
     }
 

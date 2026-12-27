@@ -14,6 +14,7 @@ import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.editor.SelectionModel
 import com.intellij.openapi.editor.VisualPosition
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
@@ -21,6 +22,7 @@ import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.testFramework.replaceService
+import com.intellij.ui.UiInterceptors
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
@@ -181,11 +183,52 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
         }
     }
 
+    fun testFindActionAndShortcutsUseTheFocusedEditorWhileFileMenusKeepTheirOwnTargets() {
+        withProjectFiles { file ->
+            val main = file("Main.kt", "fun main() = Unit")
+            val other = file("Other.kt", "fun example() = Unit")
+            val editorPlaces =
+                listOf(
+                    ActionPlaces.EDITOR_POPUP,
+                    ActionPlaces.ACTION_SEARCH,
+                    ActionPlaces.KEYBOARD_SHORTCUT,
+                )
+            fun offered(editor: Editor, file: VirtualFile, place: String): Boolean {
+                val e = event(addFile, editor, file, place)
+                addFile.update(e)
+                return e.presentation.isEnabledAndVisible
+            }
+            withEditor(main) { editor ->
+                for (place in editorPlaces) {
+                    assertFalse(place, offered(editor, main, place))
+                }
+                for (place in
+                    listOf(ActionPlaces.EDITOR_TAB_POPUP, ActionPlaces.PROJECT_VIEW_POPUP)) {
+                    assertTrue(place, offered(editor, other, place))
+                }
+                editor.selectionModel.removeSelection()
+                for (place in editorPlaces) {
+                    assertTrue(place, offered(editor, main, place))
+                    assertFalse(place, offered(editor, other, place))
+                }
+            }
+            for (kind in listOf(EditorKind.DIFF, EditorKind.PREVIEW, EditorKind.CONSOLE)) {
+                withEditor(main, kind) { editor ->
+                    editor.selectionModel.removeSelection()
+                    for (place in editorPlaces) assertFalse(place, offered(editor, main, place))
+                }
+            }
+        }
+    }
+
     fun testProjectViewRequiresCompleteBoundedFileSelections() {
         withProjectFiles { file ->
             val first = file("First.kt", "one")
             val second = file("Second.kt", "two")
-            fun offered(files: Array<VirtualFile>): Boolean {
+            fun offered(
+                files: Array<VirtualFile>,
+                place: String = ActionPlaces.PROJECT_VIEW_POPUP,
+            ): Boolean {
                 val context =
                     SimpleDataContext.builder()
                         .add(CommonDataKeys.PROJECT, project)
@@ -196,7 +239,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                         addFile,
                         context,
                         null,
-                        ActionPlaces.PROJECT_VIEW_POPUP,
+                        place,
                         ActionUiKind.NONE,
                         null,
                     )
@@ -204,6 +247,9 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                 return e.presentation.isVisible
             }
             assertTrue(offered(arrayOf(first, second)))
+            assertTrue(offered(arrayOf(first, second), ActionPlaces.KEYBOARD_SHORTCUT))
+            assertTrue(offered(arrayOf(first, second), ActionPlaces.ACTION_SEARCH))
+            assertFalse(offered(arrayOf(first), ActionPlaces.EDITOR_POPUP))
             assertFalse(offered(arrayOf(first, second.parent)))
             assertFalse(offered(Array(OpenCodeFileDropHandler.MAX_DROPPED_PAYLOADS + 1) { first }))
         }
@@ -225,18 +271,26 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             try {
                 withEditor(first) { editor ->
                     editor.selectionModel.setSelection(4, 8)
+                    addFile.actionPerformed(
+                        event(addFile, editor, first, ActionPlaces.ACTION_SEARCH),
+                    )
                     addSelection.actionPerformed(event(addSelection, editor, first))
+                    addFile.actionPerformed(
+                        event(addFile, editor, other, ActionPlaces.EDITOR_TAB_POPUP),
+                    )
                     editor.selectionModel.removeSelection()
                     addFile.actionPerformed(event(addFile, editor, other))
-                    addFile.actionPerformed(event(addFile, editor, first))
+                    addFile.actionPerformed(
+                        event(addFile, editor, first, ActionPlaces.KEYBOARD_SHORTCUT),
+                    )
                 }
                 PlatformTestUtil.waitWithEventsDispatching(
                     "Draft references were not added",
-                    { delivered.size >= 2 },
+                    { delivered.size >= 3 },
                     5,
                 )
                 assertEquals(
-                    listOf("First.kt lines 2:\n```kt\ntwo\n```", "file:First.kt"),
+                    listOf("First.kt lines 2:\n```kt\ntwo\n```", "file:Other.kt", "file:First.kt"),
                     delivered,
                 )
             } finally {
@@ -788,6 +842,116 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
         }
     }
 
+    fun testLargeCommandMenuOpensASearchableChooserForTheCapturedSelectionOnly() {
+        withProjectFiles { file ->
+            val markdown = file("README.md", "Selected documentation")
+            val root = markdown.parent.toNioPath()
+            val commands = Files.createDirectories(root.resolve(".opencode/commands/team"))
+            val names = (1..12).map { "team/review${it.toString().padStart(2, '0')}" }
+            val all = names + listOf("team/tools", "team/history")
+            val server = OpenCodeCommandTestServer(root)
+            Disposer.register(testRootDisposable) { server.close() }
+            server.registry = all.associateWith { null }
+            val runtime = server.runtime(project)
+            project.replaceService(OpenCodeProjectRuntime::class.java, runtime, testRootDisposable)
+            val store = OpenCodeCustomCommandApprovalStore()
+            ApplicationManager.getApplication()
+                .replaceService(
+                    OpenCodeCustomCommandApprovalStore::class.java,
+                    store,
+                    testRootDisposable,
+                )
+            for (name in all) {
+                val local = name.substringAfter('/')
+                Files.writeString(commands.resolve("$local.md"), "Review $name")
+                val context =
+                    when (name) {
+                        "team/tools" -> "tools"
+                        "team/history" -> "vcs-history"
+                        names.first() -> "editor"
+                        else -> "editor-markdown"
+                    }
+                Files.writeString(
+                    commands.resolve("$local.ocwp.json"),
+                    """{"contexts":["$context"]}""",
+                )
+                store.approve(
+                    OpenCodeCustomCommandSource.read(root.toString(), name)!!.approval(
+                        root.toString(),
+                    )!!,
+                )
+            }
+            assertEquals(all.size, runtime.commands.refresh(server.sources())?.size)
+            val discoveryRequests = server.requests.toList()
+            val group = OpenCodeContextCustomCommandActionGroup()
+            val target = OpenCodePromptTargetSnapshot(1, "native", server.connection, "ses_menu", 1)
+            val service = OpenCodeDirectPromptService.getInstance(project)
+            var displayed = target
+            service.setTargetProvider { displayed }
+            val requests = mutableListOf<OpenCodeCustomCommandRequest>()
+            service.setCustomCommandHandler { requests.add(it) }
+            val chat = OpenCodeChatInputService.getInstance(project)
+            chat.setActivator {}
+            try {
+                withEditor(markdown) { editor ->
+                    val children = group.getChildren(event(group, editor, markdown))
+                    assertEquals(
+                        names.take(8).map { "/$it…" } + "All Commands…",
+                        children.map { it.templateText },
+                    )
+                    val chooser = children.last()
+                    assertTrue(shown(chooser, editor))
+                    displayed = target.copy(sessionID = "ses_other")
+                    assertFalse(shown(chooser, editor))
+                    displayed = target
+                    assertEquals(discoveryRequests, server.requests.toList())
+                    // The chooser must refresh even commands outside the eight shortcuts.
+                    Files.writeString(
+                        commands.resolve("review09.md"),
+                        "Changed after the popup opened",
+                    )
+                    Files.writeString(commands.resolve("review10.ocwp.json"), """{"hidden":true}""")
+                    editor.selectionModel.removeSelection()
+                    UiInterceptors.register(
+                        object :
+                            UiInterceptors.UiInterceptor<OpenCodeRunCustomCommandDialog>(
+                                OpenCodeRunCustomCommandDialog::class.java,
+                            ) {
+                            override fun doIntercept(dialog: OpenCodeRunCustomCommandDialog) {
+                                val combo =
+                                    dialog.preferredFocusedComponent as javax.swing.JComboBox<*>
+                                val expected = names.take(8) + names.takeLast(2)
+                                assertEquals(
+                                    expected.map { "/$it" },
+                                    (0 until combo.itemCount).map { combo.getItemAt(it) },
+                                )
+                                assertEquals("Selected documentation", dialog.arguments())
+                                combo.selectedIndex = combo.itemCount - 1
+                                dialog.close(DialogWrapper.OK_EXIT_CODE)
+                            }
+                        },
+                    )
+                    chooser.actionPerformed(event(chooser, editor, markdown))
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Waiting for command selection",
+                        { requests.isNotEmpty() },
+                        5,
+                    )
+                }
+                val request = requests.single()
+                assertEquals(target, request.target)
+                assertEquals(names.last(), request.commandName)
+                assertEquals("editor-markdown", request.command.context)
+                assertEquals("file:README.md", request.file?.reference)
+                assertEquals("Selected documentation", request.arguments)
+            } finally {
+                service.setTargetProvider(null)
+                service.setCustomCommandHandler(null)
+                chat.setActivator(null)
+            }
+        }
+    }
+
     fun testOnlyRealJvmTracesEnableAnalysisInConsoles() {
         withProjectFiles {
             connectedConversation()
@@ -804,6 +968,8 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                 "Build failed",
                 "at point (A)",
                 "at a.b(src.js:22:3)",
+                "at example.Main.Run(String input)",
+                "System.InvalidOperationException: failure\n   at App.Main.Run(String[] args) in C:\\src\\App.cs:line 7",
                 "java.lang.IllegalStateException: header only",
             )) {
             val editor =

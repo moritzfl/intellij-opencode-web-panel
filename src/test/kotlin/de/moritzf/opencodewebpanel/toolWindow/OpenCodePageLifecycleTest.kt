@@ -14,6 +14,53 @@ class OpenCodePageLifecycleTest {
     private val page = OpenCodePageLifecycle { now }
 
     @Test
+    fun registrationRetriesBelongToOneLoadedDocumentAndServer() {
+        val server =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+            )
+        val document = page.documentStarted()
+        assertNull(page.beginLocationCheck(document, server))
+        page.visible()
+        assertNull(page.beginLocationCheck(document, server.copy(locationDirectory = "/project")))
+        assertNull(
+            page.beginLocationCheck(
+                document,
+                server.copy(wireProtocol = OpenCodeWireProtocol.V1_18),
+            ),
+        )
+        val original = checkNotNull(page.beginLocationCheck(document, server))
+        assertTrue(page.checkingLocation(server))
+        page.addressChanged()
+        assertNull(page.beginLocationCheck(document, server))
+        assertTrue(page.finishLocationCheck(original))
+        assertFalse(page.checkingLocation(server))
+        val retry = checkNotNull(page.beginLocationCheck(document, server))
+        assertFalse(page.finishLocationCheck(original))
+        assertTrue(page.checkingLocation(server))
+        val restarted = server.copy(generation = 2)
+        assertFalse(page.checkingLocation(restarted))
+        val replacement = checkNotNull(page.beginLocationCheck(document, restarted))
+        assertFalse(page.finishLocationCheck(retry))
+        assertTrue(page.checkingLocation(restarted))
+        val reloaded = page.documentStarted()
+        assertFalse(page.checkingLocation(restarted))
+        page.visible()
+        assertNull(page.beginLocationCheck(document, restarted))
+        val latest = checkNotNull(page.beginLocationCheck(reloaded, restarted))
+        assertFalse(page.finishLocationCheck(replacement))
+        assertTrue(page.checkingLocation(restarted))
+        page.reset()
+        assertFalse(page.finishLocationCheck(latest))
+        assertFalse(page.checkingLocation(restarted))
+    }
+
+    @Test
     fun onlyBareRuneSessionNormalizationPreservesPromptTargets() {
         val origin = "http://ocwp-test.localhost:4096"
         val connection =

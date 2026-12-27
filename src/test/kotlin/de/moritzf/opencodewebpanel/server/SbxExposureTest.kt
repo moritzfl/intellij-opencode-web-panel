@@ -54,6 +54,48 @@ class SbxExposureTest {
     }
 
     @Test
+    fun retargetingAnAliasChangesTheGrantEvenWithAnUnchangedMountList() {
+        val project = temp.newFolder("project").toPath().toRealPath()
+        val inside = Files.createDirectory(project.resolve("inside"))
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val second = temp.newFolder("second").toPath().toRealPath()
+        val alias = project.resolve("link")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, inside) }.isSuccess,
+        )
+        val spec =
+            base(project.toString()).copy(extraMounts = listOf(SbxExtraMount("./link", "/work")))
+        fun exposure() = SbxExposure.of(spec, project.toString())
+        try {
+            assertTrue(exposure().isEmpty)
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, first)
+            val granted = exposure()
+            assertTrue(granted.items.single().contains(SbxCli.posixPath(first.toString())))
+            val nested = spec.copy(extraMounts = listOf(SbxExtraMount("./link/optional", "/work")))
+            assertTrue(
+                SbxExposure.of(nested, project.toString())
+                    .items
+                    .single()
+                    .contains(SbxCli.posixPath(first.resolve("optional").toString())),
+            )
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, second)
+            assertNotEquals(granted.fingerprint, exposure().fingerprint)
+            val shared = spec.copy(extraMounts = emptyList(), shareHostOpencodeConfig = true)
+            fun configGrant() = SbxExposure.of(shared, project.toString(), hostConfigDir = alias)
+            val before = configGrant()
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, first)
+            assertNotEquals(before.fingerprint, configGrant().fingerprint)
+            Files.delete(first)
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { exposure() }
+        } finally {
+            Files.deleteIfExists(alias)
+        }
+    }
+
+    @Test
     fun editingALocalKitChangesTheFingerprint() {
         val project = temp.newFolder("project").toPath().toRealPath()
         val kit = Files.createDirectories(project.resolve("kit"))

@@ -91,7 +91,7 @@ class OpenCodeCustomCommandTrustTest {
         Files.writeString(commands.resolve("blank.md"), " \n")
         Files.write(commands.resolve("binary.md"), byteArrayOf(0xc3.toByte(), 0x28))
 
-        val found = OpenCodeCustomCommandSource.discover(root.toString())
+        val found = OpenCodeCustomCommandSource.discover(root.toString())!!
 
         assertEquals(listOf("safe"), found.map { it.name })
         assertEquals(64, found.single().fingerprint.length)
@@ -107,7 +107,54 @@ class OpenCodeCustomCommandTrustTest {
         val linkedRoot = temp.newFolder("linked-root").toPath().toRealPath()
         Files.createDirectories(linkedRoot.resolve(".opencode"))
         Files.createSymbolicLink(linkedRoot.resolve(".opencode/commands"), external)
-        assertTrue(OpenCodeCustomCommandSource.discover(linkedRoot.toString()).isEmpty())
+        assertTrue(OpenCodeCustomCommandSource.discover(linkedRoot.toString())!!.isEmpty())
+    }
+
+    @Test
+    fun offlineDiscoveryFollowsNestedCommandNamesAndPrefersThePluralDirectory() {
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands/team"))
+        val legacy = Files.createDirectories(root.resolve(".opencode/command/team"))
+        val preferred = Files.writeString(commands.resolve("review.md"), "Preferred")
+        val fallback = Files.writeString(legacy.resolve("review.md"), "Legacy")
+        Files.writeString(legacy.resolve("audit.md"), "Audit changes")
+        Files.writeString(legacy.resolve("audit.ocwp.json"), """{"contexts":["tools"]}""")
+        Files.writeString(commands.resolve(".private.md"), "Hidden name")
+        Files.writeString(commands.resolve("notes.txt"), "Other file")
+        val outside = temp.newFolder("outside").toPath()
+        Files.writeString(outside.resolve("other.md"), "External")
+        Files.createSymbolicLink(commands.resolve("linked"), outside)
+        fun discover() =
+            OpenCodeCustomCommandSource.discover(root.toString())!!.associateBy { it.name }
+        fun review() = OpenCodeCustomCommandSource.read(root.toString(), "team/review")
+
+        val found = discover()
+        assertEquals(listOf("team/audit", "team/review"), found.keys.toList())
+        assertEquals(setOf("tools"), found.getValue("team/audit").presentation.contexts)
+        assertEquals(preferred, found.getValue("team/review").origin.path)
+        assertEquals(review()!!.preview(), found["team/review"])
+        Files.writeString(preferred, " ")
+        assertNull(review())
+        assertFalse("team/review" in discover())
+        Files.delete(preferred)
+        Files.createSymbolicLink(preferred, fallback)
+        assertNull(review())
+        assertFalse("team/review" in discover())
+        Files.delete(preferred)
+        assertEquals(fallback, review()!!.sourcePath)
+        assertEquals(review()!!.preview(), discover()["team/review"])
+    }
+
+    @Test
+    fun offlineDiscoveryDiscardsAnIncompleteScan() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("one.md"), "First")
+        Files.writeString(commands.resolve("two.md"), "Second")
+        var checks = 0
+        assertNull(OpenCodeCustomCommandSource.discover(root.toString()) { ++checks < 3 })
+        assertEquals(3, checks)
+        assertEquals(2, OpenCodeCustomCommandSource.discover(root.toString())!!.size)
     }
 
     @Test
@@ -123,7 +170,7 @@ class OpenCodeCustomCommandTrustTest {
         Files.writeString(commands.resolve("hidden.md"), "Hidden $1")
         Files.writeString(commands.resolve("hidden.ocwp.json"), """{"hidden":true}""")
 
-        val found = OpenCodeCustomCommandSource.discover(root.toString()).associateBy { it.name }
+        val found = OpenCodeCustomCommandSource.discover(root.toString())!!.associateBy { it.name }
         assertTrue(
             found
                 .getValue("everywhere")
@@ -194,7 +241,7 @@ class OpenCodeCustomCommandTrustTest {
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))
         Files.writeString(commands.resolve("safe.md"), "SAFE SOURCE")
         val command = OpenCodeCustomCommandSource.read(root.toString(), "safe")!!
-        val preview = OpenCodeCustomCommandSource.discover(root.toString()).single()
+        val preview = OpenCodeCustomCommandSource.discover(root.toString())!!.single()
 
         assertEquals(command.preview(), preview)
         assertEquals("safe", preview.name)

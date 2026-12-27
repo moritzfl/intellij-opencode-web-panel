@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 
 /**
@@ -55,6 +56,35 @@ internal class OpenCodePageLifecycle(
 
     private var lastPromptRoute: OpenCodeServerProtocol.PromptRoute? = null
 
+    // A Location is shared by every route in the document. A reload or a new serve on the same
+    // port must not inherit the previous check, even if its HTTP response is still pending.
+    class LocationCheck(val generation: Long, val url: String)
+
+    private var locationCheck: LocationCheck? = null
+
+    @Synchronized
+    fun checkingLocation(target: OpenCodeServerConnection): Boolean =
+        locationCheck?.let { it.generation == target.generation && it.url == target.url } == true
+
+    @Synchronized
+    fun beginLocationCheck(revision: Long, target: OpenCodeServerConnection): LocationCheck? {
+        if (
+            !loadSucceeded ||
+                revision != documentRevision ||
+                !target.needsLocation ||
+                checkingLocation(target)
+        )
+            return null
+        return LocationCheck(target.generation, target.url).also { locationCheck = it }
+    }
+
+    @Synchronized
+    fun finishLocationCheck(check: LocationCheck): Boolean {
+        if (locationCheck !== check) return false
+        locationCheck = null
+        return loadSucceeded
+    }
+
     // Rune can finish its initial history read before it subscribes to new messages. The JVM's
     // own event reader cannot tell us whether this particular browser will receive a fast reply.
     @Volatile private var browserEvents: EventSubscription? = null
@@ -102,6 +132,7 @@ internal class OpenCodePageLifecycle(
 
     @Synchronized
     fun documentStarted(): Long {
+        locationCheck = null
         browserEvents = null
         documentRevision++
         addressChanged()

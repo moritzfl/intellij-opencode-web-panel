@@ -24,6 +24,7 @@ import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionPrompt
 import java.awt.Cursor
 import java.awt.Graphics
 import java.awt.Rectangle
@@ -58,6 +59,7 @@ private class ConsoleTraceLinks(private val editor: Editor) :
     DocumentListener, EditorMouseListener, EditorMouseMotionListener, Disposable {
     private val document = editor.document
     private var nextOffset = 0
+    private var headTrimmed = false
     private var scheduled = false
     private var hovered: Inlay<*>? = null
     private var available = false
@@ -74,6 +76,7 @@ private class ConsoleTraceLinks(private val editor: Editor) :
         // The console trims old output at the front when its cyclic buffer fills.
         nextOffset =
             if (event.offset == 0 && event.newLength == 0) {
+                headTrimmed = true
                 (nextOffset - event.oldLength).coerceAtLeast(0)
             } else {
                 minOf(nextOffset, event.offset)
@@ -96,37 +99,39 @@ private class ConsoleTraceLinks(private val editor: Editor) :
         if (hovered?.isValid == false) hover(null)
         if (document.textLength == 0) {
             nextOffset = 0
+            headTrimmed = false
+            clearLinks()
             return
         }
-        // Revisit the preceding header when a frame arrives in a later flush. Yield between
-        // batches on large pastes. Only inspect the first frame; read the trace on explicit click.
-        val first =
-            (document.getLineNumber(nextOffset.coerceAtMost(document.textLength)) - 1)
-                .coerceAtLeast(0)
-        val last = minOf(first + 255, document.lineCount - 1)
+        // A later flush can complete a frame or push an existing trace past the limit. Revisit
+        // only that exception and advance by a full batch even for a long run of continuations.
+        val changed = document.getLineNumber(nextOffset.coerceAtMost(document.textLength))
+        val first = document.affectedTraceStart(changed)
+        val last = minOf(changed + 255, document.lineCount - 1)
+        // A cyclic buffer can cut through a header while leaving its end-of-line inlay alive.
+        if (headTrimmed && first > 0) refreshLinks(0, 0)
+        headTrimmed = false
+        refreshLinks(first, last)
+        nextOffset = document.getLineEndOffset(last)
+        if (nextOffset < document.textLength) schedule()
+    }
+
+    private fun refreshLinks(first: Int, last: Int) {
         val model = editor.inlayModel
         val start = document.getLineStartOffset(first)
         val end = document.getLineEndOffset(last)
+        val headers = mutableSetOf<Int>()
+        for (line in first..last) {
+            if (document.traceEnd(line) != null) headers += document.getLineEndOffset(line)
+        }
         for (inlay in
             model.getAfterLineEndElementsInRange(start, end, OpenCodeTraceLink::class.java)) {
-            val line = document.getLineNumber(inlay.offset)
-            if (inlay.offset != document.getLineEndOffset(line) || !document.startsTrace(line)) {
+            if (!headers.remove(inlay.offset)) {
+                if (inlay === hovered) hover(null)
                 Disposer.dispose(inlay)
             }
         }
-        for (line in first..last) {
-            if (!document.startsTrace(line)) continue
-            val offset = document.getLineEndOffset(line)
-            if (
-                model
-                    .getAfterLineEndElementsInRange(offset, offset, OpenCodeTraceLink::class.java)
-                    .isEmpty()
-            ) {
-                model.addAfterLineEndElement(offset, true, OpenCodeTraceLink())
-            }
-        }
-        nextOffset = end
-        if (end < document.textLength) schedule()
+        for (offset in headers) model.addAfterLineEndElement(offset, true, OpenCodeTraceLink())
     }
 
     override fun mouseClicked(event: EditorMouseEvent) {
@@ -202,6 +207,21 @@ private fun Document.boundedLine(line: Int): String? {
     return getText(TextRange(start, end))
 }
 
+private fun Document.affectedTraceStart(changed: Int): Int {
+    val earliest = getLineStartOffset(changed) - OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS - 1
+    var frames = 0
+    for (line in changed - 1 downTo 0) {
+        if (getLineStartOffset(line) < earliest) break
+        val text = boundedLine(line) ?: break
+        if (isOpenCodeStackFrame(text)) {
+            if (++frames > MAX_STACK_TRACE_FRAMES) break
+        } else if (!isOpenCodeTraceDetail(text.trim())) {
+            return if (isExceptionHeader(text.trim())) line else changed
+        }
+    }
+    return changed
+}
+
 private fun Document.startsTrace(line: Int): Boolean {
     if (line + 1 >= lineCount) return false
     // Avoid allocating a string and running a regular expression for ordinary console output.
@@ -213,17 +233,25 @@ private fun Document.startsTrace(line: Int): Boolean {
     while (i < end && chars[i].isWhitespace()) i++
     if (i + 2 >= end || chars[i] != 'a' || chars[i + 1] != 't' || !chars[i + 2].isWhitespace())
         return false
-    if (!isOpenCodeStackFrame(getText(TextRange(start, end)))) return false
-    return boundedLine(line)?.trim()?.let(::isExceptionHeader) == true
+    if (boundedLine(line)?.trim()?.let(::isExceptionHeader) != true) return false
+    return isOpenCodeStackFrame(getText(TextRange(start, end)))
 }
 
 /** Read one contiguous exception, never another thread's trace or an existing selection. */
 internal fun Document.openCodeTraceAt(headerEnd: Int): String? {
     if (headerEnd !in 1 until textLength) return null
     val header = getLineNumber(headerEnd)
-    if (headerEnd != getLineEndOffset(header) || !startsTrace(header)) return null
+    if (headerEnd != getLineEndOffset(header)) return null
+    val end = traceEnd(header) ?: return null
+    return getText(TextRange(getLineStartOffset(header), end))
+}
+
+/** Use the same bounds for visibility and activation. */
+private fun Document.traceEnd(header: Int): Int? {
+    if (!startsTrace(header)) return null
     val start = getLineStartOffset(header)
     var end = getLineEndOffset(header + 1)
+    var frames = 1
     for (line in header + 2 until lineCount) {
         val text = boundedLine(line)
         if (text == null) {
@@ -235,14 +263,25 @@ internal fun Document.openCodeTraceAt(headerEnd: Int): String? {
             if (prefix.isEmpty() || TRACE_PREFIX.containsMatchIn(prefix)) return null
             break
         }
-        if (!isOpenCodeTraceContinuation(text)) {
-            if (text.trimStart().startsWith("at ") && text.contains('(')) return null
+        if (isOpenCodeStackFrame(text)) {
+            if (++frames > MAX_STACK_TRACE_FRAMES) return null
+        } else if (!isOpenCodeTraceDetail(text.trim())) {
+            if (looksLikeOpenCodeFrame(text.trimStart())) return null
             break
         }
         end = getLineEndOffset(line)
         if (end - start > OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS) return null
     }
-    return getText(TextRange(start, end))
+    // Escaping tabs can double the text, and the fence can add two full lines. Keep ordinary
+    // output allocation-free at block level; only build a prompt here if it could exceed the cap.
+    if (
+        end - start > OpenCodeSessionPrompt.MAX_PROMPT_CHARS / 4 &&
+            '\t' in charsSequence.subSequence(start, end) &&
+            buildOpenCodeExplainStackTraceContext(getText(TextRange(start, end))) !is
+                OpenCodeExplanation.Ready
+    )
+        return null
+    return end
 }
 
 private val TRACE_PREFIX = Regex("""^(?:at\s|Caused by:|Suppressed:|\.\.\.\s)""")

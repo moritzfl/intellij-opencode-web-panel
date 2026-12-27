@@ -54,6 +54,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeContextCustomCommandActionGr
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
+import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
 import de.moritzf.opencodewebpanel.features.OpenCodeExplainSelectionAction
 import de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
@@ -68,6 +69,8 @@ import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
+import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommandResult
@@ -77,13 +80,18 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.SbxOpencodeConfigOverlay
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
+import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
+import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
 import de.moritzf.opencodewebpanel.settings.OpenCodeCommandReviewDialog
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
+import de.moritzf.opencodewebpanel.settings.requestOpenCodeSandboxAction
+import de.moritzf.opencodewebpanel.settings.submitOpenCodeSandboxAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeNavigationMissesAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
@@ -113,7 +121,9 @@ import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JFrame
 import javax.swing.JList
+import javax.swing.JRadioButton
 import javax.swing.JTextArea
+import javax.swing.JTextField
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -349,6 +359,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val ide = temp.newFolder("ide project").toPath().toRealPath()
         val root = temp.newFolder("opencode project").toPath().toRealPath()
         val workspace = root.resolve("app")
+        val configuredDirectory = (if (sandbox) root else workspace).toString()
         val publicRepo =
             if (liveModel != null) "https://github.com/moritzfl/intellij-opencode-web-panel"
             else
@@ -732,7 +743,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         }
                     }
                     waitForIntellijMcpServer = false
-                    enableServerLogs = false
+                    enableServerLogs = sandbox && withDraft
                     notifyOpenCodeUpdates = false
                     enableSystemNotifications = false
                 }
@@ -770,7 +781,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             TrustedProjects.setProjectTrusted(project, true)
             OpenCodeProjectSettingsState.getInstance(project).apply {
                 projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
-                openCodeProjectDirectory = (if (sandbox) root else workspace).toString()
+                openCodeProjectDirectory = configuredDirectory
             }
             projects.openProject(ide, OpenProjectTask.build().withProject(project))
             val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
@@ -827,6 +838,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val serverWorkspace =
                     if (sandbox) SbxCli.guestBindPath(workspace.toString())
                     else workspace.toString()
+                if (v2)
+                    assertTrue(
+                        "The backend did not resolve the working directory at startup",
+                        connection.locationDirectory == serverWorkspace,
+                    )
                 if (sbx != null) {
                     if (node.isNullOrBlank()) provisionGuestNode(sbx, name, root)
                     val guestModel =
@@ -1058,10 +1074,32 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     js(browser, "void window.__probe.body.cancel()")
                     js(browser, "window.__releaseEvents()")
                 }
-                if (conversationAction)
-                    await("original conversation ready for IDE actions") {
-                        currentTarget() == originalId
+                if (conversationAction) {
+                    try {
+                        await("original conversation ready for IDE actions") {
+                            currentTarget() == originalId
+                        }
+                    } catch (error: AssertionError) {
+                        val displayed = field("displayedSession") as OpenCodeDisplayedSession
+                        var verified = false
+                        app.invokeAndWait {
+                            verified = displayed.acceptsPrompt(connection, originalId)
+                        }
+                        val route =
+                            OpenCodeServerProtocol.promptSessionId(
+                                connection,
+                                browser.cefBrowser.url,
+                            )
+                        throw AssertionError(
+                            "${error.message}; loaded=${lifecycle.loadSucceeded} " +
+                                "sameServer=${connection == backend.getConnection()} " +
+                                "events=${lifecycle.receivesEvents(connection.generation)} " +
+                                "route=${route == originalId} displayed=${displayed.displayedSessionID == originalId} " +
+                                "needsLookup=${displayed.needsLookup(originalId)} verified=$verified",
+                            error,
+                        )
                     }
+                }
                 if (delayRuneEvents) {
                     await("existing console gained its link after Rune subscribed") {
                         waitingLinks() == 1
@@ -1225,6 +1263,99 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 originalId
                     }
                     assertEquals(before, messageCount())
+                    if (sbx != null) {
+                        val sandboxBackend = backend as SbxOpenCodeServerBackend
+                        val oldTarget = checkNotNull(captureTarget())
+                        val oldRevision = lifecycle.documentRevision
+                        val oldLog = checkNotNull(backend.getCurrentServerLogFile())
+                        val port = ServerSocket(0).use { it.localPort }
+                        val url = OpenCodeServerProtocol.publishedSandboxUrl(port)
+                        applySandboxPort(project, port)
+                        val remapped = connection.copy(url = url, browserUrl = url)
+                        await("verified conversation after applying a live sandbox port") {
+                            backend.getConnection() == remapped &&
+                                lifecycle.documentRevision > oldRevision &&
+                                lifecycle.loadSucceeded &&
+                                OpenCodeServerProtocol.promptSessionId(
+                                    remapped,
+                                    browser.cefBrowser.url,
+                                ) == originalId &&
+                                currentTarget() == originalId &&
+                                js(browser, documentReady) == "true"
+                        }
+                        assertEquals(oldLog, backend.getCurrentServerLogFile())
+                        assertTrue(oldTarget != captureTarget())
+                        assertEquals(url, backend.getBrowserAuth()?.url)
+                        assertEquals(
+                            before,
+                            api(remapped, messagePath).asJsonObject.getAsJsonArray("data").size(),
+                        )
+                        await("only the new loopback binding on the disposable VM") {
+                            val fixture = sandboxInventory(sbx, root).single { it.name == name }
+                            SbxCli.publishedHostPorts(fixture.ports) == listOf(port)
+                        }
+                        // Auto can keep the live port. No second navigation or prompt invalidation.
+                        val stable = checkNotNull(captureTarget())
+                        applySandboxPort(project, null)
+                        await("active sandbox using automatic port selection") {
+                            sandboxBackend.managementTarget(project)?.let {
+                                it.spec.hostPort == null && it.record.hostPort == null
+                            } == true
+                        }
+                        assertEquals(stable, captureTarget())
+                        val reviewed = checkNotNull(sandboxBackend.managementTarget(project))
+                        assertEquals(root.toString(), reviewed.destination.directory)
+                        assertEquals(name, reviewed.record.name)
+                        val fixture = sandboxInventory(sbx, root).single { it.name == name }
+                        check(reviewed.record.matches(fixture) && !reviewed.record.adopted)
+                        val revision = lifecycle.documentRevision
+                        verifyStaleResetRefusal(project, reviewed)
+                        assertEquals(remapped, backend.getConnection())
+                        assertEquals(originalId, currentTarget())
+                        assertEquals(revision, lifecycle.documentRevision)
+                        app.invokeAndWait {
+                            requestOpenCodeSandboxAction(project, sandboxBackend) {
+                                assertEquals(reviewed, it)
+                                null
+                            }
+                            assertTrue(
+                                "Cancel must leave the server running",
+                                remapped == backend.getConnection(),
+                            )
+                            requestOpenCodeSandboxAction(project, sandboxBackend) {
+                                check(it == reviewed)
+                                SbxSandboxAction.RESET
+                            }
+                        }
+                        OpenCodeJcefTestHelper.awaitCondition(
+                            "replacement fixture VM and server",
+                            120,
+                        ) {
+                            assertNull(sandboxBackend.startFailureMessage())
+                            backend.getConnection()?.let {
+                                it.generation > connection.generation && it.version != null
+                            } == true
+                        }
+                        val restarted = checkNotNull(backend.getConnection())
+                        assertEquals(workspace.toString(), restarted.ownedHostDirectory)
+                        val replacement = sandboxInventory(sbx, root).single { it.name == name }
+                        assertFalse(reviewed.record.matches(replacement))
+                        val owner = SbxSandboxRecordStore.getInstance().recordFor(root.toString())
+                        assertTrue(owner?.matches(replacement) == true)
+                        await("interactive panel after sandbox reset") {
+                            lifecycle.documentRevision > revision &&
+                                lifecycle.loadSucceeded &&
+                                browser.cefBrowser.url
+                                    .orEmpty()
+                                    .startsWith("${restarted.browserUrl}/") &&
+                                js(
+                                    browser,
+                                    "!!document.querySelector('textarea[enterkeyhint=send], main [contenteditable=true], main [data-action=home-new-session]')",
+                                ) == "true"
+                        }
+                        assertEquals(restarted.generation, backend.getServerGeneration())
+                        assertNull(currentTarget())
+                    }
                     return
                 }
                 fun awaitExplanation(action: String, instruction: String, reply: String): String {
@@ -1270,7 +1401,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             sharedFixtureConfig?.toString(),
                             connection.sandboxSharedConfig,
                         )
-                        assertEquals(sharedFixtureConfig, sources.globalConfig)
+                        assertEquals(sharedFixtureConfig, sources.globalConfig?.path)
                     }
                     val source =
                         checkNotNull(
@@ -1287,9 +1418,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 backend.backendId,
                                 connection,
                                 originalId,
-                                workspace.toString(),
+                                configuredDirectory,
                             ),
                         )
+                    assertEquals(workspace, target.hostIdentity)
+                    assertEquals(serverWorkspace, target.directory)
                     fun messages() = api(connection, messagePath).toString()
                     val before = messages()
                     val sensitiveArguments =
@@ -2070,6 +2203,86 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val primary = primaryFailure
                 if (primary != null) primary.addSuppressed(cleanupFailure) else throw cleanupFailure
             }
+        }
+    }
+
+    private fun applySandboxPort(project: Project, port: Int?) {
+        ApplicationManager.getApplication().invokeAndWait {
+            val settings = OpenCodeProjectSettingsConfigurable(project)
+            try {
+                val panel = checkNotNull(settings.createComponent())
+                assertFalse(settings.isModified)
+                val label = if (port == null) "Auto select" else "Fixed port"
+                children(panel)
+                    .filterIsInstance<JRadioButton>()
+                    .single { it.text == label }
+                    .doClick()
+                if (port != null) {
+                    children(panel)
+                        .filterIsInstance<JTextField>()
+                        .single {
+                            it.toolTipText == "Loopback port for this project's OpenCode server"
+                        }
+                        .text = port.toString()
+                }
+                assertTrue(settings.isModified)
+                settings.apply()
+                assertFalse(settings.isModified)
+            } finally {
+                settings.disposeUIResources()
+            }
+        }
+    }
+
+    /** Simulate an external edit between confirmation and worker validation on the live VM. */
+    private fun verifyStaleResetRefusal(project: Project, reviewed: SbxSandboxTarget) {
+        val app = ApplicationManager.getApplication()
+        val backend = reviewed.backend
+        val log = checkNotNull(backend.getCurrentServerLogFile())
+        val yaml = SbxLaunchSpec.projectSpecPath(reviewed.destination.directory)
+        val saved = Files.readString(yaml)
+        val states = ConcurrentLinkedQueue<OpenCodeServerLifecycleState>()
+        val warning = AtomicReference<Notification>()
+        val listeners = Disposer.newDisposable()
+        try {
+            app.messageBus
+                .connect(listeners)
+                .subscribe(
+                    OpenCodeServerLifecycleListener.TOPIC,
+                    object : OpenCodeServerLifecycleListener {
+                        override fun stateChanged(
+                            state: OpenCodeServerLifecycleState,
+                            backendId: String,
+                        ) {
+                            if (backendId == backend.backendId) states.add(state)
+                        }
+                    },
+                )
+            project.messageBus
+                .connect(listeners)
+                .subscribe(
+                    Notifications.TOPIC,
+                    object : Notifications {
+                        override fun notify(notification: Notification) {
+                            if (notification.title == "Sandbox reset skipped")
+                                warning.set(notification)
+                        }
+                    },
+                )
+            Files.writeString(yaml, "$saved\n# Edited after confirmation\n")
+            app.invokeAndWait {
+                assertTrue(
+                    submitOpenCodeSandboxAction(project, reviewed, SbxSandboxAction.RESET),
+                )
+            }
+            await("explanation for skipped sandbox reset") { warning.get() != null }
+            assertTrue(warning.get().content.contains("This Project"))
+            assertEquals("Open project settings", warning.get().actions.single().templateText)
+            assertTrue("Unexpected lifecycle events: $states", states.isEmpty())
+            assertEquals(log, backend.getCurrentServerLogFile())
+        } finally {
+            Disposer.dispose(listeners)
+            Files.writeString(yaml, saved)
         }
     }
 

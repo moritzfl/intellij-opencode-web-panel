@@ -35,12 +35,26 @@ class OpenCodeBackendSupportTest {
             )
         val live =
             OpenCodeStartCallback({ true }, { delivered += "started" }, { delivered += "failed" })
-        notifyOpenCodeStartCallbacks(listOf(closed, live), true, queued::add)
+        notifyOpenCodeStartCallbacks(listOf(closed, live), true, dispatch = queued::add)
         active = false
         queued.removeFirst()()
-        notifyOpenCodeStartCallbacks(listOf(live), false, queued::add)
+        notifyOpenCodeStartCallbacks(listOf(live), false, dispatch = queued::add)
         queued.removeFirst()()
         assertEquals(listOf("started", "failed"), delivered)
+    }
+
+    @Test
+    fun anEarlierSubscriberCanStopTheServerDuringDelivery() {
+        val delivered = mutableListOf<String>()
+        var running = true
+        val first =
+            OpenCodeStartCallback({ true }, { running = false }, { error("unexpected failure") })
+        val second =
+            OpenCodeStartCallback({ true }, { delivered += "started" }, { delivered += "failed" })
+        notifyOpenCodeStartCallbacks(listOf(first, second), true, stillRunning = { running }) {
+            it()
+        }
+        assertEquals(listOf("failed"), delivered)
     }
 
     @Test

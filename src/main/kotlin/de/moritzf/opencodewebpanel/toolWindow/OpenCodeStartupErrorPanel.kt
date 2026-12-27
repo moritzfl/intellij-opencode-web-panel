@@ -12,11 +12,16 @@ import com.intellij.util.ui.JBFont
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
-import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPortConflict
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
+import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLogBuffer
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecInspection
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpecSnapshot
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
+import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsValues
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsTab
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
@@ -32,6 +37,17 @@ import javax.swing.JComponent
  */
 internal class OpenCodeStartupErrorPanel(
     private val project: Project,
+    private val currentConflict: (String) -> OpenCodeHostPortConflict? = { directory ->
+        val backend =
+            OpenCodeServerBackendRegistry.getInstance().backendForCanonicalDirectory(directory)
+        if (
+            backend.ownsProcess &&
+                backend.offersHostPortControls &&
+                backend.getLifecycleState() == OpenCodeServerLifecycleState.FAILED
+        )
+            backend.getStartupProgress()?.portConflict
+        else null
+    },
     private val onRetry: () -> Unit,
 ) {
     private val titleLabel = statusTitle("Could not start OpenCode")
@@ -39,7 +55,10 @@ internal class OpenCodeStartupErrorPanel(
     private val retryButton =
         JButton("Retry", AllIcons.Actions.Restart).apply {
             toolTipText = "Retry starting the OpenCode server"
-            addActionListener { onRetry() }
+            addActionListener {
+                cancelPendingDiagnostics()
+                onRetry()
+            }
         }
     private val openSettingsButton =
         ActionLink("OpenCode Settings").apply {
@@ -71,15 +90,7 @@ internal class OpenCodeStartupErrorPanel(
         JButton("Use Automatic Port").apply {
             toolTipText = "Switch the server to automatic port selection and restart"
             isVisible = false
-            addActionListener {
-                val settings = OpenCodeProjectSettingsState.getInstance(project)
-                settings.portMode = OpenCodePortMode.AUTO.name
-                settings.portImportedFromApplication = true
-                val directory = settings.effectiveProjectDirectory(project.basePath)
-                val spec = SbxLaunchSpec.load(directory)
-                if (spec != null) SbxLaunchSpec.persist(spec.copy(hostPort = null))
-                OpenCodeProjectRuntime.getInstance(project).restart()
-            }
+            addActionListener { portRecovery?.let(::useAutomaticPort) }
         }
     private val replaceSandboxButton =
         JButton("Delete and Replace…").apply {
@@ -101,7 +112,15 @@ internal class OpenCodeStartupErrorPanel(
         }
     private val logScrollPane = JBScrollPane(logArea).apply { isVisible = false }
     private var logFile: Path? = null
-    private var revision = 0L
+    @Volatile private var revision = 0L
+    private var portRecovery: PortRecovery? = null
+
+    private data class PortRecovery(
+        val conflict: OpenCodeHostPortConflict,
+        val saved: OpenCodeProjectSettingsValues,
+        val destination: SbxLaunchSpecSnapshot,
+    )
+
     /** The application settings tab that can fix the current failure. */
     private var applicationTab = OpenCodeSettingsTab.SERVER
 
@@ -138,6 +157,74 @@ internal class OpenCodeStartupErrorPanel(
 
     fun cancelPendingDiagnostics() {
         revision++
+        portRecovery = null
+        useAutoPortButton.isVisible = false
+    }
+
+    /**
+     * A log may be stale or show a guest bind. Only an owned, failed host bind can be fixed here.
+     */
+    private fun portRecovery(
+        conflict: OpenCodeHostPortConflict,
+        saved: OpenCodeProjectSettingsValues,
+    ): PortRecovery? {
+        val destination = SbxLaunchSpecSnapshot.read(saved.effectiveDirectory) ?: return null
+        if (
+            destination.inspection is SbxLaunchSpecInspection.Invalid ||
+                saved.baseline(destination).hostPort != conflict.port ||
+                currentConflict(destination.directory) !== conflict
+        )
+            return null
+        return PortRecovery(conflict, saved, destination)
+    }
+
+    private fun useAutomaticPort(recovery: PortRecovery) {
+        val request = revision
+        portRecovery = null
+        useAutoPortButton.isEnabled = false
+        retryButton.isEnabled = false
+        val app = ApplicationManager.getApplication()
+        fun current() =
+            request == revision &&
+                !project.isDisposed &&
+                OpenCodeProjectSettingsValues.saved(project) == recovery.saved
+        app.executeOnPooledThread {
+            val destination = recovery.destination
+            val updated = destination.spec?.copy(hostPort = null)
+            fun unchanged() =
+                request == revision &&
+                    portRecovery(recovery.conflict, recovery.saved) == recovery &&
+                    current()
+            val problem =
+                when {
+                    !unchanged() -> SETTINGS_CHANGED
+                    updated == null -> null // XML-only projects stay XML-only.
+                    SbxLaunchSpec.persist(updated, destination.inspection, ::unchanged) == null ->
+                        if (unchanged())
+                            "Could not save the automatic port in ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and retry."
+                        else SETTINGS_CHANGED
+                    SbxLaunchSpecSnapshot.read(recovery.saved.effectiveDirectory)?.spec !=
+                        updated || currentConflict(destination.directory) !== recovery.conflict ->
+                        SETTINGS_CHANGED
+                    else -> null
+                }
+            app.invokeLater {
+                if (project.isDisposed || request != revision) return@invokeLater
+                useAutoPortButton.isVisible = false
+                retryButton.isEnabled = true
+                if (problem != null || !current()) {
+                    messageLabel.text = problem ?: SETTINGS_CHANGED
+                    messageLabel.caretPosition = 0
+                    retryButton.requestFocusInWindow()
+                    return@invokeLater
+                }
+                OpenCodeProjectSettingsState.getInstance(project).apply {
+                    portMode = OpenCodePortMode.AUTO.name
+                    portImportedFromApplication = true
+                }
+                onRetry()
+            }
+        }
     }
 
     /**
@@ -148,7 +235,7 @@ internal class OpenCodeStartupErrorPanel(
     fun showFailure(
         executable: String,
         serverLogFile: () -> Path? = { null },
-        offerAutomaticPort: Boolean = true,
+        portConflict: OpenCodeHostPortConflict? = null,
         failureMessage: String? = null,
         failureDetail: String? = null,
         recentOutput: List<String> = emptyList(),
@@ -159,6 +246,9 @@ internal class OpenCodeStartupErrorPanel(
         cancelled: Boolean = false,
     ) {
         val request = ++revision
+        portRecovery = null
+        useAutoPortButton.isEnabled = true
+        retryButton.isEnabled = true
         component.verticalScrollBar.value = 0
         logFile = null
         logArea.text = ""
@@ -199,27 +289,33 @@ internal class OpenCodeStartupErrorPanel(
             recoveryButton.addActionListener { recoveryAction.run() }
         }
         if (shared) return
-        val settings = OpenCodeProjectSettingsState.getInstance(project)
-        val directory = settings.effectiveProjectDirectory(project.basePath)
-        val savedPort = settings.hostPortOrNull()
+        val saved = OpenCodeProjectSettingsValues.saved(project)
         val logsEnabled = OpenCodeSettingsState.getInstance().enableServerLogs
         ApplicationManager.getApplication().executeOnPooledThread {
             val executableFound =
-                !failureMessage.isNullOrBlank() ||
+                cancelled ||
+                    !failureMessage.isNullOrBlank() ||
                     runCatching { OpenCodeServerProtocol.detectExecutablePath(executable) != null }
                         .getOrDefault(true)
             val file = if (logsEnabled) serverLogFile() else null
             val logTail = OpenCodeServerLogBuffer.tailLines(file).ifEmpty { recentOutput }
-            val spec = SbxLaunchSpec.load(directory)
-            val fixedPort = if (spec == null) savedPort else spec.hostPort
-            val portConflict =
-                !cancelled &&
-                    offerAutomaticPort &&
-                    executableFound &&
-                    fixedPort != null &&
-                    OpenCodeServerProtocol.logIndicatesPortConflict(logTail)
+            val recovery =
+                if (
+                    !cancelled &&
+                        executableFound &&
+                        recoveryAction == null &&
+                        onReplaceSandbox == null &&
+                        portConflict != null &&
+                        request == revision &&
+                        !project.isDisposed
+                )
+                    portRecovery(portConflict, saved)
+                else null
             ApplicationManager.getApplication().invokeLater {
                 if (project.isDisposed || request != revision) return@invokeLater
+                portRecovery = recovery?.takeIf {
+                    saved == OpenCodeProjectSettingsValues.saved(project)
+                }
                 if (!executableFound) {
                     messageLabel.text =
                         "The OpenCode executable “$executable” was not found. " +
@@ -227,23 +323,36 @@ internal class OpenCodeStartupErrorPanel(
                     messageLabel.caretPosition = 0
                     applicationTab = OpenCodeSettingsTab.SERVER
                     arrangeActions(applicationSettingsFirst = true)
-                } else if (portConflict && failureMessage.isNullOrBlank()) {
+                } else if (portRecovery != null) {
                     messageLabel.text =
-                        "Port $fixedPort is already in use. Choose another port in Project Settings or let OpenCode pick a free port."
+                        "OpenCode could not use port ${portConflict?.port}. Use an automatic port for this project or choose another port in Project Settings."
                     messageLabel.caretPosition = 0
                 }
-                useAutoPortButton.isVisible = portConflict
+                useAutoPortButton.isVisible = portRecovery != null
                 logFile = file
                 viewLogButton.isVisible = file != null
-                val hasLog = logTail.isNotEmpty()
+                val output =
+                    if (
+                        portRecovery != null &&
+                            !failureMessage.isNullOrBlank() &&
+                            failureMessage.substringAfterLast('\n') !in logTail
+                    )
+                        logTail + failureMessage
+                    else logTail
+                val hasLog = output.isNotEmpty()
                 logTitleLabel.isVisible = hasLog
                 logScrollPane.isVisible = hasLog
-                logArea.text = logTail.joinToString("\n")
+                logArea.text = output.joinToString("\n")
                 logArea.caretPosition = logArea.document.length
                 component.revalidate()
                 component.repaint()
             }
         }
+    }
+
+    private companion object {
+        const val SETTINGS_CHANGED =
+            "The project or its server settings changed. Retry with the current settings."
     }
 }
 

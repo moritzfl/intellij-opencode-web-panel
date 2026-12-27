@@ -473,9 +473,11 @@ internal fun draftDestination(
     revision: Long,
     rejectedSessionID: String?,
     documentRevision: Long = 0,
+    checkingLocation: Boolean = false,
 ): OpenCodeChatInputService.Destination? {
     val unavailable = OpenCodeChatInputService.Unavailable
     if (!loaded && (url.isBlank() || url == "about:blank")) return null
+    if (loaded && connection.needsLocation && !checkingLocation) return unavailable
     val (route, draftID) = OpenCodeServerProtocol.promptRoute(connection, url) ?: return unavailable
     if (route.sessionID == null) {
         if (!loaded) return null
@@ -483,7 +485,12 @@ internal fun draftDestination(
         if (route.directory == null && OpenCodeServerProtocol.isRuneWebUi(connection.version))
             return null
     }
-    if (rejectedSessionID != null && route.sessionID == rejectedSessionID) return unavailable
+    if (
+        !connection.needsLocation &&
+            rejectedSessionID != null &&
+            route.sessionID == rejectedSessionID
+    )
+        return unavailable
     return OpenCodeChatInputService.Target(
         panelGeneration,
         connection.generation,

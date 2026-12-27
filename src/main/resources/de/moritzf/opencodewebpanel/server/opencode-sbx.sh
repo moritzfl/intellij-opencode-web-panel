@@ -656,17 +656,18 @@ fi
 sandbox_json() {
   local inventory
   inventory="$("$SBX" ls --json)" || return 2
-  if ! json_sandbox_objects "$inventory" >/dev/null; then
+  if ! sbx_json_rows "$inventory" >/dev/null; then
     echo "opencode-sbx: invalid sandbox inventory; refusing to create or remove a VM." >&2
     return 2
   fi
   printf '%s' "$inventory"
 }
 
-json_sandbox_objects() {
+sbx_json_rows() {
   # No jq/runtime dependency in the standalone launcher. Validate the whole JSON
   # before emitting rows; accept both list envelopes and ignore unknown fields.
-  printf '%s' "$1" | awk -v wanted="${2:-}" '
+  # In port mode emit only TCP listeners forwarding to the requested guest port.
+  printf '%s' "$1" | awk -v wanted="${2:-}" -v mode="${3:-}" '
     function fail() { exit 2 }
     function whitespace() { while (substr(text, pos, 1) ~ /[ \t\r\n]/ && pos <= length(text)) pos++ }
     function string(    start,c,escape) {
@@ -705,7 +706,10 @@ json_sandbox_objects() {
           } else {
             whitespace(); start = pos
             value(depth + 1, 0)
-            if (depth == rowDepth && key == "\"name\"") rowName = substr(text, start, pos - start)
+            if (rowDepth && depth == rowDepth) {
+              if (key in fields) fail()
+              fields[key] = substr(text, start, pos - start)
+            }
           }
           whitespace(); c = substr(text, pos++, 1)
           if (c == "}") return
@@ -719,11 +723,27 @@ json_sandbox_objects() {
         while (pos <= length(text)) {
           whitespace(); start = pos
           if (rows && substr(text, pos, 1) != "{") fail()
-          if (rows) { rowDepth = depth + 1; rowName = "" }
-          value(depth + 1, 0)
           if (rows) {
+            rowDepth = depth + 1
+            for (key in fields) delete fields[key]
+          }
+          value(depth + 1, 0)
+          if (rows) rowDepth = 0
+          if (rows && mode == "ports") {
+            host = fields["\"host_port\""]
+            proto = fields["\"protocol\""]
+            if (fields["\"host_ip\""] == "\"127.0.0.1\"" && fields["\"sandbox_port\""] "" == wanted &&
+                host ~ /^[1-9][0-9]*$/ && host + 0 <= 65535 && proto ~ /^"tcp4?"$/)
+              objects[++count] = host " " substr(proto, 2, length(proto)-2)
+          } else if (rows) {
+            rowName = fields["\"name\""]
             if (rowName !~ /^".+"$/) fail()
-            if (wanted == "" || rowName == "\"" wanted "\"") objects[++count] = substr(text, start, pos - start)
+            if (wanted == "" || rowName == "\"" wanted "\"") {
+              if (mode == "id") {
+                if (count || fields["\"id\""] !~ /^"[a-zA-Z0-9_-]+"$/) fail()
+                objects[++count] = fields["\"id\""]
+              } else objects[++count] = substr(text, start, pos - start)
+            }
           }
           whitespace(); c = substr(text, pos++, 1)
           if (c == "]") return
@@ -739,7 +759,7 @@ json_sandbox_objects() {
     END {
       pos = 1; whitespace()
       array = substr(text, pos, 1) == "["
-      if (!array && substr(text, pos, 1) != "{") fail()
+      if (!array && (mode == "ports" || substr(text, pos, 1) != "{")) fail()
       if (array) found = 1
       value(0, array); whitespace()
       if (!found || pos <= length(text)) fail()
@@ -755,7 +775,7 @@ json_sandbox_objects() {
 sandbox_entry_for_name() {
   local name="$1" json obj
   if [[ $# -ge 2 ]]; then json="$2"; else json="$(sandbox_json)" || return 2; fi
-  obj="$(json_sandbox_objects "$json" "$name")" || return 2
+  obj="$(sbx_json_rows "$json" "$name")" || return 2
   [[ -n "$obj" ]] || return 1
   printf '%s' "$obj"
 }
@@ -1035,34 +1055,49 @@ if [[ "$PERSIST_SESSIONS" == "true" && -n "${PERSIST_HOME:-}" && -d "$PERSIST_HO
   fi
 fi
 
-# A fixed hostPort edited after creation: publish it, then drop the other loopback mappings,
-# like the plugin's live port apply. Mappings on other addresses are left alone.
+# Never send the serve credentials to another published service or a UDP port.
 port_mappings() {
-  "$SBX" ports "$NAME" --json 2>/dev/null | tr -d '\n' | tr '}' '\n' |
-    sed -n 's/.*"host_ip"[^"]*"\([^"]*\)".*"host_port"[^0-9]*\([0-9][0-9]*\).*"sandbox_port"[^0-9]*\([0-9][0-9]*\).*"protocol"[^"]*"\([^"]*\)".*/\1 \2 \3 \4/p'
+  local ports
+  ports="$("$SBX" ports "$NAME" --json 2>/dev/null)" || return 1
+  sbx_json_rows "$ports" "$IN_VM_PORT" ports
 }
-if [[ "$MODE" == web && "$CREATED" -eq 0 && -n "$HOST_PORT" ]]; then
-  mappings="$(port_mappings || true)"
-  if ! printf '%s\n' "$mappings" | grep -q "^127\.0\.0\.1 $HOST_PORT $IN_VM_PORT "; then
-    if "$SBX" ports "$NAME" --publish "127.0.0.1:${HOST_PORT}:${IN_VM_PORT}/tcp4" >/dev/null; then
-      printf '%s\n' "$mappings" | while read -r ip port guest proto; do
-        [[ "$ip" == 127.0.0.1 && "$guest" == "$IN_VM_PORT" && "$port" != "$HOST_PORT" ]] || continue
-        "$SBX" ports "$NAME" --unpublish "${ip}:${port}:${guest}/${proto:-tcp4}" >/dev/null || true
-      done
-    else
-      echo "opencode-sbx: could not publish 127.0.0.1:${HOST_PORT}; keeping the current port mapping." >&2
-    fi
+same_web_sandbox() {
+  local current id
+  current="$(sandbox_entry_for_name "$NAME")" || return 1
+  entry_has_workspace "$current" "$CANONICAL" || return 1
+  id="$(sbx_json_rows "[$current]" "$NAME" id)" || return 1
+  [[ -n "$id" && "$id" == "$web_sandbox_id" ]]
+}
+previous_port=""
+web_sandbox_id=""
+publish_web_port() {
+  local mappings
+  if [[ "$CREATED" -eq 1 || -z "$HOST_PORT" ]]; then return 0; fi
+  mappings="$(port_mappings)" || {
+    echo "opencode-sbx: could not verify the sandbox port mappings." >&2
+    return 1
+  }
+  if printf '%s\n' "$mappings" | grep -q "^$HOST_PORT "; then return 0; fi
+  if ! web_sandbox_id="$(sbx_json_rows "[$EXISTING_ENTRY]" "$NAME" id)" || ! same_web_sandbox; then
+    echo "opencode-sbx: could not verify the sandbox identity; keeping the current port mapping." >&2
+    return 1
   fi
-fi
+  if ! "$SBX" ports "$NAME" --publish "127.0.0.1:${HOST_PORT}:${IN_VM_PORT}/tcp4" >/dev/null; then
+    echo "opencode-sbx: could not publish 127.0.0.1:${HOST_PORT}; keeping the current port mapping." >&2
+    return 1
+  fi
+  # Multiple older mappings are ambiguous. Leave them and dual-stack bindings alone.
+  if [[ "$mappings" =~ ^([0-9]+)' tcp4'$ ]]; then previous_port="${BASH_REMATCH[1]}"; fi
+}
 
 healthy() {
   local url="$1" body
   if [[ -n "$PASSWORD" ]]; then
     # Credentials go through a curl config on stdin, not argv (visible in ps).
     body="$(printf 'user = "opencode:%s"\n' "$CURL_PASSWORD" |
-      curl -fsS --connect-timeout 1 --max-time 2 -K - "$url" 2>/dev/null)" || return 1
+      curl -q --noproxy '*' -fsS --connect-timeout 1 --max-time 2 -K - "$url" 2>/dev/null)" || return 1
   else
-    body="$(curl -fsS --connect-timeout 1 --max-time 2 "$url" 2>/dev/null)" || return 1
+    body="$(curl -q --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "$url" 2>/dev/null)" || return 1
   fi
   # CLI 2 serves SPA HTML with HTTP 200 on /global/health. Require a JSON
   # object and the endpoint's identity fields before publishing the URL.
@@ -1078,16 +1113,19 @@ healthy() {
 }
 
 print_url() {
-  local i json port owner_pid="$$"
+  local i port owner_pid="$$"
   for ((i = 0; i < 90; i++)); do
     # The parent execs sbx below. Do not linger after a failed/closed serve.
     kill -0 "$owner_pid" 2>/dev/null || return 0
-    json="$("$SBX" ports "$NAME" --json 2>/dev/null || true)"
-    for port in $(printf '%s' "$json" | tr ',' '\n' | sed -n 's/.*"host_port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p'); do
+    while read -r port _; do
+      [[ -n "$port" && ( -z "$HOST_PORT" || "$port" == "$HOST_PORT" ) ]] || continue
       if healthy "http://127.0.0.1:${port}/global/health" ||
          healthy "http://127.0.0.1:${port}/api/info" ||
          healthy "http://127.0.0.1:${port}/api/status" ||
          healthy "http://127.0.0.1:${port}/api/health"; then
+        if [[ -n "$previous_port" ]] && kill -0 "$owner_pid" 2>/dev/null && same_web_sandbox; then
+          "$SBX" ports "$NAME" --unpublish "127.0.0.1:${previous_port}:${IN_VM_PORT}/tcp4" >/dev/null || true
+        fi
         if [[ -n "$PASSWORD" ]]; then
           echo "OpenCode: http://127.0.0.1:${port}  (user opencode)"
         else
@@ -1095,7 +1133,7 @@ print_url() {
         fi
         return 0
       fi
-    done
+    done <<< "$(port_mappings || true)"
     sleep 1
   done
   echo "opencode-sbx: serve started but health did not respond in time. Check: sbx ports $NAME --json" >&2
@@ -1140,6 +1178,11 @@ if [[ "$MODE" == web ]]; then
     done
   fi
   if [[ "$web_info" -eq 0 ]]; then
+    if [[ "$PASSWORD" == *$'\n'* || "$PASSWORD" == *$'\r'* ]]; then
+      echo "opencode-sbx: the web password cannot contain a line break." >&2
+      exit 1
+    fi
+    publish_web_port
     if [[ -z "$PASSWORD" && "$OPENCODE_VERSION" == 2.x ]]; then
       # CLI 2 always requires auth. Use one credential for serve and the host health check.
       PASSWORD="$(LC_ALL=C od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')"

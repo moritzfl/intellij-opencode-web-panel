@@ -97,13 +97,17 @@ internal class OpenCodeAddFileToChatAction : DumbAwareAction() {
     }
 
     private fun files(e: AnActionEvent): List<File> {
-        // The popup belongs to this editor. Project View and tab menus have their own selections.
-        if (e.place == ActionPlaces.EDITOR_POPUP) {
-            val editor = e.getData(CommonDataKeys.EDITOR) ?: return emptyList()
+        // Find Action and shortcuts inherit the focused editor. File menus own their selection
+        // even when the data context still contains an editor for a different file.
+        val fileMenu =
+            e.place == ActionPlaces.PROJECT_VIEW_POPUP || e.place == ActionPlaces.EDITOR_TAB_POPUP
+        val editor = if (fileMenu) null else e.getData(CommonDataKeys.EDITOR)
+        if (editor != null) {
             val file = e.openCodeEditorFile(editor) ?: return emptyList()
             if (editor.selectionModel.hasSelection(true)) return emptyList()
             return listOf(File(file.path))
         }
+        if (e.place == ActionPlaces.EDITOR_POPUP) return emptyList()
         val files =
             e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)?.asList()
                 ?: listOfNotNull(e.getData(CommonDataKeys.VIRTUAL_FILE))

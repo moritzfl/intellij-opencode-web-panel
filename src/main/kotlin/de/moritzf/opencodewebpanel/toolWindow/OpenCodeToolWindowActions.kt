@@ -35,27 +35,23 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
-import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
-import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
-import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
-import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.isOpenCodePageReloadEnabled
 import de.moritzf.opencodewebpanel.server.isOpenCodeServerStopEnabled
 import de.moritzf.opencodewebpanel.settings.OpenCodeProjectSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
+import de.moritzf.opencodewebpanel.settings.requestOpenCodeSandboxAction
+import de.moritzf.opencodewebpanel.settings.requestOpenCodeServerRestart
 import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
-import de.moritzf.opencodewebpanel.ui.OpenCodeSandboxUpdateChoice
 import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
 import de.moritzf.opencodewebpanel.ui.chooseOpenCodeSandboxUpdate
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
-import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerStop
 import java.awt.BorderLayout
 import java.awt.Font
@@ -169,11 +165,18 @@ internal class OpenCodeUpdateAvailableAction :
         val notice = project?.let {
             OpenCodeReleaseUpdates.pendingNotice(it, backend?.getServerVersion())
         }
-        val sandbox = backend != null && !OpenCodeServerBackend.isNative(backend.backendId)
-        e.presentation.isEnabledAndVisible = notice != null && backend?.ownsProcess == true
+        val sandbox = backend as? SbxOpenCodeServerBackend
+        val target = if (notice != null) sandbox?.managementTarget(project) else null
+        e.presentation.isEnabledAndVisible =
+            notice != null &&
+                backend?.ownsProcess == true &&
+                (sandbox == null || target?.canUpgrade == true)
         e.presentation.description =
-            notice?.let { OpenCodeReleaseUpdates.tooltip(it, sandbox) }
-                ?: "A newer OpenCode release is available"
+            notice?.let {
+                val current =
+                    if (target?.spec?.openCodeImage == null) it else it.copy(dockerImage = null)
+                OpenCodeReleaseUpdates.tooltip(current, sandbox != null)
+            } ?: "A newer OpenCode release is available"
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -187,40 +190,21 @@ internal fun offerOpenCodeUpdate(project: Project, notice: OpenCodeReleaseUpdate
         return
     }
     val sandbox = backend as? SbxOpenCodeServerBackend ?: return
-    val state = sandbox.getLifecycleState()
-    if (
-        state == OpenCodeServerLifecycleState.STARTING ||
-            state == OpenCodeServerLifecycleState.RESTARTING
-    ) {
-        return
-    }
-    if (ownedSandboxRecord(project) == null) {
-        Messages.showErrorDialog(
-            project,
-            "No owned sandbox for this project. Create or start the sandbox first.",
-            "OpenCode update",
+    requestOpenCodeSandboxAction(project, sandbox) { target ->
+        if (
+            !target.canUpgrade ||
+                OpenCodeReleaseUpdates.pendingNotice(project, sandbox.getServerVersion()) != notice
         )
-        return
-    }
-    if (sandboxOpenCodeVersion(project) != SbxOpenCodeVersion.V2) {
-        if (!confirmOpenCodeSandboxBinaryUpgrade(project)) return
-        sandbox.upgradeOpenCodeBinary(project)
-        return
-    }
-    val pinned = sandboxSpec(project)?.openCodeImage?.let(SbxCli::openCodeImageLabel)
-    when (
-        chooseOpenCodeSandboxUpdate(
-            project,
-            notice.installed,
-            notice.latest,
-            notice.dockerImage,
-            pinned,
-        )
-    ) {
-        OpenCodeSandboxUpdateChoice.UPGRADE_IN_SANDBOX -> sandbox.upgradeOpenCodeBinary(project)
-        OpenCodeSandboxUpdateChoice.RESET_SANDBOX ->
-            OpenCodeProjectRuntime.getInstance(project).resetSandbox()
-        null -> Unit
+            return@requestOpenCodeSandboxAction null
+        if (target.spec.openCodeVersion == SbxOpenCodeVersion.V2)
+            chooseOpenCodeSandboxUpdate(
+                project,
+                target,
+                notice.installed,
+                notice.latest,
+                notice.dockerImage,
+            )
+        else confirmOpenCodeSandboxBinaryUpgrade(project, target)
     }
 }
 
@@ -454,8 +438,7 @@ internal class OpenCodeRestartServerAction :
         AllIcons.Actions.StopAndRestart,
     ) {
     override fun actionPerformed(e: AnActionEvent) {
-        if (!confirmOpenCodeServerRestart(e.project)) return
-        e.project?.let { OpenCodeProjectRuntime.getInstance(it).restart() }
+        requestOpenCodeServerRestart(e.project ?: return)
     }
 
     override fun update(e: AnActionEvent) {
@@ -478,8 +461,10 @@ internal class OpenCodeStopServerAction :
         AllIcons.Actions.Suspend,
     ) {
     override fun actionPerformed(e: AnActionEvent) {
-        val backend = openCodeBackend(e.project)
-        if (backend.ownsProcess && !confirmOpenCodeServerStop(e.project)) return
+        val project = e.project ?: return
+        val backend = openCodeBackend(project)
+        if (backend.ownsProcess && !confirmOpenCodeServerStop(project)) return
+        if (project.isDisposed || openCodeBackend(project) !== backend) return
         backend.stopServer()
     }
 
@@ -487,9 +472,10 @@ internal class OpenCodeStopServerAction :
         val backend = openCodeBackend(e.project)
         val state = backend.getLifecycleState()
         e.presentation.text = if (backend.ownsProcess) "Stop OpenCode Server" else "Disconnect"
-        e.presentation.isEnabled =
+        val canStop =
             if (backend.ownsProcess) isOpenCodeServerStopEnabled(state)
             else state != OpenCodeServerLifecycleState.STOPPED
+        e.presentation.isEnabled = e.project != null && canStop
         e.presentation.description =
             if (backend.ownsProcess)
                 "Stop this project's OpenCode server. It will not auto-restart."
@@ -576,14 +562,12 @@ internal class OpenCodeResetSandboxAction :
     ) {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        if (openCodeBackend(project) !is SbxOpenCodeServerBackend) return
-        if (!confirmOpenCodeSandboxReset(project)) return
-        OpenCodeProjectRuntime.getInstance(project).resetSandbox()
+        val sandbox = openCodeBackend(project) as? SbxOpenCodeServerBackend ?: return
+        requestOpenCodeSandboxAction(project, sandbox) { confirmOpenCodeSandboxReset(project, it) }
     }
 
     override fun update(e: AnActionEvent) {
-        val sandbox = e.project?.let(::openCodeBackend) as? SbxOpenCodeServerBackend
-        e.presentation.isEnabledAndVisible = sandbox != null && !sandbox.hasSandboxConflict()
+        e.presentation.isEnabledAndVisible = e.project?.let(::managedSandbox) != null
         e.presentation.description =
             "Delete this project's Docker Sandbox and create a new one from Docker's OpenCode kit."
     }
@@ -600,22 +584,15 @@ internal class OpenCodeUpgradeSandboxBinaryAction :
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         val backend = openCodeBackend(project) as? SbxOpenCodeServerBackend ?: return
-        val dockerKit = sandboxOpenCodeVersion(project) == SbxOpenCodeVersion.V2
-        if (!confirmOpenCodeSandboxBinaryUpgrade(project, dockerKit)) return
-        backend.upgradeOpenCodeBinary(project)
+        requestOpenCodeSandboxAction(project, backend) {
+            confirmOpenCodeSandboxBinaryUpgrade(project, it)
+        }
     }
 
     override fun update(e: AnActionEvent) {
-        val project = e.project
-        val sandbox = project?.let(::openCodeBackend) as? SbxOpenCodeServerBackend
-        val version =
-            if (sandbox != null && !sandbox.hasSandboxConflict()) sandboxOpenCodeVersion(project)
-            else null
-        e.presentation.isVisible = version != null
-        e.presentation.isEnabled =
-            version != null &&
-                ownedSandboxRecord(project) != null &&
-                sandbox?.getLifecycleState()?.starting == false
+        val target = e.project?.let(::managedSandbox)
+        val version = target?.takeIf { it.canUpgrade }?.spec?.openCodeVersion
+        e.presentation.isEnabledAndVisible = version != null
         e.presentation.description =
             if (version == SbxOpenCodeVersion.V2) {
                 "Install the latest OpenCode 2 release inside this sandbox without recreating it. " +
@@ -738,13 +715,8 @@ internal fun openCodeBackend(project: Project?): OpenCodeServerBackend {
     return OpenCodeServerBackendRegistry.getInstance().backendFor(project)
 }
 
-internal fun ownedSandboxRecord(project: Project?): SbxSandboxRecord? {
-    val directory =
-        project?.let {
-            OpenCodeProjectSettingsState.getInstance(it).effectiveProjectDirectory(it.basePath)
-        } ?: return null
-    return SbxSandboxRecordStore.getInstance().recordFor(directory)
-}
+private fun managedSandbox(project: Project) =
+    (openCodeBackend(project) as? SbxOpenCodeServerBackend)?.managementTarget(project)
 
 /** The project's sandbox spec, or null without a valid one. */
 internal fun sandboxSpec(project: Project?): SbxLaunchSpec? {
@@ -754,10 +726,6 @@ internal fun sandboxSpec(project: Project?): SbxLaunchSpec? {
         } ?: return null
     return SbxLaunchSpec.load(directory)
 }
-
-/** The OpenCode version the project's sandbox spec selects, or null without a valid spec. */
-internal fun sandboxOpenCodeVersion(project: Project?): SbxOpenCodeVersion? =
-    sandboxSpec(project)?.openCodeVersion
 
 internal fun openOpenCodeServerLogInEditor(
     project: Project,

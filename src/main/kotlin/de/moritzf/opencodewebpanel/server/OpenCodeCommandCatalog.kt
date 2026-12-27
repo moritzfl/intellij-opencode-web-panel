@@ -65,7 +65,7 @@ internal class OpenCodeCommandCatalog(
                 connection,
                 workspace.directory,
                 workspace.root.takeIf { workspace.sandbox != null },
-                global,
+                global?.let(::OpenCodeCommandConfig),
                 connection.sandboxShadowedRoots,
             )
         }
@@ -78,7 +78,7 @@ internal class OpenCodeCommandCatalog(
     ): Map<String, OpenCodeCustomCommandPreview>? {
         val ticket = synchronized(this) { ++revision }
         if (current() != sources) return null
-        val result = sources.discover(only)
+        val result = sources.discover(only) { current() == sources }
         if (current() != sources) return null
         synchronized(this) {
             if (ticket <= invalidated || alarm.isDisposed) return null
@@ -87,12 +87,9 @@ internal class OpenCodeCommandCatalog(
         return result
     }
 
-    fun forMenu(
-        backendId: String,
-        connection: OpenCodeServerConnection,
-    ): Map<String, OpenCodeCustomCommandPreview> {
+    /** Use the current roots before opening a cached Markdown path or its placement sidecar. */
+    fun forMenu(key: OpenCodeCommandSources.Key): Map<String, OpenCodeCustomCommandPreview> {
         if (alarm.isDisposed || project.isDisposed) return emptyMap()
-        val key = OpenCodeCommandSources.Key(backendId, connection)
         snapshot
             ?.takeIf { it.key == key }
             ?.let {

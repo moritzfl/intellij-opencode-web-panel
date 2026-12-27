@@ -14,6 +14,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.concurrent.CompletableFuture
@@ -344,7 +345,7 @@ class OpenCodePanelControllerTest {
 
         override fun onHostChanged() = Unit
 
-        override fun restartServer() {
+        override fun restartServer(expected: OpenCodeServerBackend?) {
             restarts++
         }
 

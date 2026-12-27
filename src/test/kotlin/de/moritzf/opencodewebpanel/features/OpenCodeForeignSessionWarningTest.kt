@@ -338,6 +338,88 @@ class OpenCodeForeignSessionWarningTest {
     }
 
     @Test
+    fun portChangeCanReopenOnlyTheVerifiedConversationOnTheSameServe() {
+        val id = "ses_here"
+        val nextUrl = "http://127.0.0.1:49126"
+        val ui = mutableListOf<Runnable>()
+        val active = tracker(deliver = ui::add)
+        for (version in listOf("1.18.0", "2.5.1", "2.6.7")) {
+            val v2 = version.startsWith("2")
+            server =
+                OpenCodeServerConnection(
+                    "http://127.0.0.1:49123",
+                    "test",
+                    version,
+                    if (v2) OpenCodeWireProtocol.V2_CLI else OpenCodeWireProtocol.V1_18,
+                    7,
+                    123,
+                    locationDirectory = if (v2) workspace else null,
+                    projectID = if (v2) "project" else null,
+                    ownedHostDirectory = workspace,
+                )
+            sessions[id] = info(id, workspace, "Here").copy(projectID = server.projectID)
+            val page =
+                OpenCodeServerProtocol.buildServerSessionUrl(server.url, id, version, workspace)
+            val next = server.copy(url = nextUrl, browserUrl = nextUrl)
+            active.onDisplayedSessionChanged(id, force = true)
+            assertEquals(null, active.sessionForPortChange(next, page))
+            ui.removeFirst().run()
+            assertEquals(id, active.sessionForPortChange(next, page))
+            assertFalse(active.acceptsPrompt(next, id))
+            assertEquals(null, active.sessionForPortChange(next, "$page#settings"))
+            assertEquals(null, active.sessionForPortChange(next, page.replace(id, "ses_other")))
+            assertEquals(null, active.sessionForPortChange(next, page.replace(server.url, nextUrl)))
+            assertEquals(null, active.sessionForPortChange(next.copy(generation = 8), page))
+            assertEquals(null, active.sessionForPortChange(next.copy(password = "other"), page))
+            assertEquals(
+                null,
+                active.sessionForPortChange(next.copy(ownedHostDirectory = "/other"), page),
+            )
+            assertEquals(
+                null,
+                active.sessionForPortChange(next.copy(locationDirectory = "/other"), page),
+            )
+            if (version == "2.6.7") {
+                assertEquals(null, active.sessionForPortChange(next, "$page&session=$id"))
+                assertEquals(
+                    null,
+                    active.sessionForPortChange(
+                        next,
+                        "${server.url}/?session=$id&directory=/other",
+                    ),
+                )
+            }
+            active.invalidate(id)
+            assertEquals(null, active.sessionForPortChange(next, page))
+            sessions[id] = sessions.getValue(id).copy(directory = "$workspace/nested")
+            active.recheck()
+            ui.removeFirst().run()
+            assertEquals(null, active.sessionForPortChange(next, page))
+        }
+    }
+
+    @Test
+    fun globalDraftOnlyConversationCanReopenButNeverInheritsPromptAccess() {
+        server =
+            server.copy(
+                version = "2.6.7",
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                locationDirectory = workspace,
+                projectID = "global",
+            )
+        val id = "ses_global"
+        val page =
+            OpenCodeServerProtocol.buildServerSessionUrl(server.url, id, server.version, workspace)
+        sessions[id] = info(id, workspace, "Here").copy(projectID = "global")
+        warning.onDisplayedSessionChanged(id)
+        val url = "http://localhost:4321"
+        val next = server.copy(url = url, browserUrl = url)
+        assertEquals(id, warning.sessionForPortChange(next, page))
+        assertFalse(warning.acceptsPrompt(next, id))
+        assertFalse(warning.acceptsPrompt(server, id))
+    }
+
+    @Test
     fun invalidationRejectsBothResolvedAndPendingResultsBeforeTheUiRechecks() {
         val ui = mutableListOf<Runnable>()
         val active = tracker(deliver = ui::add)

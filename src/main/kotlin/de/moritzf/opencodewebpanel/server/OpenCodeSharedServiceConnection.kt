@@ -80,6 +80,7 @@ internal class OpenCodeSharedServiceConnection(
                     state.generation + 1,
                 ),
             )
+            if (!current(backend, binding)) return
         }
         if (start != null) requestStart(binding, start)
         else if (!pending) {
@@ -111,17 +112,27 @@ internal class OpenCodeSharedServiceConnection(
         }
     }
 
-    @Synchronized
     private fun requestedExecutable(attempt: Long): String? {
-        if (attempt != cycle || disposed) return null
         val settings = OpenCodeSettingsState.getInstance()
-        val requested =
-            bindings.values.any { binding ->
-                binding.start != null &&
-                    (binding.start == Start.MANUAL || settings.autoStartSharedService) &&
-                    binding.projects.any { !it.isDisposed }
+        fun Binding.requested() =
+            start != null &&
+                (start == Start.MANUAL || settings.autoStartSharedService) &&
+                projects.any { !it.isDisposed }
+        val requests =
+            synchronized(this) {
+                if (attempt != cycle || disposed) return null
+                bindings.filterValues { it.requested() }
             }
-        return if (requested) settings.executablePath() else null
+        // A checkout can change the runtime during the CLI probe. Never hold the service lock
+        // while reading a project file: attach and detach also run on the EDT.
+        for ((backend, binding) in requests) {
+            if (SbxLaunchSpec.usesSandbox(backend.directory)) continue
+            synchronized(this) {
+                if (attempt == cycle && current(backend, binding) && binding.requested())
+                    return settings.executablePath()
+            }
+        }
+        return null
     }
 
     @Synchronized
@@ -149,8 +160,7 @@ internal class OpenCodeSharedServiceConnection(
         if (project != null && (!binding.projects.remove(project) || binding.projects.isNotEmpty()))
             return
         bindings.remove(backend)
-        transition(backend, State(generation = backend.state.generation + 1))
-        complete(backend, binding)
+        complete(backend, binding, State(generation = backend.state.generation + 1))
         if (bindings.isEmpty()) disconnect()
     }
 
@@ -176,6 +186,15 @@ internal class OpenCodeSharedServiceConnection(
     @Synchronized
     private fun current(backend: OpenCodeSharedServiceBackend, binding: Binding) =
         bindings[backend] === binding
+
+    /**
+     * A synchronous lifecycle subscriber can disconnect or replace a binding during publication.
+     */
+    private inline fun forEachBinding(action: (OpenCodeSharedServiceBackend, Binding) -> Unit) {
+        for ((backend, binding) in bindings.toMap()) {
+            if (current(backend, binding)) action(backend, binding)
+        }
+    }
 
     /**
      * One timer for the entire service, including all projects waiting for initial verification.
@@ -231,7 +250,8 @@ internal class OpenCodeSharedServiceConnection(
                             TimeUnit.NANOSECONDS.toMillis(now - firstMissNanos) < retryWindowMillis
                         ) {
                             if (allowStart) bindings.values.forEach { it.start = null }
-                            if (misses == 2) bindings.keys.forEach { it.showRetrying(true) }
+                            if (misses == 2)
+                                forEachBinding { backend, _ -> backend.showRetrying(true) }
                             return
                         }
                     } else misses = 0
@@ -240,7 +260,7 @@ internal class OpenCodeSharedServiceConnection(
                     // Even after the grace period expires, recheck the same client token before
                     // asking for a new one. It is no longer published to the browser or readers.
                     if (!failure.retryable) endpoint = null
-                    bindings.forEach { (backend, binding) ->
+                    forEachBinding { backend, binding ->
                         // Only a missing service can benefit from a queued launch. Revoked
                         // credentials and invalid registrations must retire every binding now.
                         if (allowStart || binding.start == null || !failure.canStart) {
@@ -259,11 +279,12 @@ internal class OpenCodeSharedServiceConnection(
                     reader?.stop()
                     reader = null
                     endpoint = found
-                    bindings.keys.forEach(::retireConnection)
+                    forEachBinding { backend, _ -> retireConnection(backend) }
                 } else {
-                    bindings.forEach { (backend, binding) ->
-                        if (backend.getConnection() == null) return@forEach
+                    forEachBinding { backend, binding ->
+                        val existing = backend.getConnection() ?: return@forEachBinding
                         backend.showRetrying(false)
+                        if (backend.getConnection() !== existing) return@forEachBinding
                         complete(backend, binding)
                         binding.verifications.forEach {
                             ApplicationManager.getApplication().invokeLater(it)
@@ -271,27 +292,36 @@ internal class OpenCodeSharedServiceConnection(
                         binding.verifications.clear()
                     }
                 }
+                if (attempt != cycle) return
                 bindings.filterKeys { it.getConnection() == null }
             }
         for ((backend, binding) in pending) {
             if (!current(backend, binding)) continue
+            // Both the MCP wait and the Location request can outlive a project runtime change.
+            var sandbox = SbxLaunchSpec.usesSandbox(backend.directory)
             val location = runCatching {
-                if (OpenCodeSettingsState.getInstance().waitForIntellijMcpServer)
+                if (!sandbox && OpenCodeSettingsState.getInstance().waitForIntellijMcpServer) {
                     IntellijMcpServerStartup.waitUntilReady(
                         isStillCurrent = { current(backend, binding) },
                     )
-                if (!current(backend, binding)) return@runCatching null
+                    sandbox = SbxLaunchSpec.usesSandbox(backend.directory)
+                }
+                if (sandbox || !current(backend, binding)) return@runCatching null
                 OpenCodeServerProtocol.fetchLocation(found.url, found.auth, backend.directory)
             }
                 .getOrNull()
+            if (location != null) sandbox = SbxLaunchSpec.usesSandbox(backend.directory)
             synchronized(this) {
                 if (!current(backend, binding) || endpoint !== found) return@synchronized
-                if (location == null || location.projectID.isNullOrBlank()) {
+                if (sandbox || location == null || location.projectID.isNullOrBlank()) {
                     fail(
                         backend,
                         binding,
                         Failure(
-                            "The OpenCode service could not verify this project's working directory.",
+                            if (sandbox)
+                                "The project no longer uses the Host CLI. Check the runtime in This Project."
+                            else
+                                "The OpenCode service could not verify this project's working directory.",
                         ),
                     )
                     return@synchronized
@@ -309,11 +339,14 @@ internal class OpenCodeSharedServiceConnection(
                         location.projectRoot,
                         backend.browserOrigin(found.url),
                     )
-                transition(
+                complete(
                     backend,
+                    binding,
                     State(OpenCodeServerLifecycleState.RUNNING, connection.generation, connection),
                 )
-                complete(backend, binding)
+                // Disconnect during RUNNING has already dropped the token and stopped the reader.
+                if (backend.getConnection() !== connection || endpoint !== found)
+                    return@synchronized
                 if (reader == null) startReader(found) else publisher().connected(backend.backendId)
             }
         }
@@ -362,11 +395,11 @@ internal class OpenCodeSharedServiceConnection(
         binding.start = null
         val old = backend.state
         if (old.failure?.detail == failure.detail && binding.callbacks.isEmpty()) return
-        transition(
+        complete(
             backend,
+            binding,
             State(OpenCodeServerLifecycleState.FAILED, old.generation + 1, failure = failure),
         )
-        complete(backend, binding)
     }
 
     private fun OpenCodeSharedServiceBackend.showRetrying(value: Boolean) {
@@ -391,19 +424,20 @@ internal class OpenCodeSharedServiceConnection(
             .stateChanged(next.lifecycle, backend.backendId)
     }
 
-    private fun complete(backend: OpenCodeSharedServiceBackend, binding: Binding) {
-        val state = backend.state
+    private fun complete(
+        backend: OpenCodeSharedServiceBackend,
+        binding: Binding,
+        state: State = backend.state,
+    ) {
+        // Drain before publishing. A subscriber can immediately start a new attempt on this
+        // binding.
         val callbacks = binding.callbacks.toList()
         binding.callbacks.clear()
-        notifyOpenCodeStartCallbacks(callbacks, state.connection != null) { deliver ->
-            ApplicationManager.getApplication().invokeLater {
-                val current = backend.state
-                if (
-                    current.generation == state.generation &&
-                        current.connection === state.connection
-                )
-                    deliver()
-            }
-        }
+        if (state !== backend.state) transition(backend, state)
+        notifyOpenCodeStartCallbacks(
+            callbacks,
+            state.connection != null,
+            stillRunning = { backend.getConnection() === state.connection },
+        )
     }
 }

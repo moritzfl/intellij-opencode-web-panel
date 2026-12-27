@@ -148,8 +148,14 @@ class OpenCodeCommandSourcesTest {
             }
         val isolated = OpenCodeCommandSources("sbx:test", connection, directory, directory.parent)
         assertEquals(setOf("nested", "project"), isolated.discover()!!.keys)
-        val shared = isolated.copy(globalConfig = global)
-        assertEquals("Shared", shared.read("review")!!.source)
+        val shared = isolated.copy(globalConfig = OpenCodeCommandConfig(global))
+        val command = checkNotNull(shared.read("review"))
+        assertEquals("Shared", command.source)
+        assertEquals(command, shared.rereadMarkdown("review", command.origin))
+        assertNull(isolated.rereadMarkdown("review", command.origin))
+        val hidden = shared.copy(shadowed = listOf(global.resolve("commands/review.ocwp.json")))
+        assertNull(hidden.read("review"))
+        assertNull(hidden.rereadMarkdown("review", command.origin))
         assertNull(shared.copy(shadowed = listOf(project.resolve("commands"))).read("project"))
         config =
             JsonArray().apply {
@@ -158,6 +164,17 @@ class OpenCodeCommandSourcesTest {
             }
         assertNull(shared.read("review"))
         assertNull(isolated.read("review"))
+    }
+
+    @Test
+    fun aLocationChangeDuringDiscoveryCancelsTheLocalRead() = fixture {
+        val sources = sources()
+        directory.resolve(".opencode").write("commands/review.md", "Project")
+        var current = true
+        beforeGet = { if (it == "/api/config") current = false }
+        assertNull(sources.discover { current })
+        current = true
+        assertNull(sources.read("review") { current })
     }
 
     @Test
@@ -230,7 +247,7 @@ class OpenCodeCommandSourcesTest {
         val alias = directory.resolve("alias")
         val file = global.write("commands/review.md", "Global")
         Files.createSymbolicLink(alias, global)
-        val sources = sources().copy(globalConfig = alias)
+        val sources = sources(alias)
         config = JsonArray().apply { add(folder(alias)) }
         assertEquals(file, sources.read("review")!!.sourcePath)
         config = JsonArray().apply { add(folder(global)) }
@@ -248,6 +265,26 @@ class OpenCodeCommandSourcesTest {
         }
         config.add(document(Path.of("opencode.json"), "review", "Relative"))
         assertNull(sources.read("review"))
+    }
+
+    @Test
+    fun globalConfigAliasChangesInvalidateTheCatalogAndPreparedCommands() = fixture {
+        val alias = directory.resolve("alias")
+        val other = directory.resolve("other")
+        global.write("commands/review.md", "Global")
+        other.write("commands/review.md", "Other")
+        Files.createSymbolicLink(alias, global)
+        config = JsonArray().apply { add(folder(alias)) }
+        fun current() = sources(alias)
+        val before = current()
+        val command = checkNotNull(before.read("review"))
+        val resolve = checkNotNull(before.prepareRegistered("review", null))
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, other)
+        assertNotEquals(before.key, current().key)
+        assertNull(before.rereadMarkdown("review", command.origin))
+        assertNull(resolve())
+        assertEquals("Other", current().read("review")?.source)
     }
 
     @Test

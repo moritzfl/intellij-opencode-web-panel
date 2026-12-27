@@ -121,6 +121,33 @@ class OpenCodePromptTargetTest {
     }
 
     @Test
+    fun coldRuneDraftKeepsItsRouteUntilRegistrationConfirmsTheDirectory() {
+        val server = connection("/workspace")
+        val cold = server.copy(locationDirectory = null)
+        val url = "${server.browserUrl}/?directory=/workspace&session=ses_test"
+        fun destination(connection: OpenCodeServerConnection, checking: Boolean = false) =
+            draftDestination(
+                connection,
+                url,
+                loaded = true,
+                panelGeneration = 1,
+                revision = 2,
+                rejectedSessionID = null,
+                checkingLocation = checking,
+            )
+        val pending = destination(cold, checking = true)
+        assertTrue(pending is OpenCodeChatInputService.Target)
+        assertEquals(destination(server), pending)
+        assertEquals(OpenCodeChatInputService.Unavailable, destination(cold))
+        assertEquals(OpenCodeChatInputService.Unavailable, destination(connection("/other")))
+        assertNull(OpenCodeServerProtocol.promptSessionId(cold, url))
+        assertNull(
+            OpenCodeServerProtocol.promptSessionId(cold, "${cold.browserUrl}/?session=ses_test"),
+        )
+        assertEquals("ses_test", OpenCodeServerProtocol.promptSessionId(server, url))
+    }
+
+    @Test
     fun promptDestinationsRequireAnUnambiguousConversationOnTheCurrentFrontend() {
         val rune = connection("/workspace")
         val solid = rune.copy(version = "2.5.1")

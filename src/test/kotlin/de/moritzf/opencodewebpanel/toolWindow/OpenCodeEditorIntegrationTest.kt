@@ -16,6 +16,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OPEN_CODE_TOOL_WINDOW_ID
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import java.awt.Container
 import java.awt.Dimension
 import java.lang.reflect.Proxy
@@ -269,7 +270,7 @@ class OpenCodeEditorIntegrationTest : FileEditorManagerTestCase() {
     }
 
     private class TestPanel : OpenCodePanel {
-        override fun restartServer() = Unit
+        override fun restartServer(expected: OpenCodeServerBackend?) = Unit
 
         val focus = JTextField("draft")
         override val component = JPanel().apply { add(focus) }

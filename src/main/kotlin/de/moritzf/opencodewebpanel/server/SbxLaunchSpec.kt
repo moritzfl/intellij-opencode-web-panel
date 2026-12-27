@@ -1,17 +1,55 @@
 package de.moritzf.opencodewebpanel.server
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.logger
+import com.intellij.openapi.vfs.newvfs.RefreshQueue
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.Locale
 
 internal sealed class SbxLaunchSpecInspection {
     data object Missing : SbxLaunchSpecInspection()
 
-    data class Valid(val spec: SbxLaunchSpec, val path: Path) : SbxLaunchSpecInspection()
+    data class Valid(
+        val spec: SbxLaunchSpec,
+        val path: Path,
+        val workingDirectory: Path,
+        val revision: String,
+    ) : SbxLaunchSpecInspection()
 
-    data class Invalid(val path: Path, val reason: String) : SbxLaunchSpecInspection()
+    data class Invalid(val path: Path, val reason: String, val revision: String? = null) :
+        SbxLaunchSpecInspection()
+}
+
+/** A missing file still belongs to one particular project directory. Read on a worker. */
+internal data class SbxLaunchSpecSnapshot(
+    val directory: String,
+    val inspection: SbxLaunchSpecInspection,
+) {
+    val spec: SbxLaunchSpec?
+        get() = (inspection as? SbxLaunchSpecInspection.Valid)?.spec
+
+    companion object {
+        fun read(directory: String?): SbxLaunchSpecSnapshot? {
+            if (directory.isNullOrBlank()) return null
+            val root = runCatching { Path.of(directory).toRealPath() }.getOrNull() ?: return null
+            if (!Files.isDirectory(root)) return null
+            val canonical = root.toString()
+            return SbxLaunchSpecSnapshot(
+                canonical,
+                SbxLaunchSpec.inspect(canonical, allowCached = false),
+            )
+        }
+    }
 }
 
 /** Which of Docker's published OpenCode kits a sandbox is created from. */
@@ -147,8 +185,12 @@ internal data class SbxLaunchSpec(
         /** OpenCode's host-side cwd; backend identity and mounts still use the project root. */
         fun hostOpenCodeDirectory(projectDirectory: String?): String? {
             val root = projectDirectory ?: return null
-            val spec = load(root)
-            return if (spec?.useSandbox == true) spec.hostWorkingDirectory() else root
+            return when (val inspection = inspect(root)) {
+                is SbxLaunchSpecInspection.Invalid -> null
+                is SbxLaunchSpecInspection.Valid ->
+                    if (inspection.spec.useSandbox) inspection.spec.hostWorkingDirectory() else root
+                SbxLaunchSpecInspection.Missing -> root
+            }
         }
 
         internal data class ParseResult(val spec: SbxLaunchSpec?, val error: String?)
@@ -464,20 +506,34 @@ internal data class SbxLaunchSpec(
             return out.joinToString("\n").trimEnd('\n') + "\n"
         }
 
-        fun inspect(canonicalDirectory: String?): SbxLaunchSpecInspection {
+        /** UI polling can reuse a preview. Workers must see edits even with unchanged metadata. */
+        fun inspect(
+            canonicalDirectory: String?,
+            allowCached: Boolean = ApplicationManager.getApplication()?.isDispatchThread == true,
+        ): SbxLaunchSpecInspection {
             val directory =
                 OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory)
                     ?: return SbxLaunchSpecInspection.Missing
             val path =
-                projectSpecCandidates(directory).firstOrNull { Files.isRegularFile(it) }
-                    ?: return SbxLaunchSpecInspection.Missing
-            // Backend selection and settings read the spec on every call (some on the EDT):
-            // reuse the parse while the file is unchanged.
-            val stamp = runCatching {
-                Files.getLastModifiedTime(path).toMillis() to Files.size(path)
+                projectSpecCandidates(directory).firstOrNull {
+                    !Files.notExists(it, LinkOption.NOFOLLOW_LINKS)
+                } ?: return SbxLaunchSpecInspection.Missing
+            val attributes = runCatching {
+                Files.readAttributes(
+                    path,
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
             }
                 .getOrNull()
-            if (stamp != null) {
+            if (attributes?.isRegularFile != true || Files.isSymbolicLink(path.parent))
+                return SbxLaunchSpecInspection.Invalid(
+                    path,
+                    "Expected a readable project file without symbolic links.",
+                )
+            val stamp =
+                Stamp(attributes.fileKey(), attributes.lastModifiedTime(), attributes.size())
+            if (allowCached) {
                 inspectionCache[path]
                     ?.takeIf { it.directory == directory && it.stamp == stamp }
                     ?.let {
@@ -485,38 +541,53 @@ internal data class SbxLaunchSpec(
                     }
             }
             val result = inspectUncached(directory, path)
-            if (stamp != null) inspectionCache[path] = CachedInspection(directory, stamp, result)
+            inspectionCache[path] = CachedInspection(directory, stamp, result)
             return result
         }
 
+        private data class Stamp(val key: Any?, val modified: FileTime, val size: Long)
+
         private data class CachedInspection(
             val directory: String,
-            val stamp: Pair<Long, Long>,
+            val stamp: Stamp,
             val result: SbxLaunchSpecInspection,
         )
 
         private val inspectionCache =
             java.util.concurrent.ConcurrentHashMap<Path, CachedInspection>()
 
+        // Include comments and unknown fields. Different malformed files can have the same error.
+        private fun revision(text: String): String =
+            HexFormat.of()
+                .formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
+
         private fun inspectUncached(directory: String, path: Path): SbxLaunchSpecInspection {
+            val text = runCatching {
+                Files.readString(path)
+            }
+                .getOrElse {
+                    return SbxLaunchSpecInspection.Invalid(path, "Could not read sandbox spec.")
+                }
+            val stamp = revision(text)
             return runCatching {
-                val parsed = parseYamlResult(Files.readString(path))
+                val parsed = parseYamlResult(text)
                 val spec =
                     parsed.spec
                         ?: return SbxLaunchSpecInspection.Invalid(
                             path,
                             parsed.error ?: "Unsupported or incomplete sandbox spec.",
+                            stamp,
                         )
                 val stored = Path.of(SbxCli.posixPath(spec.canonicalDirectory))
-                val resolved =
-                    OpenCodeServerProtocol.canonicalOpenCodeDirectory(
-                        workspaceBaseForSpec(path).resolve(stored).toString(),
+                // A project spec may use an alias, but must never redirect launcher installation
+                // or provisioning to a different repository. Resolve the link on every fresh read.
+                val root = workspaceBaseForSpec(path).resolve(stored).toRealPath()
+                if (root != Path.of(directory))
+                    return SbxLaunchSpecInspection.Invalid(
+                        path,
+                        "canonicalDirectory must resolve to the OpenCode project directory.",
+                        stamp,
                     )
-                        ?: return SbxLaunchSpecInspection.Invalid(
-                            path,
-                            "canonicalDirectory does not resolve.",
-                        )
-                val root = Path.of(resolved).toRealPath()
                 val workdir = runCatching {
                     root.resolve(SbxCli.posixPath(spec.workingDirectory)).toRealPath()
                 }
@@ -525,20 +596,24 @@ internal data class SbxLaunchSpec(
                     return SbxLaunchSpecInspection.Invalid(
                         path,
                         "workingDirectory must be a directory inside the workspace.",
+                        stamp,
                     )
                 }
                 SbxLaunchSpecInspection.Valid(
                     spec.copy(
-                        canonicalDirectory = resolved,
-                        name = if (stored.isAbsolute) spec.name else SbxCli.sandboxName(resolved),
+                        canonicalDirectory = directory,
+                        name = if (stored.isAbsolute) spec.name else SbxCli.sandboxName(directory),
                     ),
                     path,
+                    workdir,
+                    stamp,
                 )
             }
                 .getOrElse { error ->
                     SbxLaunchSpecInspection.Invalid(
                         path,
                         error.message ?: "Could not read sandbox spec.",
+                        stamp,
                     )
                 }
         }
@@ -555,12 +630,13 @@ internal data class SbxLaunchSpec(
             }
         }
 
-        fun portArgument(canonicalDirectory: String?, fallback: String): String {
-            return when (val result = inspect(canonicalDirectory)) {
+        /** Read the port and runtime from the same project spec immediately before launch. */
+        fun hostPortArgument(canonicalDirectory: String?, fallback: String): String? {
+            return when (val result = inspect(canonicalDirectory, allowCached = false)) {
                 is SbxLaunchSpecInspection.Valid ->
-                    result.spec.hostPort?.takeIf { it in 1..65535 }?.toString()
-                        ?: OpenCodeServerProtocol.DYNAMIC_PORT
-                is SbxLaunchSpecInspection.Invalid,
+                    if (result.spec.useSandbox) null
+                    else result.spec.hostPort?.toString() ?: OpenCodeServerProtocol.DYNAMIC_PORT
+                is SbxLaunchSpecInspection.Invalid -> null
                 SbxLaunchSpecInspection.Missing -> fallback
             }
         }
@@ -610,26 +686,38 @@ internal data class SbxLaunchSpec(
             return if (nested) parent.parent ?: parent else parent
         }
 
-        fun persist(
-            canonicalDirectory: String,
-            hostPort: Int? = null,
-        ): Path? {
-            val directory =
-                OpenCodeServerProtocol.canonicalOpenCodeDirectory(canonicalDirectory) ?: return null
-            val existing = load(directory)
-            // The project spec owns every sandbox option. The port is a missing-spec fallback only.
-            if (existing == null && projectSpecCandidates(directory).any { Files.exists(it) })
-                return null
-            val spec = existing ?: defaults(directory, hostPort)
-            return persist(spec, writeProjectSpec = !Files.exists(projectSpecPath(directory)))
+        /** Startup may migrate an existing spec. Only Settings can create a new one. */
+        fun refreshLaunchers(expected: SbxLaunchSpec): Path? {
+            val directory = expected.canonicalDirectory
+            val saved =
+                inspect(directory, allowCached = false) as? SbxLaunchSpecInspection.Valid
+                    ?: return null
+            if (saved.spec != expected) return null
+            return persist(
+                expected,
+                saved,
+                writeProjectSpec = saved.path != projectSpecPath(directory),
+            )
         }
 
-        fun persist(spec: SbxLaunchSpec): Path? = persist(spec, writeProjectSpec = true)
+        fun persist(
+            spec: SbxLaunchSpec,
+            expected: SbxLaunchSpecInspection =
+                inspect(spec.canonicalDirectory, allowCached = false),
+            stillCurrent: () -> Boolean = { true },
+        ): Path? = persist(spec, expected, writeProjectSpec = true, stillCurrent = stillCurrent)
 
-        private fun persist(spec: SbxLaunchSpec, writeProjectSpec: Boolean): Path? {
+        private fun persist(
+            spec: SbxLaunchSpec,
+            expected: SbxLaunchSpecInspection,
+            writeProjectSpec: Boolean,
+            stillCurrent: () -> Boolean = { true },
+        ): Path? {
             val directory =
                 OpenCodeServerProtocol.canonicalOpenCodeDirectory(spec.canonicalDirectory)
                     ?: return null
+            if (expected is SbxLaunchSpecInspection.Invalid && expected.revision == null)
+                return null
             val named =
                 spec.copy(
                     canonicalDirectory = directory,
@@ -637,52 +725,43 @@ internal data class SbxLaunchSpec(
                 )
             return runCatching {
                 val projectPath = projectSpecPath(directory)
-                Files.createDirectories(projectPath.parent)
-                installLaunchers(projectControlDir(directory))
-                if (writeProjectSpec) {
-                    inspectionCache.clear()
-                    val generated = named.copy(canonicalDirectory = "./").toYaml()
-                    val existing = runCatching { Files.readString(projectPath) }.getOrNull()
-                    val merged =
-                        if (existing != null && parseYaml(existing) != null)
-                            mergeYaml(existing, generated)
-                        else generated
-                    // Never let comment preservation change what the file means.
-                    val yaml = if (parseYaml(merged) == parseYaml(generated)) merged else generated
-                    val tmp = projectPath.resolveSibling("${projectPath.fileName}.tmp")
-                    Files.writeString(tmp, yaml, StandardCharsets.UTF_8)
+                fun unchanged() =
+                    Path.of(spec.canonicalDirectory).toRealPath() == Path.of(directory) &&
+                        !Files.isSymbolicLink(projectPath.parent) &&
+                        inspect(directory, allowCached = false) == expected &&
+                        stillCurrent()
+
+                // Settings, port recovery and Start can run on different workers.
+                synchronized(writeLock) {
+                    if (!unchanged()) return null
+                    Files.createDirectories(projectPath.parent)
+                    if (projectPath.parent.toRealPath() != projectPath.parent) return null
+                    installLaunchers(projectPath.parent)
+                    if (writeProjectSpec) {
+                        val generated = named.copy(canonicalDirectory = "./").toYaml()
+                        val merged =
+                            if (expected is SbxLaunchSpecInspection.Valid)
+                                mergeYaml(Files.readString(expected.path), generated)
+                            else generated
+                        // Never let comment preservation change what the file means.
+                        val yaml =
+                            if (parseYaml(merged) == parseYaml(generated)) merged else generated
+                        replaceFile(projectPath, yaml) { if (!unchanged()) return null }
+                        inspectionCache.remove(projectPath)
+                    } else if (!unchanged()) return null
+                    // The project file is committed. A leftover legacy file must not make Apply
+                    // report a failed save and leave the runtime on the old settings.
                     runCatching {
-                        Files.move(
-                            tmp,
-                            projectPath,
-                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        )
-                    }
-                        .getOrElse {
-                            Files.move(
-                                tmp,
-                                projectPath,
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                            )
-                        }
-                    inspectionCache.clear()
-                }
-                removeLegacyProjectArtifacts(Path.of(directory))
-                refreshIdeFiles(directory)
-                val app = com.intellij.openapi.application.ApplicationManager.getApplication()
-                if (app != null && !app.isDisposed && !app.isUnitTestMode) {
-                    runCatching {
-                        val machinePath = specPath(named.name)
-                        Files.createDirectories(machinePath.parent)
-                        Files.writeString(machinePath, named.toYaml(), StandardCharsets.UTF_8)
-                        installLaunchers(configDir().resolve("bin"))
+                        if (writeProjectSpec) removeMigratedSpec(expected, projectPath)
+                        removeLegacyLaunchers(Path.of(directory))
                     }
                         .onFailure { error ->
                             logger<SbxLaunchSpec>()
-                                .warn("Could not persist machine SBX launch copy: ${error.message}")
+                                .warn("Could not remove legacy sandbox files: ${error.message}")
                         }
+                    persistMachineCopy(named)
                 }
+                refreshIdeFiles(directory)
                 projectPath
             }
                 .onFailure { error ->
@@ -690,6 +769,43 @@ internal data class SbxLaunchSpec(
                         .warn("Could not persist SBX launch spec: ${error.message}")
                 }
                 .getOrNull()
+        }
+
+        private val writeLock = Any()
+
+        private fun persistMachineCopy(spec: SbxLaunchSpec) {
+            val app = ApplicationManager.getApplication() ?: return
+            if (app.isDisposed || app.isUnitTestMode) return
+            runCatching {
+                val machinePath = specPath(spec.name)
+                Files.createDirectories(machinePath.parent)
+                replaceFile(machinePath, spec.toYaml())
+                installLaunchers(configDir().resolve("bin"))
+            }
+                .onFailure { error ->
+                    logger<SbxLaunchSpec>()
+                        .warn("Could not persist machine SBX launch copy: ${error.message}")
+                }
+        }
+
+        private inline fun replaceFile(path: Path, text: String, beforeMove: () -> Unit = {}) {
+            val tmp = Files.createTempFile(path.parent, ".${path.fileName}-", ".tmp")
+            try {
+                Files.writeString(tmp, text, StandardCharsets.UTF_8)
+                beforeMove()
+                try {
+                    Files.move(
+                        tmp,
+                        path,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING)
+                }
+            } finally {
+                Files.deleteIfExists(tmp)
+            }
         }
 
         /** Path of the extra-network kit's descriptor, whether or not it exists yet. */
@@ -711,7 +827,7 @@ internal data class SbxLaunchSpec(
         }
 
         fun refreshIdePaths(paths: List<Path>, recursive: Boolean) {
-            val app = com.intellij.openapi.application.ApplicationManager.getApplication()
+            val app = ApplicationManager.getApplication()
             if (app == null || app.isDisposed) return
             try {
                 val files = com.intellij.openapi.vfs.LocalFileSystem.getInstance()
@@ -727,7 +843,16 @@ internal data class SbxLaunchSpec(
                     while (known != null) {
                         val file = files.findFileByNioFile(known)
                         if (file != null) {
-                            file.refresh(true, recursive && known == path)
+                            // A worker can inherit the temporary modality of a progress dialog.
+                            // Publish VFS changes independently, when model writes are safe.
+                            RefreshQueue.getInstance()
+                                .refresh(
+                                    true,
+                                    recursive && known == path,
+                                    null,
+                                    ModalityState.nonModal(),
+                                    file,
+                                )
                             break
                         }
                         known = known.parent
@@ -855,11 +980,21 @@ internal data class SbxLaunchSpec(
             values.forEach { value -> out.append("  - ").append(yamlScalar(value)).append('\n') }
         }
 
-        private fun removeLegacyProjectArtifacts(directory: Path) {
-            val names =
-                listOf(PROJECT_SPEC_NAME, PROJECT_LAUNCHER_UNIX, PROJECT_LAUNCHER_WINDOWS) +
-                    LEGACY_PROJECT_SPEC_NAMES
-            names.forEach { name ->
+        // Only remove the legacy file actually migrated. Another checkout or editor may have
+        // supplied a different root file while the settings dialog was open.
+        private fun removeMigratedSpec(expected: SbxLaunchSpecInspection, projectPath: Path) {
+            val (path, stamp) =
+                when (expected) {
+                    SbxLaunchSpecInspection.Missing -> return
+                    is SbxLaunchSpecInspection.Invalid -> expected.path to expected.revision
+                    is SbxLaunchSpecInspection.Valid -> expected.path to expected.revision
+                }
+            if (path == projectPath || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return
+            if (revision(Files.readString(path)) == stamp) Files.deleteIfExists(path)
+        }
+
+        private fun removeLegacyLaunchers(directory: Path) {
+            listOf(PROJECT_LAUNCHER_UNIX, PROJECT_LAUNCHER_WINDOWS).forEach { name ->
                 val path = directory.resolve(name)
                 if (Files.isRegularFile(path)) Files.deleteIfExists(path)
             }
@@ -874,11 +1009,7 @@ internal data class SbxLaunchSpec(
             )
             // Git for Windows checks out CRLF by default; Git Bash then fails on `set -o
             // pipefail\r`.
-            Files.writeString(
-                directory.resolve(".gitattributes"),
-                "*.sh text eol=lf\n",
-                StandardCharsets.UTF_8,
-            )
+            replaceFile(directory.resolve(".gitattributes"), "*.sh text eol=lf\n")
             Files.deleteIfExists(directory.resolve(PROJECT_LAUNCHER_WINDOWS))
             // Older releases shipped these guest scripts beside the launcher.
             Files.deleteIfExists(directory.resolve("opencode-sbx-install-v2.sh"))

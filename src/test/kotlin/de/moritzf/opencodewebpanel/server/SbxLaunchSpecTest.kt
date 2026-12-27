@@ -2,6 +2,8 @@ package de.moritzf.opencodewebpanel.server
 
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -9,6 +11,25 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+
+internal fun writeStampedSpec(directory: String, option: String): Path {
+    val path = SbxLaunchSpec.projectSpecPath(directory)
+    Files.createDirectories(path.parent)
+    Files.writeString(path, "canonicalDirectory: ./\n$option\n")
+    return Files.setLastModifiedTime(path, FileTime.fromMillis(1_700_000_000_000))
+}
+
+/** An external editor or checkout can preserve both attributes used by a metadata cache. */
+internal fun Path.editPreservingStamp(before: String, after: String) {
+    val modified = Files.getLastModifiedTime(this)
+    val size = Files.size(this)
+    val original = Files.readString(this)
+    check(before in original && before != after)
+    Files.writeString(this, original.replaceFirst(before, after))
+    Files.setLastModifiedTime(this, modified)
+    assertEquals(size, Files.size(this))
+    assertEquals(modified, Files.getLastModifiedTime(this))
+}
 
 class SbxLaunchSpecTest {
 
@@ -154,7 +175,10 @@ class SbxLaunchSpecTest {
             )
         obsolete.forEach { Files.writeString(control.resolve(it), "old generated helper") }
         val settings = OpenCodeSettingsState().apply { sbxMemory = "8g" }
-        val path = SbxLaunchSpec.persist(root.toString(), hostPort = settings.hostPortOrNull())
+        val path =
+            SbxLaunchSpec.persist(
+                SbxLaunchSpec.defaults(root.toRealPath().toString(), settings.hostPortOrNull()),
+            )
         assertNotNull(path)
         assertTrue(Files.isSameFile(SbxLaunchSpec.projectSpecPath(root.toString()), path!!))
         val text = Files.readString(path)
@@ -204,9 +228,7 @@ class SbxLaunchSpecTest {
             assertNotNull(SbxLaunchSpec.persist(expected))
             assertEquals(expected, SbxLaunchSpec.load(root.toString()))
             repeat(2) {
-                assertNotNull(
-                    SbxLaunchSpec.persist(root.toString(), hostPort = settings.hostPortOrNull()),
-                )
+                assertNotNull(SbxLaunchSpec.refreshLaunchers(expected))
                 assertEquals(expected, SbxLaunchSpec.load(root.toString()))
             }
         } finally {
@@ -230,9 +252,7 @@ class SbxLaunchSpecTest {
             val loaded = SbxLaunchSpec.load(second.toString())!!
             assertEquals(second.toString(), loaded.canonicalDirectory)
             assertEquals(SbxCli.sandboxName(second.toString()), loaded.name)
-            assertNotNull(
-                SbxLaunchSpec.persist(second.toString(), hostPort = settings.hostPortOrNull()),
-            )
+            assertNotNull(SbxLaunchSpec.refreshLaunchers(loaded))
             assertEquals(loaded, SbxLaunchSpec.load(second.toString()))
         } finally {
             root.toFile().deleteRecursively()
@@ -247,12 +267,7 @@ class SbxLaunchSpecTest {
                 val path = SbxLaunchSpec.projectSpecPath(root.toString())
                 Files.createDirectories(path.parent)
                 Files.writeString(path, yaml)
-                assertNull(
-                    SbxLaunchSpec.persist(
-                        root.toString(),
-                        hostPort = OpenCodeSettingsState().hostPortOrNull(),
-                    ),
-                )
+                assertNull(SbxLaunchSpec.refreshLaunchers(SbxLaunchSpec.defaults(root.toString())))
                 assertEquals(yaml, Files.readString(path))
                 val inspection = SbxLaunchSpec.inspect(root.toString())
                 assertTrue(inspection is SbxLaunchSpecInspection.Invalid)
@@ -614,6 +629,81 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun workspaceReadsTheCurrentDirectoryAndRejectsAnInvalidEditWithTheSameStamp() {
+        val root = Files.createTempDirectory("opencode-sbx-edit").toRealPath()
+        try {
+            val app = Files.createDirectory(root.resolve("app"))
+            val lib = Files.createDirectory(root.resolve("lib"))
+            val directory = root.toString()
+            val path = writeStampedSpec(directory, "workingDirectory: ./app")
+            fun current() = OpenCodeHostPaths.configuredWorkspace(directory)
+            assertEquals(app, current()?.directory)
+            val original = checkNotNull(SbxLaunchSpec.load(directory))
+            path.editPreservingStamp("./app", "./lib")
+            assertEquals(lib, current()?.directory)
+            assertNull(SbxLaunchSpec.refreshLaunchers(original))
+            path.editPreservingStamp("./lib", "../xx")
+            assertNull(current())
+            assertNull(SbxLaunchSpec.hostOpenCodeDirectory(directory))
+            assertNull(SbxLaunchSpec.refreshLaunchers(original))
+            Files.delete(path)
+            assertNull(SbxLaunchSpec.refreshLaunchers(original))
+            assertFalse(Files.exists(path))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun anUnreadableProjectSpecCannotFallThroughToALegacySpecOrTheHost() {
+        val root = Files.createTempDirectory("opencode-sbx-unreadable").toRealPath()
+        try {
+            val directory = root.toString()
+            val path = Files.createDirectories(SbxLaunchSpec.projectSpecPath(directory))
+            Files.writeString(
+                root.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME),
+                "canonicalDirectory: ./\nuseSandbox: false\n",
+            )
+            val error = SbxLaunchSpec.inspect(directory) as SbxLaunchSpecInspection.Invalid
+            assertEquals(path, error.path)
+            assertTrue(SbxLaunchSpec.usesSandbox(directory))
+            assertNull(OpenCodeHostPaths.configuredWorkspace(directory))
+            assertNull(SbxLaunchSpec.refreshLaunchers(SbxLaunchSpec.defaults(directory)))
+            assertNull(SbxLaunchSpec.hostPortArgument(directory, "49123"))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun changingAnAliasInTheSpecCannotRedirectTheProjectOrItsLaunchers() {
+        val parent = Files.createTempDirectory("opencode-sbx-alias").toRealPath()
+        try {
+            val root = Files.createDirectory(parent.resolve("workspace"))
+            val other = Files.createDirectory(parent.resolve("other"))
+            val alias = parent.resolve("active")
+            org.junit.Assume.assumeTrue(
+                "Symbolic links are required",
+                runCatching { Files.createSymbolicLink(alias, root) }.isSuccess,
+            )
+            val path = SbxLaunchSpec.projectSpecPath(root.toString())
+            Files.createDirectories(path.parent)
+            Files.writeString(path, "canonicalDirectory: ../active\n")
+            assertEquals(root, OpenCodeHostPaths.configuredWorkspace(root.toString())?.directory)
+            val original = checkNotNull(SbxLaunchSpec.load(root.toString()))
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, other)
+            assertNull(OpenCodeHostPaths.configuredWorkspace(root.toString()))
+            assertNull(SbxLaunchSpec.refreshLaunchers(original))
+            assertFalse(Files.exists(SbxLaunchSpec.projectControlDir(other.toString())))
+        } finally {
+            Files.walk(parent).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+            }
+        }
+    }
+
+    @Test
     fun serveRechecksAnAliasedWorkingDirectoryEvenWhenTheSpecIsUnchanged() {
         val parent = Files.createTempDirectory("opencode-working-alias").toRealPath()
         try {
@@ -676,15 +766,104 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun savingRequiresTheExactReviewedFileIncludingCommentsAndInvalidInput() {
+        val root = Files.createTempDirectory("opencode-sbx-revision").toRealPath()
+        val directory = root.toString()
+        val spec = SbxLaunchSpec.defaults(directory)
+        try {
+            val missing = checkNotNull(SbxLaunchSpecSnapshot.read(directory))
+            val path = writeStampedSpec(directory, "memory: 4g # first")
+            assertNull(SbxLaunchSpec.persist(spec, missing.inspection))
+            val valid = checkNotNull(SbxLaunchSpecSnapshot.read(directory))
+            path.editPreservingStamp("first", "other")
+            assertNull(SbxLaunchSpec.persist(spec, valid.inspection))
+            assertTrue(Files.readString(path).endsWith("# other\n"))
+            Files.writeString(path, "bad file a")
+            val invalid = checkNotNull(SbxLaunchSpecSnapshot.read(directory))
+            path.editPreservingStamp("file a", "file b")
+            assertNull(SbxLaunchSpec.persist(spec, invalid.inspection))
+            assertEquals("bad file b", Files.readString(path))
+            assertFalse(Files.exists(path.resolveSibling(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
+            val reviewed = checkNotNull(SbxLaunchSpecSnapshot.read(directory))
+            assertNotNull(SbxLaunchSpec.persist(spec, reviewed.inspection))
+            assertEquals(spec, SbxLaunchSpec.load(directory))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun neitherApplyNorStartupWritesLaunchersThroughALinkedControlDirectory() {
+        val parent = Files.createTempDirectory("opencode-linked-control").toRealPath()
+        val directory = Files.createDirectory(parent.resolve("workspace")).toString()
+        val other = Files.createDirectory(parent.resolve("other"))
+        val control = SbxLaunchSpec.projectControlDir(directory)
+        val spec = SbxLaunchSpec.defaults(directory).copy(useSandbox = true)
+        try {
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(control, other) }.isSuccess,
+            )
+            val original = spec.copy(canonicalDirectory = "./").toYaml()
+            val path = Files.writeString(other.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME), original)
+            assertNull(SbxLaunchSpec.refreshLaunchers(spec))
+            assertNull(SbxLaunchSpec.persist(spec.copy(hostPort = 49123)))
+            assertEquals(original, Files.readString(path))
+            assertFalse(Files.exists(other.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
+            assertFalse(Files.exists(other.resolve(".gitattributes")))
+        } finally {
+            Files.deleteIfExists(control)
+            parent.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writingGeneratedFilesDoesNotModifyLinkedFilesOrOverwriteAnExistingTempFile() {
+        val root = Files.createTempDirectory("opencode-sbx-write").toRealPath()
+        val directory = root.toString()
+        val control = Files.createDirectories(SbxLaunchSpec.projectControlDir(directory))
+        val target = Files.writeString(root.resolve("unrelated"), "unchanged")
+        val temp = control.resolve("${SbxLaunchSpec.PROJECT_SPEC_NAME}.tmp")
+        val attributes = control.resolve(".gitattributes")
+        try {
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(attributes, target) }.isSuccess,
+            )
+            Files.writeString(temp, "other write")
+            val spec = SbxLaunchSpec.defaults(directory)
+            assertNotNull(SbxLaunchSpec.persist(spec))
+            assertEquals("unchanged", Files.readString(target))
+            assertEquals("other write", Files.readString(temp))
+            assertEquals("*.sh text eol=lf\n", Files.readString(attributes))
+            assertEquals(spec, SbxLaunchSpec.load(directory))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migrationPreservesLegacyCommentsAndUnknownFields() {
+        val root = Files.createTempDirectory("opencode-sbx-legacy").toRealPath()
+        try {
+            val legacy = root.resolve(SbxLaunchSpec.LEGACY_PROJECT_SPEC_NAME)
+            val prefix = "# local note\ncanonicalDirectory: ./\nfutureOption: keep-me\n"
+            Files.writeString(legacy, prefix + "memory: '8g' # builder\n")
+            val spec = checkNotNull(SbxLaunchSpec.load(root.toString()))
+            val path = checkNotNull(SbxLaunchSpec.refreshLaunchers(spec))
+            assertTrue(Files.readString(path).startsWith(prefix + "memory: '8g' # builder\n"))
+            assertEquals(spec, SbxLaunchSpec.load(root.toString()))
+            assertFalse(Files.exists(legacy))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun persistRemovesLegacyRootSpecAndLaunchers() {
         val root = Files.createTempDirectory("opencode-sbx-migrate")
         Files.writeString(root.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME), "canonicalDirectory: ./\n")
         Files.writeString(root.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX), "legacy")
         assertNotNull(
-            SbxLaunchSpec.persist(
-                root.toString(),
-                hostPort = OpenCodeSettingsState().hostPortOrNull(),
-            ),
+            SbxLaunchSpec.refreshLaunchers(checkNotNull(SbxLaunchSpec.load(root.toString()))),
         )
         assertFalse(Files.exists(root.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME)))
         assertFalse(Files.exists(root.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
@@ -699,10 +878,7 @@ class SbxLaunchSpecTest {
             Files.createDirectories(control)
             Files.writeString(control.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_WINDOWS), "legacy cmd")
             assertNotNull(
-                SbxLaunchSpec.persist(
-                    root.toString(),
-                    hostPort = OpenCodeSettingsState().hostPortOrNull(),
-                ),
+                SbxLaunchSpec.persist(SbxLaunchSpec.defaults(root.toRealPath().toString())),
             )
             assertFalse(Files.exists(control.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_WINDOWS)))
             assertTrue(Files.isRegularFile(control.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
@@ -722,10 +898,12 @@ class SbxLaunchSpecTest {
                     )
                     .copy(hostPort = 49123)
             assertNotNull(SbxLaunchSpec.persist(spec))
-            assertEquals("49123", SbxLaunchSpec.portArgument(root.toString(), "0"))
+            assertEquals("49123", SbxLaunchSpec.hostPortArgument(root.toString(), "0"))
             val auto = spec.copy(hostPort = null)
             assertNotNull(SbxLaunchSpec.persist(auto))
-            assertEquals("0", SbxLaunchSpec.portArgument(root.toString(), "4096"))
+            assertEquals("0", SbxLaunchSpec.hostPortArgument(root.toString(), "4096"))
+            assertNotNull(SbxLaunchSpec.persist(spec.copy(useSandbox = true)))
+            assertNull(SbxLaunchSpec.hostPortArgument(root.toString(), "4096"))
         } finally {
             root.toFile().deleteRecursively()
         }
@@ -781,7 +959,7 @@ class SbxLaunchSpecTest {
     fun portArgumentMissingYamlUsesFallback() {
         val root = Files.createTempDirectory("opencode-sbx-noport")
         try {
-            assertEquals("8181", SbxLaunchSpec.portArgument(root.toString(), "8181"))
+            assertEquals("8181", SbxLaunchSpec.hostPortArgument(root.toString(), "8181"))
         } finally {
             root.toFile().deleteRecursively()
         }

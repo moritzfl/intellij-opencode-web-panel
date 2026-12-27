@@ -146,15 +146,7 @@ internal class OpenCodeSharedServiceDiscovery(
         awaitingStart: Boolean = false,
     ): Endpoint? {
         val uri = URI(record.stringMember("url") ?: unavailable())
-        if (
-            uri.scheme != "http" ||
-                !OpenCodeServerProtocol.isLoopbackServerUrl(uri.toString()) ||
-                uri.port !in 1..65535 ||
-                uri.rawUserInfo != null ||
-                uri.rawPath !in listOf("", "/") ||
-                uri.rawQuery != null ||
-                uri.rawFragment != null
-        )
+        if (uri.scheme != "http" || !OpenCodeServerProtocol.isLoopbackServerUrl(uri.toString()))
             throw Failure("Shared connections require a local HTTP loopback service.")
         val url = uri.toString().trimEnd('/')
         val id = record.stringMember("id")?.takeIf { it.isNotBlank() } ?: unavailable()

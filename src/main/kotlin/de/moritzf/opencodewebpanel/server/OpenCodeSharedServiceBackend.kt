@@ -113,8 +113,6 @@ internal class OpenCodeSharedServiceBackend(
 
     override fun getServerGenerationStartedAtMillis() = 0L
 
-    override fun isServerReadyForAuth() = state.connection != null
-
     override fun consumeUnsupportedServerVersionWarning() = null
 
     override fun consumeV2ProtocolWarning() = false

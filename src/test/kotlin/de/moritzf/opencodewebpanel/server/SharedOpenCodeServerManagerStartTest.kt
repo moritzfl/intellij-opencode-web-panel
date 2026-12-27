@@ -12,11 +12,14 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -27,6 +30,7 @@ import java.util.concurrent.atomic.AtomicReference
 class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
     private lateinit var directory: Path
     private var health: HttpServer? = null
+    private val missNextHealthCheck = AtomicBoolean()
 
     override fun setUp() {
         super.setUp()
@@ -68,6 +72,112 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
         assertNull(manager.startFailureDetail())
     }
 
+    fun testRestartKeepsParkedCredentialsUntilTheNewServerIsVerified() {
+        val registering = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val url = startHealthServer {
+            registering.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            true
+        }
+        useExecutable("opencode")
+        val output = HeldOpenOutput()
+        val manager = SharedOpenCodeServerManager(directory.toString()) { ExitedLauncher(output) }
+        Disposer.register(testRootDisposable) { output.close() }
+        Disposer.register(testRootDisposable, manager)
+        val parked = url.replace("127.0.0.1", "localhost")
+        val previous = "previous-${System.nanoTime()}"
+        manager.installTestServerState(url = parked, password = previous)
+        manager.setServerRunning(true)
+        val result = AtomicReference<String>()
+        manager.restartServer(
+            project,
+            directory.toString(),
+            { true },
+            { result.set("started") },
+            { result.set("failed") },
+        )
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for the next process",
+                { manager.getServerProcess() != null },
+                5,
+            )
+            val auth = checkNotNull(manager.getBrowserAuth())
+            assertEquals(parked, auth.url)
+            assertTrue("A new password was paired with the old origin", previous == auth.password)
+            output.print("server listening on $url")
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for registration",
+                { registering.count == 0L },
+                5,
+            )
+            assertNull(manager.getConnection())
+            assertNull(manager.getBrowserUrl())
+            assertNull(manager.getServerPassword())
+            assertSame(auth, manager.getBrowserAuth())
+        } finally {
+            release.countDown()
+        }
+        assertEquals("started", awaitResult(result))
+        val current = checkNotNull(manager.getConnection())
+        val auth = checkNotNull(manager.getBrowserAuth())
+        assertEquals(url, auth.url)
+        assertTrue(current.password == auth.password)
+        assertFalse(auth.toString().contains(current.password))
+        assertFalse(previous == current.password)
+    }
+
+    fun testLaterListenMessagesCannotRedirectTheRegisteredServer() {
+        val registering = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val url = startHealthServer {
+            registering.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            true
+        }
+        useExecutable("opencode")
+        val output = HeldOpenOutput()
+        val manager =
+            SharedOpenCodeServerManager(directory.toString()) {
+                output.print("server listening on $url")
+                ExitedLauncher(output)
+            }
+        Disposer.register(testRootDisposable) { output.close() }
+        Disposer.register(testRootDisposable, manager)
+        val result = AtomicReference<String>()
+        manager.ensureStarted(
+            project,
+            directory.toString(),
+            { true },
+            { result.set("started") },
+            { result.set("failed") },
+        )
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for registration",
+                { registering.count == 0L },
+                5,
+            )
+            output.print("server listening on ${url.replace("127.0.0.1", "localhost")}")
+            output.print("configuration loaded")
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for the output reader",
+                {
+                    manager.getStartupProgress()?.recentOutput?.contains("configuration loaded") ==
+                        true
+                },
+                5,
+            )
+        } finally {
+            release.countDown()
+        }
+        assertEquals("started", awaitResult(result))
+        assertEquals(url, manager.getBrowserUrl())
+        assertEquals(url, manager.getBrowserAuth()?.url)
+        assertEquals(directory.toString(), manager.getConnection()?.locationDirectory)
+    }
+
     fun testChangedWorkspaceCannotLaunchAChildUnderTheOldDirectoryIdentity() {
         useExecutable("opencode")
         val original = Files.createDirectory(directory.resolve("original"))
@@ -80,8 +190,226 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
         assertTrue(manager.startFailureDetail().orEmpty().contains("project directory changed"))
     }
 
+    fun testChangedRuntimeCannotLaunchTheHostCliAfterSandboxSelection() {
+        useExecutable("opencode")
+        val path = writeStampedSpec(directory.toString(), "useSandbox: false")
+        assertFalse(SbxLaunchSpec.usesSandbox(directory.toString()))
+        val manager =
+            SharedOpenCodeServerManager(directory.toString()) { error("Unexpected launch") }
+        Disposer.register(testRootDisposable, manager)
+        path.editPreservingStamp(": false", ":  true")
+        assertEquals("failed", awaitStart(manager))
+        assertNull(manager.getConnection())
+        assertTrue(manager.startFailureDetail().orEmpty().contains("runtime"))
+    }
+
+    fun testChangedRuntimeDuringHostStartupCannotPublishItsConnection() {
+        val url = startHealthServer()
+        useExecutable("opencode")
+        val path = writeStampedSpec(directory.toString(), "useSandbox: false\nhostPort: 49123")
+        val output = HeldOpenOutput()
+        val manager =
+            SharedOpenCodeServerManager(directory.toString()) { builder ->
+                assertTrue(builder.command().contains("49123"))
+                path.editPreservingStamp(": false", ":  true")
+                output.print("opencode server listening on $url")
+                ExitedLauncher(output)
+            }
+        Disposer.register(testRootDisposable) { output.close() }
+        Disposer.register(testRootDisposable, manager)
+        assertEquals("failed", awaitStart(manager))
+        assertNull(manager.getConnection())
+        assertTrue(manager.startFailureDetail().orEmpty().contains("runtime"))
+    }
+
+    fun testChangingRuntimeDuringLocationRegistrationCancelsTheStart() {
+        val path = writeStampedSpec(directory.toString(), "useSandbox: false")
+        val manager = locationServer {
+            path.editPreservingStamp(": false", ":  true")
+            true
+        }
+
+        assertEquals("failed", awaitStart(manager))
+        assertNull(manager.getConnection())
+        assertTrue(manager.startFailureDetail().orEmpty().contains("runtime"))
+    }
+
+    fun testReopeningPanelRecoversAMissingLocationWithoutRestartingOrGuessing() {
+        val requests = AtomicInteger()
+        val manager = locationServer { requests.incrementAndGet() > 1 }
+        assertEquals("started", awaitStart(manager))
+        val initial = checkNotNull(manager.getConnection())
+        assertEquals(OpenCodeWireProtocol.V2_CLI, initial.wireProtocol)
+        assertNull(initial.locationDirectory)
+
+        assertEquals("started", awaitStart(manager))
+        val recovered = checkNotNull(manager.getConnection())
+        assertTrue(initial.sameProcess(recovered))
+        assertEquals(directory.toString(), recovered.locationDirectory)
+        assertEquals("project", recovered.projectID)
+        assertEquals("started", awaitStart(manager))
+        assertEquals(2, requests.get())
+    }
+
+    fun testHealthVerificationCanRecoverAMissingLocationForTheLoadedPage() {
+        val requests = AtomicInteger()
+        val manager = locationServer { requests.incrementAndGet() > 1 }
+        assertEquals("started", awaitStart(manager))
+        val initial = checkNotNull(manager.getConnection())
+        assertTrue(initial.needsLocation)
+
+        repeat(2) {
+            val result = AtomicReference<String>()
+            manager.verifyServerNow { result.set("verified") }
+            assertEquals("verified", awaitResult(result))
+            val recovered = checkNotNull(manager.getConnection())
+            assertTrue(initial.sameProcess(recovered))
+            assertEquals(directory.toString(), recovered.locationDirectory)
+            assertEquals("project", recovered.projectID)
+        }
+        assertEquals(2, requests.get())
+    }
+
+    fun testRegistrationAloneRetriesWithoutHealthChecksOrRestart() {
+        val requests = AtomicInteger()
+        val manager = locationServer { requests.incrementAndGet() >= 3 }
+        assertEquals("started", awaitStart(manager))
+        val initial = checkNotNull(manager.getConnection())
+        assertTrue(initial.needsLocation)
+        missNextHealthCheck.set(true)
+        repeat(3) {
+            ApplicationManager.getApplication()
+                .executeOnPooledThread { manager.recoverLocation(initial) }
+                .get(5, TimeUnit.SECONDS)
+        }
+        val recovered = checkNotNull(manager.getConnection())
+        assertTrue(initial.sameProcess(recovered))
+        assertEquals(directory.toString(), recovered.locationDirectory)
+        assertEquals(3, requests.get())
+        assertTrue("A metadata retry triggered a health probe", missNextHealthCheck.get())
+    }
+
+    fun testTransientHealthFailureStillCompletesThePageLocationCheck() {
+        val requests = AtomicInteger()
+        val manager = locationServer { requests.incrementAndGet() > 1 }
+        assertEquals("started", awaitStart(manager))
+        val initial = checkNotNull(manager.getConnection())
+        missNextHealthCheck.set(true)
+        val result = AtomicReference<String>()
+        manager.verifyServerNow { result.set("verified") }
+        assertEquals("verified", awaitResult(result))
+        val recovered = checkNotNull(manager.getConnection())
+        assertTrue(initial.sameProcess(recovered))
+        assertEquals(directory.toString(), recovered.locationDirectory)
+        assertEquals(2, requests.get())
+    }
+
+    fun testStopDuringProcessCreationWaitsForTheLateChildBeforeSignallingCleanup() {
+        useExecutable("opencode")
+        val spawning = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val alive = AtomicBoolean(true)
+        val stopped = CompletableFuture<Boolean>()
+        val manager =
+            SharedOpenCodeServerManager(directory.toString()) {
+                spawning.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                object : ExitedLauncher(InputStream.nullInputStream()) {
+                    override fun isAlive() = alive.get()
+
+                    override fun destroy() = alive.set(false)
+                }
+            }
+        Disposer.register(testRootDisposable, manager)
+        val result = AtomicReference<String>()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            manager.ensureStarted(
+                project,
+                directory.toString(),
+                { true },
+                { result.set("started") },
+                { result.set("failed") },
+            )
+        }
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for the launcher",
+                { spawning.count == 0L },
+                5,
+            )
+            manager.stopServer { stopped.complete(!alive.get()) }
+        } finally {
+            release.countDown()
+        }
+        assertTrue(
+            "Stop completed while its process could still bind the port",
+            stopped.get(5, TimeUnit.SECONDS),
+        )
+        assertEquals("failed", awaitResult(result))
+        assertNull(manager.getConnection())
+    }
+
+    fun testStopDuringRunningPublicationCannotLoadTheStoppedServer() {
+        val manager = locationServer { true }
+        ApplicationManager.getApplication()
+            .messageBus
+            .connect(testRootDisposable)
+            .subscribe(
+                OpenCodeServerLifecycleListener.TOPIC,
+                object : OpenCodeServerLifecycleListener {
+                    override fun stateChanged(
+                        state: OpenCodeServerLifecycleState,
+                        backendId: String,
+                    ) {
+                        if (
+                            backendId == manager.backendId &&
+                                state == OpenCodeServerLifecycleState.RUNNING
+                        )
+                            manager.stopServer()
+                    }
+                },
+            )
+        assertEquals("failed", awaitStart(manager))
+        assertEquals(OpenCodeServerLifecycleState.STOPPED, manager.getLifecycleState())
+        assertNull(manager.getConnection())
+    }
+
+    fun testStopDuringLocationRegistrationDoesNotWaitForTheHttpTimeout() {
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val manager = locationServer {
+            reading.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+            true
+        }
+        val result = AtomicReference<String>()
+        manager.ensureStarted(
+            project,
+            directory.toString(),
+            { true },
+            { result.set("started") },
+            { result.set("failed") },
+        )
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Waiting for project registration",
+                { reading.count == 0L },
+                5,
+            )
+            val stopped = CountDownLatch(1)
+            manager.stopServer(stopped::countDown)
+            assertTrue("Stop waited for registration", stopped.await(5, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+        }
+        assertEquals("failed", awaitResult(result))
+        assertEquals(OpenCodeServerLifecycleState.STOPPED, manager.getLifecycleState())
+        assertNull(manager.getConnection())
+    }
+
     fun testServerThatExitsBeforeReportingItsAddressFailsFast() {
         if (SystemInfo.isWindows) return
+        writeStampedSpec(directory.toString(), "useSandbox: false\nhostPort: 4096")
         useScript(
             """
             echo "Error: Failed to start server. Is port 4096 in use?"
@@ -93,6 +421,7 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
 
         assertEquals("failed", awaitStart(manager))
         assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(15))
+        assertEquals(4096, manager.getStartupProgress()!!.portConflict?.port)
         assertEquals(
             "OpenCode was started as \u201C${directory.resolve("opencode")}\u201D but exited with " +
                 "code 3 before reporting its server address.",
@@ -176,6 +505,10 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
                 { result.set("failed") },
             )
         }
+        return awaitResult(result)
+    }
+
+    private fun awaitResult(result: AtomicReference<String>): String {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
         while (result.get() == null && System.nanoTime() < deadline) {
             PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
@@ -216,7 +549,7 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
         }
     }
 
-    private class ExitedLauncher(private val output: InputStream) : Process() {
+    private open class ExitedLauncher(private val output: InputStream) : Process() {
         override fun getOutputStream(): OutputStream = OutputStream.nullOutputStream()
 
         override fun getInputStream(): InputStream = output
@@ -232,20 +565,25 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
         override fun destroy() = Unit
     }
 
-    private fun startHealthServer(): String {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { exchange ->
-            if (exchange.requestURI.path in setOf("/api/health", "/global/health")) {
-                val body = """{"healthy":true}""".toByteArray()
-                exchange.responseHeaders.add("Content-Type", "application/json")
-                exchange.sendResponseHeaders(200, body.size.toLong())
-                exchange.responseBody.use { it.write(body) }
-            } else {
-                exchange.sendResponseHeaders(404, -1)
+    private fun locationServer(ready: () -> Boolean): SharedOpenCodeServerManager {
+        val url = startHealthServer(ready)
+        useExecutable("opencode")
+        val output = HeldOpenOutput()
+        val manager =
+            SharedOpenCodeServerManager(directory.toString()) {
+                output.print("opencode server listening on $url")
+                ExitedLauncher(output)
             }
-            exchange.close()
-        }
-        server.start()
+        Disposer.register(testRootDisposable) { output.close() }
+        Disposer.register(testRootDisposable, manager)
+        return manager
+    }
+
+    private fun startHealthServer(locationReady: (() -> Boolean)? = null): String {
+        val server =
+            startOpenCodeHealthFixture(directory.toString(), locationReady) {
+                !missNextHealthCheck.getAndSet(false)
+            }
         health = server
         return "http://127.0.0.1:${server.address.port}"
     }

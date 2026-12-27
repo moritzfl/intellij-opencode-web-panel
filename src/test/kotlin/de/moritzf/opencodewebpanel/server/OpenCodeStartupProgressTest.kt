@@ -24,6 +24,40 @@ class OpenCodeStartupProgressTest {
     }
 
     @Test
+    fun hostPortConflictsBelongToOneFailedBindOrSandboxPublication() {
+        val progress = OpenCodeStartupProgressTracker()
+        progress.begin(1)
+        progress.output(1, "Failed to start server. Is port 4096 in use?")
+        progress.failedBind(1, 0)
+        progress.failedBind(1, 49123)
+        assertNull(progress.snapshot()!!.portConflict)
+        progress.failedBind(1, 4096)
+        progress.finish(1)
+        val conflict = progress.snapshot()!!.portConflict!!
+        assertEquals(4096, conflict.port)
+        assertSame(conflict, progress.snapshot()!!.portConflict)
+        progress.begin(2)
+        progress.failedBind(1, 4096, "address already in use")
+        // A guest serve failure can never justify changing the published host port.
+        progress.output(2, "listen EADDRINUSE: address already in use 0.0.0.0:4096")
+        progress.failedBind(2, 4096, "Publish sandbox port failed: permission denied")
+        progress.failedBind(
+            2,
+            4096,
+            "failed to bind host port 127.0.0.1:40960: address already in use",
+        )
+        progress.failedBind(2, 4096, "listen EADDRINUSE: address already in use 0.0.0.0:4096")
+        assertNull(progress.snapshot()!!.portConflict)
+        progress.failedBind(
+            2,
+            4096,
+            "error: host 127.0.0.1:4096 is already in use; choose a different host port with --publish",
+        )
+        assertEquals(4096, progress.snapshot()!!.portConflict!!.port)
+        assertNotSame(conflict, progress.snapshot()!!.portConflict)
+    }
+
+    @Test
     fun outputUpdatesActivityWithoutResettingTheStepOrAttemptClock() {
         var millis = 0L
         val progress = OpenCodeStartupProgressTracker { TimeUnit.MILLISECONDS.toNanos(millis) }

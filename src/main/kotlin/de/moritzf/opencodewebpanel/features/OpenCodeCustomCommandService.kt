@@ -89,9 +89,7 @@ internal object OpenCodeCustomCommandService {
                 !approvals.isApproved(approval) ->
                     OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
                 command.origin.markdown ->
-                    verifySource(
-                        OpenCodeCustomCommandSource.readMarkdown(commandName, command.origin),
-                    )
+                    verifySource(sources.rereadMarkdown(commandName, command.origin))
                 else -> null
             }
         val result =

@@ -3,6 +3,7 @@ import java.nio.file.Files
 import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
+import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 
 plugins {
     id("java") // Java support
@@ -159,6 +160,13 @@ tasks {
     }
 
     publishPlugin { dependsOn(patchChangelog) }
+
+    if (providers.gradleProperty("jcef").isPresent) {
+        named<PrepareSandboxTask>("prepareTestSandbox") {
+            // Station requests test-only IDE services absent from the bundled plugin.
+            disabledPlugins.add("com.jetbrains.station")
+        }
+    }
 
     // Headful Chromium tests (JetBrains JBCefTestHelper pattern). Exclude their classes entirely
     // from normal `check`; the opt-in run executes only this suite in its own test process.

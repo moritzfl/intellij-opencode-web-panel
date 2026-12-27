@@ -170,12 +170,83 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
         assertNull(read("    at example.Main.run(" + "a".repeat(4_000) + ")"))
         assertNull(read("Caused by: java.io.IOException: " + "x".repeat(4_000)))
         assertNull(read("    Suppressed: java.lang.Error: " + "x".repeat(4_000)))
+        assertNull(read(("$frame\n").repeat(80)))
         assertNull(read(("$frame\n").repeat(2_000)))
         assertNull(
             EditorFactory.getInstance()
                 .createDocument("$header\nnot a frame")
                 .openCodeTraceAt(header.length),
         )
+    }
+
+    fun testConsoleOnlyOffersLinksForTracesThatFitThePrompt() {
+        TrustedProjects.setProjectTrusted(project, true)
+        connect()
+        val factory = EditorFactory.getInstance()
+        val preceding = "$trace\nordinary log\n"
+        val full = "$header\n" + "$frame\n".repeat(80)
+        val document = factory.createDocument(preceding + full)
+        val editor = factory.createViewer(document, project, EditorKind.CONSOLE)
+        try {
+            UIUtil.dispatchAllInvocationEvents()
+            val first = editor.links().first()
+            assertEquals(2, editor.links().size)
+            for (tail in
+                listOf(
+                    frame,
+                    "    at app.Main.run(",
+                    "Caused by: java.lang.Error: " + "x".repeat(4_000),
+                )) {
+                val offset = document.textLength
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.insertString(offset, tail)
+                }
+                UIUtil.dispatchAllInvocationEvents()
+                assertSame(first, editor.links().single())
+                WriteCommandAction.runWriteCommandAction(project) {
+                    document.deleteString(offset, document.textLength)
+                }
+                UIUtil.dispatchAllInvocationEvents()
+                assertEquals(2, editor.links().size)
+            }
+            assertEquals(preceding + full, document.text)
+            val expanded = expandingStackTrace()
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.setText(expanded + "\n" + trace)
+            }
+            UIUtil.dispatchAllInvocationEvents()
+            assertNull(document.openCodeTraceAt(expanded.indexOf('\n')))
+            assertEquals(trace, document.openCodeTraceAt(editor.links().single().offset))
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.setText(expanded.replace('\t', ' '))
+            }
+            UIUtil.dispatchAllInvocationEvents()
+            assertNotNull(document.openCodeTraceAt(editor.links().single().offset))
+        } finally {
+            factory.releaseEditor(editor)
+        }
+    }
+
+    fun testTrimmingTheStartOfACyclicConsoleRechecksTheFirstRemainingHeader() {
+        TrustedProjects.setProjectTrusted(project, true)
+        connect()
+        val factory = EditorFactory.getInstance()
+        val foreign = "System.InvalidOperationException: failure\n   at App.Main.Run(String input)"
+        val document = factory.createDocument("$trace\n$foreign\n$trace")
+        val editor = factory.createViewer(document, project, EditorKind.CONSOLE)
+        try {
+            UIUtil.dispatchAllInvocationEvents()
+            val last = editor.links().last()
+            assertEquals(2, editor.links().size)
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.deleteString(0, header.indexOf(": failure"))
+            }
+            UIUtil.dispatchAllInvocationEvents()
+            assertSame(last, editor.links().single())
+            assertEquals(trace, document.openCodeTraceAt(last.offset))
+        } finally {
+            factory.releaseEditor(editor)
+        }
     }
 
     fun testSelectedTraceAndLinkEndAtTheSameUnrelatedOutput() {

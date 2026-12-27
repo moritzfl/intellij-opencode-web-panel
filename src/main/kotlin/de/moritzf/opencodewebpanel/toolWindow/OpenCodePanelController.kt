@@ -22,6 +22,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import java.awt.Frame
 import java.awt.event.HierarchyEvent
@@ -37,7 +38,7 @@ internal interface OpenCodePanel : Disposable {
 
     fun checkAndLoadContent()
 
-    fun restartServer()
+    fun restartServer(expected: OpenCodeServerBackend? = null)
 
     fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean
 
@@ -79,11 +80,11 @@ internal constructor(
         get() = disposed || project.isDisposed
 
     init {
-        OpenCodeProjectRuntime.getInstance(project).bindPanelRestart(this) {
+        OpenCodeProjectRuntime.getInstance(project).bindPanelRestart(this) { expected ->
             val current = panel
             if (isDisposed || current == null) false
             else {
-                current.restartServer()
+                current.restartServer(expected)
                 true
             }
         }

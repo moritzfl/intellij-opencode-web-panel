@@ -127,16 +127,13 @@ class OpenCodeDiffNavigationFallbackTest : HeavyPlatformTestCase() {
                 "getBackendId" -> OpenCodeServerBackend.NATIVE_ID
                 "getConnection" -> connection
                 "getServerUrl" -> connection.url
-                "getBrowserUrl",
-                "getAuthServerUrl" -> connection.browserUrl
-                "getServerPassword",
-                "getAuthPassword" -> connection.password
+                "getBrowserUrl" -> connection.browserUrl
+                "getServerPassword" -> connection.password
                 "getServerVersion" -> connection.version
                 "getWireProtocol" -> connection.wireProtocol
                 "getLifecycleState" -> OpenCodeServerLifecycleState.RUNNING
                 "getServerGeneration" -> connection.generation
                 "getServerGenerationStartedAtMillis" -> connection.startedAtMillis
-                "isServerReadyForAuth",
                 "getOwnsProcess",
                 "ownsProcess" -> true
                 else -> null

@@ -1,15 +1,27 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
+import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPortConflict
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.editPreservingStamp
+import de.moritzf.opencodewebpanel.server.writeStampedSpec
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JButton
 import javax.swing.SwingUtilities
 
@@ -42,6 +54,239 @@ class OpenCodeStartupErrorPanelTest : BasePlatformTestCase() {
         panel.showFailure(existingExecutable(), recentOutput = attemptOutput)
 
         assertEquals(attemptOutput.joinToString("\n"), awaitLog(panel))
+    }
+
+    fun testAutomaticPortChangesTheXmlFallbackOnlyOnceAndCreatesNoProjectFiles() {
+        val settings = fixedPort()
+        val conflict = OpenCodeHostPortConflict(49123)
+        var retries = 0
+        val panel =
+            OpenCodeStartupErrorPanel(
+                project,
+                {
+                    check(!SwingUtilities.isEventDispatchThread())
+                    conflict
+                },
+            ) {
+                assertTrue(SwingUtilities.isEventDispatchThread())
+                assertNull(settings.hostPortOrNull())
+                retries++
+            }
+        val button = showPortFailure(panel, conflict)
+        assertSame(button, panel.preferredFocus)
+        assertTrue(message(panel).contains("49123"))
+        button.doClick(0)
+        button.doClick(0)
+        assertFalse(button.isEnabled)
+        PlatformTestUtil.waitWithEventsDispatching("One retry", { retries == 1 }, 5)
+        assertTrue(settings.portImportedFromApplication)
+        assertFalse(
+            Files.exists(SbxLaunchSpec.projectControlDir(settings.openCodeProjectDirectory)),
+        )
+        assertFalse(button.isVisible)
+    }
+
+    fun testSandboxPublicationFailureWithLogsOffFixesTheYamlPortBeforeRetry() {
+        val settings = fixedPort()
+        val root = settings.openCodeProjectDirectory
+        val path =
+            writeStampedSpec(root, "useSandbox: true\nhostPort: 49124\n# preserve this\nmemory: 6g")
+        val conflict = OpenCodeHostPortConflict(49124)
+        var retries = 0
+        val panel =
+            OpenCodeStartupErrorPanel(project, { conflict }) {
+                val saved = checkNotNull(SbxLaunchSpec.load(root))
+                assertNull(saved.hostPort)
+                assertTrue(saved.useSandbox)
+                assertEquals("6g", saved.memory)
+                assertNull(settings.hostPortOrNull())
+                retries++
+            }
+        val reason =
+            "Publish sandbox port failed.\nCould not publish sandbox port 127.0.0.1:49124:4096/tcp4\naddress already in use"
+        val button = showPortFailure(panel, conflict, failure = reason)
+        assertTrue(message(panel), message(panel).contains("port 49124"))
+        assertTrue(logArea(panel).text.contains(reason))
+        button.doClick(0)
+        PlatformTestUtil.waitWithEventsDispatching("Saved YAML and retried", { retries == 1 }, 10)
+        assertTrue(Files.readString(path).contains("# preserve this"))
+    }
+
+    fun testNoPortFixForStaleOutputInvalidSpecsAutomaticPortsOrOtherFailures() {
+        val settings = fixedPort()
+        val root = settings.openCodeProjectDirectory
+        val conflict = OpenCodeHostPortConflict(49123)
+        val panel = OpenCodeStartupErrorPanel(project, { conflict }) { fail("Unexpected retry") }
+        val output = listOf("Failed to start server. Is port 49123 in use?")
+        fun hidden(candidate: OpenCodeHostPortConflict?, cancelled: Boolean = false) {
+            panel.showFailure(
+                existingExecutable(),
+                portConflict = candidate,
+                recentOutput = output,
+                cancelled = cancelled,
+            )
+            awaitLog(panel)
+            assertFalse(automaticPort(panel).isVisible)
+            assertEquals("Retry", (panel.preferredFocus as JButton).text)
+        }
+        hidden(null)
+        hidden(conflict, cancelled = true)
+        hidden(OpenCodeHostPortConflict(conflict.port))
+        writeStampedSpec(root, "useSandbox: false\nhostPort: 49124")
+        hidden(conflict)
+        writeStampedSpec(root, "useSandbox: false")
+        hidden(conflict)
+        writeStampedSpec(root, "useSandbox: unknown")
+        hidden(conflict)
+        panel.showFailure("opencode", portConflict = conflict, shared = true)
+        assertFalse(automaticPort(panel).isVisible)
+        assertEquals(49123, settings.hostPortOrNull())
+    }
+
+    fun testStaleAutomaticPortActionLeavesTheCurrentFileAndXmlIntact() {
+        val settings = fixedPort()
+        val root = settings.openCodeProjectDirectory
+        val conflict = OpenCodeHostPortConflict(49123)
+        val current = AtomicReference(conflict)
+        val panel =
+            OpenCodeStartupErrorPanel(project, { current.get() }) { fail("Unexpected retry") }
+        fun refused(edit: (Path) -> Unit) {
+            val path = writeStampedSpec(root, "useSandbox: true\nhostPort: 49123\n# abc")
+            val button = showPortFailure(panel, conflict)
+            edit(path)
+            val expected = Files.readString(path)
+            button.doClick(0)
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Refused stale save",
+                { !button.isVisible },
+                5,
+            )
+            assertTrue(message(panel), message(panel).contains("changed"))
+            assertEquals(expected, Files.readString(path))
+            assertEquals(OpenCodePortMode.FIXED, settings.portModeValue())
+        }
+        refused { it.editPreservingStamp("# abc", "# xyz") }
+        refused { it.editPreservingStamp(": true", ":false") }
+        refused { settings.fixedPort++ }
+        settings.fixedPort = 49123
+        refused {
+            settings.openCodeProjectDirectory =
+                Files.createDirectory(Path.of(root, "other")).toString()
+        }
+        settings.openCodeProjectDirectory = root
+        refused { current.set(OpenCodeHostPortConflict(conflict.port)) }
+    }
+
+    fun testUnwritableProjectFileDoesNotChangeTheFallbackOrRetry() {
+        val settings = fixedPort()
+        val path =
+            writeStampedSpec(
+                settings.openCodeProjectDirectory,
+                "useSandbox: false\nhostPort: 49123",
+            )
+        val before = Files.readString(path)
+        val conflict = OpenCodeHostPortConflict(49123)
+        val panel = OpenCodeStartupErrorPanel(project, { conflict }) { fail("Unexpected retry") }
+        val button = showPortFailure(panel, conflict)
+        // A non-empty directory at the launcher path makes the save fail even when running as root.
+        Files.createDirectories(
+            path.parent.resolve(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX).resolve("child"),
+        )
+        button.doClick(0)
+        PlatformTestUtil.waitWithEventsDispatching("Save error", { !button.isVisible }, 5)
+        assertTrue(message(panel), message(panel).contains("Could not save"))
+        assertTrue(panel.preferredFocus.isEnabled)
+        assertEquals(before, Files.readString(path))
+        assertEquals(49123, settings.hostPortOrNull())
+    }
+
+    fun testChangingCardsCancelsPendingPortRecoveryAndDropsStaleClicks() {
+        val settings = fixedPort()
+        val path =
+            writeStampedSpec(
+                settings.openCodeProjectDirectory,
+                "useSandbox: false\nhostPort: 49123",
+            )
+        val before = Files.readString(path)
+        val conflict = OpenCodeHostPortConflict(49123)
+        val saving = AtomicBoolean()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        val panel =
+            OpenCodeStartupErrorPanel(
+                project,
+                {
+                    if (saving.get()) {
+                        entered.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                        returned.countDown()
+                    }
+                    conflict
+                },
+            ) {
+                fail("Unexpected retry")
+            }
+        val button = showPortFailure(panel, conflict)
+        panel.cancelPendingDiagnostics()
+        button.doClick(0)
+        assertFalse(button.isVisible)
+        showPortFailure(panel, conflict)
+        saving.set(true)
+        button.doClick(0)
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                "Checking the failed attempt",
+                { entered.count == 0L },
+                5,
+            )
+            panel.showFailure("opencode", shared = true, failureMessage = "New failure")
+        } finally {
+            resume.countDown()
+        }
+        PlatformTestUtil.waitWithEventsDispatching("Cancelled save", { returned.count == 0L }, 5)
+        assertEquals("New failure", message(panel))
+        assertEquals("Reconnect", (panel.preferredFocus as JButton).text)
+        assertEquals(before, Files.readString(path))
+        assertEquals(49123, settings.hostPortOrNull())
+    }
+
+    private fun fixedPort(): OpenCodeProjectSettingsState {
+        useServerLogs(false)
+        val root = Files.createTempDirectory("ocwp-port").toRealPath()
+        Disposer.register(testRootDisposable) { root.toFile().deleteRecursively() }
+        val settings =
+            OpenCodeProjectSettingsState().apply {
+                projectDirectoryMode = OpenCodeProjectDirectoryMode.CUSTOM.name
+                openCodeProjectDirectory = root.toString()
+                portMode = OpenCodePortMode.FIXED.name
+                fixedPort = 49123
+                portImportedFromApplication = true
+            }
+        project.replaceService(
+            OpenCodeProjectSettingsState::class.java,
+            settings,
+            testRootDisposable,
+        )
+        return settings
+    }
+
+    private fun automaticPort(panel: OpenCodeStartupErrorPanel) =
+        buttons(panel).single { it.text == "Use Automatic Port" }
+
+    private fun showPortFailure(
+        panel: OpenCodeStartupErrorPanel,
+        conflict: OpenCodeHostPortConflict,
+        failure: String? = null,
+    ): JButton {
+        panel.showFailure(
+            existingExecutable(),
+            portConflict = conflict,
+            failureMessage = failure,
+            recentOutput = attemptOutput,
+        )
+        awaitLog(panel)
+        return automaticPort(panel).also { assertTrue(message(panel), it.isVisible) }
     }
 
     fun testMissingExecutableOutranksTheDetail() {

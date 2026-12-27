@@ -44,10 +44,10 @@ YAML
     name="$(printf '%s' "$canonical" | shasum -a 256 | cut -c1-12)"
   fi
   export SMOKE_LOG="$CASE/log"
-  export SMOKE_INVENTORY="{\"sandboxes\":[{\"name\":\"ide-ocwp-$name\",\"status\":\"running\",\"workspaces\":[\"$canonical\"]}]}"
+  export SMOKE_INVENTORY="{\"sandboxes\":[{\"name\":\"ide-ocwp-$name\",\"id\":\"owned-id\",\"status\":\"running\",\"workspaces\":[\"$canonical\"]}]}"
   export HOME="$CASE/home" OCWP_CONFIG_DIR="$CASE/config" OCWP_DATA_DIR="$CASE/data"
   export OCWP_SBX="$CASE/bin/sbx"
-  unset BASH_ENV ENV XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD SMOKE_LS_FAIL SMOKE_TTY SMOKE_WEB
+  unset BASH_ENV ENV XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD SMOKE_LS_FAIL SMOKE_TTY SMOKE_WEB SMOKE_REMAP
   export SMOKE_SBX_VERSION='sbx version v0.53.0 2c62838074'
   export SMOKE_GUEST_VERSION=''
   cat > "$OCWP_SBX" <<'SBX'
@@ -68,6 +68,10 @@ case "$1" in
     ;;
   ls)
     if [[ "${SMOKE_LS_FAIL:-0}" == 1 ]]; then echo 'inventory unavailable' >&2; exit 9; fi
+    if [[ "${SMOKE_REMAP:-}" == replaced && -f "$SMOKE_LOG/health" ]]; then
+      SMOKE_INVENTORY="${SMOKE_INVENTORY/owned-id/replaced-id}"
+      touch "$SMOKE_LOG/rechecked"
+    fi
     printf '%s\n' "$SMOKE_INVENTORY"
     ;;
   create) printf '%s\0' "$@" > "$SMOKE_LOG/create-argv"; echo 'create failed' >&2; exit 23 ;;
@@ -78,12 +82,28 @@ case "$1" in
     if [[ $# -gt 0 ]]; then printf '%s\0' "$@" > "$SMOKE_LOG/native-args"; else : > "$SMOKE_LOG/native-args"; fi
     if [[ "${SMOKE_TTY:-0}" != 1 ]]; then cat > "$SMOKE_LOG/input"; fi
     if [[ "${SMOKE_WEB:-0}" == 1 ]]; then
-      for ((i=0; i<100; i++)); do [[ -f "$SMOKE_LOG/health" ]] && break; sleep 0.01; done
+      for ((i=0; i<200; i++)); do
+        [[ -f "$SMOKE_LOG/health" && ( "${SMOKE_REMAP:-}" != success || -f "$SMOKE_LOG/removed" ) &&
+           ( "${SMOKE_REMAP:-}" != replaced || -f "$SMOKE_LOG/rechecked" ) ]] && break
+        sleep 0.01
+      done
     fi
     printf '{"ok":true}\n'
     exit 19
     ;;
-  ports) printf '[{"host_port":49123}]\n' ;;
+  ports)
+    case "$3" in
+      --publish)
+        [[ "$4" == 127.0.0.1:49123:4096/tcp4 && "$SMOKE_REMAP" != occupied ]] || exit 1
+        touch "$SMOKE_LOG/published" ;;
+      --unpublish)
+        [[ -f "$SMOKE_LOG/health" ]] || touch "$SMOKE_LOG/early"
+        echo "$4" > "$SMOKE_LOG/removed" ;;
+      --json)
+        port=49123
+        if [[ -n "${SMOKE_REMAP:-}" && ! -f "$SMOKE_LOG/published" ]]; then port=49122; fi
+        printf '[{"host_ip":"127.0.0.1","host_port":%s,"sandbox_port":4096,"protocol":"tcp4"}]\n' "$port" ;;
+    esac ;;
   *) echo "Unexpected command: $1" >&2; exit 97 ;;
 esac
 SBX
@@ -255,6 +275,26 @@ result web-publish-exit test "$STATUS" -eq 19
 result web-publish-health test -e "$SMOKE_LOG/health"
 result web-publish-url wait_for_url
 
+for remap in success occupied replaced; do
+  fixture "web-port-$remap"
+  export SMOKE_WEB=1 SMOKE_REMAP="$remap"
+  echo 'hostPort: 49123' >> "$PROJECT/opencode-sbx/opencode-sbx.yaml"
+  invoke --web
+  if [[ "$remap" == occupied ]]; then
+    result web-port-occupied test "$STATUS" -eq 1
+    result web-port-occupied-no-serve test ! -f "$SMOKE_LOG/argv"
+  else
+    result "web-port-$remap-url" wait_for_url
+    if [[ "$remap" == replaced ]]; then result web-port-rechecked test -f "$SMOKE_LOG/rechecked"; fi
+  fi
+  if [[ "$remap" == success ]]; then
+    result web-port-after-health test ! -f "$SMOKE_LOG/early"
+    result web-port-remove-old grep -qxF '127.0.0.1:49122:4096/tcp4' "$SMOKE_LOG/removed"
+  else
+    result "web-port-$remap-preserved" test ! -f "$SMOKE_LOG/removed"
+  fi
+done
+
 fixture web-invalid-port
 invoke --web --port 12345
 result web-invalid-port test "$STATUS" -eq 2
@@ -339,6 +379,14 @@ result failed-inventory test "$STATUS" -ne 0
 result inventory-no-create test "$(cat "$SMOKE_LOG/calls")" = $'version\ndaemon\nls'
 
 # Host mount interpolation is literal, portable and read-only for configuration.
+has_mount() {
+  local arg
+  # BSD grep can miss multibyte matches after a NUL in a UTF-8 locale.
+  while IFS= read -r -d '' arg; do
+    if [[ "$arg" == "$1" ]]; then return 0; fi
+  done < "$SMOKE_LOG/create-argv"
+  return 1
+}
 for mount_case in unset empty custom literal; do
   fixture "mount-$mount_case"
   export SMOKE_INVENTORY='{"sandboxes":[]}'
@@ -358,7 +406,7 @@ extraMounts:
 YAML
   invoke --version
   result "mount-$mount_case-create" test "$STATUS" -eq 23
-  result "mount-$mount_case-path" grep -aqF -- "$(host_path "$expected"):ro" "$SMOKE_LOG/create-argv"
+  result "mount-$mount_case-path" has_mount "$(host_path "$expected"):ro"
   result "mount-$mount_case-no-eval" test ! -e "$PROJECT/SHOULD_NOT_EXIST"
 done
 fixture mount-missing-variable
@@ -372,9 +420,15 @@ invoke
 result mount-missing-variable test "$STATUS" -ne 0
 result mount-missing-no-create test ! -e "$SMOKE_LOG/create-argv"
 
-# Use a real PTY for the launcher while keeping sbx fake. GNU/util-linux script
-# supports -e (return child exit); macOS/Git Bash still run all non-PTY cases.
-if command -v script >/dev/null 2>&1 && script --help 2>&1 | grep -q -- '--return'; then
+# Use a real PTY for the launcher while keeping sbx fake. macOS script returns
+# the child status by default; util-linux needs -e.
+pty=()
+if [[ "$(uname -s)" == Darwin ]]; then
+  pty=(script -q /dev/null bash -c)
+elif command -v script >/dev/null 2>&1 && script --help 2>&1 | grep -q -- '--return'; then
+  pty=(script -q -e -c)
+fi
+if [[ ${#pty[@]} -gt 0 ]]; then
   for tty_case in terminal redirected-output piped-input acp-global; do
     fixture "pty-$tty_case"
     export SMOKE_TTY=1
@@ -386,7 +440,7 @@ if command -v script >/dev/null 2>&1 && script --help 2>&1 | grep -q -- '--retur
       acp-global) quoted="$quoted --print-logs acp"; expected_tty=0 ;;
     esac
     set +e
-    (cd "$PROJECT" && script -q -e -c "$quoted" /dev/null) </dev/null > "$CASE/stdout" 2> "$CASE/stderr"
+    (cd "$PROJECT" && "${pty[@]}" "$quoted" /dev/null) </dev/null > "$CASE/stdout" 2> "$CASE/stderr"
     STATUS=$?
     set -e
     actual_tty=0
@@ -396,7 +450,7 @@ if command -v script >/dev/null 2>&1 && script --help 2>&1 | grep -q -- '--retur
   done
 else
   SKIPPED=4
-  printf 'unrun: four PTY cases require util-linux script(1)\n'
+  printf 'unrun: four PTY cases require macOS or util-linux script(1)\n'
 fi
 printf '\nSmoke result: %s passed, %s failed, %s unrun\n' "$PASSED" "$FAILED" "$SKIPPED"
 [[ "$FAILED" -eq 0 ]]

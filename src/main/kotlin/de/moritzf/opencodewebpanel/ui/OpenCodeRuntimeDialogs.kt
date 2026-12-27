@@ -3,13 +3,17 @@ package de.moritzf.opencodewebpanel.ui
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.MessageDialogBuilder
 import com.intellij.openapi.ui.Messages
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.SANDBOX_RECREATION_WARNING
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
+import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
+import de.moritzf.opencodewebpanel.server.SbxSandboxAction
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
+import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
 import de.moritzf.opencodewebpanel.server.isOpenCodeServerStopEnabled
 import java.awt.Component
 
@@ -17,8 +21,10 @@ import java.awt.Component
  * Restarting interrupts work on this project's server, so a running server requires explicit
  * confirmation. Restarting a stopped or failed server loses nothing and proceeds without a prompt.
  */
-internal fun confirmOpenCodeServerRestart(project: Project?): Boolean {
-    val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+internal fun confirmOpenCodeServerRestart(
+    project: Project,
+    backend: OpenCodeServerBackend,
+): Boolean {
     if (!backend.ownsProcess || backend.getLifecycleState() != OpenCodeServerLifecycleState.RUNNING)
         return true
     return MessageDialogBuilder.yesNo(
@@ -97,13 +103,13 @@ internal fun confirmOpenCodeServerStop(project: Project?): Boolean {
         .ask(project)
 }
 
-/** [dockerKit]: a 2.x sandbox, whose OpenCode comes from Docker's image rather than npm. */
 internal fun confirmOpenCodeSandboxBinaryUpgrade(
-    project: Project?,
-    dockerKit: Boolean = false,
-): Boolean {
+    project: Project,
+    target: SbxSandboxTarget,
+): SbxSandboxAction? {
+    if (!target.canUpgrade) return null
     val message =
-        if (dockerKit) {
+        if (target.spec.openCodeVersion == SbxOpenCodeVersion.V2) {
             "This installs the latest OpenCode 2 release inside the existing sandbox with " +
                 "OpenCode's own installer and restarts OpenCode. The VM and sessions stay. " +
                 "Reset Sandbox later returns to Docker's OpenCode image. Needs sandbox network " +
@@ -112,39 +118,43 @@ internal fun confirmOpenCodeSandboxBinaryUpgrade(
             "This runs opencode upgrade inside the existing sandbox and restarts serve. " +
                 "The VM and sessions stay. Needs sandbox network access."
         }
-    return MessageDialogBuilder.yesNo("Upgrade OpenCode in Sandbox", message)
-        .yesText("Upgrade")
-        .noText("Cancel")
-        .icon(Messages.getInformationIcon())
-        .ask(project)
-}
-
-internal enum class OpenCodeSandboxUpdateChoice {
-    UPGRADE_IN_SANDBOX,
-    RESET_SANDBOX,
+    val approved =
+        MessageDialogBuilder.yesNo("Upgrade OpenCode in Sandbox", message)
+            .yesText("Upgrade")
+            .noText("Cancel")
+            .icon(Messages.getInformationIcon())
+            .ask(project)
+    return SbxSandboxAction.UPGRADE.takeIf { approved }
 }
 
 private const val UPGRADE_IN_SANDBOX = "Upgrade in Sandbox"
 private const val RESET_SANDBOX = "Reset Sandbox"
 
+internal fun openCodeSandboxUpdateButtons(
+    dockerImage: String?,
+    pinnedImage: String?,
+    cancel: String,
+) =
+    if (dockerImage != null && pinnedImage == null)
+        arrayOf(UPGRADE_IN_SANDBOX, RESET_SANDBOX, cancel)
+    else arrayOf(UPGRADE_IN_SANDBOX, cancel)
+
 /**
  * A 2.x sandbox can install [latest] inside the VM, or be recreated from Docker's image when that
- * image ([dockerImage]) is newer than [installed]. [pinnedImage] is the project's Docker image pin;
- * Reset returns to it, so it is never offered as an update. Choosing Reset is the destructive
+ * image ([dockerImage]) is newer than [installed]. The project can pin a Docker image; Reset
+ * returns to it, so it is never offered as an update. Choosing Reset is the destructive
  * confirmation; the text states what is dropped. Null when cancelled.
  */
 internal fun chooseOpenCodeSandboxUpdate(
-    project: Project?,
+    project: Project,
+    target: SbxSandboxTarget,
     installed: String,
     latest: String,
     dockerImage: String?,
-    pinnedImage: String? = null,
-): OpenCodeSandboxUpdateChoice? {
-    val retention = sandboxSessionRetentionSummary(project)
-    val buttons =
-        if (dockerImage != null)
-            arrayOf(UPGRADE_IN_SANDBOX, RESET_SANDBOX, Messages.getCancelButton())
-        else arrayOf(UPGRADE_IN_SANDBOX, Messages.getCancelButton())
+): SbxSandboxAction? {
+    val pinnedImage = target.spec.openCodeImage?.let(SbxCli::openCodeImageLabel)
+    val retention = sandboxSessionRetentionSummary(target.record)
+    val buttons = openCodeSandboxUpdateButtons(dockerImage, pinnedImage, Messages.getCancelButton())
     // Messages.showDialog rather than MessageDialogBuilder.Message, which is experimental API.
     val chosen =
         Messages.showDialog(
@@ -156,8 +166,8 @@ internal fun chooseOpenCodeSandboxUpdate(
             Messages.getInformationIcon(),
         )
     return when (buttons.getOrNull(chosen)) {
-        UPGRADE_IN_SANDBOX -> OpenCodeSandboxUpdateChoice.UPGRADE_IN_SANDBOX
-        RESET_SANDBOX -> OpenCodeSandboxUpdateChoice.RESET_SANDBOX
+        UPGRADE_IN_SANDBOX -> SbxSandboxAction.UPGRADE
+        RESET_SANDBOX -> SbxSandboxAction.RESET
         else -> null
     }
 }
@@ -218,46 +228,41 @@ internal fun confirmDiscardForeignSandbox(project: Project?, name: String): Bool
     ) == 0
 }
 
-internal fun confirmOpenCodeSandboxRecreate(project: Project?, reasons: List<String>): Boolean {
-    val retention = sandboxSessionRetentionSummary(project)
-    return MessageDialogBuilder.yesNo(
-            "Recreate Sandbox",
+internal fun confirmOpenCodeSandboxReset(
+    project: Project,
+    target: SbxSandboxTarget,
+    reasons: List<String> = emptyList(),
+): SbxSandboxAction? {
+    val title = if (reasons.isEmpty()) RESET_SANDBOX else "Recreate Sandbox"
+    val retention = sandboxSessionRetentionSummary(target.record)
+    val differences =
+        if (reasons.isEmpty()) ""
+        else
             "The sandbox differs from opencode-sbx.yaml:\n" +
                 reasons.joinToString("\n") { "• $it" } +
-                "\n\nReplace the VM using the settings in that file? $SANDBOX_RECREATION_WARNING $retention",
-        )
-        .yesText("Recreate Sandbox")
-        .noText("Cancel")
-        .icon(Messages.getWarningIcon())
-        .ask(project)
-}
-
-internal fun confirmOpenCodeSandboxReset(project: Project?): Boolean {
-    val retention = sandboxSessionRetentionSummary(project)
-    return MessageDialogBuilder.yesNo(
-            "Reset Sandbox",
-            "Replace this project's VM with a new one using the saved settings and Docker's selected " +
-                "OpenCode image? OpenCode will start at the version in that image.\n\n" +
+                "\n\n"
+    val confirmed =
+        Messages.showDialog(
+            project,
+            differences +
+                "Replace sandbox “${target.record.name}” using the saved settings for ${target.destination.directory}? " +
+                "OpenCode will start at the version in Docker's selected image.\n\n" +
                 "$SANDBOX_RECREATION_WARNING $retention Host CLI conversations are unaffected.",
-        )
-        .yesText("Reset Sandbox")
-        .noText("Cancel")
-        .icon(Messages.getWarningIcon())
-        .ask(project)
+            title,
+            arrayOf(title, Messages.getCancelButton()),
+            1,
+            Messages.getWarningIcon(),
+        ) == 0
+    return SbxSandboxAction.RESET.takeIf { confirmed }
 }
 
-private fun sandboxSessionRetentionSummary(project: Project?): String =
-    project
-        ?.let {
-            OpenCodeProjectSettingsState.getInstance(it).effectiveProjectDirectory(it.basePath)
-        }
-        ?.let(::sandboxSessionRetentionSummary)
-        ?: "Conversations stored only in the VM will be deleted."
+internal fun sandboxSessionRetentionSummary(canonicalDirectory: String): String =
+    sandboxSessionRetentionSummary(
+        SbxSandboxRecordStore.getInstance().recordFor(canonicalDirectory),
+    )
 
-internal fun sandboxSessionRetentionSummary(canonicalDirectory: String): String {
-    val record =
-        SbxSandboxRecordStore.getInstance().recordFor(canonicalDirectory)
-            ?: return "There is no plugin-owned sandbox yet."
+internal fun sandboxSessionRetentionSummary(record: SbxSandboxRecord?): String {
+    if (record == null) return "There is no plugin-owned sandbox yet."
     val persistHost = SbxCli.sandboxPersistDataHome(record.name)
     return when (SbxCli.recordHasPersistMount(record, persistHost)) {
         true -> "Sandbox conversations and sign-ins saved on this computer are kept."

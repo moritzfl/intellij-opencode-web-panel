@@ -31,21 +31,12 @@ internal class OpenCodeBrowserRequestHandler(
                 frame: CefFrame?,
                 request: CefRequest?,
             ): Boolean {
-                val connection = serverManager.getConnection()
-                val password = connection?.password ?: parkedPassword() ?: return false
+                val auth = serverManager.getBrowserAuth() ?: return false
                 val requestUrl = request?.url ?: return false
-                val origin = connection?.browserUrl ?: serverManager.getAuthServerUrl()
-                // Gate on last-known origin+password, not live URL: stop/upgrade nulls
-                // getServerUrl()
-                // while the parked page still retries, which would 401 into Chromium's login
-                // dialog.
-                if (
-                    serverManager.isServerReadyForAuth() &&
-                        OpenCodeServerProtocol.shouldSendBasicAuthHeader(origin, requestUrl)
-                ) {
+                if (OpenCodeServerProtocol.shouldSendBasicAuthHeader(auth.url, requestUrl)) {
                     request.setHeaderByName(
                         "Authorization",
-                        OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                        OpenCodeServerProtocol.buildBasicAuthHeader(auth.password),
                         true,
                     )
                 }
@@ -162,22 +153,19 @@ internal class OpenCodeBrowserRequestHandler(
         scheme: String?,
         callback: CefAuthCallback?,
     ): Boolean {
-        val connection = serverManager.getConnection()
-        val password = connection?.password ?: parkedPassword()
-        val serverUrl = connection?.browserUrl ?: serverManager.getAuthServerUrl()
-        val ready = serverManager.isServerReadyForAuth()
+        val auth = serverManager.getBrowserAuth()
         val reply =
             OpenCodeServerProtocol.replyToBasicAuthChallenge(
                 isProxy,
                 host,
                 port,
-                serverUrl,
-                password,
-                ready,
+                auth?.url,
+                auth?.password,
+                auth != null,
             )
         thisLogger()
             .info(
-                "jcef auth challenge host=$host port=$port proxy=$isProxy ready=$ready url=$serverUrl reply=$reply",
+                "jcef auth challenge host=$host port=$port proxy=$isProxy url=${auth?.url} reply=$reply",
             )
         return when (reply) {
             OpenCodeServerProtocol.BasicAuthChallengeReply.IGNORE -> false
@@ -186,16 +174,11 @@ internal class OpenCodeBrowserRequestHandler(
                 true
             }
             OpenCodeServerProtocol.BasicAuthChallengeReply.CONTINUE -> {
-                callback?.Continue(OpenCodeServerProtocol.BASIC_AUTH_USERNAME, password)
+                callback?.Continue(OpenCodeServerProtocol.BASIC_AUTH_USERNAME, auth?.password)
                 callback != null
             }
         }
     }
-
-    // Shared connections can change both port and token on external restart. Never
-    // combine credentials from one registration with the origin of another.
-    private fun parkedPassword() =
-        if (serverManager.ownsProcess) serverManager.getAuthPassword() else null
 
     override fun onRenderProcessTerminated(
         browser: CefBrowser?,

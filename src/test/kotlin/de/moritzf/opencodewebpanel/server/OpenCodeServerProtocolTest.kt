@@ -360,6 +360,23 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun listenBannersRequireAnExplicitLoopbackOrigin() {
+        val origin = "http://127.0.0.1:4096"
+        for (invalid in
+            listOf(
+                "command output: server listening on $origin",
+                "server listening on $origin extra text",
+                "server listening on $origin/path",
+                "server listening on $origin?x=1",
+                "server listening on $origin#fragment",
+                "server listening on http://user@127.0.0.1:4096",
+                "server listening on http://127.0.0.1",
+                "server listening on http://127.0.0.1:0",
+                "server listening on http://127.0.0.1:65536",
+            )) assertNull(invalid, OpenCodeServerProtocol.parseServerUrl(invalid))
+    }
+
+    @Test
     fun parseServerUrlRejectsNonLoopbackHosts() {
         assertNull(
             OpenCodeServerProtocol.parseServerUrl(
@@ -650,24 +667,54 @@ class OpenCodeServerProtocolTest {
         assertTrue(
             OpenCodeServerProtocol.logIndicatesPortConflict(
                 listOf("Error: listen EADDRINUSE: address already in use 127.0.0.1:4096"),
+                4096,
             ),
         )
         assertTrue(
             OpenCodeServerProtocol.logIndicatesPortConflict(
                 listOf("error: Failed to start server. Is port 4096 in use?"),
+                4096,
             ),
         )
-        assertTrue(
+        assertFalse(
             OpenCodeServerProtocol.logIndicatesPortConflict(
-                listOf("Error: Unexpected error", "ServeError"),
+                listOf("ServeError:", "Failed to start server. Is port 40960 in use?"),
+                4096,
+            ),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.logIndicatesPortConflict(
+                listOf("listen EADDRINUSE: address already in use 127.0.0.1:3000"),
+                4096,
             ),
         )
         assertFalse(
             OpenCodeServerProtocol.logIndicatesPortConflict(
                 listOf("opencode server listening on http://127.0.0.1:4096"),
+                4096,
             ),
         )
-        assertFalse(OpenCodeServerProtocol.logIndicatesPortConflict(emptyList()))
+        assertFalse(OpenCodeServerProtocol.logIndicatesPortConflict(emptyList(), 4096))
+    }
+
+    @Test
+    fun aBareOneXServeErrorRequiresAnOccupiedLoopbackPort() {
+        val output = listOf("Error: Unexpected error", "ServeError")
+        val port =
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { occupied ->
+                assertTrue(
+                    OpenCodeServerProtocol.logIndicatesPortConflict(output, occupied.localPort),
+                )
+                assertFalse(
+                    OpenCodeServerProtocol.logIndicatesPortConflict(
+                        listOf("config error"),
+                        occupied.localPort,
+                    ),
+                )
+                occupied.localPort
+            }
+        assertFalse(OpenCodeServerProtocol.logIndicatesPortConflict(output, port))
+        assertFalse(OpenCodeServerProtocol.logIndicatesPortConflict(output, 0))
     }
 
     @Test
@@ -3033,6 +3080,21 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun ownedServerWaitsForColdLocationRegistrationAfterHealthSucceeds() {
+        withCliDualStackHttpServer(
+            locationBody = """{"directory":"/repo/app","project":{"id":"fixture"}}""",
+            locationDelayMillis = 2_300,
+        ) { url ->
+            val initial =
+                OpenCodeServerConnection(url, "fixture", null, OpenCodeWireProtocol.UNKNOWN, 1, 0)
+            val result = OpenCodeServerProtocol.probeServerConnection(initial)
+            assertEquals(OpenCodeWireProtocol.V2_CLI, result.wireProtocol)
+            assertEquals("/repo/app", result.locationDirectory)
+            assertEquals("fixture", result.projectID)
+        }
+    }
+
+    @Test
     fun checkServerRespondingAcceptsCliStatusWhenHealthIsMissing() {
         withCliDualStackHttpServer { url ->
             assertTrue(
@@ -3229,12 +3291,14 @@ class OpenCodeServerProtocolTest {
         identityStatus: Int = 200,
         apiHealthBody: String? = null,
         locationBody: String? = null,
+        locationDelayMillis: Long = 0,
         block: (String) -> Unit,
     ) {
         val html = "<!doctype html><html lang=\"en\"><title>OpenCode</title></html>"
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         if (locationBody != null)
             server.createContext("/api/location") { exchange ->
+                if (locationDelayMillis > 0) Thread.sleep(locationDelayMillis)
                 val bytes = locationBody.toByteArray()
                 exchange.responseHeaders.add("Content-Type", "application/json")
                 exchange.sendResponseHeaders(200, bytes.size.toLong())

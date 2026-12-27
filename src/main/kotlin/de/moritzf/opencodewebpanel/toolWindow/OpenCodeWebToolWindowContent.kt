@@ -32,7 +32,6 @@ import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacemen
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
@@ -103,9 +102,9 @@ import de.moritzf.opencodewebpanel.server.shouldTickLifecycleStrip
 import de.moritzf.opencodewebpanel.server.visibleRecoveryNotice
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsConfigurable
 import de.moritzf.opencodewebpanel.settings.OpenCodeSettingsTab
+import de.moritzf.opencodewebpanel.settings.requestOpenCodeSandboxAction
 import de.moritzf.opencodewebpanel.ui.confirmDiscardForeignSandbox
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxExposure
-import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxRecreate
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
 import java.awt.CardLayout
@@ -145,6 +144,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
         // Give the SPA time to restore its tabs and initialize the composer.
         private const val PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS = 1_500
+        private val LOCATION_RETRY_DELAYS = intArrayOf(0, 1_000, 3_000)
         private const val VIEWPORT_RASTER_NUDGE_RETRY_MILLIS = 500
 
         @Volatile private var applicationClosing = false
@@ -175,7 +175,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     @Suppress("UnstableApiUsage")
     private val stripTickAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private var lastPanelRecovery: OpenCodeRecoveryNotice? = null
-    private val startupErrorPanel = OpenCodeStartupErrorPanel(project, ::restartOpenCodeServer)
+    private val startupErrorPanel =
+        OpenCodeStartupErrorPanel(project, onRetry = ::restartOpenCodeServer)
     private val centerCardLayout = CardLayout()
     private val idleCard = OpenCodeIdleCard(::restartOpenCodeServer)
     private val centerCardPanel =
@@ -224,7 +225,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             { pageLifecycle.browserRevision },
             { project.isDisposed || isContentDisposed() },
             ::loadDisplayedSession,
-            { if (serverManager.ownsProcess) serverManager.getAuthServerUrl() else null },
+            { if (serverManager.ownsProcess) serverManager.getBrowserAuth()?.url else null },
         )
     private val ideNavigation =
         OpenCodeIdeNavigation(
@@ -324,6 +325,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     private val sessionRetryAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
+    @Suppress("UnstableApiUsage")
+    private val locationAlarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
     private val autoAcceptPreviewAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, this)
     private val displayedSession =
         OpenCodeDisplayedSession(
@@ -462,7 +465,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             backendId = { serverManager.backendId },
         )
     private var loadedServerRootUrl: String? = null
-    private var pendingServerStartGeneration: Long? = null
+    private var pendingServerStart: Any? = null
     private var lastBrowserRecoveryAttemptAtMillis = 0L
     private val rendererWatchdog =
         OpenCodeRendererWatchdog(
@@ -627,6 +630,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     localStorageBridge.installSync(completedUrl)
                     injections.injectedFeatures.forEach(injections::scheduleFeatureScript)
                     syncBrowserColorScheme()
+                    retryMissingLocation(completedRevision)
                     scheduleFlushPendingChatInput()
                     interruptedSessionRecovery.checkAndContinue()
                     // The SPA can already have replaced the completed document's initial URL.
@@ -1006,19 +1010,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     }
                 },
             )
-        project.messageBus
-            .connect(this)
-            .subscribe(
-                OpenCodeProjectSettingsListener.TOPIC,
-                object : OpenCodeProjectSettingsListener {
-                    override fun serverReloadRequested() {
-                        ApplicationManager.getApplication().invokeLater {
-                            if (isContentDisposed()) return@invokeLater
-                            reloadOpenCodePage()
-                        }
-                    }
-                },
-            )
         // OOP JCEF snapshots message routers when creating the native browser. Register before
         // createImmediately or showing the component; late channels stay silent until a reload.
         attachPageChannelsBeforeBrowserCreation()
@@ -1237,6 +1228,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             pageLifecycle.promptRevision,
             displayedSession.rejectedDraftSession(connection),
             pageLifecycle.documentRevision,
+            checkingLocation = pageLifecycle.checkingLocation(connection),
         )
     }
 
@@ -1251,6 +1243,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!OpenCodeSettingsState.getInstance().enableChatFileDrop || !pageLifecycle.loadSucceeded)
             return false
         val connection = serverManager.getConnection() ?: return false
+        if (connection.needsLocation) return false
         val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
         val ackTimeoutMillis = clipboard.draftAckTimeoutMillis(openFromHome)
         val serverUrl = connection.browserUrl
@@ -1703,6 +1696,46 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         addAlarmRequest(openProjectAlarm, delayMillis) { service.dispatchPending() }
     }
 
+    /**
+     * The page can load before project registration finishes. Retry on load or when the user
+     * returns to the panel, without navigating away from the displayed chat.
+     */
+    private fun retryMissingLocation(document: Long, attempt: Int = 0) {
+        if (!serverManager.ownsProcess || !host.isCurrent(this) || isContentDisposed()) return
+        val target = serverManager.getConnection() ?: return
+        val check = pageLifecycle.beginLocationCheck(document, target) ?: return
+        locationAlarm.cancelAllRequests()
+        addAlarmRequest(locationAlarm, LOCATION_RETRY_DELAYS[attempt]) {
+            try {
+                if (pageLifecycle.documentRevision == document)
+                    serverManager.recoverLocation(target)
+            } finally {
+                // Release waiting drafts even when registration is unavailable or cancelled.
+                ApplicationManager.getApplication().invokeLater {
+                    if (
+                        !pageLifecycle.finishLocationCheck(check) ||
+                            isContentDisposed() ||
+                            !host.isCurrent(this)
+                    )
+                        return@invokeLater
+                    val current = serverManager.getConnection() ?: return@invokeLater
+                    if (!target.sameProcess(current) || pageLifecycle.documentRevision != document)
+                        return@invokeLater
+                    if (current.needsLocation && attempt < LOCATION_RETRY_DELAYS.lastIndex) {
+                        retryMissingLocation(document, attempt + 1)
+                        return@invokeLater
+                    }
+                    if (!current.needsLocation) {
+                        if (OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
+                            OpenCodeProjectRuntime.getInstance(project).commands.warm()
+                        recheckDisplayedSession(invalidateNavigation = false)
+                    }
+                    scheduleFlushPendingChatInput(0)
+                }
+            }
+        }
+    }
+
     override val component: JComponent
         get() = contentPanel
 
@@ -1725,6 +1758,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     fun onPanelShown() {
         if (isContentDisposed()) return
+        if (pageLifecycle.loadSucceeded) retryMissingLocation(pageLifecycle.documentRevision)
         if (displayedSession.needsLookup()) retrySessionLookup()
         if (serverManager is OpenCodeSharedServiceBackend && !panelBackendIsStale())
             serverManager.panelShown()
@@ -1855,7 +1889,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     private fun warnIfSandboxCreateIsStale() {
         if (project.isDisposed) return
-        val reasons = serverManager.consumeCreateStaleWarning()
+        val sandbox = serverManager as? SbxOpenCodeServerBackend ?: return
+        val reasons = sandbox.consumeCreateStaleWarning()
         if (reasons.isEmpty()) return
         val group =
             NotificationGroupManager.getInstance()
@@ -1876,24 +1911,25 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 ) {
                     notification.expire()
                     if (project.isDisposed || panelBackendIsStale()) return
-                    if (!confirmOpenCodeSandboxReset(project)) return
-                    OpenCodeProjectRuntime.getInstance(project).resetSandbox()
+                    requestOpenCodeSandboxAction(project, sandbox) {
+                        confirmOpenCodeSandboxReset(project, it)
+                    }
                 }
             },
         )
         notification.notify(project)
     }
 
-    override fun restartServer() {
+    override fun restartServer(expected: OpenCodeServerBackend?) {
         ApplicationManager.getApplication().invokeLater {
             if (host.isDisposed) return@invokeLater
+            if (expected != null && openCodeBackend(project) !== expected) return@invokeLater
             // Resolve again after the EDT hop: a replacement may have finished in the meantime.
             if (!host.isCurrent(this)) {
-                OpenCodeProjectRuntime.getInstance(project).restart()
+                OpenCodeProjectRuntime.getInstance(project).restart(expected)
                 return@invokeLater
             }
             if (isContentDisposed()) return@invokeLater
-            // Reset Sandbox has already entered RESTARTING when the panel joins the attempt.
             // A plain Start after Stop keeps the parked browser.
             val replace =
                 panelBackendIsStale() ||
@@ -1918,21 +1954,25 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         // A manual Connect rechecks the registration; only opening a panel can auto-start a
         // service.
         val start = if (manual) serverManager::restartServer else serverManager::ensureStarted
+        // A server generation may change during launch. Only the latest request owns this panel.
+        val request = Any()
+        pendingServerStart = request
         start(
             project,
             sandboxWorkspaceDirectory(),
-            { !isContentDisposed() },
+            { !isContentDisposed() && host.isCurrent(this) && pendingServerStart === request },
             {
-                pendingServerStartGeneration = null
+                pendingServerStart = null
                 warnIfOpenCodeVersionIsUnsupported()
                 loadProjectPage()
             },
             {
-                pendingServerStartGeneration = null
-                if (shouldShowStartupError(serverManager.getLifecycleState())) showErrorInBrowser()
+                pendingServerStart = null
+                val current = serverManager.getLifecycleState()
+                if (shouldShowStartupError(current)) showErrorInBrowser()
+                else reloadContentAfterRecovery(current)
             },
         )
-        pendingServerStartGeneration = serverManager.getServerGeneration()
     }
 
     /**
@@ -1990,23 +2030,42 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      * this, the panel would stay on the idle card installed by [clearStaleBrowserPage].
      */
     private fun reloadContentAfterRecovery(state: OpenCodeServerLifecycleState) {
-        if (state != OpenCodeServerLifecycleState.RUNNING) return
-        val generation = serverManager.getServerGeneration()
         if (
-            pendingServerStartGeneration?.let { serverManager.ownsProcess || it == generation } ==
-                true
+            state != OpenCodeServerLifecycleState.RUNNING ||
+                pendingServerStart != null ||
+                !host.isCurrent(this)
         )
             return
-        if (
-            loadedServerRootUrl != null &&
-                (serverManager.ownsProcess || loadedServiceGeneration == generation)
-        )
-            return
-        checkAndLoadContent()
+        val connection = serverManager.getConnection() ?: return
+        val loaded = loadedServerRootUrl
+        if (loaded != null && loadedServerGeneration == connection.generation) {
+            if (OpenCodeServerProtocol.isOpenCodeServerPage(connection.browserUrl, loaded)) return
+            // A live sandbox remap changes the origin without replacing serve. Every attached
+            // panel follows its own verified conversation. Never start a server from this event.
+            if (serverManager is SbxOpenCodeServerBackend) {
+                if (panelBackendIsStale()) return
+                val page = currentPageUrl()
+                val session =
+                    if (
+                        pageLifecycle.loadSucceeded &&
+                            OpenCodeServerProtocol.isOpenCodeServerPage(loaded, page)
+                    )
+                        displayedSession.sessionForPortChange(connection, page)
+                    else null
+                clearDisplayedSession()
+                loadProjectPageAt(connection, session)
+                return
+            }
+        }
+        if (panelBackendIsStale()) schedulePanelReplacement()
+        else {
+            warnIfOpenCodeVersionIsUnsupported()
+            loadProjectPage()
+        }
     }
 
     // A fast external restart can publish RESTARTING and RUNNING before the EDT handles either.
-    private var loadedServiceGeneration = 0L
+    private var loadedServerGeneration = 0L
 
     /**
      * Handles a failed main-frame load of the OpenCode page (e.g. the server died between health
@@ -2153,7 +2212,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 openCodeServerDirectory(),
             )
         loadedServerRootUrl = url
-        loadedServiceGeneration = connection.generation
+        loadedServerGeneration = connection.generation
         showCenterCard(BROWSER_CARD)
         beginPageLoad(url)
         ensureCefBrowser()
@@ -2835,20 +2894,29 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         "Recreate Sandbox",
                         "Remove this sandbox and create a new one from opencode-sbx.yaml",
                     ) {
-                        if (confirmOpenCodeSandboxRecreate(project, sbx.pendingRecreateReasons())) {
-                            OpenCodeProjectRuntime.getInstance(project).resetSandbox()
+                        if (!isContentDisposed() && !panelBackendIsStale()) {
+                            requestOpenCodeSandboxAction(project, sbx) {
+                                if (sbx.lastFailure() != SbxFailureKind.RECREATE_REQUIRED) null
+                                else
+                                    confirmOpenCodeSandboxReset(
+                                        project,
+                                        it,
+                                        sbx.pendingRecreateReasons(),
+                                    )
+                            }
                         }
                     }
                 else -> null
             }
         val service = serverManager as? OpenCodeSharedServiceBackend
+        val progress = serverManager.getStartupProgress()
         startupErrorPanel.showFailure(
             OpenCodeSettingsState.getInstance().executablePath(),
             serverManager::getCurrentServerLogFile,
-            offerAutomaticPort = serverManager.offersHostPortControls,
+            portConflict = progress?.portConflict,
             failureMessage = serverManager.startFailureMessage(),
             failureDetail = serverManager.startFailureDetail(),
-            recentOutput = serverManager.getStartupProgress()?.recentOutput.orEmpty(),
+            recentOutput = progress?.recentOutput.orEmpty(),
             shared = service != null,
             cancelled = failure == SbxFailureKind.CANCELLED,
             recoveryAction =

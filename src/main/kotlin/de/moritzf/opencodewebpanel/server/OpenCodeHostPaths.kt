@@ -34,7 +34,9 @@ internal object OpenCodeHostPaths {
         return runCatching {
             val root = Path.of(workspace).toRealPath()
             val spec =
-                when (val inspection = SbxLaunchSpec.inspect(root.toString())) {
+                when (
+                    val inspection = SbxLaunchSpec.inspect(root.toString(), allowCached = false)
+                ) {
                     SbxLaunchSpecInspection.Missing -> null
                     is SbxLaunchSpecInspection.Invalid -> return null
                     is SbxLaunchSpecInspection.Valid -> inspection.spec.takeIf { it.useSandbox }

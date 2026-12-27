@@ -17,6 +17,7 @@ import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -384,6 +385,33 @@ class OpenCodeSessionCommandTest {
     }
 
     @Test
+    fun confirmationCannotReopenARevokedGlobalRoot() {
+        val root = temp.root.toPath().toRealPath()
+        val global = Files.createDirectories(root.resolve("global/opencode/commands"))
+        val origin =
+            OpenCodeCommandOrigin(Files.writeString(global.resolve("review.md"), "Shared"), true)
+        val approval =
+            OpenCodeCustomCommandSource.readMarkdown("review", origin)!!.approval(root.toString())!!
+        withServer { connection, requests ->
+            val target = target(connection)
+            val selected = ApprovedCustomCommand(approval, "tools", origin)
+            assertEquals(
+                OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
+                OpenCodeCustomCommandService.send(
+                    target,
+                    selected,
+                    "HEAD",
+                    approved(approval),
+                    target.sources(),
+                ) {
+                    true
+                },
+            )
+            assertTrue(requests.isEmpty())
+        }
+    }
+
+    @Test
     fun newProjectOverrideBetweenRegistryAndConfigCannotUseGlobalApproval() {
         val root = temp.root.toPath().toRealPath()
         val global = Files.createDirectories(root.resolve("global/opencode/commands"))
@@ -405,7 +433,7 @@ class OpenCodeSessionCommandTest {
                     target.backendId,
                     connection,
                     root,
-                    globalConfig = global.parent,
+                    globalConfig = OpenCodeCommandConfig(global.parent),
                 )
             assertEquals(
                 OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,

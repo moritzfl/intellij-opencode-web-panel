@@ -65,6 +65,20 @@ internal class OpenCodeDisplayedSession(
                 it.access == OpenCodeSessionAccess.PROMPT
         } == true
 
+    /** Navigation only. The new document needs its own lookup before it can receive context. */
+    fun sessionForPortChange(next: OpenCodeServerConnection, pageUrl: String?): String? {
+        val active = lookup.get() ?: return null
+        if (active.access == null || active.access == OpenCodeSessionAccess.NONE) return null
+        val previous = active.server
+        if (
+            previous.browserUrl == next.browserUrl ||
+                previous.copy(url = next.url, browserUrl = next.browserUrl) != next
+        )
+            return null
+        val id = OpenCodeServerProtocol.promptSessionId(previous, pageUrl) ?: return null
+        return id.takeIf { it == active.sessionID && lookup.get() === active }
+    }
+
     /** A cold action may bind during startup; delivery still verifies the destination again. */
     fun rejectedDraftSession(server: OpenCodeServerConnection): String? =
         lookup

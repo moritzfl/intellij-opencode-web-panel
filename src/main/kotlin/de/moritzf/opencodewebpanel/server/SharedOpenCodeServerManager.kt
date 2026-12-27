@@ -62,15 +62,13 @@ class SharedOpenCodeServerManager(
         val wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.UNKNOWN,
     )
 
-    private data class HealthRestartReservation(
-        val basePath: String?,
-        val startId: Long,
-        val resources: ServerResourcesToStop,
-    )
-
     override val backendId: String = OpenCodeServerBackend.nativeBackendId(canonicalDirectory)
 
     private val lock = Any()
+    // Workers only. Stop must wait for a child still inside ProcessBuilder.start(), but the
+    // caller (often the EDT) must be able to cancel that start immediately. Never take this
+    // lock while holding the lifecycle lock.
+    private val processLock = Any()
     private val pendingStarts = mutableListOf<OpenCodeStartCallback>()
     private var startSequence = 0L
     private var starting = false
@@ -84,8 +82,7 @@ class SharedOpenCodeServerManager(
     private var serverProcess: Process? = null
     private var serverUrl: String? = null
     private var serverPassword: String? = null
-    private var authServerUrl: String? = null
-    private var authServerPassword: String? = null
+    private var browserAuth: OpenCodeBrowserAuth? = null
     private var serverVersion: String? = null
     private var location: OpenCodeServerProtocol.ServerLocation? = null
     private val warnings = OpenCodeBackendWarnings()
@@ -136,49 +133,48 @@ class SharedOpenCodeServerManager(
     ) {
         val basePath = rememberBasePath(projectBasePath)
         val callback = OpenCodeStartCallback(callbackActive, onStarted, onFailed)
-        if (isDisposed()) {
-            notifyOpenCodeStartCallbacks(listOf(callback), success = false)
-            return
-        }
-
-        val url = getServerUrl()
-        if (url != null) {
-            val validationId =
-                synchronized(lock) {
-                    pendingStarts.add(callback)
-                    if (starting) return
-                    starting = true
-                    allowHealthRestart = true
-                    (++startSequence).also { startupProgress.begin(it) }
-                }
+        val existing: OpenCodeServerConnection
+        val startId: Long
+        synchronized(lock) {
+            if (disposed) {
+                notifyOpenCodeStartCallbacks(listOf(callback), success = false)
+                return
+            }
+            pendingStarts.add(callback)
+            if (starting) return
+            starting = true
+            allowHealthRestart = true
+            existing =
+                getConnection()
+                    ?: run {
+                        enqueueLaunch(project, basePath, beginLaunch(), preserveBackoff = true)
+                        setLifecycleState(OpenCodeServerLifecycleState.STARTING)
+                        return
+                    }
+            startId = ++startSequence
+            startupProgress.begin(startId)
             // Keep RUNNING while merely validating a healthy server; flipping to STARTING here
             // would flash the status strip in every open panel on each tool-window load.
-            if (getLifecycleState() != OpenCodeServerLifecycleState.RUNNING) {
+            if (lifecycleState != OpenCodeServerLifecycleState.RUNNING) {
                 setLifecycleState(OpenCodeServerLifecycleState.STARTING)
             }
-            ApplicationManager.getApplication().executeOnPooledThread {
-                validateExistingServerOrStart(project, basePath, url, validationId)
-            }
-            return
         }
+        ApplicationManager.getApplication().executeOnPooledThread {
+            validateExistingServerOrStart(project, basePath, existing, startId)
+        }
+    }
 
-        val startId =
-            synchronized(lock) {
-                pendingStarts.add(callback)
-                if (starting) return
-                starting = true
-                allowHealthRestart = true
-                beginLaunch()
-            }
-
-        setLifecycleState(OpenCodeServerLifecycleState.STARTING)
-        // Drain the stop queue first. After an explicit Stop the kill is still running on
-        // stopExecutor; spawning here races it on Windows (port still bound, or the new
-        // process starts while descendants of the previous launcher are being signalled).
-        // restartServer already waits; opening the panel / ensureStarted must too.
-        stopResourcesAsync(ServerResourcesToStop(null, null, emptyList(), null, null)) {
+    /**
+     * Caller holds [lock]. Reserve the queue position before publishing to synchronous listeners.
+     */
+    private fun enqueueLaunch(
+        project: Project?,
+        basePath: String?,
+        startId: Long,
+        preserveBackoff: Boolean = false,
+    ) {
+        stopResourcesAsync(detachServerResources(preserveBackoff)) {
             if (!isCurrentStart(startId)) return@stopResourcesAsync
-            destroyCurrentProcess()
             val backoffMillis = remainingStartBackoffMillis()
             if (backoffMillis > 0) {
                 startupProgress.step(
@@ -191,63 +187,56 @@ class SharedOpenCodeServerManager(
                     .warn(
                         "Delaying OpenCode server start after recent failure by ${backoffMillis}ms",
                     )
-                scheduler.schedule(
-                    {
-                        if (isCurrentStart(startId)) {
-                            startOpenCodeServer(
-                                project.takeUnless { it.isDisposed },
-                                basePath,
-                                startId,
-                            )
-                        }
-                    },
-                    backoffMillis,
-                    TimeUnit.MILLISECONDS,
-                )
+                synchronized(lock) {
+                    if (startId != startSequence) return@stopResourcesAsync
+                    scheduler.schedule(
+                        {
+                            if (isCurrentStart(startId)) {
+                                startOpenCodeServer(
+                                    project?.takeUnless { it.isDisposed },
+                                    basePath,
+                                    startId,
+                                )
+                            }
+                        },
+                        backoffMillis,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }
                 return@stopResourcesAsync
             }
-            startOpenCodeServer(project.takeUnless { it.isDisposed }, basePath, startId)
+            startOpenCodeServer(project?.takeUnless { it.isDisposed }, basePath, startId)
         }
     }
 
     private fun validateExistingServerOrStart(
         project: Project,
         projectBasePath: String?,
-        url: String,
+        existing: OpenCodeServerConnection,
         startId: Long,
     ) {
         if (!isCurrentStart(startId)) return
-        if (checkServerRespondingWithConfirmation(url)) {
-            if (getServerVersion() == null) refreshServerConnection()
-            setServerRunningForStart(startId)
-            finishStart(startId, success = true)
+        if (checkServerRespondingWithConfirmation(existing)) {
+            if (!isCurrentStart(startId)) return
+            if (existing.needsLocation) recoverLocation(existing)
+            else if (existing.version == null) {
+                val resolved = OpenCodeServerProtocol.probeServerConnection(existing)
+                publishServerConnection(startId, resolved)
+            }
+            finishStart(startId, success = existing.sameProcess(getConnection()))
             return
         }
         synchronized(lock) {
             if (startId != startSequence) return
             serverLogBuffer.expectNewFile(startId)
+            enqueueLaunch(project, projectBasePath, startId)
+            setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
         }
-        setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
-        destroyCurrentProcess()
-        startOpenCodeServer(project, projectBasePath, startId)
     }
 
     fun isServerRunning(): Boolean = synchronized(lock) { serverRunning }
 
-    /**
-     * Whether browser requests and auth challenges may use the current server credentials.
-     *
-     * True when the last origin and password are known — independent of launcher process liveness
-     * and of live [getServerUrl], because stop/restart nulls the live URL while the parked JCEF
-     * page still retries. On Windows the launcher also exits after spawning the real server while
-     * the endpoint stays up.
-     */
-    override fun isServerReadyForAuth(): Boolean =
-        synchronized(lock) { !authServerUrl.isNullOrBlank() && !authServerPassword.isNullOrBlank() }
-
-    override fun getAuthServerUrl(): String? = synchronized(lock) { authServerUrl }
-
-    override fun getAuthPassword(): String? = synchronized(lock) { authServerPassword }
+    override fun getBrowserAuth() = synchronized(lock) { browserAuth }
 
     /**
      * Verifies right now that the server responds. If it does, [onHealthy] runs on the EDT so the
@@ -255,19 +244,20 @@ class SharedOpenCodeServerManager(
      * backoff) is triggered immediately instead of waiting for the next periodic check.
      */
     override fun verifyServerNow(callbackActive: () -> Boolean, onHealthy: () -> Unit) {
+        val target = getConnection() ?: return
         ApplicationManager.getApplication().executeOnPooledThread {
-            val url = getServerUrl()
-            if (url != null && checkServerResponding(url)) {
-                ApplicationManager.getApplication().invokeLater {
-                    if (callbackActive()) onHealthy()
-                }
-                return@executeOnPooledThread
-            }
+            // A successful confirmation after a transient miss must wake the waiting page too.
             try {
-                checkServerHealth()
+                if (!checkServerResponding(target) && !checkServerHealth(target))
+                    return@executeOnPooledThread
             } catch (e: Exception) {
                 thisLogger()
                     .warn("OpenCode health check after browser failure failed: ${e.message}")
+                return@executeOnPooledThread
+            }
+            if (target.needsLocation) recoverLocation(target)
+            ApplicationManager.getApplication().invokeLater {
+                if (callbackActive() && target.sameProcess(getConnection())) onHealthy()
             }
         }
     }
@@ -286,11 +276,15 @@ class SharedOpenCodeServerManager(
 
     fun getServerProcess(): Process? = synchronized(lock) { serverProcess }
 
-    override fun getServerUrl(): String? = synchronized(lock) { serverUrl }
+    override fun getServerUrl(): String? = getConnection()?.url
 
-    override fun getServerPassword(): String? = synchronized(lock) { serverPassword }
+    override fun getServerPassword(): String? = getConnection()?.password
 
     override fun getConnection(): OpenCodeServerConnection? =
+        synchronized(lock) { if (serverRunning) processConnection() else null }
+
+    /** Startup probes the listen address before the panel may use it. */
+    private fun processConnection(): OpenCodeServerConnection? =
         synchronized(lock) {
             OpenCodeServerConnection(
                 serverUrl ?: return@synchronized null,
@@ -306,9 +300,10 @@ class SharedOpenCodeServerManager(
             )
         }
 
-    override fun getServerVersion(): String? = synchronized(lock) { serverVersion }
+    override fun getServerVersion(): String? = getConnection()?.version
 
-    override fun getWireProtocol(): OpenCodeWireProtocol = synchronized(lock) { wireProtocol }
+    override fun getWireProtocol(): OpenCodeWireProtocol =
+        getConnection()?.wireProtocol ?: OpenCodeWireProtocol.UNKNOWN
 
     /**
      * Returns an unsupported version once, so several open panels do not show duplicate warnings.
@@ -339,12 +334,15 @@ class SharedOpenCodeServerManager(
     override fun getServerGenerationStartedAtMillis(): Long =
         synchronized(lock) { serverGenerationStartedAtMillis }
 
-    /** Best-effort, off the EDT, before publishing RUNNING. */
-    private fun refreshServerConnection() {
-        val target = getConnection() ?: return
-        val resolved = OpenCodeServerProtocol.probeServerConnection(target)
+    override fun recoverLocation(target: OpenCodeServerConnection) {
+        if (target != getConnection()) return
+        val resolved = target.fetchMissingLocation() ?: return
+        synchronized(lock) { if (target == getConnection()) location = resolved }
+    }
+
+    private fun publishServerConnection(startId: Long, resolved: OpenCodeServerConnection) {
         synchronized(lock) {
-            if (target.sameProcess(getConnection())) {
+            if (startId == startSequence && resolved.sameProcess(processConnection())) {
                 serverVersion = resolved.version
                 wireProtocol = resolved.wireProtocol
                 location = resolved.location
@@ -365,33 +363,34 @@ class SharedOpenCodeServerManager(
             serverProcess = process
             serverUrl = url
             serverPassword = password
-            rememberBrowserAuth(url = url, password = password)
+            browserAuth =
+                if (!url.isNullOrBlank() && !password.isNullOrBlank())
+                    OpenCodeBrowserAuth(url, password)
+                else null
             checkScheduledFuture = checkFuture
         }
     }
 
     override fun stopServer(onStopped: () -> Unit) {
-        try {
-            val callbacks: List<OpenCodeStartCallback>
-            val resources =
-                synchronized(lock) {
-                    startupProgress.finish(startSequence)
-                    startSequence++
-                    starting = false
-                    allowHealthRestart = false
-                    callbacks = pendingStarts.toList()
-                    pendingStarts.clear()
-                    detachServerResources()
-                }
-
+        synchronized(lock) {
+            if (disposed) {
+                onStopped()
+                return
+            }
+            startupProgress.finish(startSequence)
+            startSequence++
+            starting = false
+            allowHealthRestart = false
+            val callbacks = pendingStarts.toList().also { pendingStarts.clear() }
+            // A STOPPED subscriber can immediately request another Start or Stop.
+            stopResourcesAsync(detachServerResources()) {
+                // Empty cleanup can finish during STOPPED publication. Wait for synchronous
+                // listeners before Settings rechecks the project, then run outside the lock.
+                synchronized(lock) {}
+                onStopped()
+            }
             setLifecycleState(OpenCodeServerLifecycleState.STOPPED)
             notifyOpenCodeStartCallbacks(callbacks, success = false)
-            // Detach under the caller; kill off the EDT so settings apply never freezes the UI
-            // while dispose + process termination run (can take several seconds).
-            stopResourcesAsync(resources, onStopped)
-        } catch (e: Exception) {
-            thisLogger().error("Error stopping OpenCode server: ${e.message}")
-            onStopped()
         }
     }
 
@@ -404,35 +403,22 @@ class SharedOpenCodeServerManager(
     ) {
         val basePath = rememberBasePath(projectBasePath)
         val callback = OpenCodeStartCallback(callbackActive, onStarted, onFailed)
-        if (isDisposed()) {
-            notifyOpenCodeStartCallbacks(listOf(callback), success = false)
-            return
-        }
-        val resources: ServerResourcesToStop
-        val requestedState: OpenCodeServerLifecycleState
-        val startId =
-            synchronized(lock) {
-                pendingStarts.add(callback)
-                if (starting) return
-                starting = true
-                allowHealthRestart = true
-                requestedState = lifecycleState.manualStartState()
-                resources = detachServerResources()
-                beginLaunch()
+        synchronized(lock) {
+            if (disposed) {
+                notifyOpenCodeStartCallbacks(listOf(callback), success = false)
+                return
             }
-
-        setLifecycleState(requestedState)
-        // Wait for the previous process to finish stopping before binding a new one (fixed port).
-        stopResourcesAsync(resources) {
-            // The queued start may have been superseded (stopServer, dispose, another restart)
-            // while the previous process was still stopping; a stale start must not launch.
-            if (isCurrentStart(startId)) {
-                startOpenCodeServer(project.takeUnless { it.isDisposed }, basePath, startId)
-            }
+            pendingStarts.add(callback)
+            if (starting) return
+            starting = true
+            allowHealthRestart = true
+            val requestedState = lifecycleState.manualStartState()
+            enqueueLaunch(project, basePath, beginLaunch())
+            setLifecycleState(requestedState)
         }
     }
 
-    private fun detachServerResources(): ServerResourcesToStop {
+    private fun detachServerResources(preserveBackoff: Boolean = false): ServerResourcesToStop {
         val resources =
             ServerResourcesToStop(
                 checkScheduledFuture,
@@ -451,83 +437,70 @@ class SharedOpenCodeServerManager(
         serverVersion = null
         location = null
         wireProtocol = OpenCodeWireProtocol.UNKNOWN
-        consecutiveStartFailures = 0
-        nextStartAllowedAtMillis = 0L
+        if (!preserveBackoff) {
+            consecutiveStartFailures = 0
+            nextStartAllowedAtMillis = 0L
+        }
         return resources
     }
 
-    private fun stopResources(resources: ServerResourcesToStop) {
-        resources.future?.cancel(true)
-        disposeServerResources(
-            resources.serverUrl,
-            resources.serverPassword,
-            resources.wireProtocol,
-        )
-        processTerminator.destroy(resources.process, resources.processDescendants)
-    }
+    private fun stopResources(resources: ServerResourcesToStop) =
+        synchronized(processLock) {
+            resources.future?.cancel(true)
+            try {
+                disposeServerResources(
+                    resources.serverUrl,
+                    resources.serverPassword,
+                    resources.wireProtocol,
+                )
+            } finally {
+                processTerminator.destroy(resources.process, resources.processDescendants)
+            }
+        }
 
-    /**
-     * Runs [stopResources] off the EDT. Unit tests run it inline so assertions see a finished stop.
-     * Stops are serialized on [stopExecutor] so a settings-driven stop and a following restart
-     * never race on process kill / fixed-port rebind.
-     */
-    private fun stopResourcesAsync(resources: ServerResourcesToStop, after: (() -> Unit)? = null) {
-        val task = Runnable {
+    /** Submit under [lock]; only the serial worker may wait for process creation or termination. */
+    private fun stopResourcesAsync(resources: ServerResourcesToStop, after: () -> Unit = {}) {
+        stopExecutor.execute {
             try {
                 stopResources(resources)
             } catch (e: Exception) {
                 thisLogger().error("Error stopping OpenCode server resources: ${e.message}")
             } finally {
                 try {
-                    after?.invoke()
+                    after()
                 } catch (e: Exception) {
                     thisLogger()
                         .error("Error after stopping OpenCode server resources: ${e.message}")
                 }
             }
         }
-        val app = ApplicationManager.getApplication()
-        if (app != null && app.isUnitTestMode) {
-            task.run()
-        } else {
-            stopExecutor.execute(task)
-        }
     }
-
-    private fun isDisposed(): Boolean = synchronized(lock) { disposed }
 
     override fun dispose() {
         try {
-            val resources =
-                synchronized(lock) {
-                    disposed = true
-                    startSequence++
-                    starting = false
-                    allowHealthRestart = false
-                    authServerUrl = null
-                    authServerPassword = null
-                    pendingStarts.clear()
-                    detachServerResources()
-                }
-            setLifecycleState(OpenCodeServerLifecycleState.STOPPED)
-            // On IDE shutdown wait for the kill (bounded) so we do not orphan the server process.
-            val finished = CountDownLatch(1)
-            stopExecutor.execute {
-                try {
-                    stopResources(resources)
-                } finally {
-                    finished.countDown()
-                }
+            synchronized(lock) {
+                if (disposed) return
+                disposed = true
+                startSequence++
+                starting = false
+                allowHealthRestart = false
+                browserAuth = null
+                pendingStarts.clear()
+                stopResourcesAsync(detachServerResources())
+                stopExecutor.shutdown()
+                setLifecycleState(OpenCodeServerLifecycleState.STOPPED)
             }
-            if (!finished.await(15, TimeUnit.SECONDS)) {
+            // Leave a slow cleanup queued even after the bounded shutdown wait expires.
+            if (!stopExecutor.awaitTermination(15, TimeUnit.SECONDS)) {
                 thisLogger().warn("Timed out waiting for OpenCode server stop during dispose")
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } catch (e: Exception) {
             thisLogger().error("Error disposing OpenCode server manager: ${e.message}")
         }
         globalEventStream.stop()
         scheduler.shutdownNow()
-        stopExecutor.shutdownNow()
     }
 
     private fun startPeriodicCheck() {
@@ -588,17 +561,17 @@ class SharedOpenCodeServerManager(
         future?.cancel(mayInterruptIfRunning)
     }
 
-    private fun checkServerHealth() {
-        val url = getServerUrl()
-        if (url == null || !isHealthRestartAllowed() || checkServerRespondingWithConfirmation(url))
-            return
+    private fun checkServerHealth(target: OpenCodeServerConnection? = getConnection()): Boolean {
+        if (target == null || !isHealthRestartAllowed() || !target.sameProcess(getConnection()))
+            return false
+        if (checkServerRespondingWithConfirmation(target)) return true
 
         // Confirmation can sleep for several seconds. Abort if stop/settings/dispose changed
         // the world while we were probing — never resurrect an explicitly stopped server.
-        if (getServerUrl() != url || isDisposed() || !isHealthRestartAllowed()) {
+        if (!target.sameProcess(getConnection()) || !isHealthRestartAllowed()) {
             thisLogger()
                 .info("Skipping OpenCode health restart; server state changed during confirmation")
-            return
+            return false
         }
 
         val backoffMillis = remainingStartBackoffMillis()
@@ -607,20 +580,12 @@ class SharedOpenCodeServerManager(
                 .warn(
                     "Skipping OpenCode server restart during startup backoff for ${backoffMillis}ms",
                 )
-            return
+            return false
         }
 
         thisLogger().warn("Server is not responding, attempting to restart...")
-        val reservation = reserveHealthRestart(url) ?: return
-        // Serialize kill + rebind on stopExecutor (same path as restartServer) so health never
-        // races a settings stop on a fixed port.
-        stopResourcesAsync(reservation.resources) {
-            if (isCurrentStart(reservation.startId) && isHealthRestartAllowed()) {
-                startOpenCodeServer(null, reservation.basePath, reservation.startId)
-            } else if (isCurrentStart(reservation.startId)) {
-                finishStart(reservation.startId, success = false)
-            }
-        }
+        restartUnresponsiveServer(target)
+        return false
     }
 
     /** Caller holds [lock]. A health probe alone keeps the running server's log. */
@@ -632,23 +597,15 @@ class SharedOpenCodeServerManager(
     }
 
     /** Reserves and publishes a health restart under one lock so stop cannot be overtaken. */
-    private fun reserveHealthRestart(url: String): HealthRestartReservation? {
-        return synchronized(lock) {
-            if (starting || disposed || !allowHealthRestart || serverUrl != url)
-                return@synchronized null
+    internal fun restartUnresponsiveServer(target: OpenCodeServerConnection): Boolean =
+        synchronized(lock) {
+            if (starting || disposed || !allowHealthRestart || !target.sameProcess(getConnection()))
+                return@synchronized false
             starting = true
-            val startId = beginLaunch()
-            val resources = detachServerResources()
-            // Keep the outer lock through publication. Otherwise stopServer can publish STOPPED
-            // between reservation and this call, leaving the final visible state RESTARTING.
+            enqueueLaunch(null, preferredBasePath, beginLaunch())
             setLifecycleState(OpenCodeServerLifecycleState.RESTARTING)
-            HealthRestartReservation(preferredBasePath, startId, resources)
+            true
         }
-    }
-
-    @TestOnly
-    internal fun reserveHealthRestartForTests(url: String): Boolean =
-        reserveHealthRestart(url) != null
 
     private fun isHealthRestartAllowed(): Boolean =
         synchronized(lock) { allowHealthRestart && !disposed }
@@ -661,7 +618,11 @@ class SharedOpenCodeServerManager(
                         runOpenCodeServerStart(project, projectBasePath, startId, indicator)
                     }
                 }
-            ProgressManager.getInstance().run(task)
+            // ProgressManager can run the task synchronously and finish it on the EDT. Never
+            // occupy the stop queue while waiting for MCP, a listen banner or a Location.
+            ApplicationManager.getApplication().executeOnPooledThread {
+                if (isCurrentStart(startId)) ProgressManager.getInstance().run(task)
+            }
             return
         }
 
@@ -676,12 +637,13 @@ class SharedOpenCodeServerManager(
         startId: Long,
         indicator: ProgressIndicator?,
     ) {
-        var process: Process? = null
         var capturedDescendants: List<ProcessHandle> = emptyList()
         var executable = OpenCodeSettingsState.DEFAULT_EXECUTABLE
         try {
-            if (!isCurrentStart(startId)) return
-            lastStartFailureDetail = null
+            synchronized(lock) {
+                if (startId != startSequence) return
+                lastStartFailureDetail = null
+            }
             // View Log is already available during MCP startup. Never show the previous attempt.
             serverLogBuffer.startNewFile(startId = startId)
             if (!waitForIntellijMcpServerIfNeeded(startId)) {
@@ -708,7 +670,6 @@ class SharedOpenCodeServerManager(
                 startupStageExplanation("Starting OpenCode"),
                 SERVER_START_TIMEOUT_MILLIS,
             )
-            val port = portArgumentFor(project)
             executable = settings.executablePath()
             // The registry can outlive a workspace symlink. Pin the child to the same real
             // directory we advertise to actions, even if the alias changes during startup.
@@ -721,6 +682,8 @@ class SharedOpenCodeServerManager(
                     "The OpenCode project directory changed. Select the current folder in This Project and try again.",
                 )
             }
+            val port = portArgumentFor(project, workingDirectory)
+            if (!isCurrentStart(startId)) return
             val processBuilder =
                 OpenCodeServerProtocol.createProcessBuilder(
                     workingDirectory,
@@ -730,12 +693,18 @@ class SharedOpenCodeServerManager(
                     httpProxy = OpenCodeProcessProxyEnvironment.resolveFromSettings(settings),
                     stripInheritedProxy = settings.proxyModeValue() == OpenCodeProxyMode.NONE,
                 )
-            process = startProcess(processBuilder)
-
-            if (!setStartedProcess(startId, process, password)) {
-                processTerminator.destroy(process)
-                return
-            }
+            val process =
+                synchronized(processLock) {
+                    if (!isCurrentStart(startId)) return
+                    val child = startProcess(processBuilder)
+                    // A concurrent Stop detached the old state without waiting for startProcess.
+                    // Its worker cannot pass processLock until this late child has been terminated.
+                    if (!setStartedProcess(startId, child, password)) {
+                        processTerminator.destroy(child)
+                        return
+                    }
+                    child
+                }
 
             val reader = BufferedReader(InputStreamReader(process.inputStream))
             val urlLatch = CountDownLatch(1)
@@ -753,9 +722,10 @@ class SharedOpenCodeServerManager(
                                     thisLogger().debug(safeLine)
                                     serverLogBuffer.append(safeLine, startId)
                                     startupProgress.output(startId, safeLine)
-                                    OpenCodeServerProtocol.parseServerUrl(line)?.let { url ->
-                                        if (setServerUrlForStart(startId, url)) {
-                                            urlLatch.countDown()
+                                    if (urlLatch.count > 0) {
+                                        OpenCodeServerProtocol.parseServerUrl(line)?.let { url ->
+                                            if (setServerUrlForStart(startId, url))
+                                                urlLatch.countDown()
                                         }
                                     }
                                 }
@@ -790,21 +760,19 @@ class SharedOpenCodeServerManager(
                     (System.currentTimeMillis() - startTime) < SERVER_START_TIMEOUT_MILLIS
             ) {
                 if (indicator?.isCanceled == true) {
-                    destroyCurrentProcess()
-                    clearServerStateForStart(startId)
                     failStartIfCurrent(startId)
                     return
                 }
                 urlLatch.await(SERVER_START_POLL_MILLIS, TimeUnit.MILLISECONDS)
                 capturedDescendants = captureDescendants(startId, process, capturedDescendants)
-                val url = getServerUrl()
-                if (url != null && checkServerResponding(url)) {
+                val target = processConnection()
+                if (target != null && checkServerResponding(target)) {
                     break
                 }
                 // On Windows a launcher that spawns the server and returns leaves the server
                 // holding our output pipe, so its banner may still follow; give up only once that
                 // output ended. (Unix JDKs close the pipe when the launched process exits.)
-                if (!process.isAlive && url == null && outputEnded.count == 0L) {
+                if (!process.isAlive && target == null && outputEnded.count == 0L) {
                     break
                 }
                 // Once the latch is open, await() returns immediately; without a pause the
@@ -813,33 +781,44 @@ class SharedOpenCodeServerManager(
                     Thread.sleep(SERVER_START_POLL_MILLIS)
                 }
             }
-            capturedDescendants = captureDescendants(startId, process, capturedDescendants)
+            captureDescendants(startId, process, capturedDescendants)
+            // Once published, cleanup belongs exclusively to the stop queue.
+            if (!isCurrentStart(startId)) return
 
-            if (!isCurrentStart(startId)) {
-                processTerminator.destroy(process, capturedDescendants)
-                return
-            }
-
-            val url = getServerUrl()
-            if (url != null && checkServerResponding(url)) {
-                thisLogger().info("OpenCode server started successfully at $url")
-                refreshServerConnection()
-                setServerRunningForStart(startId)
-                finishStart(startId, success = true)
+            val target = processConnection()
+            if (target != null && checkServerResponding(target)) {
+                fun checkLaunchSettings() {
+                    if (!isCurrentStart(startId) || indicator?.isCanceled == true)
+                        throw CancellationException()
+                    if (portArgumentFor(project, workingDirectory) != port)
+                        throw IOException(
+                            "The project runtime or port changed. Check This Project and try again.",
+                        )
+                }
+                checkLaunchSettings()
+                val stage = "Loading project configuration…"
+                startupProgress.step(startId, stage, startupStageExplanation(stage))
+                indicator?.text = stage
+                val resolved = OpenCodeServerProtocol.probeServerConnection(target)
+                checkLaunchSettings()
+                publishServerConnection(startId, resolved)
+                thisLogger().info("OpenCode server started successfully at ${target.url}")
+                finishStart(startId, success = target.sameProcess(processConnection()))
             } else {
                 // The user's installation or configuration, not the plugin: warn rather than
                 // error, which the IDE would offer to send as a Marketplace exception report.
+                val url = target?.url
                 val exited = !process.isAlive && outputEnded.count == 0L
+                if (exited && url == null) {
+                    port.toIntOrNull()?.let { startupProgress.failedBind(startId, it) }
+                }
                 val detail =
                     describeStartFailure(executable, url, if (exited) process.exitValue() else null)
-                lastStartFailureDetail = detail
                 thisLogger().warn("Failed to start OpenCode server: $detail")
-                destroyCurrentProcess()
-                clearServerStateForStart(startId)
-                finishStart(startId, success = false)
+                failStartIfCurrent(startId, detail)
             }
         } catch (e: Exception) {
-            val current = isCurrentStart(startId)
+            var detail: String? = null
             when (e) {
                 is ControlFlowException,
                 is CancellationException -> thisLogger().info("OpenCode server start cancelled")
@@ -850,27 +829,23 @@ class SharedOpenCodeServerManager(
                 // Typically a missing or non-executable binary.
                 is IOException -> {
                     thisLogger().warn("Could not start OpenCode: ${e.message}")
-                    if (current) {
-                        lastStartFailureDetail =
-                            "OpenCode could not be started as \u201C$executable\u201D: ${e.message}"
-                    }
+                    detail =
+                        "OpenCode could not be started as \u201C$executable\u201D: ${e.message}"
                 }
                 else -> thisLogger().error("Error starting OpenCode server", e)
             }
-            if (current) {
-                destroyCurrentProcess()
-                clearServerStateForStart(startId)
-                finishStart(startId, success = false)
-            } else {
-                processTerminator.destroy(process, capturedDescendants)
-            }
+            failStartIfCurrent(startId, detail)
         }
     }
 
-    /** Clears [starting] and fails pending callbacks when [startId] is still the active start. */
-    private fun failStartIfCurrent(startId: Long) {
-        if (isCurrentStart(startId)) {
-            finishStart(startId, success = false)
+    /** A settings stop or a new attempt must also wait for failed-launch cleanup. */
+    private fun failStartIfCurrent(startId: Long, detail: String? = null) {
+        synchronized(lock) {
+            if (startId != startSequence) return
+            lastStartFailureDetail = detail
+            stopResourcesAsync(detachServerResources(preserveBackoff = true)) {
+                finishStart(startId, success = false)
+            }
         }
     }
 
@@ -934,28 +909,36 @@ class SharedOpenCodeServerManager(
     }
 
     private fun finishStart(startId: Long, success: Boolean) {
+        val target: OpenCodeServerConnection?
         val callbacks =
             synchronized(lock) {
                 if (startId != startSequence) return
                 starting = false
+                serverRunning = success
                 startupProgress.finish(startId)
-                pendingStarts.toList().also { pendingStarts.clear() }
+                val completed = pendingStarts.toList().also { pendingStarts.clear() }
+                target = getConnection()
+                if (success) {
+                    if (target != null)
+                        browserAuth = OpenCodeBrowserAuth(target.browserUrl, target.password)
+                    recordStartSuccess()
+                    startPeriodicCheck()
+                } else {
+                    cancelPeriodicCheck()
+                    recordStartFailure()
+                }
+                // Stop must not publish STOPPED between the attempt check and RUNNING.
+                setLifecycleState(
+                    if (success) OpenCodeServerLifecycleState.RUNNING
+                    else OpenCodeServerLifecycleState.FAILED,
+                )
+                completed
             }
-
-        setLifecycleState(
-            if (success) OpenCodeServerLifecycleState.RUNNING
-            else OpenCodeServerLifecycleState.FAILED,
+        notifyOpenCodeStartCallbacks(
+            callbacks,
+            success,
+            stillRunning = { target?.sameProcess(getConnection()) == true },
         )
-
-        if (success) {
-            recordStartSuccess()
-            startPeriodicCheck()
-        } else {
-            cancelPeriodicCheck()
-            recordStartFailure()
-        }
-
-        notifyOpenCodeStartCallbacks(callbacks, success)
     }
 
     private fun rememberBasePath(projectBasePath: String?): String? {
@@ -968,16 +951,14 @@ class SharedOpenCodeServerManager(
         }
     }
 
-    private fun portArgumentFor(project: Project?): String {
+    private fun portArgumentFor(project: Project?, directory: String?): String {
         if (project != null && !project.isDisposed) {
-            val settings = OpenCodeProjectSettingsState.getInstance(project)
-            lastPortArgument =
-                SbxLaunchSpec.portArgument(
-                    settings.effectiveProjectDirectory(project.basePath),
-                    settings.portArgument(),
-                )
+            lastPortArgument = OpenCodeProjectSettingsState.getInstance(project).portArgument()
         }
-        return lastPortArgument
+        return SbxLaunchSpec.hostPortArgument(directory, lastPortArgument)
+            ?: throw IOException(
+                "The project no longer uses the Host CLI. Check the runtime in This Project and try again.",
+            )
     }
 
     /**
@@ -987,9 +968,10 @@ class SharedOpenCodeServerManager(
      * would have survived the sleep untouched. A genuinely dead server fails each probe fast
      * (connection refused), so this only adds the inter-probe delays to real recoveries.
      */
-    private fun checkServerRespondingWithConfirmation(serverUrl: String): Boolean {
-        if (checkServerResponding(serverUrl)) return true
+    private fun checkServerRespondingWithConfirmation(target: OpenCodeServerConnection): Boolean {
+        if (checkServerResponding(target)) return true
         repeat(OpenCodeServerProtocol.HEALTH_CHECK_CONFIRMATION_ATTEMPTS) { attempt ->
+            if (!target.sameProcess(getConnection())) return false
             try {
                 Thread.sleep(OpenCodeServerProtocol.HEALTH_CHECK_CONFIRMATION_DELAY_MILLIS)
             } catch (_: InterruptedException) {
@@ -999,7 +981,7 @@ class SharedOpenCodeServerManager(
             thisLogger().info("Confirming failed OpenCode health check (attempt ${attempt + 1})")
             if (
                 checkServerResponding(
-                    serverUrl,
+                    target,
                     connectTimeoutMillis =
                         OpenCodeServerProtocol.HEALTH_CHECK_CONFIRMATION_TIMEOUT_MILLIS,
                     readTimeoutMillis =
@@ -1013,20 +995,15 @@ class SharedOpenCodeServerManager(
     }
 
     private fun checkServerResponding(
-        serverUrl: String,
+        target: OpenCodeServerConnection,
         connectTimeoutMillis: Int = 2000,
         readTimeoutMillis: Int = 2000,
     ): Boolean {
-        val password = getServerPassword()
-        if (password.isNullOrBlank()) {
-            thisLogger()
-                .info("OpenCode health check skipped because no server password is available")
-            return false
-        }
+        if (target.password.isBlank() || !target.sameProcess(processConnection())) return false
         val responding =
             OpenCodeServerProtocol.checkServerResponding(
-                serverUrl,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
+                target.url,
+                OpenCodeServerProtocol.buildBasicAuthHeader(target.password),
                 connectTimeoutMillis,
                 readTimeoutMillis,
             )
@@ -1047,7 +1024,7 @@ class SharedOpenCodeServerManager(
         } else if (!responding) {
             val reason =
                 if (processAlive) "server did not respond" else "tracked process is not alive"
-            thisLogger().info("OpenCode health check failed for $serverUrl ($reason)")
+            thisLogger().info("OpenCode health check failed for ${target.url} ($reason)")
         }
         return responding
     }
@@ -1074,30 +1051,6 @@ class SharedOpenCodeServerManager(
             }
         thisLogger()
             .warn("OpenCode server start failed; next automatic start allowed in ${delayMillis}ms")
-    }
-
-    private fun destroyCurrentProcess() {
-        val resources =
-            synchronized(lock) {
-                val detached =
-                    ServerResourcesToStop(
-                        future = null,
-                        process = serverProcess,
-                        processDescendants = serverProcessDescendants,
-                        serverUrl = serverUrl,
-                        serverPassword = serverPassword,
-                        wireProtocol = wireProtocol,
-                    )
-                serverProcess = null
-                serverProcessDescendants = emptyList()
-                serverUrl = null
-                serverPassword = null
-                serverVersion = null
-                location = null
-                wireProtocol = OpenCodeWireProtocol.UNKNOWN
-                detached
-            }
-        stopResources(resources)
     }
 
     private fun disposeServerResources(
@@ -1129,7 +1082,6 @@ class SharedOpenCodeServerManager(
             serverProcessDescendants = emptyList()
             serverUrl = null
             serverPassword = password
-            rememberBrowserAuth(password = password)
             serverGeneration++
             serverGenerationStartedAtMillis = System.currentTimeMillis()
             launcherExitNoticeLogged = false
@@ -1139,49 +1091,21 @@ class SharedOpenCodeServerManager(
 
     private fun setServerDescendantsForStart(startId: Long, descendants: List<ProcessHandle>) {
         synchronized(lock) {
-            if (startId != startSequence) return
+            if (startId != startSequence || serverProcess == null) return
             serverProcessDescendants = descendants
         }
     }
 
     private fun setServerUrlForStart(startId: Long, url: String): Boolean {
         return synchronized(lock) {
-            if (startId != startSequence) return@synchronized false
+            if (startId != startSequence || serverProcess == null) return@synchronized false
             serverUrl = url
-            rememberBrowserAuth(url = url)
             true
-        }
-    }
-
-    private fun setServerRunningForStart(startId: Long) {
-        synchronized(lock) {
-            if (startId == startSequence) {
-                serverRunning = true
-            }
         }
     }
 
     private fun isCurrentStart(startId: Long): Boolean {
         return synchronized(lock) { startId == startSequence }
-    }
-
-    private fun clearServerStateForStart(startId: Long) {
-        synchronized(lock) {
-            if (startId != startSequence) return
-            serverRunning = false
-            serverUrl = null
-            serverPassword = null
-            serverVersion = null
-            location = null
-            wireProtocol = OpenCodeWireProtocol.UNKNOWN
-            serverProcessDescendants = emptyList()
-        }
-    }
-
-    /** Caller holds [lock]. Live URL/password may be nulled on stop; this snapshot must not. */
-    private fun rememberBrowserAuth(url: String? = null, password: String? = null) {
-        if (!url.isNullOrBlank()) authServerUrl = url
-        if (!password.isNullOrBlank()) authServerPassword = password
     }
 
     private fun setLifecycleState(state: OpenCodeServerLifecycleState) {
@@ -1220,16 +1144,14 @@ class SharedOpenCodeServerManager(
             globalEventStream.stop()
             return
         }
-        val url = getServerUrl()
-        val password = getServerPassword()
-        if (url != null && !password.isNullOrBlank()) {
-            globalEventStream.start(
-                url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
-                backendId,
-                getWireProtocol(),
-                canonicalDirectory,
-            )
-        }
+        val connection = getConnection() ?: return
+        if (connection.password.isBlank()) return
+        globalEventStream.start(
+            connection.url,
+            OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+            backendId,
+            connection.wireProtocol,
+            canonicalDirectory,
+        )
     }
 }

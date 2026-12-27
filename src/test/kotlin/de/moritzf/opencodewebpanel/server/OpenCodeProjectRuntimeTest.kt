@@ -1,6 +1,11 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.intellij.mock.MockProject
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
@@ -9,6 +14,7 @@ import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeRestartServerAction
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.CountDownLatch
@@ -92,11 +98,100 @@ class OpenCodeProjectRuntimeTest {
     }
 
     @Test
-    fun concurrentPanelOpensShareOneLaunchAndRecheckOptOutBeforeLaunching() {
+    fun manualStartWaitsForAutomaticHostSelectionBeforeBindingThePanel() {
+        assertManualStart()
+    }
+
+    @Test
+    fun manualStartWithoutAPanelConnectsToTheResolvedService() {
+        assertManualStart(panel = false)
+    }
+
+    @Test
+    fun manualStartKeepsTheDedicatedHostForOlderInstallations() {
+        assertManualStart(shared = false)
+    }
+
+    @Test
+    fun manualStartDoesNotFollowAProjectChangeDuringAutomaticSelection() {
+        assertManualStart(changed = true)
+    }
+
+    private fun assertManualStart(
+        panel: Boolean = true,
+        shared: Boolean = true,
+        changed: Boolean = false,
+    ) {
+        val app = ApplicationManager.getApplication()
+        val settings = OpenCodeSettingsState.getInstance()
+        settings.useSharedService = null
+        val root = temp.root.toPath().toRealPath()
+        val project = project()
+        val state = OpenCodeProjectSettingsState.getInstance(project)
+        state.openCodeProjectDirectory = temp.newFolder("initial").canonicalPath
+        val probes = AtomicInteger()
+        val discovery =
+            OpenCodeSharedServiceDiscovery(
+                root.resolve("state"),
+                root.resolve("config"),
+                installedVersion = {
+                    check(!app.isDispatchThread)
+                    probes.incrementAndGet()
+                    if (changed) state.openCodeProjectDirectory = root.toString()
+                    if (shared) "2.5.1" else "1.19.6"
+                },
+            )
+        val registry = OpenCodeServerBackendRegistry(OpenCodeSharedServiceConnection(discovery))
+        app.replaceService(
+            OpenCodeServerBackendRegistry::class.java,
+            registry,
+            disposable.disposable,
+        )
+        val runtime = OpenCodeProjectRuntime(project)
+        project.registerService(OpenCodeProjectRuntime::class.java, runtime)
+        val restarts = mutableListOf<OpenCodeServerBackend?>()
+        if (panel)
+            runtime.bindPanelRestart(disposable.disposable) {
+                restarts += it
+                true
+            }
+        try {
+            val action = OpenCodeRestartServerAction()
+            val event =
+                AnActionEvent.createEvent(
+                    action,
+                    SimpleDataContext.getSimpleContext(CommonDataKeys.PROJECT, project),
+                    null,
+                    ActionPlaces.UNKNOWN,
+                    ActionUiKind.NONE,
+                    null,
+                )
+            action.update(event)
+            assertEquals(0, probes.get())
+            app.invokeAndWait { action.actionPerformed(event) }
+            assertEquals(1, probes.get())
+            assertEquals(shared, registry.usesSharedService())
+            val selected = registry.backendFor(project)
+            when {
+                changed -> assertTrue(restarts.isEmpty())
+                panel -> assertSame(selected, restarts.single())
+                else -> {
+                    // The isolated registration is absent. Manual Connect must try it once.
+                    assertTrue(selected is OpenCodeSharedServiceBackend)
+                    assertTrue(selected.getServerGeneration() > 0)
+                }
+            }
+        } finally {
+            registry.dispose()
+        }
+    }
+
+    @Test
+    fun concurrentPanelOpensRecheckAutomaticStartupAndEachProjectsRuntime() {
         val settings = OpenCodeSettingsState.getInstance()
         settings.useSharedService = true
-        val root = temp.root.toPath()
-        for (optOut in listOf(false, true)) {
+        for ((optOut, sandboxCount) in listOf(false to 0, true to 0, false to 1, false to 2)) {
+            val root = temp.newFolder().toPath().toRealPath()
             settings.autoStartSharedService = true
             val launches = AtomicInteger()
             val probing = CountDownLatch(1)
@@ -132,10 +227,13 @@ class OpenCodeProjectRuntimeTest {
                 assertTrue(probing.await(10, TimeUnit.SECONDS))
                 val second = open("second")
                 settings.autoStartSharedService = !optOut
+                listOf("first", "second").take(sandboxCount).forEach {
+                    writeStampedSpec(root.resolve(it).toString(), "useSandbox: true")
+                }
                 resume.countDown()
                 assertTrue(failed.await(10, TimeUnit.SECONDS))
                 assertTrue(first.canStartService && second.canStartService)
-                assertEquals(if (optOut) 0 else 1, launches.get())
+                assertEquals(if (optOut || sandboxCount == 2) 0 else 1, launches.get())
             } finally {
                 resume.countDown()
                 connection.dispose()
@@ -167,6 +265,26 @@ class OpenCodeProjectRuntimeTest {
         assertFalse(callback())
         runtime.restart()
         assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun aDelayedRestartCannotFollowABackendSwitchWithOrWithoutAPanel() {
+        val requested = backend { error("Previous backend restarted") }
+        val replacement = backend { error("Replacement backend restarted") }
+        var current = replacement
+        val runtime = OpenCodeProjectRuntime(project()) { current }
+        runtime.restart(requested)
+        var restarts = 0
+        runtime.bindPanelRestart(disposable.disposable) {
+            assertSame(requested, it)
+            restarts++
+            true
+        }
+        runtime.restart(requested)
+        assertEquals(0, restarts)
+        current = requested
+        runtime.restart(requested)
+        assertEquals(1, restarts)
     }
 
     @Test

@@ -118,7 +118,13 @@ internal class OpenCodeCommandTestServer(val directory: Path) : AutoCloseable {
             )
         }
 
-    fun sources() = OpenCodeCommandSources(backendId, connection, directory, globalConfig = global)
+    fun sources(globalConfig: Path = global) =
+        OpenCodeCommandSources(
+            backendId,
+            connection,
+            directory,
+            globalConfig = OpenCodeCommandConfig(globalConfig),
+        )
 
     val backend =
         Proxy.newProxyInstance(

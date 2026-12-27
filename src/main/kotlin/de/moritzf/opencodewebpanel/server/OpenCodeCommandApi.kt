@@ -6,14 +6,13 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 /** Read the registry for the connected Location only. An empty registry is valid during startup. */
 internal object OpenCodeCommandApi {
     private const val TIMEOUT_MILLIS = 5_000
-    private const val MAX_COMMANDS = 2_048
 
     fun registered(connection: OpenCodeServerConnection): Map<String, String?>? {
         val directory = connection.locationDirectory ?: return null
         val root = parseJsonObject(get(connection, "/api/command") ?: return null) ?: return null
         if (root.objectMember("location")?.stringMember("directory") != directory) return null
         val commands = root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
-        if (commands.size() > MAX_COMMANDS) return null
+        if (commands.size() > OpenCodeCustomCommandSource.MAX_COMMANDS) return null
         val names = linkedMapOf<String, String?>()
         for (command in commands) {
             if (!command.isJsonObject) return null

@@ -1,14 +1,20 @@
 package de.moritzf.opencodewebpanel.settings
 
 import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.ThrowableComputable
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
+import de.moritzf.opencodewebpanel.server.SharedOpenCodeServerManager
+import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
 
-/** Apply can beat the background probe. Confirm the effective change before saving anything. */
-internal fun resolveHostOnApply(shared: Boolean?, executable: String): Boolean {
+/** Apply or a manual Start can beat the background probe for Automatic. */
+internal fun resolveHostSelection(shared: Boolean?, executable: String): Boolean {
     if (shared != null) return shared
     val choice = OpenCodeServerBackendRegistry.getInstance().detectSharedService(executable)
     if (choice.isDone) return choice.join()
@@ -19,6 +25,37 @@ internal fun resolveHostOnApply(shared: Boolean?, executable: String): Boolean {
             false,
             null,
         )
+}
+
+/** Bind the confirmation to the resolved host, including when no panel has opened yet. */
+internal fun requestOpenCodeServerRestart(project: Project) {
+    if (project.isDisposed) return
+    val registry = OpenCodeServerBackendRegistry.getInstance()
+    val initial = registry.backendFor(project)
+    val settings = OpenCodeSettingsState.getInstance()
+    val backend =
+        if (initial is SharedOpenCodeServerManager && settings.useSharedService == null) {
+            val saved = OpenCodeProjectSettingsValues.saved(project)
+            val executable = settings.executablePath()
+            val shared = resolveHostSelection(null, executable)
+            if (
+                project.isDisposed ||
+                    settings.useSharedService != null ||
+                    executable != settings.executablePath() ||
+                    saved != OpenCodeProjectSettingsValues.saved(project)
+            )
+                return
+            val resolved = registry.backendFor(project)
+            if (shared) resolved as? OpenCodeSharedServiceBackend ?: return
+            else initial.takeIf { it === resolved } ?: return
+        } else initial
+    if (
+        !backend.getLifecycleState().starting &&
+            confirmOpenCodeServerRestart(project, backend) &&
+            !project.isDisposed
+    ) {
+        OpenCodeProjectRuntime.getInstance(project).restart(backend)
+    }
 }
 
 /**
