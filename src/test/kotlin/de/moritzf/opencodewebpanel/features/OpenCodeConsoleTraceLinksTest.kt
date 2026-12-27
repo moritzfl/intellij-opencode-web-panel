@@ -107,17 +107,35 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
                 "debug output\n$frame",
                 "$header\n$frame",
                 "\nCaused by: java.lang.Error: unrelated\n$frame",
+                "Caused by: unrelated output\n$frame",
+                "Suppressed: unrelated output\n$frame",
+                "response: " + "x".repeat(60_000),
             )) {
             assertEquals(trace, read(tail))
         }
         assertNull(read("    at example.Main.run("))
         assertNull(read("    at example.Main.run(" + "a".repeat(4_000) + ")"))
+        assertNull(read("Caused by: java.io.IOException: " + "x".repeat(4_000)))
+        assertNull(read("    Suppressed: java.lang.Error: " + "x".repeat(4_000)))
         assertNull(read(("$frame\n").repeat(2_000)))
         assertNull(
             EditorFactory.getInstance()
                 .createDocument("$header\nnot a frame")
                 .openCodeTraceAt(header.length),
         )
+    }
+
+    fun testSelectedTraceAndLinkEndAtTheSameUnrelatedOutput() {
+        for (prefix in listOf("Caused by:", "Suppressed:")) {
+            val selected = "$trace\n$prefix ordinary log message\n    at other.Work.run(Other.kt:5)"
+            val inline =
+                EditorFactory.getInstance().createDocument(selected).openCodeTraceAt(header.length)
+            assertEquals(trace, inline)
+            assertEquals(
+                buildOpenCodeExplainStackTraceContext(inline),
+                buildOpenCodeExplainStackTraceContext(selected),
+            )
+        }
     }
 
     private fun Editor.links() =

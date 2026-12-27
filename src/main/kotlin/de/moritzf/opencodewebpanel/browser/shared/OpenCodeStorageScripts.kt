@@ -38,7 +38,7 @@ internal abstract class OpenCodeStorageScripts {
             .trimIndent()
 
     @Language("JavaScript")
-    protected val SAME_WORKTREE_JS =
+    internal val SAME_WORKTREE_JS =
         """
         const sameWorktree = (left, right) => {
           if (typeof left !== 'string' || typeof right !== 'string') return false;

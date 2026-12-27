@@ -35,7 +35,6 @@ import com.intellij.pom.Navigatable
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
-import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
@@ -49,7 +48,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.beans.PropertyChangeListener
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -154,7 +152,7 @@ class OpenCodeSolidNavigationLiveTest {
         val controller = OpenCodePanelController.getInstance(project)
         var frame: JFrame? = null
         var editorFrame: JFrame? = null
-        var editors: FileEditorManagerImpl? = null
+        val projectFixtures = Disposer.newDisposable(disposable.disposable)
         try {
             app.invokeAndWait {
                 val editorManager =
@@ -164,12 +162,12 @@ class OpenCodeSolidNavigationLiveTest {
                             .getCoroutineScope()
                             .childScope("Solid navigation"),
                     )
-                editors = editorManager
                 project.replaceService(
                     FileEditorManager::class.java,
                     editorManager,
-                    disposable.disposable,
+                    projectFixtures,
                 )
+                Disposer.register(projectFixtures, editorManager)
                 controller.ensurePanel()
                 frame =
                     JFrame("Solid navigation live").apply {
@@ -195,45 +193,27 @@ class OpenCodeSolidNavigationLiveTest {
             assertEquals(OpenCodeWireProtocol.V2_CLI, connection.wireProtocol)
             assertTrue(!OpenCodeServerProtocol.isRuneWebUi(connection.version))
             val panel = checkNotNull(controller.content())
-            val browser =
-                OpenCodeWebToolWindowContent::class
-                    .java
-                    .getDeclaredField("browser")
-                    .apply { isAccessible = true }
-                    .get(panel) as JBCefBrowser
+            val browser = OpenCodeJcefTestHelper.awaitPanelBrowser(panel, connection.browserUrl)
             fun evaluate(script: String) = OpenCodeJcefTestHelper.evaluateString(browser, script)
-            fun browserDiffDebug(): String {
-                evaluate(
-                    "(() => { const urls = performance.getEntriesByType('resource').map(entry => entry.name)" +
-                        ".filter(name => name.includes('/api/vcs/diff')); window.__diffDebug = 'pending'; " +
-                        "Promise.all(urls.map(url => fetch(url).then(async response => url + ' STATUS ' + " +
-                        "response.status + ' ' + await response.text()))).then(results => { " +
-                        "window.__diffDebug = results.join('\\n---\\n'); }).catch(error => { " +
-                        "window.__diffDebug = String(error); }); return 'started'; })()",
-                )
-                OpenCodeJcefTestHelper.awaitCondition("browser diff debug", 20) {
-                    evaluate("window.__diffDebug") != "pending"
-                }
-                return evaluate("window.__diffDebug")
-            }
+            fun diagnostic(script: String) =
+                OpenCodeJcefTestHelper.diagnosticSnapshot(browser, script)
 
+            var home = "no response"
             try {
                 OpenCodeJcefTestHelper.awaitCondition("initial Solid Home") {
-                    evaluate(
-                        "document.readyState === 'complete' && " +
-                            "document.body.innerText.trim().length > 20 && " +
-                            "!document.body.innerText.includes('Disconnected')",
-                    ) == "true"
+                    home =
+                        evaluate(
+                            """(() => {
+                                if (document.readyState !== 'complete') return 'loading';
+                                if (!(document.body?.innerText.trim().length > 20)) return 'no content';
+                                return document.body.innerText.includes('Disconnected') ? 'disconnected' : 'ready';
+                            })()""",
+                        )
+                    home == "ready"
                 }
             } catch (error: Throwable) {
-                val state =
-                    evaluate(
-                        "JSON.stringify({readyState:document.readyState,title:document.title," +
-                            "url:location.href,html:document.documentElement.outerHTML.slice(0,2000)," +
-                            "text:document.body?.innerText?.slice(-2000) || ''})",
-                    )
                 throw AssertionError(
-                    "Installed IDE Solid Home missing; browserUrl=${browser.cefBrowser.url}; $state",
+                    "Solid Home missing; last=$home; replaced=${controller.content() !== panel}",
                     error,
                 )
             }
@@ -418,13 +398,11 @@ class OpenCodeSolidNavigationLiveTest {
                     }
                 } catch (error: Throwable) {
                     val state =
-                        evaluate(
-                            "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
-                                "sidebar: !!($reviewSidebar), mode: !!($reviewMode), " +
+                        diagnostic(
+                            "({sidebar: !!($reviewSidebar), mode: !!($reviewMode), " +
                                 "toggle: !!($reviewToggle), " +
                                 "action: (() => { const element = $reviewAction; if (!element) return null; " +
-                                "const rect = element.getBoundingClientRect(); return { width: rect.width, " +
-                                "height: rect.height, html: element.outerHTML.slice(0, 800) }; })()})",
+                                "return element.getBoundingClientRect().toJSON(); })()})",
                         )
                     throw AssertionError("Solid Review changes missing: $state", error)
                 }
@@ -459,20 +437,17 @@ class OpenCodeSolidNavigationLiveTest {
                         elementVisible(expression)
                     }
                 } catch (error: Throwable) {
-                    val diagnostic =
-                        evaluate(
-                            "JSON.stringify({body: document.body.innerText.slice(-1500), " +
-                                "mode: $reviewMode?.outerHTML?.slice(0, 1500), " +
-                                "diffUrls: performance.getEntriesByType('resource').map(entry => entry.name).filter(name => name.includes('/api/vcs/diff')), " +
+                    val state =
+                        diagnostic(
+                            "({mode: ($reviewMode)?.getAttribute('data-key'), " +
+                                "diffRequests: performance.getEntriesByType('resource')" +
+                                ".filter(entry => entry.name.includes('/api/vcs/diff')).slice(-5)" +
+                                ".map(entry => ({status: entry.responseStatus, size: entry.decodedBodySize})), " +
                                 "rows: Array.from(document.querySelector('file-tree-container')?.shadowRoot?.querySelectorAll(" +
-                                "'button[role=\"treeitem\"]') || []).map(element => ({ label: element.getAttribute('aria-label'), " +
+                                "'button[role=\"treeitem\"]') || []).slice(0, 12).map(element => ({" +
                                 "path: element.getAttribute('data-item-path'), expanded: element.getAttribute('aria-expanded') }))})",
                         )
-                    val browserDiff = browserDiffDebug()
-                    throw AssertionError(
-                        "Pierre row not found: $path; $diagnostic; browserDiff=$browserDiff",
-                        error,
-                    )
+                    throw AssertionError("Pierre row not found: $path; $state", error)
                 }
                 return expression
             }
@@ -497,10 +472,9 @@ class OpenCodeSolidNavigationLiveTest {
                 }
             } catch (error: Throwable) {
                 val state =
-                    evaluate(
-                        "JSON.stringify({url: location.href, sidebar: !!document.querySelector(" +
-                            "'[data-slot=\"session-review-v2-sidebar\"]'), text: document.body.innerText.slice(-3000), " +
-                            "tree: document.querySelector('file-tree-container')?.shadowRoot?.innerHTML?.slice(0, 3000)})",
+                    diagnostic(
+                        "({sidebar: !!($reviewSidebar), header: ($header)?.textContent, " +
+                            "row: !!($untrackedRow), mode: ($reviewMode)?.getAttribute('data-key')})",
                     )
                 throw AssertionError("Solid Review header missing: $state", error)
             }
@@ -545,17 +519,7 @@ class OpenCodeSolidNavigationLiveTest {
             ensureReviewSidebar()
             ensureWorkingReviewMode()
             expandPierreDirectory("src")
-            val emptyRow =
-                try {
-                    awaitPierreRow("src/ZEmpty.kt")
-                } catch (error: Throwable) {
-                    val state =
-                        evaluate(
-                            "JSON.stringify({url: location.href, text: document.body.innerText.slice(-3000), " +
-                                "tree: document.querySelector('file-tree-container')?.shadowRoot?.innerHTML?.slice(0, 5000)})",
-                        )
-                    throw AssertionError("Empty-diff row missing; $state", error)
-                }
+            val emptyRow = awaitPierreRow("src/ZEmpty.kt")
 
             // Keep the Review row mounted, then restore the tracked file so OpenCode's real
             // /api/vcs/diff response omits this path. No proxy or synthetic response is involved.
@@ -621,11 +585,7 @@ class OpenCodeSolidNavigationLiveTest {
                     selectedEditor = selected?.javaClass?.name ?: "none"
                     documentText = (selected as? TextEditor)?.editor?.document?.text ?: ""
                 }
-                val state =
-                    evaluate(
-                        "JSON.stringify({url:location.href,header:$header?.textContent," +
-                            "row:!!($emptyRow),body:document.body.innerText.slice(-2000)})",
-                    )
+                val state = diagnostic("({header:($header)?.textContent,row:!!($emptyRow)})")
                 throw AssertionError(
                     "Natural empty-diff editor missing: selected=$selectedEditor text=${documentText.replace("\n", "\\n")}; $state",
                     error,
@@ -721,7 +681,7 @@ class OpenCodeSolidNavigationLiveTest {
             app.invokeAndWait {
                 frame?.dispose()
                 editorFrame?.dispose()
-                editors?.let(Disposer::dispose)
+                Disposer.dispose(projectFixtures)
                 projects.forceCloseProject(project)
             }
         }

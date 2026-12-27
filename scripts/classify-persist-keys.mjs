@@ -47,6 +47,7 @@ const classified = new Set([
   'global:workspace-onboarding',
   'window:navigation.sessions',
   'window:navigation.tabs',
+  // Verify a new chat's owner before adding context. Shared Service can seed an empty window.
   'window:tabs',
   'window:tabs.autoGroups',
   'window:tabs.closed',

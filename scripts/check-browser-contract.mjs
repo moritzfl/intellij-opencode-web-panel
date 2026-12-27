@@ -106,6 +106,8 @@ const isolatedEnv = {
   XDG_CACHE_HOME: path.join(root, 'cache'), XDG_STATE_HOME: path.join(root, 'state'),
   OPENCODE_DISABLE_PROJECT_CONFIG: '1',
   OPENCODE_DISABLE_MODELS_FETCH: '1',
+  // 1.x attempts a background npm install even with an empty config.
+  npm_config_offline: 'true',
   OPENCODE_DISABLE_AUTOUPDATE: '1', OPENCODE_SERVER_PASSWORD: password,
 };
 
@@ -278,11 +280,13 @@ try {
       const source = await readFile(path.join(repo, `scripts/rune-${file}.js`), 'utf8');
       helpers.push(`args.${name} = (${source});`);
     }
-    suites.push('rune-modifiers', 'rune-keyboard', 'rune-navigation', 'rune-references', 'rune-rows', 'rune-timeline', 'rune-open');
+    suites.push('rune-shortcuts', 'rune-modifiers', 'rune-keyboard', 'rune-navigation', 'rune-references',
+      'rune-rows', 'rune-timeline', 'rune-open');
   }
+  if (!openContractOnly && !promoContractOnly) suites.push('draft');
   const stallOrigin = rune ? null : await stallingProxy(origin);
   const serverKey = Buffer.from(origin).toString('base64url');
-  const args = { origin, serverKey, version, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
+  const args = { origin, serverKey, version, rune, fileWorkspace, fileSpecialNames, fileNestedSpecialName, authorization,
     snippets, stallOrigin, promoTip, evidenceDir: evidenceDir ? path.resolve(evidenceDir) : '' };
   // 1.x can stall on new connections after the asset crawl. Exercise the UI with a fresh
   // process from the same executable and workspace.
@@ -300,6 +304,11 @@ try {
   // Keep the command deadline and failure diagnostics local to each suite. All run against
   // the same real server and exported scripts, with fresh browser contexts inside each suite.
   for (const suite of suites) {
+    if (suite === 'draft') {
+      // Other suites depend on the exact Git status and file-picker inventory.
+      args.draftPath = process.platform === 'win32' ? 'src/100%20 #.kt' : 'src/100%20 #?.kt';
+      await writeFile(path.join(workspace, args.draftPath), 'package sample\n');
+    }
     const script = ['rune-modifiers', 'rune-keyboard'].includes(suite) ? 'rune' : suite;
     const scenario = await readFile(path.join(repo, `scripts/${script}-contract.js`), 'utf8');
     const directory = ['rune-navigation', 'rune-references', 'rune-rows', 'rune-timeline'].includes(suite)

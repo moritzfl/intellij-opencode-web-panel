@@ -19,7 +19,8 @@ internal enum class OpenCodeDirectPromptKind(
 }
 
 internal sealed interface OpenCodeExplanation<out E> {
-    data class Ready(val prompt: String) : OpenCodeExplanation<Nothing>
+    data class Ready(val prompt: String, val file: OpenCodeProjectFile? = null) :
+        OpenCodeExplanation<Nothing>
 
     data class Failed<E>(val error: E) : OpenCodeExplanation<E>
 }
@@ -29,7 +30,7 @@ internal fun <E> explainWithOpenCode(
     project: Project,
     kind: OpenCodeDirectPromptKind,
     message: (E) -> String,
-    prepare: () -> OpenCodeExplanation<E>,
+    prepare: (OpenCodePromptTargetSnapshot) -> OpenCodeExplanation<E>,
 ) {
     fun notify(text: String) = notifyOpenCodeDirectPrompt(project, kind, text)
     if (project.isDisposed) return
@@ -49,7 +50,7 @@ internal fun <E> explainWithOpenCode(
     val app = ApplicationManager.getApplication()
     app.executeOnPooledThread {
         if (project.isDisposed) return@executeOnPooledThread
-        val result = prepare()
+        val result = prepare(target)
         app.invokeLater {
             if (project.isDisposed) return@invokeLater
             when (result) {
@@ -58,7 +59,14 @@ internal fun <E> explainWithOpenCode(
                     if (
                         !TrustedProjects.isProjectTrusted(project) ||
                             target != service.captureTarget() ||
-                            !service.send(OpenCodeDirectPromptRequest(result.prompt, kind, target))
+                            !service.send(
+                                OpenCodeDirectPromptRequest(
+                                    result.prompt,
+                                    kind,
+                                    target,
+                                    result.file,
+                                ),
+                            )
                     ) {
                         notify(
                             "The conversation changed. Check the current conversation and try again. Nothing was sent.",
@@ -78,30 +86,34 @@ internal data class OpenCodePromptTargetSnapshot(
     val backendId: String,
     val connection: OpenCodeServerConnection,
     val sessionID: String,
-    val browserRevision: Long,
+    val promptRevision: Long,
 ) {
     fun matches(
         backendId: String,
         connection: OpenCodeServerConnection?,
         sessionID: String?,
-        browserRevision: Long,
+        promptRevision: Long,
     ): Boolean =
         this.backendId == backendId &&
             this.connection == connection &&
             this.sessionID == sessionID &&
-            this.browserRevision == browserRevision
+            this.promptRevision == promptRevision
 }
 
 internal data class OpenCodeDirectPromptRequest(
     val prompt: String,
     val kind: OpenCodeDirectPromptKind,
     val target: OpenCodePromptTargetSnapshot,
-)
+    val file: OpenCodeProjectFile? = null,
+) {
+    override fun toString() = "OpenCodeDirectPromptRequest(kind=$kind)"
+}
 
 internal data class OpenCodeCustomCommandRequest(
     val command: ApprovedCustomCommand,
     val arguments: String,
     val target: OpenCodePromptTargetSnapshot,
+    val file: OpenCodeProjectFile? = null,
 ) {
     val commandName
         get() = command.approval.name
@@ -168,7 +180,7 @@ internal fun notifyOpenCodeCustomCommand(
     notifyOpenCode(project, "OpenCode custom command", message, type)
 }
 
-private fun notifyOpenCode(
+internal fun notifyOpenCode(
     project: Project,
     title: String,
     message: String,

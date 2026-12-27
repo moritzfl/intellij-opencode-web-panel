@@ -614,7 +614,9 @@ class OpenCodeScriptBehaviorTest {
                 }
               }
             }
-            class Element extends EventTarget {}
+            class Element extends EventTarget {
+              hasAttribute() { return false; }
+            }
             global.KeyboardEvent = KeyboardEvent;
             global.Element = Element;
             Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux' }, configurable: true });
@@ -652,14 +654,14 @@ class OpenCodeScriptBehaviorTest {
             };
             (async () => {
               for (const [spec, key, code, mods] of [
-                ['alt+,', ',', 'Comma', { altKey: true }],
+                ['alt+,', '\u0080', 'Comma', { altKey: true }],
                 ['mod++', '+', 'NumpadAdd', { ctrlKey: true, location: 3 }],
                 ['ctrl + j', 'j', 'KeyJ', { ctrlKey: true }],
                 ['mod+period', '.', 'Period', { ctrlKey: true }],
                 ['primary+j', 'j', 'KeyJ', { ctrlKey: true }],
-                ['opt+j', 'j', 'KeyJ', { altKey: true }],
-                ['alt+shift+=', '+', 'Equal', { altKey: true, shiftKey: true }],
-                ['alt+shift+[', '{', 'BracketLeft', { altKey: true, shiftKey: true }],
+                ['opt+j', '\u0080', 'KeyJ', { altKey: true }],
+                ['alt+shift+=', '\u0080', 'Equal', { altKey: true, shiftKey: true }],
+                ['alt+shift+[', '\u0080', 'BracketLeft', { altKey: true, shiftKey: true }],
               ]) {
                 const events = await dispatchWith(settings(spec));
                 assert.equal(events.length, 1, spec);
@@ -679,15 +681,15 @@ class OpenCodeScriptBehaviorTest {
               events = await dispatchWith('{', settings('alt+j'));
               check(events[0], ',', 'Comma', { ctrlKey: true });
               events = await dispatchWith(null, settings('alt+j'));
-              check(events[0], 'j', 'KeyJ', { altKey: true });
+              check(events[0], '\u0080', 'KeyJ', { altKey: true });
               events = await dispatchWith(null, null, JSON.stringify({
                 showAgentPicker: true, keybinds: { 'settings.open': 'alt+j' },
               }));
-              check(events[0], 'j', 'KeyJ', { altKey: true }, 'pre-split Rune keybinds');
+              check(events[0], '\u0080', 'KeyJ', { altKey: true }, 'pre-split Rune keybinds');
               events = await dispatchWith(settings('mod+comma'), null, JSON.stringify({
                 showAgentPicker: true, keybinds: { 'settings.open': 'alt+j' },
               }));
-              check(events[0], 'j', 'KeyJ', { altKey: true }, 'pre-split Rune beats V3');
+              check(events[0], '\u0080', 'KeyJ', { altKey: true }, 'pre-split Rune beats V3');
               events = await dispatchWith(settings('mod+comma'), null, JSON.stringify({
                 keybinds: { 'settings.open': 'alt+j' },
               }));
@@ -695,11 +697,52 @@ class OpenCodeScriptBehaviorTest {
               events = await dispatchWith(null, settings('alt+k'), JSON.stringify({
                 keybinds: { 'settings.open': 'alt+j' },
               }));
-              check(events[0], 'k', 'KeyK', { altKey: true }, 'split bare V3 keybinds win');
+              check(events[0], '\u0080', 'KeyK', { altKey: true }, 'split bare V3 keybinds win');
               events = await dispatchWith(null, null, JSON.stringify({
                 keybinds: { 'settings.open': 'alt+j' },
               }));
-              check(events[0], 'j', 'KeyJ', { altKey: true }, 'Rune-only split keybinds');
+              check(events[0], '\u0080', 'KeyJ', { altKey: true }, 'Rune-only split keybinds');
+              // Keep the physical code and modifiers, but never offer printable input to the editor.
+              document.activeElement = { matches: () => true, hasAttribute: () => false };
+              events = await dispatchWith(settings('ctrl+alt+j'));
+              check(events[0], '\u0080', 'KeyJ', { ctrlKey: true, altKey: true });
+              events = await dispatchWith(settings('j'));
+              check(events[0], '\u0080', 'KeyJ');
+              navigator.platform = 'MacIntel';
+              events = await dispatchWith(settings('alt+shift+j'));
+              check(events[0], '\u0080', 'KeyJ', { altKey: true, shiftKey: true });
+              assert.equal((await dispatchWith(settings('alt+é'))).length, 0,
+                'A key with no usable physical code could type into the field');
+              document.querySelectorAll = () => [];
+              for (const spec of ['alt+space', 'backspace', 'delete', 'enter', 'mod+x', 'ctrl+k', 'left', 'home']) {
+                assert.equal((await dispatchWith(settings(spec))).length, 0, 'Unsafe edit outside a composer: ' + spec);
+              }
+              navigator.platform = 'Linux';
+              document.activeElement = null;
+              for (const spec of ['mod+v', 'mod+shift+v', 'shift+insert', 'mod+alt+j mod+v']) {
+                assert.equal((await dispatchWith(settings(spec))).length, 0, 'Unsafe paste: ' + spec);
+              }
+              events = await dispatchWith(settings('mod+v, mod+j'));
+              check(events[0], 'j', 'KeyJ', { ctrlKey: true });
+              canvas.hasAttribute = () => true;
+              assert.equal((await dispatchWith(settings('enter'))).length, 0, 'Enter could open a focused file');
+              canvas.hasAttribute = () => false;
+              document.activeElement = { matches: () => true, enterKeyHint: 'send' };
+              global.requestAnimationFrame = callback => {
+                document.activeElement.enterKeyHint = '';
+                callback();
+              };
+              events = await dispatchWith(settings('mod+alt+j mod+alt+k'));
+              assert.equal(events.length, 1, 'Second stroke followed a reused textarea into a picker');
+              document.activeElement = null;
+              for (const type of ['keydown', 'pointerdown', 'focusin', 'compositionstart', 'beforeinput', 'blur']) {
+                global.requestAnimationFrame = callback => {
+                  window.dispatchEvent(new Event(type));
+                  callback();
+                };
+                events = await dispatchWith(settings('mod+alt+j mod+alt+k'));
+                assert.equal(events.length, 1, 'Second stroke ignored ' + type);
+              }
               global.requestAnimationFrame = callback => {
                 location.href += '?session=ses_other';
                 callback();
@@ -707,6 +750,153 @@ class OpenCodeScriptBehaviorTest {
               events = await dispatchWith(settings('mod+alt+j mod+alt+k'));
               assert.equal(events.length, 1, 'Second key followed the first into another route');
               check(events[0], 'j', 'KeyJ', { ctrlKey: true, altKey: true });
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """,
+        )
+    }
+
+    @Test
+    fun narrowReviewRequiresOneEnabledDestinationAndAnUnambiguousSelection() {
+        runJavaScript(
+            mapOf(
+                "toggle" to
+                    OpenCodeRuneFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL,
+                    ),
+            ),
+            """
+            Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux' } });
+            const clicks = [];
+            const tab = name => ({
+              _a11yPath: '/narrow-view-tabs/narrow-view-' + name,
+              closest: () => null, getClientRects: () => [{}],
+              getAttribute() { return String(!!this.selected); },
+              click() { clicks.push(name); },
+            });
+            const session = tab('session'), changes = tab('review:changes'), other = tab('more');
+            const tabs = [session, other];
+            const lists = [{ querySelectorAll: () => tabs }];
+            let dialog = null;
+            document.querySelectorAll = () => lists;
+            document.querySelector = selector => selector.startsWith('canvas') ? {} : dialog;
+            (async () => {
+              session.selected = true;
+              await eval(scripts.toggle);
+              tabs.push(changes, tab('review:changes'));
+              await eval(scripts.toggle);
+              tabs.pop();
+              changes.disabled = true;
+              await eval(scripts.toggle);
+              changes.disabled = false;
+              other.selected = true;
+              await eval(scripts.toggle);
+              session.selected = false;
+              await eval(scripts.toggle);
+              other.selected = false;
+              session.selected = true;
+              dialog = {};
+              await eval(scripts.toggle);
+              dialog = null;
+              localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({
+                keybinds: { 'review.toggle': 'none' },
+              }));
+              await eval(scripts.toggle);
+              assert.deepEqual(clicks, []);
+              localStorage.clear();
+              await eval(scripts.toggle);
+              session.selected = false;
+              changes.selected = true;
+              await eval(scripts.toggle);
+              assert.deepEqual(clicks, ['review:changes', 'session']);
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """,
+        )
+    }
+
+    @Test
+    fun runeShortcutReturnsOnlyToTheUninterruptedOriginalComposer() {
+        runJavaScript(
+            mapOf(
+                "palette" to
+                    OpenCodeRuneFrontend.shortcuts.buildDispatchScript(
+                        OpenCodeBrowserCommand.COMMAND_PALETTE,
+                    ),
+            ),
+            """
+            Object.defineProperty(globalThis, 'navigator', { value: { platform: 'MacIntel' } });
+            global.KeyboardEvent = class extends Event {
+              constructor(type, options) { super(type, options); this.key = options.key; }
+            };
+            const frames = [];
+            global.requestAnimationFrame = fn => frames.push(fn);
+            const tick = async () => { frames.shift()?.(); await Promise.resolve(); };
+            global.setTimeout = window.setTimeout;
+            global.clearTimeout = window.clearTimeout;
+            global.location = { href: '' };
+            localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({
+              keybinds: { 'command.palette': 'alt+q' },
+            }));
+            const field = { matches: () => true };
+            const target = new EventTarget();
+            target.focus = () => { document.activeElement = target; };
+            target.hasAttribute = () => false;
+            let clicks, dialog, focused, editorReady;
+            const prompt = { _a11yPath: '/prompt-clip/prompt', click() { clicks++; } };
+            const form = {
+              closest: () => null, getBoundingClientRect: () => ({ width: 320, height: 100 }),
+              querySelectorAll: () => editorReady ? [prompt] : [],
+            };
+            document.hasFocus = () => focused;
+            document.querySelectorAll = () => [form];
+            document.querySelector = selector => {
+              if (selector.startsWith('canvas')) return target;
+              if (selector.startsWith('textarea')) return field.enterKeyHint === 'send' ? field : null;
+              return dialog;
+            };
+            target.addEventListener('keydown', event => {
+              assert.equal(document.activeElement, target);
+              event.preventDefault();
+              // The picker reuses the proxy a frame before its mirror appears.
+              document.activeElement = field;
+              field.enterKeyHint = '';
+            });
+            (async () => {
+              window.navigation = new EventTarget();
+              for (const change of ['none', 'route', 'round trip', 'form', 'blur', 'pointerdown', 'typing', 'timeout']) {
+                location.href = 'http://127.0.0.1:4096/?session=ses_first';
+                editorReady = false;
+                focused = form.isConnected = true;
+                clicks = 0;
+                dialog = null;
+                document.activeElement = field;
+                field.enterKeyHint = 'send';
+                await eval(scripts.palette);
+                await tick();
+                dialog = {};
+                await tick();
+                assert.equal(clicks, 0);
+                if (change === 'timeout') flushTimers();
+                if (change === 'typing') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+                await tick();
+                dialog = null;
+                document.activeElement = target;
+                await tick();
+                if (change === 'route') location.href += '2';
+                if (change === 'round trip') {
+                  window.navigation.dispatchEvent(Object.assign(new Event('currententrychange'), {
+                    from: { url: location.href + '2' },
+                  }));
+                }
+                if (change === 'form') form.isConnected = false;
+                if (change === 'blur') focused = false;
+                if (change === 'pointerdown') window.dispatchEvent(new Event('pointerdown'));
+                editorReady = true;
+                await tick();
+                assert.equal(clicks, change === 'none' ? 1 : 0, change);
+                assert.equal(frames.length, 0, change);
+                assert.equal(timers.size, 0, change);
+              }
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """,
         )

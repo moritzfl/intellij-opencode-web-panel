@@ -2,7 +2,6 @@ package de.moritzf.opencodewebpanel.features
 
 import com.intellij.ide.BrowserUtil
 import com.intellij.ide.projectView.ProjectView
-import com.intellij.ide.projectView.impl.ProjectViewImpl
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
@@ -461,7 +460,6 @@ internal fun revealDirectoryInProjectView(
             return@activate
         }
         val projectView = ProjectView.getInstance(project)
-        if (projectView is ProjectViewImpl) projectView.setupImpl(toolWindow)
         projectView.refresh()
         projectView
             .selectCB(null, directory, true)

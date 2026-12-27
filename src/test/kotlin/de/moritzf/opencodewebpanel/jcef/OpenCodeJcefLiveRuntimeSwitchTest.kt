@@ -207,6 +207,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                                 "XDG_STATE_HOME" to root.resolve("state").toString(),
                                 "OPENCODE_DISABLE_PROJECT_CONFIG" to "1",
                                 "OPENCODE_DISABLE_MODELS_FETCH" to "1",
+                                "npm_config_offline" to "true",
                                 "OPENCODE_DISABLE_AUTOUPDATE" to "1",
                                 "OPENCODE_SERVER_PASSWORD" to "probe-only",
                             ),
@@ -733,6 +734,15 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             )!!
         evaluate(browser, "document.querySelector('main [contenteditable=true]').focus()")
         browser.cefBrowser.executeJavaScript(capture, origins[0], 0)
+        // JCEF script delivery and a DevTools evaluation use different channels. Wait for
+        // the intended destination to be captured before changing focus.
+        OpenCodeJcefTestHelper.awaitCondition("captured the focused composer") {
+            evaluate(
+                browser,
+                "document.activeElement.isContentEditable && " +
+                    "window.__opencodeIntellijPasteTargets?.get('clipboard')?.target === document.activeElement",
+            ) == "true"
+        }
         evaluate(browser, "document.activeElement.blur()")
         browser.cefBrowser.executeJavaScript(dispatch, origins[0], 0)
         OpenCodeJcefTestHelper.awaitCondition("stale destination rejected") {
@@ -1015,16 +1025,16 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     heartbeats.joinToString(";"),
                 )!!
             browser.cefBrowser.executeJavaScript(heartbeat, origin, 0)
-            assertEquals(
-                "true",
-                evaluate(browser, "window.__opencodeIntellijRendererHeartbeatInstalled === true"),
-            )
             OpenCodeJcefTestHelper.awaitCondition(
                 "all first-document heartbeat channels $index",
                 20,
             ) {
                 beats.all { it.get() >= 2 }
             }
+            assertEquals(
+                "true",
+                evaluate(browser, "window.__opencodeIntellijRendererHeartbeatInstalled === true"),
+            )
             previous = parent
         }
     }
@@ -1164,6 +1174,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 "!window.matchMedia('(min-width: 768px)').matches"
             }
         assertEquals("true", evaluate(browser, layoutCheck))
+        assertEquals("true", evaluate(browser, "!!window.__ocwpDraftActivity"))
         assertEquals((!systemDark).toString(), evaluate(browser, "window.__initialDark"))
         assertEquals(
             "true",
@@ -1198,14 +1209,19 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 evaluate(browser, "window.__opencodeIntellijHidePromotionalTipsInstalled === true"),
             )
             settings.hidePromotionalTips = false
-            val source = injections.documentStartScript(origin)
-            assertFalse(source.contains("__opencodeIntellijHidePromotionalTipsInstalled"))
-            assertTrue(documentStart.installAndWait(source, 20_000))
-            OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, "$origin/") {
-                page.invalidatePendingLoad()
-                page.begin("$origin/")
-                browser.cefBrowser.reload()
-            }
+        }
+        settings.enableChatFileDrop = false
+        val disabled = injections.documentStartScript(origin)
+        assertFalse(disabled.contains("__ocwpDraftActivity"))
+        assertFalse(disabled.contains("__opencodeIntellijHidePromotionalTipsInstalled"))
+        assertTrue(documentStart.installAndWait(disabled, 20_000))
+        OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, "$origin/") {
+            page.invalidatePendingLoad()
+            page.begin("$origin/")
+            browser.cefBrowser.reload()
+        }
+        assertEquals("false", evaluate(browser, "!!window.__ocwpDraftActivity"))
+        if (protocol == OpenCodeWireProtocol.V2_CLI) {
             assertEquals(
                 "false",
                 evaluate(browser, "window.__opencodeIntellijHidePromotionalTipsInstalled === true"),

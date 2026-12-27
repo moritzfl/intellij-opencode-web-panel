@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+
 /**
  * Page-load transitions, independent of CEF, alarms and Swing presentation. UI transitions run on
  * the EDT; CEF callbacks update the volatile revisions, load acknowledgement and event
@@ -40,6 +42,14 @@ internal class OpenCodePageLifecycle(
     var browserRevision = 0L
         private set
 
+    // Keep navigation and Settings sensitive to every callback. Repeated reports of the same
+    // chat can preserve a queued action. In-page checks still have to verify the active tab.
+    @Volatile
+    var promptRevision = 0L
+        private set
+
+    private var lastPromptRoute: OpenCodeServerProtocol.PromptRoute? = null
+
     // Rune can finish its initial history read before it subscribes to new messages. The JVM's
     // own event reader cannot tell us whether this particular browser will receive a fast reply.
     @Volatile private var browserEvents: EventSubscription? = null
@@ -78,14 +88,22 @@ internal class OpenCodePageLifecycle(
     fun documentStarted(): Long {
         browserEvents = null
         documentRevision++
-        browserRevision++
+        addressChanged()
         loadSucceeded = false
         return documentRevision
     }
 
     @Synchronized
-    fun addressChanged() {
+    fun addressChanged(route: OpenCodeServerProtocol.PromptRoute? = null) {
         browserRevision++
+        if (route == null || route != lastPromptRoute) invalidatePromptTarget()
+        lastPromptRoute = route
+    }
+
+    /** A session can move to another Location without changing the address. */
+    @Synchronized
+    fun invalidatePromptTarget() {
+        promptRevision++
     }
 
     fun begin(target: String? = null, resetRetryBudget: Boolean = true) {
@@ -120,14 +138,11 @@ internal class OpenCodePageLifecycle(
     @Synchronized
     fun reset() {
         // Queued CEF completions must not acknowledge a document from before Stop/Reset.
-        browserEvents = null
-        documentRevision++
-        browserRevision++
+        documentStarted()
         invalidatePendingLoad()
         dismissOpening()
         gaveUp = false
         painted = false
-        loadSucceeded = false
     }
 
     fun keepCurrentPage() {

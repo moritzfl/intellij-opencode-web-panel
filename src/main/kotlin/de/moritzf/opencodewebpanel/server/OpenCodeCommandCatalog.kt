@@ -58,6 +58,7 @@ internal class OpenCodeCommandCatalog(
             val cwd = spec?.let { Path.of(it.hostWorkingDirectory()).toRealPath() } ?: root
             if (
                 !cwd.startsWith(root) ||
+                    OpenCodeHostPaths.isShadowed(cwd, connection.sandboxShadowedRoots) ||
                     (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
                         OpenCodeHostPaths.serverDirectory(server.backendId, cwd.toString()) !=
                             connection.locationDirectory)

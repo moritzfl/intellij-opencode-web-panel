@@ -106,12 +106,16 @@ internal data class OpenCodeCommandSources(
     fun read(name: String): OpenCodeCustomCommand? {
         val registry = OpenCodeCommandApi.registered(connection) ?: return null
         if (name !in registry) return null
-        return readRegistered(name, registry[name])
+        return prepareRegistered(name, registry[name])?.invoke()
     }
 
-    /** Dispatch already checked the live registry after verifying the conversation. */
-    fun readRegistered(name: String, description: String?): OpenCodeCustomCommand? =
-        layers()?.let { resolve(name, description, it) }
+    /**
+     * Fetch the layer order now; defer local overrides and sidecar reads until after session.get.
+     */
+    fun prepareRegistered(name: String, description: String?): (() -> OpenCodeCustomCommand?)? {
+        val layers = layers() ?: return null
+        return { resolve(name, description, layers) }
+    }
 
     private fun layers(): List<Layer>? {
         if (serverPath(directory) != connection.locationDirectory) return null

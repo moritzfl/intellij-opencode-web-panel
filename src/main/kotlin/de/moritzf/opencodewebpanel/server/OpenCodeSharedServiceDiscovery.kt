@@ -18,11 +18,8 @@ import java.util.concurrent.TimeUnit
  * contender; `opencode api` and `service start` can replace an unresponsive service.
  */
 internal class OpenCodeSharedServiceDiscovery(
-    private val registration: Path = serviceFile("XDG_STATE_HOME", ".local/state"),
-    private val config: Path =
-        System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
-            Path.of(it, "service.json")
-        } ?: serviceFile("XDG_CONFIG_HOME", ".config"),
+    private val registration: Path = registrationFile(),
+    private val config: Path = OpenCodeHostPaths.globalConfigDir().resolve("service.json"),
     private val installedVersion: (String) -> String? = {
         OpenCodeExecutableProbes.openCode(it).version
     },
@@ -299,10 +296,10 @@ internal class OpenCodeSharedServiceDiscovery(
                 it.major == 2 && it >= MINIMUM
             } == true
 
-        private fun serviceFile(variable: String, fallback: String): Path {
+        private fun registrationFile(): Path {
             val root =
-                System.getenv(variable)?.takeIf(String::isNotBlank)?.let(Path::of)
-                    ?: Path.of(System.getProperty("user.home"), fallback)
+                System.getenv("XDG_STATE_HOME")?.takeIf(String::isNotBlank)?.let(Path::of)
+                    ?: Path.of(System.getProperty("user.home"), ".local/state")
             return root.resolve("opencode/service.json")
         }
     }

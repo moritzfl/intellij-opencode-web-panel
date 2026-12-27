@@ -105,9 +105,9 @@ class OpenCodeExplainStackTraceContextTest {
                 """
                 java.lang.RuntimeException: "token=[REDACTED:known:b462daa9a289]"
                     at a.B(A.kt:1)
-                Caused by: {\"token\":\"escaped value\"}
+                Caused by: java.io.IOException: {\"token\":\"escaped value\"}
                     at a.C(C.kt:2)
-                Suppressed: {"password":"[REDACTED:env-secret:b462daa9a289]"}
+                Suppressed: java.lang.Exception: {"password":"[REDACTED:env-secret:b462daa9a289]"}
                     at a.D(D.kt:3)
                 """
                     .trimIndent(),
@@ -129,7 +129,7 @@ class OpenCodeExplainStackTraceContextTest {
                 """
                 java.lang.RuntimeException: accessToken=camel-value
                     at com.example.token.Main.run(A.kt:1)
-                Caused by: {"clientSecret":"json-value"}
+                Caused by: java.lang.Exception: {"clientSecret":"json-value"}
                     at a.C(C.kt:2)
                 """
                     .trimIndent(),
@@ -276,8 +276,10 @@ class OpenCodeExplainStackTraceContextTest {
         val fenced = readyPrompt("java.lang.RuntimeException: ```\n    at a.B(A.kt:1)")
         assertTrue(fenced.contains("````text\n"))
 
-        val expandingLine = "Caused by: " + "\t".repeat(1_000) + "x" + "\t".repeat(2_987) + "x"
-        val shorterLine = "Caused by: " + "\t".repeat(900) + "x" + "\t".repeat(998) + "x"
+        val cause = "Caused by: java.lang.Exception: "
+        val expandingLine = cause + "\t".repeat(4_000 - cause.length - 1) + "x"
+        // Tabs expand during normalization; the fence must also outgrow the longest backtick run.
+        val shorterLine = cause + "`".repeat(1_850)
         val expandingTrace =
             (listOf("java.lang.RuntimeException: x", "    at a.B(A.kt:1)") +
                     List(12) { expandingLine } +

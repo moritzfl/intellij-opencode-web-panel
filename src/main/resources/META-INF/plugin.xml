@@ -244,7 +244,7 @@
         <action id="OpenCodeWebPanel.AddSelectionToChat"
                 class="de.moritzf.opencodewebpanel.features.OpenCodeAddSelectionToChatAction"
                 text="Add Selection to OpenCode Chat"
-                description="Add the selected code and its file reference to the OpenCode chat"
+                description="Append the selected text, file name, and line numbers to the OpenCode draft"
                 icon="/icons/opencode.svg">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
         </action>

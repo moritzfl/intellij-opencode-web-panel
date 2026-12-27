@@ -116,6 +116,37 @@ class OpenCodeCustomCommandTrustTest {
     }
 
     @Test
+    fun malformedMenuRestrictionsCannotMakeACommandVisibleEverywhere() {
+        val root = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "Review $1")
+        val placement = commands.resolve("review.ocwp.json")
+        fun read(json: String): Set<String> {
+            Files.writeString(placement, json)
+            val presentation =
+                OpenCodeCustomCommandSource.read(root.toString(), "review")!!.presentation
+            return OpenCodeCustomCommandContext.all.filterTo(linkedSetOf(), presentation::visibleIn)
+        }
+        assertEquals(OpenCodeCustomCommandContext.all, read("""{"hidden":false}"""))
+        assertEquals(setOf("vcs-history"), read("""{"contexts":["vcs-history"]}"""))
+        assertEquals(OpenCodeCustomCommandContext.all, read("""{"contexts":["*"]}"""))
+        for (invalid in
+            listOf(
+                """{"context":["vcs-history"]}""",
+                """{"hidden":true,"hidden":false}""",
+                """{"contexts":[],"contexts":["*"]}""",
+                """{"contexts":["tools","tools"]}""",
+                """{"contexts":["tools","edtor"]}""",
+                """{contexts:['tools']}""",
+                """{"contexts":[7]}""",
+                """{"hidden":null}""",
+                """{"hidden":false} {}""",
+            )) {
+            assertTrue(invalid, read(invalid).isEmpty())
+        }
+    }
+
+    @Test
     fun discoveryKeepsOnlyNameFingerprintAndMenuPlacement() {
         val root = temp.root.toPath().toRealPath()
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))

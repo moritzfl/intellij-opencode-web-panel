@@ -286,6 +286,8 @@ class OpenCodeCommandCatalogTest {
             assertEquals("Shared", source())
             server.connection = server.connection.copy(sandboxShadowedRoots = listOf(shared))
             assertNull(source())
+            server.connection = server.connection.copy(sandboxShadowedRoots = listOf(cwd))
+            assertNull(catalog.current())
             server.connection = server.connection.copy(sandboxShadowedRoots = emptyList())
             checkNotNull(SbxLaunchSpec.persist(spec.copy(shareHostOpencodeConfig = false)))
             assertNull(source())

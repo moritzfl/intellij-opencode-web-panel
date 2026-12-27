@@ -67,7 +67,7 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
     private val draftGuard =
         """
         // The URL also fits Home. In 2.6.4 the underlying draft remains mounted in dialogs.
-        if (document.querySelector('[data-rune-a11y] [role="dialog"], [aria-modal="true"]')) return;
+        if (runeDialog()) return;
         const forms = document.querySelectorAll('[data-rune-a11y] #composer[role="form"]');
         const path = forms[0]?._a11yPath;
         if (forms.length !== 1 || !path?.endsWith('/draft-composer/composer') ||
@@ -77,6 +77,116 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
           .filter(button => button._a11yPath === picker);
         if (buttons.length !== 1 || buttons[0].closest('[inert], [aria-hidden="true"], [aria-disabled="true"]') ||
             buttons[0].disabled || !buttons[0].getClientRects().length) return;
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    private val narrowReview =
+        """
+        // Rune disables the side-panel shortcut in narrow sessions. Use the same Session
+        // and Changes tabs as a pointer user; never fall through to a second toggle.
+        const lists = document.querySelectorAll('[data-rune-a11y] #narrow-view-tabs[role="tablist"]');
+        if (lists.length) {
+          if (lists.length !== 1 || !alternatives?.length || runeDialog()) return;
+          const tabs = [...lists[0].querySelectorAll('button[role="tab"]')];
+          const uniqueTab = suffix => {
+            const matches = tabs.filter(tab => tab._a11yPath?.endsWith('/narrow-view-tabs/' + suffix));
+            return matches.length === 1 ? matches[0] : null;
+          };
+          const session = uniqueTab('narrow-view-session');
+          const changes = uniqueTab('narrow-view-review:changes');
+          const selected = tabs.filter(tab => tab.getAttribute('aria-selected') === 'true');
+          if (!session || !changes || selected.length !== 1 ||
+              (selected[0] !== session && selected[0] !== changes)) return;
+          const next = selected[0] === changes ? session : changes;
+          if (!next.disabled && next.getClientRects().length &&
+              !next.closest('[inert], [aria-hidden="true"], [aria-disabled="true"]')) next.click();
+          return;
+        }
+        """
+            .trimIndent()
+
+    @Language("JavaScript")
+    private val composerFocus =
+        """
+        // Rune handles these commands after its text editor. Bare characters and macOS Option
+        // never reach them there. Ctrl+Alt on Windows/Linux already reaches the app.
+        const windowCommand = ['command.palette', 'file.open', 'sessions.search', 'mcp.toggle',
+          'review.toggle'].includes(command);
+        // Off macOS even Alt alone can redirect an unmatched canvas key into the draft.
+        const mayType = b => !b.metaKey && (!b.ctrlKey || (!isMac && b.altKey)) &&
+          Array.from(b.key).length === 1;
+        const primary = b => !b.altKey && (isMac ? b.metaKey && !b.ctrlKey : b.ctrlKey && !b.metaKey);
+        // Even an unfocused prompt accepts paste. Never synthesize clipboard reads or
+        // ambiguous printable keys for which Rune has no physical-key fallback.
+        const unsafe = b => (primary(b) && b.key === 'v') ||
+          (!isMac && b.code === 'Insert' && b.shiftKey && !b.ctrlKey && !b.metaKey && !b.altKey) ||
+          (mayType(b) && (b.code === b.key || b.code === 'NumpadAdd'));
+        const editsField = b => b.code.startsWith('Arrow') ||
+          ['Enter', 'Backspace', 'Delete', 'Tab', 'Insert', 'Home', 'End', 'PageUp', 'PageDown'].includes(b.code) ||
+          (primary(b) && (b.key === 'z' || !b.shiftKey && /^[abciuxy]$/.test(b.key))) ||
+          (isMac && b.ctrlKey && !b.altKey && !b.metaKey && /^[abdefhknp]$/.test(b.key));
+        const needsCanvas = b => editsField(b) || (mayType(b) && (b.code === 'Space' ||
+          windowCommand && !b.ctrlKey && (isMac || !b.altKey)));
+
+        const watchInteraction = millis => {
+          const controller = new AbortController();
+          const options = { capture: true, signal: controller.signal };
+          const stop = () => controller.abort();
+          const timeout = setTimeout(stop, millis);
+          controller.signal.addEventListener('abort', () => clearTimeout(timeout));
+          for (const type of ['pointerdown', 'beforeinput', 'compositionstart', 'pagehide', 'popstate']) {
+            window.addEventListener(type, stop, options);
+          }
+          window.addEventListener('blur', stop, { signal: controller.signal });
+          window.navigation?.addEventListener('currententrychange', event => {
+            if (event.from.url !== location.href) stop();
+          }, options);
+          return { options, stop };
+        };
+        // Preserve Rune's own selection: only activate its prompt mirror, never copy or rewrite
+        // the textarea. The same proxy can belong to a picker until Escape dismisses it.
+        const returnToComposer = ({ area, target: field }, route) => {
+          const { options, stop } = watchInteraction(60000);
+          window.addEventListener('focusin', e => {
+            if (e.target !== target && e.target !== field) stop();
+          }, options);
+          const overlay = () => runeDialog() || (command === 'session.search' &&
+            (document.querySelector('#find-split-loading') ||
+              [...document.querySelectorAll('[data-rune-a11y] button')]
+                .some(el => el._a11yPath?.endsWith('/find-actions/find-close'))));
+          let dismissed = false;
+          const restore = async afterEscape => {
+            // Rune can remove the mirror during layout. Bound retries to this transition.
+            for (let i = 0; i < 45; i++) {
+              await frame();
+              if (dismissed !== afterEscape) return;
+              if (options.signal.aborted || !document.hasFocus() || location.href !== route ||
+                  !area.isConnected || target !== document.querySelector('canvas[data-rune-canvas]')) break;
+              if (overlay()) {
+                if (!afterEscape) return;
+                continue;
+              }
+              // Older Rune releases give the prompt proxy to the picker before mounting its mirror.
+              if (document.activeElement === field && !field.enterKeyHint) continue;
+              if (document.activeElement !== target) break;
+              if (target.hasAttribute('aria-activedescendant')) continue;
+              const editor = runePromptEditor(area);
+              if (!editor) continue;
+              stop();
+              if (resolveComposer()?.area === area) editor.click();
+              return;
+            }
+            stop();
+          };
+          window.addEventListener('keydown', event => {
+            if (dismissed || event.repeat || event.key !== 'Escape' || event.isComposing ||
+                event.ctrlKey || event.altKey || event.shiftKey || event.metaKey || !overlay()) return stop();
+            dismissed = true;
+            restore(true);
+          }, options);
+          restore(false);
+        };
         """
             .trimIndent()
 
@@ -345,8 +455,6 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
                 }
                 return sequences;
               };
-              // Dispatch on the canvas without moving DOM focus. Rune's canvas key listener
-              // receives these events while the active text proxy and its selection stay intact.
               const target = document.querySelector('canvas[data-rune-canvas]');
               if (!target) return;
               const shiftedKeys = {
@@ -359,31 +467,66 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
                 if (/^[a-z]$/i.test(binding.key)) return binding.key.toUpperCase();
                 return shiftedKeys[binding.key] || binding.key;
               };
-              // A focused text field keeps chords that could type a layout character (Option on
-              // macOS, Ctrl+Alt elsewhere) while the key is ASCII. A private-use character lets
-              // the commands Rune matches by physical key run from the composer.
-              const dispatchKey = (binding) => binding.altKey && !binding.metaKey && binding.ctrlKey !== isMac &&
-                /^[!-~]$/.test(binding.key) && document.activeElement?.matches('textarea, input')
-                ? '\uE000' : eventKey(binding);
               const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
+              $${OpenCodeRuneMirror.composer}
+              $${composerFocus}
               const override = readOverride(command);
               // An invalid binding falls back to the default. An explicit "none" parses as [].
               const remap = typeof override === 'string' ? parseAlternatives(override) : null;
               const alternatives = remap ?? parseAlternatives(fallback);
+              $${if (command == OpenCodeBrowserCommand.TOGGLE_REVIEW_PANEL) narrowReview else ""}
               for (const sequence of alternatives || []) {
+                // Rune matches non-ASCII text by physical code. U+0080 is also a control
+                // character, so an unavailable command cannot insert it into a draft. Space
+                // has no printable code fallback and never starts type-to-compose on canvas.
+                if (sequence.some(unsafe)) continue;
+                const inField = document.activeElement?.matches('textarea, input');
+                const transfer = inField && remap && sequence.some(needsCanvas);
+                // Enter and Space also activate the focused row, button or dialog.
+                if (remap && sequence.some(b => b.code === 'Enter' || b.code === 'Space') &&
+                    (runeDialog() || target.hasAttribute('aria-activedescendant') ||
+                      document.activeElement?.hasAttribute('aria-activedescendant'))) return;
+                const route = location.href;
+                const origin = inField && (transfer || command === 'session.search')
+                  ? resolveComposer() : null;
+                if (transfer) {
+                  $${if (requireDraft) draftGuard else ""}
+                  if (!origin?.target || !document.hasFocus()) return;
+                  target.focus({ preventScroll: true });
+                  if (document.activeElement !== target || location.href !== route) return;
+                }
+                const active = document.activeElement;
+                const hint = active?.enterKeyHint;
+                const dialog = sequence.length > 1 ? runeDialog() : null;
                 let handled = false;
                 for (const binding of sequence) {
                   // Chords span animation frames. Recheck the page before every stroke.
                   $$guard
-                  if (target !== document.querySelector('canvas[data-rune-canvas]')) return;
+                  if (target !== document.querySelector('canvas[data-rune-canvas]') ||
+                      document.activeElement !== active || active?.enterKeyHint !== hint ||
+                      location.href !== route || (sequence.length > 1 && runeDialog() !== dialog)) return;
                   $${if (requireDraft) draftGuard else ""}
                   const event = new KeyboardEvent('keydown', {
-                    ...binding, key: dispatchKey(binding), location: binding.location || 0,
+                    ...binding, key: mayType(binding) && binding.code !== 'Space' && (inField || !binding.ctrlKey)
+                      ? '\u0080' : eventKey(binding),
+                    location: binding.location || 0,
                     bubbles: true, cancelable: true, composed: true, repeat: false, isComposing: false,
                   });
                   target.dispatchEvent(event);
                   handled = handled || event.defaultPrevented;
-                  if (sequence.length > 1) await frame();
+                  if (binding !== sequence.at(-1)) {
+                    // A real key or pointer gesture can keep the exact same field focused.
+                    const { options, stop } = watchInteraction(1000);
+                    window.addEventListener('keydown', stop, options);
+                    window.addEventListener('focusin', stop, options);
+                    await frame();
+                    if (options.signal.aborted) return;
+                    stop();
+                  }
+                }
+                // Review intentionally gives its side panel keyboard focus.
+                if (origin?.target && command !== 'review.toggle' && location.href === route) {
+                  returnToComposer(origin, route);
                 }
                 if (handled) return;
               }

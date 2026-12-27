@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 
 internal sealed interface OpenCodeSessionCommandResult {
@@ -27,15 +28,17 @@ internal object OpenCodeSessionCommand {
     const val MAX_ARGUMENT_CHARS = 100_000
 
     fun send(
-        connection: OpenCodeServerConnection,
+        sources: OpenCodeCommandSources,
         sessionID: String,
         directory: String,
         commandName: String,
         arguments: String,
         stillCurrent: () -> Boolean,
-        verifySource: (String?) -> OpenCodeSessionCommandResult.Failure?,
+        isApproved: () -> Boolean,
+        verifySource: (OpenCodeCustomCommand) -> OpenCodeSessionCommandResult.Failure?,
         sameDirectory: (String, String) -> Boolean,
     ): OpenCodeSessionCommandResult {
+        val connection = sources.connection
         if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) {
             return OpenCodeSessionCommandResult.Failure.UNSUPPORTED_SERVER
         }
@@ -47,28 +50,47 @@ internal object OpenCodeSessionCommand {
         ) {
             return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
         }
-        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+        fun invalidated(): OpenCodeSessionCommandResult.Failure? =
+            when {
+                !stillCurrent() -> OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+                !isApproved() -> OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
+                else -> null
+            }
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
-        val info =
+        fun verifiedProject() =
             OpenCodeSessionApi.fetchSessionInfo(
-                connection.url,
-                auth,
-                directory,
-                sessionID,
-                connectTimeoutMillis = TIMEOUT_MILLIS,
-                readTimeoutMillis = TIMEOUT_MILLIS,
-                wireProtocol = connection.wireProtocol,
-            )
-        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-        if (!OpenCodeSessionApi.verifiedLocation(connection, info, directory, sameDirectory)) {
-            return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
+                    connection.url,
+                    auth,
+                    directory,
+                    sessionID,
+                    connectTimeoutMillis = TIMEOUT_MILLIS,
+                    readTimeoutMillis = TIMEOUT_MILLIS,
+                    wireProtocol = connection.wireProtocol,
+                )
+                ?.takeIf {
+                    OpenCodeSessionApi.verifiedLocation(connection, it, directory, sameDirectory)
+                }
+                ?.projectID
+
+        invalidated()?.let {
+            return it
         }
-        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+        val projectID =
+            verifiedProject() ?: return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
+        invalidated()?.let {
+            return it
+        }
         val registered =
             OpenCodeCommandApi.registered(connection)
                 ?: return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
         if (commandName !in registered)
             return OpenCodeSessionCommandResult.Failure.COMMAND_NOT_REGISTERED
+        invalidated()?.let {
+            return it
+        }
+        val readSource =
+            sources.prepareRegistered(commandName, registered[commandName])
+                ?: return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
         val body =
             JsonObject()
                 .apply {
@@ -76,12 +98,24 @@ internal object OpenCodeSessionCommand {
                     addProperty("text", arguments)
                 }
                 .toString()
-        // Recheck the winning definition, approval and live panel after the registry reply.
-        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-        verifySource(registered[commandName])?.let {
+        // The command endpoint follows the session's current Location. A move during either
+        // registry read can precede its event, even when the displayed URL never changes.
+        invalidated()?.let {
             return it
         }
-        if (!stillCurrent()) return OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+        if (verifiedProject() != projectID) {
+            return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
+        }
+        invalidated()?.let {
+            return it
+        }
+        val source = readSource() ?: return OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED
+        verifySource(source)?.let {
+            return it
+        }
+        invalidated()?.let {
+            return it
+        }
         val submitted =
             OpenCodeHttpTransport.httpPostResult(
                 "${OpenCodeApiContract.buildServerRootUrl(connection.url)}/api/session/$sessionID/command",

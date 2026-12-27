@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
 import com.intellij.ide.projectView.ProjectView
+import com.intellij.ide.projectView.impl.ProjectViewToolWindowFactory
 import com.intellij.openapi.wm.RegisterToolWindowTask
 import com.intellij.openapi.wm.ToolWindowAnchor
 import com.intellij.openapi.wm.ToolWindowId
@@ -48,14 +49,16 @@ class OpenCodeIdeNavigationTest : HeavyPlatformTestCase() {
 
     fun testDirectoryRevealInitializesAndSelectsProjectView() {
         val manager = ToolWindowManager.getInstance(project)
-        if (manager.getToolWindow(ToolWindowId.PROJECT_VIEW) == null) {
-            manager.registerToolWindow(
-                RegisterToolWindowTask.notClosable(
-                    ToolWindowId.PROJECT_VIEW,
-                    ToolWindowAnchor.LEFT,
-                ),
-            )
-        }
+        val window =
+            manager.getToolWindow(ToolWindowId.PROJECT_VIEW)
+                ?: manager.registerToolWindow(
+                    RegisterToolWindowTask.notClosable(
+                        ToolWindowId.PROJECT_VIEW,
+                        ToolWindowAnchor.LEFT,
+                    ),
+                )
+        // The headless manager skips the platform content factory on activation.
+        ProjectViewToolWindowFactory().createToolWindowContent(project, window)
         val contentRoot = createTestProjectStructure()
         val directory = createChildDirectory(contentRoot, "toolkit")
         contentRoot.refresh(false, true)

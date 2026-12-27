@@ -24,7 +24,7 @@ class OpenCodeExplainSelectionContextTest {
         } catch (_: java.io.IOException) {
             return
         }
-        assertNull(openCodeProjectFileReference(link.toFile(), root.toString()))
+        assertNull(OpenCodeProjectFile.capture(link.toFile(), root.toString()))
     }
 
     @Test

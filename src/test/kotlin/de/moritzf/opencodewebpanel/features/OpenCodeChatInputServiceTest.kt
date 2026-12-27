@@ -28,7 +28,7 @@ class OpenCodeChatInputServiceTest {
     }
 
     @Test
-    fun rejectedOrTimedOutBatchIsRequeuedWithoutDuplication() {
+    fun rejectedBatchIsRequeuedWithoutDuplication() {
         val service = OpenCodeChatInputService()
         val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
         service.setDispatcher { delivery ->

@@ -75,8 +75,6 @@ internal object OpenCodeCustomCommandService {
                     OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED
                 !source.presentation.visibleIn(command.context) ->
                     OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-                !approvals.isApproved(approval) ->
-                    OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
                 else -> null
             }
         }
@@ -96,17 +94,14 @@ internal object OpenCodeCustomCommandService {
         val result =
             preflight
                 ?: OpenCodeSessionCommand.send(
-                    target.connection,
+                    sources,
                     target.sessionID,
                     target.directory,
                     commandName,
                     arguments,
                     stillCurrent,
-                    { description ->
-                        if (!approvals.isApproved(approval))
-                            OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
-                        else verifySource(sources.readRegistered(commandName, description))
-                    },
+                    { approvals.isApproved(approval) },
+                    ::verifySource,
                     target::sameDirectory,
                 )
         val outcome =

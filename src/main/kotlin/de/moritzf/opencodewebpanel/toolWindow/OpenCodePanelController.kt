@@ -109,6 +109,7 @@ internal constructor(
         // One dispatcher for the project's lifetime. Constructing a replacement must not steal
         // delivery, and disposing its predecessor must not unregister the successor.
         OpenCodeChatInputService.getInstance(project).apply {
+            setTargetProvider { content()?.captureDraftTarget(panelGeneration) }
             setDispatcher { delivery -> panel?.dispatchChatBatch(delivery) == true }
             setActivator { activate {} }
         }
@@ -408,6 +409,7 @@ internal constructor(
         if (!project.isDisposed) {
             OpenCodeChatInputService.getInstance(project).apply {
                 setDispatcher(null)
+                setTargetProvider(null)
                 setActivator(null)
             }
             OpenCodeDirectPromptService.getInstance(project).apply {

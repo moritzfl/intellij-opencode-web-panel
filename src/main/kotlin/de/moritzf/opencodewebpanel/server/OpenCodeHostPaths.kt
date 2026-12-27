@@ -4,6 +4,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 internal object OpenCodeHostPaths {
+    /** The host CLI can override its config directory independently of sandbox sharing. */
+    fun globalConfigDir(): Path =
+        System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
+            Path.of(it).toAbsolutePath().normalize()
+        } ?: SbxOpencodeConfigOverlay.hostConfigDir()
+
     fun pathHome(backendId: String): String? {
         return if (OpenCodeServerBackend.isNative(backendId)) {
             System.getProperty("user.home")

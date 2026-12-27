@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.jcef
 
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.openapi.Disposable
@@ -9,20 +10,19 @@ import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodePageLifecycle
+import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.awt.BorderLayout
 import java.awt.GraphicsEnvironment
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JFrame
-import org.cef.CefSettings
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.callback.CefContextMenuParams
 import org.cef.callback.CefMenuModel
 import org.cef.handler.CefContextMenuHandlerAdapter
-import org.cef.handler.CefDisplayHandlerAdapter
 import org.cef.handler.CefLifeSpanHandlerAdapter
 import org.cef.handler.CefLoadHandlerAdapter
 import org.junit.Assert
@@ -101,7 +101,20 @@ internal object OpenCodeJcefTestHelper {
         }
     }
 
-    /** A JS evaluation racing the old document can lose its console callback during navigation. */
+    /** A connection can be published before Chromium has even created the bootstrap document. */
+    fun awaitPanelBrowser(panel: OpenCodeWebToolWindowContent, origin: String): JBCefBrowser {
+        fun field(name: String) =
+            panel.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(panel)
+        val browser = field("browser") as JBCefBrowser
+        val lifecycle = field("pageLifecycle") as OpenCodePageLifecycle
+        awaitCondition("the panel's initial OpenCode document") {
+            check(!browser.isDisposed) { "Panel browser was replaced or disposed during startup" }
+            lifecycle.loadSucceeded && browser.cefBrowser.url.orEmpty().startsWith("$origin/")
+        }
+        return browser
+    }
+
+    /** Wait for the new main frame before evaluating anything in the session. */
     fun loadSession(browser: JBCefBrowserBase, origin: String, url: String) {
         val loaded = CountDownLatch(1)
         val handler =
@@ -238,42 +251,61 @@ internal object OpenCodeJcefTestHelper {
         }
     }
 
+    // Keep diagnostics read-only and bounded. Never repeat an expression that timed out.
+    fun diagnosticSnapshot(browser: JBCefBrowserBase, expression: String): String {
+        if (browser.isDisposed) return "browser disposed"
+        return runCatching { evaluate(browser, expression, 1).toString().take(2000) }
+            .getOrElse { "DevTools unavailable: ${(it.cause ?: it).javaClass.simpleName}" }
+    }
+
     /**
-     * Evaluate a JS expression via `console.log`. JBCefJSQuery's `cefQuery_*` is not always bound
-     * in time for a just-loaded document (official tests inject the query *into* the HTML they
-     * load). Console messages are always available.
+     * Use Chromium's request-specific result. A console prefix can match page logs and requires
+     * changing display handlers while JCEF is delivering callbacks on another thread.
      */
     fun evaluateString(browser: JBCefBrowserBase, expression: String): String {
-        val prefix = "OPENCODE_JCEF_EVAL:"
-        val latch = CountDownLatch(1)
-        val value = AtomicReference("")
-        val handler =
-            object : CefDisplayHandlerAdapter() {
-                override fun onConsoleMessage(
-                    cefBrowser: CefBrowser?,
-                    level: CefSettings.LogSeverity?,
-                    message: String?,
-                    source: String?,
-                    line: Int,
-                ): Boolean {
-                    val text = message ?: return false
-                    if (!text.startsWith(prefix)) return false
-                    value.set(text.removePrefix(prefix))
-                    latch.countDown()
-                    return true
-                }
+        check(!browser.isDisposed) { "Cannot evaluate a disposed browser" }
+        return try {
+            evaluate(browser, "String($expression)", WAIT_BROWSER_SECONDS).asString
+        } catch (error: Exception) {
+            val state =
+                diagnosticSnapshot(
+                    browser,
+                    """({
+                    ready: document.readyState, visible: document.visibilityState,
+                    focused: document.hasFocus(), composer: !!document.querySelector('#composer'),
+                    heartbeat: !!window.__opencodeIntellijRendererHeartbeatInstalled,
+                    bridge: Object.getOwnPropertyNames(window).some(key => key.startsWith('cefQuery'))
+                })""",
+                )
+            throw AssertionError("JCEF evaluation failed; page=$state", error)
+        }
+    }
+
+    private fun evaluate(
+        browser: JBCefBrowserBase,
+        expression: String,
+        timeoutSeconds: Long,
+    ): JsonElement {
+        val client = checkNotNull(browser.cefBrowser.devToolsClient) { "DevTools unavailable" }
+        val params =
+            JsonObject().apply {
+                addProperty("expression", expression)
+                addProperty("returnByValue", true)
+                addProperty("silent", true)
             }
-        browser.jbCefClient.addDisplayHandler(handler, browser.cefBrowser)
-        try {
-            browser.cefBrowser.executeJavaScript(
-                "console.log('$prefix' + String($expression))",
-                browser.cefBrowser.url,
-                0,
+        val response =
+            client
+                .executeDevToolsMethod("Runtime.evaluate", params.toString())
+                .get(timeoutSeconds, TimeUnit.SECONDS)
+        val result = JsonParser.parseString(response).asJsonObject
+        result.getAsJsonObject("exceptionDetails")?.let { details ->
+            val type = details.getAsJsonObject("exception")?.get("className")?.asString ?: "Error"
+            throw AssertionError(
+                "JavaScript $type at ${details["lineNumber"]}:${details["columnNumber"]}",
             )
-            await(latch, "js eval: $expression")
-            return value.get()
-        } finally {
-            browser.jbCefClient.removeDisplayHandler(handler, browser.cefBrowser)
+        }
+        return checkNotNull(result.getAsJsonObject("result").get("value")) {
+            "DevTools did not return a value"
         }
     }
 }

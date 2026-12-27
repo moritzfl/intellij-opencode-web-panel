@@ -8,7 +8,7 @@ import com.intellij.diff.editor.DiffEditorViewerFileEditor
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.projectView.ProjectView
-import com.intellij.ide.projectView.impl.ProjectViewImpl
+import com.intellij.ide.projectView.impl.ProjectViewToolWindowFactory
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -56,7 +56,6 @@ import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.ProjectViewTestUtil
 import com.intellij.testFramework.replaceService
 import com.intellij.toolWindow.ToolWindowPane
-import com.intellij.ui.jcef.JBCefBrowser
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
@@ -71,7 +70,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
-import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.awt.BorderLayout
 import java.awt.Desktop
 import java.awt.Dimension
@@ -209,7 +207,7 @@ class OpenCodeRuneSettingsLiveTest {
         val controller = OpenCodePanelController.getInstance(project)
         var frame: JFrame? = null
         var editorFrame: JFrame? = null
-        var editors: FileEditorManagerImpl? = null
+        val projectFixtures = Disposer.newDisposable(disposable.disposable)
         try {
             // Some platform test containers supply a headless manager even with AWT enabled.
             val windows =
@@ -224,7 +222,7 @@ class OpenCodeRuneSettingsLiveTest {
                             project.replaceService(
                                 ToolWindowManager::class.java,
                                 it,
-                                disposable.disposable,
+                                projectFixtures,
                             )
                         }
             lateinit var pane: ToolWindowPane
@@ -247,12 +245,12 @@ class OpenCodeRuneSettingsLiveTest {
                             .getCoroutineScope()
                             .childScope("Rune Settings"),
                     )
-                editors = editorManager
                 project.replaceService(
                     FileEditorManager::class.java,
                     editorManager,
-                    disposable.disposable,
+                    projectFixtures,
                 )
+                Disposer.register(projectFixtures, editorManager)
                 editorFrame =
                     JFrame("Rune Settings editors").apply {
                         glassPane = IdeGlassPaneImpl(rootPane)
@@ -273,24 +271,24 @@ class OpenCodeRuneSettingsLiveTest {
             runBlocking {
                 windows.doInit(
                     pane,
-                    project.messageBus.connect(disposable.disposable),
+                    project.messageBus.connect(projectFixtures),
                     CompletableDeferred(Unit),
                     null,
                 )
             }
             app.invokeAndWait {
+                // Let the IDE create the tree during the first activation. An empty window
+                // without the factory gives focus to the content manager instead of the tree.
                 windows.registerToolWindow(
-                    RegisterToolWindowTask.notClosable(
-                        ToolWindowId.PROJECT_VIEW,
-                        ToolWindowAnchor.LEFT,
+                    RegisterToolWindowTask(
+                        id = ToolWindowId.PROJECT_VIEW,
+                        anchor = ToolWindowAnchor.LEFT,
+                        canCloseContent = false,
+                        contentFactory = ProjectViewToolWindowFactory(),
                     ),
                 )
                 controller.ensurePanel()
                 if (projectViewFocusOnly) {
-                    // The IDE's tool window factory builds the tree before any activation.
-                    (ProjectView.getInstance(project) as ProjectViewImpl).setupImpl(
-                        checkNotNull(windows.getToolWindow(ToolWindowId.PROJECT_VIEW)),
-                    )
                     // An IDE hosts the panel and Project View in one frame; focus moves within it.
                     controller.toolWindowComponent.preferredSize = Dimension(1000, 750)
                     checkNotNull(editorFrame).apply {
@@ -316,13 +314,13 @@ class OpenCodeRuneSettingsLiveTest {
             assertTrue(OpenCodeServerProtocol.isRuneWebUi(connection.version))
             assertEquals(shared, connection.browserUrl.startsWith("http://ocwp-"))
             val panel = checkNotNull(controller.content())
-            val browser =
-                OpenCodeWebToolWindowContent::class
-                    .java
-                    .getDeclaredField("browser")
-                    .apply { isAccessible = true }
-                    .get(panel) as JBCefBrowser
-            fun evaluate(script: String) = OpenCodeJcefTestHelper.evaluateString(browser, script)
+            val browser = OpenCodeJcefTestHelper.awaitPanelBrowser(panel, connection.browserUrl)
+            fun evaluate(script: String): String {
+                check(controller.content() === panel && !browser.isDisposed) {
+                    "Rune browser was replaced or disposed"
+                }
+                return OpenCodeJcefTestHelper.evaluateString(browser, script)
+            }
             fun field(name: String): Any? =
                 panel.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(panel)
             fun settingsOpen() =
@@ -333,25 +331,23 @@ class OpenCodeRuneSettingsLiveTest {
                 Desktop.getDesktop().requestForeground(true)
                 checkNotNull(frame ?: editorFrame).toFront()
             }
+            var home = "no response"
             try {
                 OpenCodeJcefTestHelper.awaitCondition("initial Rune Home") {
-                    evaluate(
-                        "!!document.querySelector('canvas[data-rune-canvas]') && " +
-                            "document.body.innerText.length > 20",
-                    ) == "true"
+                    home =
+                        evaluate(
+                            """(() => {
+                                if (!document.querySelector('canvas[data-rune-canvas]')) return 'no canvas';
+                                if (!(document.body?.innerText.length > 20)) return 'no content';
+                                return 'ready';
+                            })()""",
+                        )
+                    home == "ready"
                 }
             } catch (error: Throwable) {
                 throw AssertionError(
-                    "Rune Home missing; browserUrl=${browser.cefBrowser.url} " +
-                        "loading=${browser.cefBrowser.isLoading} " +
-                        "showing=${browser.component.isShowing} size=${browser.component.size} " +
-                        "connection=${backend.getConnection()?.url} page=" +
-                        evaluate(
-                            "JSON.stringify({visibility: document.visibilityState, " +
-                                "focus: document.hasFocus(), " +
-                                "canvas: !!document.querySelector('canvas[data-rune-canvas]'), " +
-                                "text: document.body.innerText.slice(0, 200)})",
-                        ),
+                    "Rune Home missing; last=$home; replaced=${controller.content() !== panel}; " +
+                        "connected=${backend.getConnection() != null}",
                     error,
                 )
             }
@@ -425,28 +421,34 @@ class OpenCodeRuneSettingsLiveTest {
                 val displayed = field("displayedSession") ?: return null
                 return displayed.javaClass.getMethod("getDisplayedSessionID").invoke(displayed)
             }
+            var lastSessionState = "no response"
             try {
                 OpenCodeJcefTestHelper.awaitCondition(
                     "real Rune session and Auto-Accept reporter",
                 ) {
-                    evaluate(
-                        "!!document.querySelector('canvas[data-rune-canvas]') && " +
-                            "!!document.querySelector('[id^=\"scroll-ses_\"]') && " +
-                            "!!document.querySelector('#composer') && " +
-                            "!!window.__opencodeIntellijAutoAcceptStateReport",
-                    ) == "true" && field("nativeAutoAcceptSession") != null
+                    lastSessionState =
+                        evaluate(
+                            """(() => {
+                                if (!document.querySelector('canvas[data-rune-canvas]')) return 'no canvas';
+                                if (!document.getElementById('scroll-$diffSessionID')) return 'wrong or missing session';
+                                if (!document.querySelector('#composer')) return 'no composer';
+                                if (!window.__opencodeIntellijAutoAcceptStateReport) return 'no reporter';
+                                return 'ready';
+                            })()""",
+                        )
+                    lastSessionState == "ready" &&
+                        displayedSessionID() == diffSessionID &&
+                        field("nativeAutoAcceptSession") != null
                 }
             } catch (error: Throwable) {
-                val state =
-                    evaluate(
-                        "JSON.stringify({url: location.href, " +
-                            "reporter: !!window.__opencodeIntellijAutoAcceptStateReport, " +
-                            "text: document.body.innerText.slice(-1500), " +
-                            "settings: localStorage.getItem('opencode.global.dat:settings.v3')})",
-                    )
+                // A failed renderer cannot answer another JS query. Keep the original error and
+                // the last completed probe, including whether the watchdog replaced the panel.
                 throw AssertionError(
-                    "Rune session verification failed; displayed=${displayedSessionID()}; " +
-                        "verified=${field("nativeAutoAcceptSession")}; state=$state",
+                    "Rune session verification failed; last=$lastSessionState; " +
+                        "displayed=${displayedSessionID() == diffSessionID}; " +
+                        "verified=${field("nativeAutoAcceptSession") != null}; " +
+                        "replaced=${controller.content() !== panel}",
+                    error,
                 )
             }
 
@@ -475,21 +477,19 @@ class OpenCodeRuneSettingsLiveTest {
                 )
             fun toggleAndAwait(expected: Boolean) {
                 app.invokeAndWait { action.actionPerformed(eventFor(action)) }
+                var permission = "no response"
+                var selected: Boolean? = null
                 try {
                     OpenCodeJcefTestHelper.awaitCondition("Auto-Accept $expected") {
-                        permissionValue() == expected.toString() && checked() == expected
+                        permission = permissionValue()
+                        selected = checked()
+                        permission == expected.toString() && selected == expected
                     }
                 } catch (error: Throwable) {
-                    val state =
-                        evaluate(
-                            "JSON.stringify({url: location.href, " +
-                                "reporter: !!window.__opencodeIntellijAutoAcceptStateReport, " +
-                                "text: document.body.innerText.slice(-1500), " +
-                                "settings: localStorage.getItem('opencode.global.dat:settings.v3')})",
-                        )
                     throw AssertionError(
-                        "Auto-Accept $expected failed; verified=${field("nativeAutoAcceptSession")}; " +
-                            "permission=${permissionValue()}; checked=${checked()}; state=$state",
+                        "Auto-Accept $expected failed; verified=${field("nativeAutoAcceptSession") != null}; " +
+                            "permission=$permission; checked=$selected; replaced=${controller.content() !== panel}",
+                        error,
                     )
                 }
             }
@@ -499,6 +499,31 @@ class OpenCodeRuneSettingsLiveTest {
             }
             fun devTools() =
                 checkNotNull(browser.cefBrowser.devToolsClient) { "Rune DevTools is unavailable" }
+            fun press(key: String, code: String, virtualKey: Int, modifiers: Int = 0) {
+                for (type in listOf("keyDown", "keyUp")) {
+                    val input =
+                        JsonObject().apply {
+                            addProperty("type", type)
+                            addProperty("key", key)
+                            addProperty("code", code)
+                            addProperty("windowsVirtualKeyCode", virtualKey)
+                            addProperty("modifiers", modifiers)
+                            if (type == "keyDown" && key.length == 1) addProperty("text", key)
+                            if (SystemInfo.isMac && key == "Escape")
+                                addProperty("nativeVirtualKeyCode", 53)
+                        }
+                    devTools()
+                        .executeDevToolsMethod("Input.dispatchKeyEvent", input.toString())
+                        .get(5, TimeUnit.SECONDS)
+                }
+            }
+            // JCEF 150 can echo the last character of a multi-character IME commit in Rune.
+            fun typeLetters(text: String) {
+                for (key in text) {
+                    val code = if (key == ' ') "Space" else "Key${key.uppercaseChar()}"
+                    press(key.toString(), code, key.uppercaseChar().code)
+                }
+            }
 
             if (!projectViewFocusOnly) {
                 evaluate(
@@ -515,10 +540,12 @@ class OpenCodeRuneSettingsLiveTest {
                 OpenCodeJcefTestHelper.awaitCondition("default Settings chord") {
                     settingsOpen() && keyCount() > initialKeys
                 }
+                val paletteChord = if (SystemInfo.isMac) "alt+q" else "ctrl+alt+q"
                 evaluate(
                     "(() => { const key = 'opencode.global.dat:settings.v3';" +
                         "const settings = JSON.parse(localStorage.getItem(key) || '{}');" +
-                        "settings.keybinds = { ...(settings.keybinds || {}), 'settings.open': 'alt+j' };" +
+                        "settings.keybinds = { ...(settings.keybinds || {}), 'settings.open': 'alt+j', " +
+                        "'command.palette': '$paletteChord' };" +
                         "localStorage.setItem(key, JSON.stringify(settings)); return 'ok'; })()",
                 )
 
@@ -534,14 +561,7 @@ class OpenCodeRuneSettingsLiveTest {
                 assertEquals("false", permissionValue())
                 assertFalse("Auto-Accept preview escaped Settings", checked())
 
-                for (type in listOf("keyDown", "keyUp")) {
-                    devTools()
-                        .executeDevToolsMethod(
-                            "Input.dispatchKeyEvent",
-                            """{"type":"$type","key":"Escape","code":"Escape","windowsVirtualKeyCode":27,"nativeVirtualKeyCode":53}""",
-                        )
-                        .get(5, TimeUnit.SECONDS)
-                }
+                press("Escape", "Escape", 27)
                 OpenCodeJcefTestHelper.awaitCondition("SPA Settings close") { !settingsOpen() }
 
                 val closedKeys = keyCount()
@@ -593,6 +613,48 @@ class OpenCodeRuneSettingsLiveTest {
 
                 assertTrue(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
                 assertEquals(null, panel.autoAcceptUnavailableReason())
+                app.invokeAndWait { browser.cefBrowser.uiComponent.requestFocus() }
+                dispatch(OpenCodeBrowserCommand.FOCUS_INPUT)
+                val prompt =
+                    "document.activeElement?.matches('textarea[enterkeyhint=\"send\"]:not([inert])')"
+                OpenCodeJcefTestHelper.awaitCondition("focused Rune prompt") {
+                    evaluate("document.hasFocus() && $prompt") == "true"
+                }
+                typeLetters("draft")
+                press("ArrowLeft", "ArrowLeft", 37, modifiers = 8)
+                val selectedDraft =
+                    "$prompt && document.activeElement.value === 'draft' && " +
+                        "document.activeElement.selectionStart === 4 && document.activeElement.selectionEnd === 5"
+                OpenCodeJcefTestHelper.awaitCondition("selected draft before the palette") {
+                    evaluate(selectedDraft) == "true"
+                }
+                evaluate("!!(window.__originalForm = document.querySelector('#composer'))")
+                dispatch(OpenCodeBrowserCommand.COMMAND_PALETTE)
+                OpenCodeJcefTestHelper.awaitCondition("persisted $paletteChord command palette") {
+                    evaluate("!!document.querySelector('#switcher[role=\"dialog\"]')") == "true"
+                }
+                press("Escape", "Escape", 27)
+                OpenCodeJcefTestHelper.awaitCondition("closed palette") {
+                    evaluate(
+                        "!document.querySelector('#switcher') && !!document.querySelector('#composer')",
+                    ) == "true"
+                }
+                if (
+                    evaluate("window.__originalForm === document.querySelector('#composer')") !=
+                        "true"
+                ) {
+                    // Early Rune unmounts the whole form in a picker. The old focus target is gone.
+                    dispatch(OpenCodeBrowserCommand.FOCUS_INPUT)
+                }
+                OpenCodeJcefTestHelper.awaitCondition("selected draft after the palette") {
+                    evaluate(selectedDraft) == "true"
+                }
+                typeLetters("y")
+                OpenCodeJcefTestHelper.awaitCondition(
+                    "typing replaces exactly the original selection",
+                ) {
+                    evaluate("$prompt && document.activeElement.value === 'drafy'") == "true"
+                }
                 val reloadedKeys = keyCount()
                 dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
                 OpenCodeJcefTestHelper.awaitCondition("persisted alt+j Settings chord") {
@@ -762,9 +824,11 @@ class OpenCodeRuneSettingsLiveTest {
                 }
             }
 
-            fun panelState() =
-                evaluate(
-                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-2500), " +
+            fun panelState(): String {
+                if (controller.content() !== panel) return "panel replaced"
+                return OpenCodeJcefTestHelper.diagnosticSnapshot(
+                    browser,
+                    "({ " +
                         "gesture:((g) => g && [g.x,g.y,g.identity,g.outcomes,g.cancelled,g.moved])" +
                         "(window.__opencodeIntellijRuneActivationState?.gesture), " +
                         "reads:performance.getEntriesByType('resource').filter(r=>r.name.includes('/fs/read/')).map(r=>[r.startTime,new URL(r.name).pathname])," +
@@ -773,25 +837,13 @@ class OpenCodeRuneSettingsLiveTest {
                         ".map(row => ({text: row.textContent, expanded: row.getAttribute('aria-expanded'), " +
                         "rect: row.getBoundingClientRect(), path: row._a11yPath?.split('/').pop()}))})",
                 )
+            }
 
             dispatch(OpenCodeBrowserCommand.OPEN_FILE)
             OpenCodeJcefTestHelper.awaitCondition("Rune file switcher") {
                 evaluate("!!document.querySelector('#switcher[role=\"dialog\"]')") == "true"
             }
-            // JCEF 150 can echo the last character of a multi-character IME commit in Rune.
-            // Use keyboard events, as a user typing in the switcher would.
-            for (key in "open file") {
-                val code = if (key == ' ') "Space" else "Key${key.uppercaseChar()}"
-                for (type in listOf("keyDown", "keyUp")) {
-                    val text = if (type == "keyDown") key.toString() else ""
-                    devTools()
-                        .executeDevToolsMethod(
-                            "Input.dispatchKeyEvent",
-                            """{"type":"$type","key":"$key","code":"$code","text":"$text","windowsVirtualKeyCode":${key.uppercaseChar().code}}""",
-                        )
-                        .get(5, TimeUnit.SECONDS)
-                }
-            }
+            typeLetters("open file")
             val browseOption =
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(" +
                     "button => /\\/(?:sw|palette-row)-command:file\\.browse$/.test(button._a11yPath))"
@@ -1001,7 +1053,7 @@ class OpenCodeRuneSettingsLiveTest {
             app.invokeAndWait {
                 frame?.dispose()
                 editorFrame?.dispose()
-                editors?.let(Disposer::dispose)
+                Disposer.dispose(projectFixtures)
                 projects.forceCloseProject(project)
             }
         }

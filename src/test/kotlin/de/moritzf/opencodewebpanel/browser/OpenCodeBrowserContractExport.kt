@@ -76,8 +76,8 @@ object OpenCodeBrowserContractExport {
                     OpenCodeBrowserSnippets.buildSyncOpenCodeLocalStorageScript(
                         "window.__storageReports.push(JSON.parse(payload))",
                     ),
-                "solidClipboard" to clipboard(OpenCodeSolidFrontend),
-                "runeClipboard" to clipboard(OpenCodeRuneFrontend),
+                "solidClipboard" to clipboard(OpenCodeSolidFrontend, directory),
+                "runeClipboard" to clipboard(OpenCodeRuneFrontend, directory),
                 "files" to solidFiles("2.2.0"),
                 "classicFiles" to solidFiles("1.18.0"),
                 "runeFiles" to
@@ -196,7 +196,7 @@ object OpenCodeBrowserContractExport {
         Files.writeString(target, GsonBuilder().serializeNulls().create().toJson(snippets))
     }
 
-    private fun clipboard(frontend: OpenCodeFrontend): Map<String, String?> {
+    private fun clipboard(frontend: OpenCodeFrontend, directory: String): Map<String, String?> {
         val clipboard = frontend.clipboard
         val files =
             listOf(
@@ -234,7 +234,36 @@ object OpenCodeBrowserContractExport {
                 resultCallback = "window.__dropResult = accepted",
                 requiredPageUrl = url,
             )
+        fun draft(id: String, text: String, project: String? = null, home: Boolean = false) =
+            clipboard
+                .buildAddToDraftScript(
+                    text,
+                    id,
+                    "attempt-$id",
+                    "window.__draftResult = result",
+                    "FIXTURE_URL",
+                    enabled = true,
+                    startedAtMillis = 0,
+                    validForMillis = 3_000,
+                    preparedAtMillis = 0,
+                    draftDirectory = project,
+                    projectRoot = directory,
+                    invocationId = "add-$id",
+                    projectID = "contractProjectID",
+                    openFromHome = home,
+                )
+                // In the IDE an attempt starts when the script is built, not at export time.
+                ?.replace("const preparedAt = 0;", "const preparedAt = Date.now();")
         return mapOf(
+            "draftActivity" to clipboard.buildDraftActivityScript(enabled = true),
+            "draftHome" to draft("home", "from IDE", home = true),
+            "draftSnippet" to
+                draft("snippet", "src/Main.kt lines 1:\n```kt\nfun main() = Unit\n```"),
+            "draftFile" to draft("file", "file:src/Main.kt"),
+            "draftSpacedFile" to draft("space", "file:src/100%20 #?.kt"),
+            "draftMissingFile" to draft("missing", "file:src/Missing.kt"),
+            "draftProject" to draft("project", "from IDE", "$directory/nested"),
+            "draftRoot" to draft("root", "from IDE", directory),
             "capturePaste" to clipboard.buildCaptureClipboardPasteScript(id, enabled = true),
             "guardedCapturePaste" to
                 clipboard.buildCaptureClipboardPasteScript(id, true, "FIXTURE_URL"),

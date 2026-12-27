@@ -88,13 +88,11 @@ internal fun buildOpenCodeExplainStackTraceContext(
         }
         if (trimmed.startsWith("at ") && trimmed.contains('(')) return invalidTrace()
         when {
-            trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:") -> {
+            isNestedExceptionHeader(trimmed) -> {
                 val block = currentBlock
                 if (block != null && currentFrames > 0) {
                     block += sanitizeTraceText(trimmed, redactions)
-                } else if (
-                    firstSignificant && isExceptionHeader(trimmed.substringAfter(':').trimStart())
-                ) {
+                } else if (firstSignificant) {
                     currentBlock = mutableListOf(sanitizeTraceText(trimmed, redactions))
                 } else {
                     finishBlock()
@@ -202,12 +200,15 @@ private fun normalizeFrameLocation(raw: String): String? {
 internal fun isExceptionHeader(line: String): Boolean =
     EXCEPTION_HEADER.matches(line) || QUALIFIED_EXCEPTION_HEADER.matches(line)
 
+private fun isNestedExceptionHeader(trimmed: String): Boolean =
+    (trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:")) &&
+        isExceptionHeader(trimmed.substringAfter(':').trimStart())
+
 internal fun isOpenCodeTraceContinuation(line: String): Boolean {
     val trimmed = line.trim()
     return isOpenCodeStackFrame(line) ||
         ELIDED_FRAMES.matches(trimmed) ||
-        ((trimmed.startsWith("Caused by:") || trimmed.startsWith("Suppressed:")) &&
-            isExceptionHeader(trimmed.substringAfter(':').trimStart()))
+        isNestedExceptionHeader(trimmed)
 }
 
 private fun sanitizeTraceText(value: String, redactions: List<String>): String {

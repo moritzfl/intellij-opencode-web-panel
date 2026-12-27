@@ -19,7 +19,7 @@
 
 - IntelliJ MCP setup now negotiates legacy SSE and Streamable HTTP by IDE and OpenCode version, with explicit guidance for unsupported combinations.
 - OpenCode 2.6.7: clicking an inline file path such as `CHANGELOG.md` in a reply opens it again, and clicking an activity summary opens the diff for every file it lists, including edits separated by a `wait` call.
-- OpenCode 2.6+: IDE actions remapped to Alt plus a letter on macOS, or Ctrl+Alt plus a letter elsewhere, now run while the cursor is in the composer, for example Open Settings or Choose Model. Review panel, command palette, open file, session search, MCP and thinking-effort actions still need the cursor outside the composer, because OpenCode reads those chords as text there.
+- OpenCode 2.6+: IDE actions mapped to Option plus a letter on macOS or Ctrl+Alt plus a letter on Windows and Linux now work from chat without replacing selected draft text. **Toggle Review Panel** switches between **Session** and **Changes** in narrow panels.
 
 ### Removed
 

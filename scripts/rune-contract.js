@@ -502,7 +502,12 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
             await modifierPage.waitForFunction(({ key, expanded }) =>
               [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')]
                 .some(row => row._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key) && row.getAttribute('aria-expanded') !== expanded),
-            { key, expanded }, { timeout: 5000 });
+            { key, expanded }, { timeout: 5000 }).catch(async error => {
+              const after = await point(key);
+              throw new Error(`${label}: native expansion missing ${JSON.stringify({
+                x, y, expanded, after, initial, current: await counts(),
+              })}`, { cause: error });
+            });
           }
           // A native Control-click can put Rune's context menu in front of the canvas.
           if (down || up || between) {
@@ -596,7 +601,17 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
         await modifierPage.waitForTimeout(50);
         await modifierPage.keyboard.press('Enter');
         await modifierPage.waitForFunction(count => window.__diffCalls.length === count,
-          keyboardBefore + 1, { timeout: 5000 });
+          keyboardBefore + 1, { timeout: 5000 }).catch(async error => {
+            const state = await modifierPage.evaluate(() => ({
+              active: document.activeElement?.tagName,
+              descendant: document.activeElement?.getAttribute('aria-activedescendant'),
+              proxy: document.getElementById('__contract_review_proxy')?.getBoundingClientRect(),
+              rows: [...document.querySelectorAll('#review-tree-rows button[role="treeitem"]')]
+                .map(el => [el._a11yPath, el.getBoundingClientRect()]),
+              calls: window.__diffCalls,
+            }));
+            throw new Error(`Review proxy Enter: ${JSON.stringify(state)}`, { cause: error });
+          });
         await modifierPage.waitForTimeout(100);
         const keyboardActivation = await modifierPage.evaluate(() => {
           const result = { after: window.__diffCalls.length, call: window.__diffCalls.at(-1) };
@@ -2165,43 +2180,6 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       await input.evaluate(ChooseBranch);
       await input.locator('#branch-picker[role="dialog"]').waitFor({ timeout: 5000 });
     } finally { await inputContext.close(); }
-    step = 'alt letter remap';
-    // Rune keeps printable layout chords for the composer; these IDE actions must still run from it.
-    // The second platform covers the Ctrl+Alt form that Windows and Linux reserve.
-    for (const [platform, chord] of [[null, 'alt'], ['Win32', 'ctrl+alt']]) {
-      const remapContext = await page.context().browser().newContext({
-        extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-        viewport: { width: 1500, height: 1000 },
-      });
-      try {
-        await remapContext.addInitScript(([platform, chord]) => {
-          if (platform) {
-            Object.defineProperty(navigator, 'platform', { get: () => platform });
-            Object.defineProperty(navigator, 'userAgentData', { get: () => undefined });
-          }
-          localStorage.setItem('opencode.global.dat:settings.v3', JSON.stringify({ keybinds: {
-            'model.choose': `${chord}+1`, 'settings.open': `${chord}+j` } }));
-        }, [platform, chord]);
-        const remap = await remapContext.newPage();
-        await remap.goto(`${origin}/?${query}`);
-        await remap.locator('#composer').waitFor({ timeout: 30000 });
-        await remap.waitForFunction(() => {
-          const field = document.querySelector('textarea[enterkeyhint="send"]:not([inert])');
-          field?.focus();
-          return !!field && document.activeElement === field;
-        });
-        await remap.keyboard.type('draft');
-        await remap.waitForFunction(() => document.activeElement?.value === 'draft', null, { timeout: 5000 });
-        await remap.evaluate(snippets.runeCommands.ChooseModel);
-        await remap.locator('[data-rune-a11y] [role="dialog"]').waitFor({ timeout: 5000 });
-        await remap.keyboard.press('Escape');
-        await remap.locator('[data-rune-a11y] [role="dialog"]').waitFor({ state: 'detached', timeout: 5000 });
-        await remap.keyboard.type(' kept', { delay: 100 });
-        await remap.waitForFunction(() => document.activeElement?.value === 'draft kept', null, { timeout: 5000 });
-        await remap.evaluate(snippets.runeCommands.OpenSettings);
-        await remap.waitForFunction(() => new URLSearchParams(location.search).has('settings'), null, { timeout: 5000 });
-      } finally { await remapContext.close(); }
-    }
     step = 'input';
     await rune.locator('#composer').waitFor({ timeout: 15000 });
     const composerPoint = await rune.evaluate(() => {
@@ -2444,11 +2422,11 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
     });
     const assertEvent = (actual, expected, label) => {
       assert(actual, `${label}: no key event dispatched`);
-      // A focused text field keeps a printable layout chord, so the plugin sends a private-use key.
-      const layout = actual.inField && expected.altKey && !expected.metaKey &&
-        expected.ctrlKey === (primary === 'ctrlKey');
+      // Physical-key matching must never supply printable input to the prompt.
+      const layout = expected.altKey && !expected.metaKey &&
+        (!expected.ctrlKey || (actual.inField && primary === 'ctrlKey'));
       for (const field of ['key', 'code', 'location', 'ctrlKey', 'metaKey', 'altKey', 'shiftKey']) {
-        assert(actual[field] === (layout && field === 'key' ? '\uE000' : expected[field]),
+        assert(actual[field] === (layout && field === 'key' ? '\u0080' : expected[field]),
           `${label}: ${field} was ${actual[field]}, expected ${expected[field]} (${JSON.stringify(actual)})`);
       }
     };

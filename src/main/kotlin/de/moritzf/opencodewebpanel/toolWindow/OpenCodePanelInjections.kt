@@ -145,10 +145,18 @@ internal class OpenCodePanelInjections(
             },
         )
 
+    // A tab can change before the first delayed post-load script runs.
+    val draftActivityFeature =
+        EarlyInjectedFeature(
+            enabledInSettings = { OpenCodeSettingsState.getInstance().enableChatFileDrop },
+            buildScript = { frontend.clipboard.buildDraftActivityScript(enabled = true) },
+        )
+
     /** Injection order matters: the project seed must precede everything else. */
     val earlyInjectedFeatures =
         listOf(
             openProjectSeedFeature,
+            draftActivityFeature,
             compactLayoutFeature,
             hideWebsiteButtonFeature,
             hidePromotionalTipsFeature,

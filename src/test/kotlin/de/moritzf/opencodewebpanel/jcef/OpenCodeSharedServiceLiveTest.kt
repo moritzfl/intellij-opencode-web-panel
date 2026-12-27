@@ -3,6 +3,9 @@ package de.moritzf.opencodewebpanel.jcef
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.notification.Notification
+import com.intellij.notification.Notifications
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
 import com.intellij.openapi.actionSystem.AnAction
@@ -28,6 +31,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
@@ -171,6 +175,7 @@ class OpenCodeSharedServiceLiveTest {
                     }
                 },
             )
+        val draftWarnings = ConcurrentLinkedQueue<String>()
         fun open(name: String): Project {
             val dir = Files.createDirectory(root.resolve(name))
             if (name == "beta") {
@@ -196,9 +201,26 @@ class OpenCodeSharedServiceLiveTest {
                     projects.newProject(dir, OpenProjectTask.build().withProjectName(name)),
                 )
             project.putUserData(ProjectImpl.RUN_START_UP_ACTIVITIES, false)
+            TrustedProjects.setProjectTrusted(project, true)
             projects.openProject(dir, OpenProjectTask.build().withProject(project))
             val controller = OpenCodePanelController.getInstance(project)
             app.invokeAndWait {
+                if (name == "alpha") {
+                    project.messageBus
+                        .connect(disposable.disposable)
+                        .subscribe(
+                            Notifications.TOPIC,
+                            object : Notifications {
+                                override fun notify(notification: Notification) {
+                                    if (notification.title == "Add to OpenCode Chat")
+                                        draftWarnings += notification.content
+                                }
+                            },
+                        )
+                    OpenCodeChatInputService.getInstance(project).prepareDraft(project) {
+                        listOf("unsent context from IDE")
+                    }
+                }
                 controller.ensurePanel()
                 frames[project] =
                     JFrame(name).apply {
@@ -275,6 +297,41 @@ class OpenCodeSharedServiceLiveTest {
                     ),
                 )
             }
+            val chat = OpenCodeChatInputService.getInstance(alpha)
+            if (rune) {
+                // On a slow startup the Wasm client can normalize the project URL after the IDE
+                // has offered context but before the active tab has been persisted.
+                app.invokeAndWait { chat.dispatchPending() }
+                evaluate(alpha, "history.replaceState(history.state, '', location.href)")
+            }
+            val draftText =
+                "document.querySelector('textarea[enterkeyhint=send]')?.value ?? " +
+                    "document.querySelector('main [contenteditable=true]')?.textContent"
+            try {
+                OpenCodeJcefTestHelper.awaitCondition("queued context in the first project draft") {
+                    assertNull("Unexpected draft warning", draftWarnings.peek())
+                    chat.queuedCount() == 0 &&
+                        evaluate(alpha, draftText) == "unsent context from IDE"
+                }
+            } catch (error: AssertionError) {
+                val state =
+                    OpenCodeJcefTestHelper.diagnosticSnapshot(
+                        browser(alpha),
+                        """({
+                            result: window.__ocwpLastDraft?.result,
+                            activity: window.__ocwpDraftActivity?.last,
+                            focused: document.hasFocus(), active: document.activeElement?.tagName,
+                            composer: document.querySelector('#composer')?._a11yPath,
+                            length: ($draftText)?.length,
+                            owners: Object.keys(sessionStorage).filter(k => k.startsWith('opencode.tab_window_id.')).length
+                        })""",
+                    )
+                throw AssertionError(
+                    "Draft delivery: queued=${chat.queuedCount()}, warnings=$draftWarnings, state=$state",
+                    error,
+                )
+            }
+            assertNotEquals("unsent context from IDE", evaluate(beta, draftText))
             assertNotEquals(a.getBrowserUrl(), b.getBrowserUrl())
             val connection = checkNotNull(b.getConnection())
             assertEquals(connection.url, a.getServerUrl())
@@ -593,7 +650,7 @@ class OpenCodeSharedServiceLiveTest {
             }
             fun expectReload(description: String, action: () -> Unit) {
                 // A new connection can be published while the old document is still alive.
-                // Evaluating JS across the subsequent navigation loses the console callback.
+                // Evaluating JS during navigation can target a disappearing execution context.
                 val client = browser(beta)
                 val loaded = CountDownLatch(1)
                 val handler =
@@ -610,7 +667,17 @@ class OpenCodeSharedServiceLiveTest {
                 client.jbCefClient.addLoadHandler(handler, client.cefBrowser)
                 try {
                     action()
-                    OpenCodeJcefTestHelper.await(loaded, description)
+                    try {
+                        OpenCodeJcefTestHelper.await(loaded, description)
+                    } catch (error: AssertionError) {
+                        val current = browser(beta)
+                        throw AssertionError(
+                            "${error.message}; state=${b.getLifecycleState()}, " +
+                                "sameBrowser=${current === client}, " +
+                                "onService=${OpenCodeServerProtocol.isOpenCodeServerPage(b.getBrowserUrl(), current.cefBrowser.url)}",
+                            error,
+                        )
+                    }
                     OpenCodeJcefTestHelper.awaitCondition("usable panel after $description") {
                         evaluate(
                             beta,

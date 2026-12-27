@@ -1,13 +1,48 @@
 package de.moritzf.opencodewebpanel.server
 
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeHostMcpSetupTest {
+    @get:Rule val temp = TemporaryFolder()
     private val url = "http://127.0.0.1:64342/stream"
     private val server = status(stream = url)
     private val remote = """{"type":"remote","url":"http://localhost:64342/stream"}"""
+
+    @Test
+    fun customConfigDirectoryReplacesXdgOnTwoXAndOverridesItOnOneX() {
+        val xdg = temp.newFolder("xdg").toPath()
+        val custom = temp.newFolder("custom").toPath()
+        val matching = """{"mcp":{"idea":$remote}}"""
+        val disabled = """{"mcp":{"idea":{"type":"remote","url":"$url","enabled":false}}}"""
+        val stale = matching.replace("64342", "54321")
+        val regular = Files.writeString(xdg.resolve("opencode.json"), matching)
+        Files.writeString(custom.resolve("config.json"), "ignored")
+        fun check(one: OpenCodeHostMcpEntryState, two: OpenCodeHostMcpEntryState) {
+            val setup = OpenCodeHostMcpSetup.load(server, xdg, custom)
+            for (version in listOf("1.18.0", "1.19.6")) {
+                assertEquals(version, one, setup.forHostVersion(version).entry)
+            }
+            for (version in listOf("2.0.17", "2.5.1", "2.6.7")) {
+                assertEquals(version, two, setup.forHostVersion(version).entry)
+            }
+        }
+        check(OpenCodeHostMcpEntryState.CURRENT, OpenCodeHostMcpEntryState.MISSING)
+        Files.writeString(custom.resolve("opencode.json"), stale)
+        check(OpenCodeHostMcpEntryState.STALE, OpenCodeHostMcpEntryState.STALE)
+        Files.writeString(custom.resolve("opencode.jsonc"), "// override\n$disabled")
+        check(OpenCodeHostMcpEntryState.DISABLED, OpenCodeHostMcpEntryState.DISABLED)
+        Files.writeString(regular, "broken")
+        check(OpenCodeHostMcpEntryState.INVALID, OpenCodeHostMcpEntryState.DISABLED)
+        Files.writeString(custom.resolve("opencode.jsonc"), matching)
+        check(OpenCodeHostMcpEntryState.INVALID, OpenCodeHostMcpEntryState.CURRENT)
+        assertEquals("broken", Files.readString(regular))
+        assertEquals("ignored", Files.readString(custom.resolve("config.json")))
+    }
 
     @Test
     fun matchesEnabledRemoteEntriesInLegacyAndNativeJsonc() {

@@ -165,6 +165,12 @@ MARKERS_COMMON=(
   'home-session-search-row'
   'data-session-id'
   'location.directory'
+  # IDE context insertion checks the active draft and avoids the shell composer.
+  'draftID'
+  'draftId'
+  'home-new-session'
+  'autocapitalize'
+  'worktree'
 )
 
 # 1.18-only. Absent on CLI 2.x (composer-editor, toast-v2 / opencode-v2-icon, window tabs).
@@ -241,7 +247,8 @@ try {
     MARKERS_V2+=('data-local-link')
   fi
   if [ "$LEVEL" -ge 17 ]; then
-    MARKERS_V2+=('draftID' 'draftId' 'worktree' 'composer-model' 'composer-submit')
+    MARKERS_V2+=('composer-model' 'composer-submit' 'composer-exit-shell' 'composer-suggestions' 'data-mention')
+    MARKERS_V2+=('defaultDestination' 'lastUsed' 'branch-out' 'outline-worktree')
   fi
   if [ "$LEVEL" -ge 28 ]; then
     MARKERS_V2+=('autoApproveProjects' 'permissions.autoaccept')

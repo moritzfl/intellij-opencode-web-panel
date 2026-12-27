@@ -11,6 +11,47 @@ import org.intellij.lang.annotations.Language
  */
 internal abstract class OpenCodeClipboardScripts {
     @get:Language("JavaScript") protected abstract val composerTarget: String
+    @get:Language("JavaScript") protected abstract val appendDraft: String
+    @get:Language("JavaScript") protected open val openDraftFromHome: String? = null
+
+    /**
+     * Defines draftOwner(): return the tab ID, an empty string while restoring, or null on
+     * mismatch.
+     */
+    @Language("JavaScript")
+    protected abstract fun draftDirectoryGuard(
+        directory: String,
+        projectRoot: String?,
+        projectID: String?,
+    ): String
+
+    @get:Language("JavaScript") protected abstract val draftBusy: String
+
+    /**
+     * A new chat can change projects without changing its URL. Keep only the time of the last
+     * interaction, including IDE shortcuts dispatched as key events. A pending action cannot follow
+     * a tab or checkout switch while the frontend is still persisting its selection.
+     */
+    fun buildDraftActivityScript(enabled: Boolean): String? {
+        if (!enabled) return null
+        @Language("JavaScript")
+        val script =
+            """
+            (() => {
+              if (window.__ocwpDraftActivity) return;
+              const activity = window.__ocwpDraftActivity = {last: 0, changed: performance.now()};
+              const mark = event => {
+                if (!event.isTrusted && event.type !== 'keydown') return;
+                activity.last = Date.now();
+                if (event.type !== 'beforeinput') activity.changed = performance.now();
+              };
+              for (const type of ['pointerdown', 'click', 'keydown', 'beforeinput', 'popstate']) {
+                window.addEventListener(type, mark, {capture:true, passive:true});
+              }
+            })();
+            """
+        return script.trimIndent()
+    }
 
     // A frontend may reuse one DOM node for different logical inputs. Compare its semantics
     // without depending on any particular translated label or retaining the field's contents.
@@ -25,7 +66,7 @@ internal abstract class OpenCodeClipboardScripts {
             .trimIndent()
 
     @Language("JavaScript")
-    private val dropEvent =
+    protected val dropEvent =
         """
         const sendDrop = ({ dropTarget, area }, transfer, current) => {
           const rect = area.getBoundingClientRect();
@@ -39,6 +80,109 @@ internal abstract class OpenCodeClipboardScripts {
         };
         """
             .trimIndent()
+
+    /**
+     * IDE actions append to the draft. Ordinary clipboard paste replaces the current selection and
+     * drag-and-drop uses the pointer position. Keep these gestures independent.
+     *
+     * Remember only identifiers and the latest result in this document. Losing a JCEF
+     * acknowledgement must not insert the same context twice, even while a picker is open.
+     */
+    fun buildAddToDraftScript(
+        text: String,
+        batchId: String,
+        attemptId: String,
+        resultCallback: String?,
+        requiredPageUrl: String,
+        enabled: Boolean,
+        startedAtMillis: Long,
+        validForMillis: Int,
+        preparedAtMillis: Long = System.currentTimeMillis(),
+        draftDirectory: String? = null,
+        projectRoot: String? = null,
+        invocationId: String,
+        projectID: String? = null,
+        openFromHome: Boolean = false,
+    ): String? {
+        if (!enabled || text.isBlank() || resultCallback == null || validForMillis <= 0) return null
+        @Language("JavaScript")
+        val preamble =
+            """
+              const batchId = '${escapeJavaScript(batchId)}';
+              const attemptId = '${escapeJavaScript(attemptId)}';
+              const invocationId = '${escapeJavaScript(invocationId)}';
+              const route = '${escapeJavaScript(requiredPageUrl)}';
+              const startedAt = $startedAtMillis;
+              const preparedAt = $preparedAtMillis;
+              const report = result => { try { $resultCallback; } catch (_) {} };
+              if (location.href !== route) return report('retry');
+              const last = window.__ocwpLastDraft;
+              if (last?.batchId === batchId) return report(last.result);
+              // A stalled renderer may receive an attempt after the IDE timed out, or after a
+              // reload at the same address. A cold action can predate the page; this attempt cannot.
+              const fresh = () => performance.timeOrigin <= preparedAt && Date.now() < preparedAt + $validForMillis;
+              if (!fresh()) return report('interrupted');
+              $composerTarget
+              if ($draftBusy) return report('busy');
+              const activity = window.__ocwpDraftActivity;
+              if (!activity) return report('retry');
+              if (activity.last >= startedAt) return report('interrupted');
+            """
+        // Home only receives the native activation request. No editor contents leave the IDE
+        // until the new tab has its own route and the workspace has been checked again.
+        if (openFromHome) {
+            val open = openDraftFromHome ?: return null
+            return "(() => {\n$preamble\n$open\n})();"
+        }
+        val directoryGuard =
+            draftDirectory?.let { draftDirectoryGuard(it, projectRoot, projectID) }
+                ?: "const draftOwner = () => 'session';"
+        @Language("JavaScript")
+        val script =
+            """
+            (async () => {
+              $preamble
+              $directoryGuard
+              const owner = draftOwner();
+              if (owner === '') return report('retry');
+              if (!owner || (last?.invocationId === invocationId && last.owner !== owner)) return report('foreign');
+              const destination = resolveComposer(true);
+              if (!destination?.target || typeof DataTransfer !== 'function' ||
+                  typeof ClipboardEvent !== 'function') return report('retry');
+              const {target, area, dropTarget} = destination;
+              const current = () => {
+                if (!fresh() || location.href !== route || document.activeElement !== target || activity.last >= startedAt) return false;
+                const now = resolveComposer();
+                return now?.target === target && now.area === area && now.dropTarget === dropTarget;
+              };
+              const record = result => { window.__ocwpLastDraft = {batchId, invocationId, owner, result}; };
+              const finish = result => {
+                if (result !== 'retry') record(result);
+                report(result);
+              };
+              const paste = value => {
+                if (!current() || draftOwner() !== owner) return false;
+                const transfer = new DataTransfer();
+                transfer.setData('text/plain', value);
+                const event = new ClipboardEvent('paste', {bubbles:true, cancelable:true, clipboardData:transfer});
+                target.dispatchEvent(event);
+                return event.defaultPrevented;
+              };
+              const text = '${escapeJavaScript(text)}';
+              const reference = ${isReference(text)};
+              const multiline = ${'\n' in text};
+              try {
+                $appendDraft
+              } catch (_) {
+                finish('interrupted');
+              }
+            })();
+            """
+        return script.trimIndent()
+    }
+
+    private fun isReference(text: String) =
+        text.startsWith("file:") && !text.contains('\n') && !text.contains('\r')
 
     fun buildDispatchDroppedFilesScript(
         files: List<OpenCodeServerProtocol.DroppedFilePayload>,
@@ -58,8 +202,6 @@ internal abstract class OpenCodeClipboardScripts {
                     "{ name: '${escapeJavaScript(file.name)}', mime: '${escapeJavaScript(file.mime)}', lastModified: ${file.lastModified}, base64: '${escapeJavaScript(file.base64)}' }"
                 entry
             }
-        fun isReference(text: String) =
-            text.startsWith("file:") && !text.contains('\n') && !text.contains('\r')
         val needsPasteTarget = textEntries.any { !isReference(it) }
         val textDrops =
             textEntries.joinToString("\n") { text ->

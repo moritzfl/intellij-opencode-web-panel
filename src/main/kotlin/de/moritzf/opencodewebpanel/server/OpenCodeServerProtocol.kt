@@ -235,6 +235,51 @@ internal object OpenCodeServerProtocol {
 
     internal data class NavigationRoute(val sessionID: String?, val directory: String?)
 
+    internal data class PromptRoute(val route: NavigationRoute, val draftID: String? = null)
+
+    internal fun validDraftId(id: String) =
+        id.length in 1..128 && id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+
+    /**
+     * Only the frontend's own Home, draft and conversation routes are eligible for IDE context.
+     * Compare parsed destinations: Rune normalizes query order, and Solid can report the same newly
+     * opened draft twice. Neither should count as a second navigation.
+     */
+    internal fun promptRoute(
+        connection: OpenCodeServerConnection?,
+        url: String?,
+    ): PromptRoute? {
+        if (connection == null || !isOpenCodeServerPage(connection.browserUrl, url)) return null
+        val uri = URI(url)
+        if (uri.rawFragment != null || uri.rawUserInfo != null) return null
+        val parameters = queryParameters(uri)
+        val route = navigationRoute(uri, parameters) ?: return null
+        val path = uri.rawPath.removeSuffix("/")
+        if (path.isEmpty() && uri.rawQuery == null) return PromptRoute(route)
+        if (isRuneWebUi(connection.version)) {
+            if (
+                uri.rawPath != "/" ||
+                    parameters.any { (key, _) -> key != "session" && key != "directory" }
+            )
+                return null
+            if (route.directory != null && route.directory != connection.locationDirectory)
+                return null
+            return PromptRoute(route)
+        }
+        if (path == "/new-session") {
+            val (key, id) = parameters.singleOrNull() ?: return null
+            if (key != "draftId" || !validDraftId(id)) return null
+            return PromptRoute(route, id)
+        }
+        // Classic project routes only redirect. Wait for the displayed session's server route.
+        if (!path.startsWith("/server/") || route.sessionID == null || uri.rawQuery != null)
+            return null
+        return PromptRoute(route)
+    }
+
+    internal fun promptSessionId(connection: OpenCodeServerConnection, url: String?): String? =
+        promptRoute(connection, url)?.route?.sessionID
+
     private val SERVER_SESSION = Regex("/server/([\\w-]+)/session(?:/([\\w-]+))?")
     private val CLASSIC_PROJECT = Regex("/([\\w-]+)(?:/session(?:/([\\w-]+))?)?")
 

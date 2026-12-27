@@ -5,6 +5,7 @@ import com.intellij.testFramework.DisposableRule
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.ClassRule
@@ -47,6 +48,43 @@ class OpenCodeJcefBrowserLoadTest {
             assertEquals("ready", marker)
             assertTrue(server.requestPaths.contains("/assets/app.js"))
             assertEquals(0, server.unauthorizedCount.get())
+        }
+    }
+
+    @Test
+    fun evaluationsIgnorePageLogsAndReportScriptErrorsWithoutRepeatingTheScript() {
+        OpenCodeJcefTestServer(requireAuth = false).use { server ->
+            val browser = OpenCodeJcefTestHelper.createBrowser(disposableRule.disposable)
+            OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, server.origin + "/") {
+                OpenCodeJcefTestHelper.show(
+                    browser,
+                    javaClass.simpleName,
+                    disposableRule.disposable,
+                )
+                browser.loadURL(server.origin + "/")
+            }
+            fun evaluate(js: String) = OpenCodeJcefTestHelper.evaluateString(browser, js)
+            assertEquals(
+                "actual",
+                evaluate(
+                    "(() => { console.log('OPENCODE_JCEF_EVAL:unrelated'); return 'actual'; })()",
+                ),
+            )
+            val failure =
+                assertThrows(AssertionError::class.java) {
+                    evaluate(
+                        "(() => { window.attempts = (window.attempts || 0) + 1; throw new TypeError('fixture'); })()",
+                    )
+                }
+            assertTrue(failure.message.orEmpty(), failure.message.orEmpty().contains("TypeError"))
+            assertEquals("1", evaluate("window.attempts"))
+            assertEquals(
+                """{"ready":true}""",
+                OpenCodeJcefTestHelper.diagnosticSnapshot(
+                    browser,
+                    "({ready: document.readyState === 'complete'})",
+                ),
+            )
         }
     }
 

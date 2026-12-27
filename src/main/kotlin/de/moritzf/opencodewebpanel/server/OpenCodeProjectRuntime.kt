@@ -15,11 +15,7 @@ internal class OpenCodeProjectRuntime
 @NonInjectable
 internal constructor(
     private val project: Project,
-    globalConfig: () -> Path = {
-        System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
-            Path.of(it).toAbsolutePath().normalize()
-        } ?: SbxOpencodeConfigOverlay.hostConfigDir()
-    },
+    globalConfig: () -> Path = OpenCodeHostPaths::globalConfigDir,
     private val backend: () -> OpenCodeServerBackend,
 ) : Disposable {
     constructor(

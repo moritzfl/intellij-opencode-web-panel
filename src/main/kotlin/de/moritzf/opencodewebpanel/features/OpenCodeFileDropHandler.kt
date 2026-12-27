@@ -28,6 +28,7 @@ import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
@@ -101,6 +102,23 @@ internal class OpenCodeFileDropHandler(
 
         internal fun shouldReadNonFileDropFlavors(droppedFiles: List<File>): Boolean =
             droppedFiles.isEmpty()
+
+        /** A rejected project reference must never fall back to uploading the host file's bytes. */
+        internal fun classifyDroppedFiles(
+            files: List<File>,
+            directory: String?,
+            shadowed: List<Path>,
+        ): List<Pair<File, OpenCodeProjectFile?>>? {
+            val root =
+                directory
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { Path.of(it).toAbsolutePath().normalize() }
+            return files.map { file ->
+                val path = file.toPath().toAbsolutePath().normalize()
+                if (root == null || !path.startsWith(root) || Files.isDirectory(path)) file to null
+                else file to (OpenCodeProjectFile.capture(file, directory, shadowed) ?: return null)
+            }
+        }
 
         internal fun afterDropShouldRestoreBrowserFocus(
             focusInsideBrowser: Boolean,
@@ -551,11 +569,22 @@ internal class OpenCodeFileDropHandler(
                     data.files.isEmpty() &&
                     data.images.isEmpty() &&
                     data.text == null
-            val classifiedFiles =
-                data.files.map { file ->
-                    file to OpenCodeServerProtocol.localFileDropText(file, projectDirectory)
+            fun cancelReferences() {
+                ApplicationManager.getApplication().invokeLater {
+                    pendingPastes.remove(batchID)?.let { pasteAlarm.cancelRequest(it.timeout) }
+                    if (!isDisposed())
+                        showFileDropWarning(
+                            listOf(
+                                "A selected file changed or is unavailable in this workspace. Check the files and try again.",
+                            ),
+                        )
                 }
-            val fileTextDrops = classifiedFiles.mapNotNull { it.second }
+            }
+            val classifiedFiles =
+                classifyDroppedFiles(data.files, projectDirectory, connection.sandboxShadowedRoots)
+                    ?: return@execute cancelReferences()
+            val references = classifiedFiles.mapNotNull { it.second }
+            val fileTextDrops = references.map { it.reference }
             val textDrops =
                 if (clipboardPaste) fileTextDrops
                 else fileTextDrops.ifEmpty { droppedTextPlainItems(data.files, data.text) }
@@ -605,6 +634,15 @@ internal class OpenCodeFileDropHandler(
                     }
                 } + payloadImages
             if (!clipboardPaste && payloadTextDrops.isEmpty() && payloads.isEmpty()) return@execute
+            if (references.isNotEmpty()) {
+                val root = projectDirectory?.let { Path.of(it) }
+                if (
+                    references.take(counts[0]).any {
+                        !it.isCurrent(root, connection.sandboxShadowedRoots)
+                    }
+                )
+                    return@execute cancelReferences()
+            }
             ApplicationManager.getApplication().invokeLater {
                 if (clipboardPaste && batchID !in pendingPastes) return@invokeLater
                 if (contextIsCurrent()) {

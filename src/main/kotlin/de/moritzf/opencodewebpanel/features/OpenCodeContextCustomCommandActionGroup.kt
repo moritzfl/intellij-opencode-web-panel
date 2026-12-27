@@ -13,6 +13,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import java.io.File
+import java.nio.file.Path
 
 internal class OpenCodeContextCustomCommandActionGroup :
     ActionGroup("OpenCode Custom Commands", true), DumbAware {
@@ -26,11 +27,18 @@ internal class OpenCodeContextCustomCommandActionGroup :
         val target = e.commandMenuTarget() ?: return emptyArray()
         return e.updateSession.sharedData(CHILDREN) {
             val directory = target.commandDirectory(project) ?: return@sharedData emptyArray()
-            val invocation = invocation(e, directory) ?: return@sharedData emptyArray()
+            val invocation =
+                invocation(e, directory, target.connection.sandboxShadowedRoots)
+                    ?: return@sharedData emptyArray()
             target
                 .approvedCommands(project, directory, invocation.contexts)
                 .map { command ->
-                    OpenCodeRunCustomCommandAction(command, target, invocation.arguments)
+                    OpenCodeRunCustomCommandAction(
+                        command,
+                        target,
+                        invocation.arguments,
+                        invocation.file,
+                    )
                 }
                 .toTypedArray<AnAction>()
         }
@@ -38,27 +46,32 @@ internal class OpenCodeContextCustomCommandActionGroup :
 
     override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
-    private data class Invocation(val contexts: Set<String>, val arguments: String)
+    private class Invocation(
+        val contexts: Set<String>,
+        val arguments: String,
+        val file: OpenCodeProjectFile? = null,
+    )
 
-    private fun invocation(e: AnActionEvent, directory: String): Invocation? {
+    private fun invocation(e: AnActionEvent, directory: String, shadowed: List<Path>): Invocation? {
         if (e.place != ActionPlaces.EDITOR_POPUP) {
             val hashes = vcsCommitArguments(e, directory) ?: return null
             return Invocation(setOf(OpenCodeCustomCommandContext.VCS_HISTORY), hashes)
         }
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
         val file = e.openCodeEditorFile(editor) ?: return null
-        val reference = openCodeProjectFileReference(File(file.path), directory) ?: return null
+        val source =
+            OpenCodeProjectFile.capture(File(file.path), directory, shadowed) ?: return null
         val arguments =
-            if (editor.selectionModel.hasSelection()) {
+            if (editor.selectionModel.hasSelection(true)) {
                 editor.boundedSelection(OpenCodeSessionCommand.MAX_ARGUMENT_CHARS) ?: return null
-            } else reference
+            } else source.reference
         val contexts = buildSet {
             add(OpenCodeCustomCommandContext.EDITOR)
             if (file.extension.equals("md", true) || file.extension.equals("markdown", true)) {
                 add(OpenCodeCustomCommandContext.EDITOR_MARKDOWN)
             }
         }
-        return Invocation(contexts, arguments)
+        return Invocation(contexts, arguments, source)
     }
 
     /**

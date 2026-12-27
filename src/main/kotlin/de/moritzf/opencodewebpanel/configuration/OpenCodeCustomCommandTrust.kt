@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.configuration
 
-import com.google.gson.JsonParser
+import com.google.gson.Strictness
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -189,34 +191,45 @@ internal object OpenCodeCustomCommandSource {
         if (bytes.size > MAX_PRESENTATION_BYTES) {
             return OpenCodeCustomCommandPresentation(hidden = true)
         }
-        val root =
-            runCatching {
-                JsonParser.parseString(bytes.decodeToString(throwOnInvalidSequence = true))
+        return runCatching {
+            JsonReader(bytes.decodeToString(throwOnInvalidSequence = true).reader()).use {
+                parsePresentation(it)
             }
-                .getOrNull()
-                ?.takeIf { it.isJsonObject }
-                ?.asJsonObject ?: return OpenCodeCustomCommandPresentation(hidden = true)
-        val hidden =
-            root.get("hidden")?.let {
-                if (!it.isJsonPrimitive || !it.asJsonPrimitive.isBoolean) {
-                    return OpenCodeCustomCommandPresentation(hidden = true)
+        }
+            .getOrElse { OpenCodeCustomCommandPresentation(hidden = true) }
+    }
+
+    // A misspelled or duplicate restriction must not fall back to the default of all menus.
+    private fun parsePresentation(reader: JsonReader): OpenCodeCustomCommandPresentation {
+        reader.strictness = Strictness.STRICT
+        reader.beginObject()
+        var hidden: Boolean? = null
+        var contexts: Set<String>? = null
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "hidden" -> {
+                    require(hidden == null)
+                    hidden = reader.nextBoolean()
                 }
-                it.asBoolean
-            } ?: false
-        val contexts =
-            root.get("contexts")?.let { value ->
-                if (!value.isJsonArray || value.asJsonArray.size() > 32) {
-                    return OpenCodeCustomCommandPresentation(hidden = true)
-                }
-                value.asJsonArray.mapTo(linkedSetOf()) {
-                    if (!it.isJsonPrimitive || !it.asJsonPrimitive.isString) {
-                        return OpenCodeCustomCommandPresentation(hidden = true)
+                "contexts" -> {
+                    require(contexts == null)
+                    reader.beginArray()
+                    contexts = buildSet {
+                        while (reader.hasNext()) {
+                            require(reader.peek() == JsonToken.STRING)
+                            val context = reader.nextString().trim()
+                            require(context == "*" || context in OpenCodeCustomCommandContext.all)
+                            require(add(context))
+                        }
                     }
-                    it.asString.trim().takeIf { text -> text.isNotEmpty() && text.length <= 64 }
-                        ?: return OpenCodeCustomCommandPresentation(hidden = true)
+                    reader.endArray()
                 }
+                else -> error("Unknown command menu setting")
             }
-        return OpenCodeCustomCommandPresentation(contexts, hidden)
+        }
+        reader.endObject()
+        require(reader.peek() == JsonToken.END_DOCUMENT)
+        return OpenCodeCustomCommandPresentation(contexts, hidden ?: false)
     }
 
     private fun sha256(value: String) = sha256(value.toByteArray(StandardCharsets.UTF_8))

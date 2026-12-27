@@ -35,8 +35,16 @@ class OpenCodeSessionCommandTest {
             OpenCodeCustomCommandSendResult.Sent,
             sendReview(target, "HEAD", approval, store) { true },
         )
-        assertEquals(listOf("GET", "GET", "GET", "POST"), requests.map { it.method })
-        assertEquals("/api/config", requests[2].path)
+        assertEquals(
+            listOf(
+                "/api/session/ses_review",
+                "/api/command",
+                "/api/config",
+                "/api/session/ses_review",
+                "/api/session/ses_review/command",
+            ),
+            requests.map { it.path },
+        )
         assertEquals(requests[1].rawQuery, requests[2].rawQuery)
         assertEquals(1, requests.count { it.method == "POST" })
         assertEquals("review", requests.last().body?.get("name")?.asString)
@@ -118,12 +126,13 @@ class OpenCodeSessionCommandTest {
         assertEquals(
             OpenCodeSessionCommandResult.Sent,
             OpenCodeSessionCommand.send(
-                connection,
+                target.sources(),
                 target.sessionID,
                 target.directory,
                 "review",
                 "HEAD",
                 stillCurrent = { true },
+                isApproved = { true },
                 verifySource = { null },
             ) { first, second ->
                 first == second
@@ -135,7 +144,7 @@ class OpenCodeSessionCommandTest {
                 java.net.URLEncoder.encode(target.directory, Charsets.UTF_8),
             registry.rawQuery,
         )
-        assertEquals(listOf("GET", "GET", "POST"), requests.map { it.method })
+        assertEquals(listOf("GET", "GET", "GET", "GET", "POST"), requests.map { it.method })
     }
 
     @Test
@@ -159,12 +168,13 @@ class OpenCodeSessionCommandTest {
             assertEquals(
                 OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED,
                 OpenCodeSessionCommand.send(
-                    connection,
+                    target.sources(),
                     target.sessionID,
                     target.directory,
                     "review",
                     "HEAD",
                     stillCurrent = { true },
+                    isApproved = { true },
                     verifySource = { error("Unexpected source check") },
                 ) { first, second ->
                     first == second
@@ -180,12 +190,13 @@ class OpenCodeSessionCommandTest {
             assertEquals(
                 OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED,
                 OpenCodeSessionCommand.send(
-                    connection,
+                    target.sources(),
                     target.sessionID,
                     target.directory,
                     "review",
                     "HEAD",
                     stillCurrent = { true },
+                    isApproved = { true },
                     verifySource = { error("Unexpected source check") },
                 ) { first, second ->
                     first == second
@@ -203,7 +214,7 @@ class OpenCodeSessionCommandTest {
                 OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED,
                 sendReview(target, "HEAD", approval, approved(approval)) { true },
             )
-            assertEquals(listOf("GET", "GET", "GET", "POST"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET", "POST"), requests.map { it.method })
             assertEquals(1, requests.count { it.method == "POST" })
         }
 
@@ -217,7 +228,7 @@ class OpenCodeSessionCommandTest {
                 OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED,
                 sendReview(target, text, approval, approved(approval)) { true },
             )
-            assertEquals(listOf("GET", "GET", "GET", "POST"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET", "POST"), requests.map { it.method })
             assertEquals(text, requests.last().body?.get("text")?.asString)
         }
 
@@ -234,7 +245,7 @@ class OpenCodeSessionCommandTest {
                 OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
                 sendReview(target, "HEAD", approval, store) { true },
             )
-            assertEquals(listOf("GET", "GET", "GET"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET"), requests.map { it.method })
             assertEquals("SOURCE_CHANGED", store.audit.single().outcome)
         }
     }
@@ -303,7 +314,7 @@ class OpenCodeSessionCommandTest {
                     true
                 },
             )
-            assertEquals(listOf("GET", "GET", "GET"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET"), requests.map { it.method })
             assertEquals("SOURCE_CHANGED", store.audit.single().outcome)
         }
     }
@@ -350,7 +361,7 @@ class OpenCodeSessionCommandTest {
                 OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
                 send(OpenCodeCustomCommandContext.EDITOR),
             )
-            assertEquals(listOf("GET", "GET", "GET"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET"), requests.map { it.method })
             assertEquals(
                 OpenCodeCustomCommandSendResult.Sent,
                 send(OpenCodeCustomCommandContext.TOOLS),
@@ -372,18 +383,74 @@ class OpenCodeSessionCommandTest {
         }
 
     @Test
+    fun movingTheSessionDuringCommandDiscoveryStopsThePostEvenWithoutAnEvent() {
+        var moved = false
+        withServer(
+            beforeConfigReply = { moved = true },
+            sessionDirectory = { if (moved) "/workspace/other" else null },
+        ) { connection, requests ->
+            val target = target(connection)
+            val approval = approval(target)
+            val store = approved(approval)
+            assertEquals(
+                OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED,
+                sendReview(target, "HEAD", approval, store) { true },
+            )
+            assertEquals("SESSION_NOT_VERIFIED", store.audit.single().outcome)
+            assertEquals(2, requests.count { it.path == "/api/session/ses_review" })
+            assertFalse(requests.any { it.method == "POST" })
+        }
+    }
+
+    @Test
+    fun finalSessionReadCannotOutliveLocalApprovalSourceOrPlacement() {
+        val folder = temp.root.toPath().resolve(".opencode/commands")
+        val source = folder.resolve("review.md")
+        val sidecar = folder.resolve("review.ocwp.json")
+        val store = OpenCodeCustomCommandApprovalStore()
+        val key = OpenCodeCustomCommandSource.locationKey(temp.root.path)!!
+        fun check(expected: OpenCodeCustomCommandSendResult.Failure, change: () -> Unit) {
+            var reads = 0
+            withServer(
+                sessionDirectory = {
+                    if (++reads == 2) change()
+                    null
+                },
+            ) { connection, requests ->
+                val target = target(connection)
+                Files.writeString(source, "Review $1")
+                Files.deleteIfExists(sidecar)
+                val approval = approval(target)
+                store.approve(approval)
+                assertEquals(expected, sendReview(target, "HEAD", approval, store) { true })
+                assertFalse(requests.any { it.method == "POST" })
+            }
+        }
+        check(OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED) {
+            Files.writeString(source, "Changed")
+        }
+        check(OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED) {
+            Files.writeString(sidecar, """{"hidden":true}""")
+        }
+        check(OpenCodeCustomCommandSendResult.Failure.APPROVAL_REQUIRED) {
+            store.revoke(key, "review")
+        }
+    }
+
+    @Test
     fun transportRejectsStaleSessionWithoutPosting() =
-        withServer(sessionDirectory = "/workspace/other") { connection, requests ->
+        withServer(sessionDirectory = { "/workspace/other" }) { connection, requests ->
             val target = target(connection)
             assertEquals(
                 OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED,
                 OpenCodeSessionCommand.send(
-                    connection,
+                    target.sources(),
                     target.sessionID,
                     target.directory,
                     "review",
                     "HEAD",
                     stillCurrent = { true },
+                    isApproved = { true },
                     verifySource = { error("Unexpected source check") },
                 ) { first, second ->
                     first == second
@@ -398,12 +465,13 @@ class OpenCodeSessionCommandTest {
         assertEquals(
             OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED,
             OpenCodeSessionCommand.send(
-                connection,
+                target.sources(),
                 target.sessionID,
                 target.directory,
                 "review",
                 "HEAD",
                 stillCurrent = { false },
+                isApproved = { true },
                 verifySource = { error("Unexpected source check") },
             ) { first, second ->
                 first == second
@@ -419,12 +487,13 @@ class OpenCodeSessionCommandTest {
         assertEquals(
             OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED,
             OpenCodeSessionCommand.send(
-                connection,
+                target.sources(),
                 target.sessionID,
                 target.directory,
                 "review",
                 "HEAD",
                 stillCurrent = { ++checks == 1 },
+                isApproved = { true },
                 verifySource = { error("Unexpected source check") },
             ) { first, second ->
                 first == second
@@ -441,18 +510,19 @@ class OpenCodeSessionCommandTest {
             assertEquals(
                 OpenCodeSessionCommandResult.Failure.PROMPT_NOT_CONFIRMED,
                 OpenCodeSessionCommand.send(
-                    connection,
+                    target.sources(),
                     target.sessionID,
                     target.directory,
                     "review",
                     "HEAD",
                     stillCurrent = { true },
+                    isApproved = { true },
                     verifySource = { null },
                 ) { first, second ->
                     first == second
                 },
             )
-            assertEquals(listOf("GET", "GET", "POST"), requests.map { it.method })
+            assertEquals(listOf("GET", "GET", "GET", "GET", "POST"), requests.map { it.method })
             assertEquals(1, requests.count { it.method == "POST" })
         }
 
@@ -479,6 +549,9 @@ class OpenCodeSessionCommandTest {
         )
     }
 
+    private fun OpenCodePromptTarget.sources() =
+        OpenCodeCommandSources(backendId, connection, hostIdentity)
+
     private fun approval(target: OpenCodePromptTarget) =
         OpenCodeCustomCommandSource.read(target.hostIdentity.toString(), "review")!!.approval(
             target.hostIdentity.toString(),
@@ -502,7 +575,7 @@ class OpenCodeSessionCommandTest {
             ApprovedCustomCommand(approval, context, origin),
             arguments,
             store,
-            OpenCodeCommandSources(target.backendId, target.connection, target.hostIdentity),
+            target.sources(),
             stillCurrent,
         )
     }
@@ -513,7 +586,7 @@ class OpenCodeSessionCommandTest {
 
     private fun withServer(
         commandStatus: Int? = 204,
-        sessionDirectory: String? = null,
+        sessionDirectory: () -> String? = { null },
         commandLocationDirectory: String? = null,
         commandNames: List<String> = listOf("review"),
         malformedCommandResponse: Boolean = false,
@@ -625,7 +698,7 @@ class OpenCodeSessionCommandTest {
                     add(
                         "location",
                         JsonObject().apply {
-                            addProperty("directory", sessionDirectory ?: directory)
+                            addProperty("directory", sessionDirectory() ?: directory)
                         },
                     )
                 }

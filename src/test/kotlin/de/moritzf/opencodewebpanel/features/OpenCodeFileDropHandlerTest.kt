@@ -18,6 +18,42 @@ import org.junit.Test
 
 class OpenCodeFileDropHandlerTest {
     @Test
+    fun hiddenProjectFilesAreNeverUploadedAsExternalAttachments() {
+        val root = Files.createTempDirectory("opencode-drop").toRealPath()
+        try {
+            val workspace = Files.createDirectory(root.resolve("workspace"))
+            val file = Files.writeString(workspace.resolve("sample.txt"), "example")
+            val external = Files.writeString(root.resolve("attachment.txt"), "other")
+            val files = listOf(file.toFile(), external.toFile())
+            val classified =
+                OpenCodeFileDropHandler.classifyDroppedFiles(
+                    files,
+                    workspace.toString(),
+                    emptyList(),
+                )!!
+            assertEquals("file:sample.txt", classified[0].second?.reference)
+            assertNull(classified[1].second)
+            assertNull(
+                OpenCodeFileDropHandler.classifyDroppedFiles(
+                    files,
+                    workspace.toString(),
+                    listOf(file),
+                ),
+            )
+            Files.delete(file)
+            assertNull(
+                OpenCodeFileDropHandler.classifyDroppedFiles(
+                    files,
+                    workspace.toString(),
+                    emptyList(),
+                ),
+            )
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun payloadBudgetCoversReferencesFilesAndImagesTogether() {
         assertArrayEquals(
             intArrayOf(32, 0, 0),

@@ -60,9 +60,11 @@ import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
 import de.moritzf.opencodewebpanel.features.OpenCodeWorkspaceRefreshCoordinator
+import de.moritzf.opencodewebpanel.features.draftDestination
 import de.moritzf.opencodewebpanel.features.notifyOpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.features.notifyOpenCodeDirectPrompt
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
+import de.moritzf.opencodewebpanel.features.verifiedDraftDirectory
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
@@ -138,8 +140,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         private const val DOCUMENT_START_INSTALL_TIMEOUT_MILLIS =
             OpenCodePageLoadWatchdog.DOCUMENT_START_INSTALL_TIMEOUT_MILLIS
 
-        // Delay after a project-page load before flushing queued chat input, so the SPA's own
-        // drop handlers are installed when the synthetic drop is dispatched.
+        // Give the SPA time to restore its tabs and initialize the composer.
         private const val PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS = 1_500
         private const val CHAT_INPUT_ACK_TIMEOUT_MILLIS = 3_000
         private const val VIEWPORT_RASTER_NUDGE_RETRY_MILLIS = 500
@@ -687,7 +688,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             synchronized(pageLifecycle) {
                                 if (callbackDocumentRevision != pageLifecycle.documentRevision)
                                     return
-                                pageLifecycle.addressChanged()
+                                pageLifecycle.addressChanged(
+                                    OpenCodeServerProtocol.promptRoute(
+                                        serverManager.getConnection(),
+                                        url,
+                                    ),
+                                )
                                 val revision = pageLifecycle.browserRevision
                                 // Advance and latch atomically before any EDT handoff.
                                 noteSettingsRoute(url, revision)
@@ -703,6 +709,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                 return@invokeLater
                             }
                             onDisplayedSessionChanged(url, revision = addressRevision)
+                            if (
+                                pageLifecycle.loadSucceeded &&
+                                    OpenCodeChatInputService.getInstance(project).queuedCount() > 0
+                            )
+                                scheduleFlushPendingChatInput(delayMillis = 0)
                             dismissPageOpeningStatus(url)
                         }
                         // CEF OSR can drop Chromium-level focus on SPA redirects/route changes
@@ -782,8 +793,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         if (
                             backendId == serverManager.backendId &&
                                 sessionID == displayedSession.displayedSessionID
-                        )
+                        ) {
+                            pageLifecycle.invalidatePromptTarget()
                             recheckDisplayedSession(invalidateNavigation = true)
+                        }
                     }
 
                     override fun eventReceived(event: OpenCodeGlobalEvent) {
@@ -804,14 +817,14 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         }
                         val invalidated =
                             event.type == "session.moved" || event.type == "session.deleted"
-                        if (
-                            (invalidated && serverManager.ownsProcess) ||
-                                event.type == "session.created"
-                        ) {
+                        if (invalidated && serverManager.ownsProcess) {
+                            sessionInvalidated(event.backendId, event.sessionID ?: return)
+                            return
+                        }
+                        if (event.type == "session.created") {
                             val id = event.sessionID ?: return
-                            if (id == displayedSession.displayedSessionID) {
-                                recheckDisplayedSession(invalidateNavigation = invalidated)
-                            }
+                            if (id == displayedSession.displayedSessionID)
+                                recheckDisplayedSession(invalidateNavigation = false)
                             return
                         }
                         if (!OpenCodeBrowserSnippets.isInPlaceDialogRepaintEvent(event.type)) return
@@ -906,21 +919,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             OpenCodeUiSetting.DIFF_NAVIGATION ->
                                 injections.applyFeature(injections.diffNavigationFeature, enabled)
                             OpenCodeUiSetting.CHAT_FILE_DROP -> {
-                                if (!enabled) {
-                                    OpenCodeChatInputService.getInstance(project).discardPending()
-                                }
-                                val serverUrl = serverManager.getBrowserUrl()
-                                val decision =
-                                    OpenCodeInjectedFeaturePolicy.decide(
-                                        enabled,
-                                        OpenCodeSettingsState.getInstance().enableChatFileDrop,
-                                        serverUrl != null &&
-                                            isBrowserOnOpenCodeServerPage(serverUrl),
-                                        script = null,
-                                    )
-                                if (decision.action == OpenCodeInjectedFeaturePolicy.Action.RELOAD)
-                                    reloadOpenCodePageOrLoad()
-                                if (enabled) scheduleFlushPendingChatInput(delayMillis = 0)
+                                reloadForEarlyFeatureToggle(injections.draftActivityFeature)
                             }
                             OpenCodeUiSetting.COMPACT_LAYOUT -> applyCompactLayout()
                             OpenCodeUiSetting.RESPONSE_MODEL_LABEL -> applyResponseModelLabel()
@@ -1079,14 +1078,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             null
         }
         chatInputResultQuery.addHandler { payload ->
-            val lines = payload.lineSequence().toList()
-            val attemptID = lines.getOrNull(0).orEmpty()
-            val accepted = lines.getOrNull(1) == "1"
+            val attemptID = payload.substringBefore('\n')
+            val result = payload.substringAfter('\n', "")
             ApplicationManager.getApplication().invokeLater {
                 if (isContentDisposed()) return@invokeLater
                 val service = OpenCodeChatInputService.getInstance(project)
-                if (!service.acknowledge(attemptID, accepted)) return@invokeLater
-                if (!accepted) scheduleFlushPendingChatInput()
+                if (service.handleDraftResult(attemptID, result)) scheduleFlushPendingChatInput()
             }
             null
         }
@@ -1204,58 +1201,155 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return expectedUrl == browser.cefBrowser.url
     }
 
+    /** Draft insertion works before a new chat has an ID or subscribes to response events. */
+    internal fun captureDraftTarget(panelGeneration: Long): OpenCodeChatInputService.Destination? {
+        if (isContentDisposed() || !host.isCurrent(this))
+            return OpenCodeChatInputService.Unavailable
+        val connection = serverManager.getConnection() ?: return null
+        val url = currentPageUrl() ?: return null
+        return draftDestination(
+            connection,
+            url,
+            pageLifecycle.loadSucceeded,
+            panelGeneration,
+            pageLifecycle.promptRevision,
+            nativeAutoAcceptSession?.takeIf { it.isCurrent(connection, url) }?.info,
+            pageLifecycle.documentRevision,
+        )
+    }
+
     /**
-     * Submits one queued IDE-initiated text and retains it in-flight until the page acknowledges
-     * that OpenCode's prompt handler accepted the synthetic paste/drop event.
+     * Verify the workspace and session off the EDT, then ask the current composer to append one
+     * item. A missing acknowledgement cannot tell us whether the page already edited the draft.
      */
     override fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean {
         if (isContentDisposed()) return false
-        if (!OpenCodeSettingsState.getInstance().enableChatFileDrop) return false
+        val draft = delivery.batch.draft ?: return false
+        val openFromHome = draft.onHome
+        if (!OpenCodeSettingsState.getInstance().enableChatFileDrop || !pageLifecycle.loadSucceeded)
+            return false
         val connection = serverManager.getConnection() ?: return false
         val serverUrl = connection.browserUrl
         val pageUrl = browser.cefBrowser.url ?: return false
-        if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)) return false
-        // Null when the page-to-JVM channel could not be created (see OpenCodeJsQuery): the text
-        // batch is still dispatched, the page just cannot acknowledge it.
-        val resultCallback = chatInputResultQuery.inject("batchId + '\\n' + (accepted ? '1' : '0')")
-        val script =
-            OpenCodeBrowserSnippets.frontend(connection.version)
-                .clipboard
-                .buildDispatchDroppedFilesScript(
-                    emptyList(),
-                    textPlain = listOf(delivery.batch.text),
-                    enabled = true,
-                    batchId = delivery.attemptID,
-                    resultCallback = resultCallback,
-                    requiredPageUrl = pageUrl,
-                ) ?: return false
-        if (connection != serverManager.getConnection() || !stillOnSamePage(pageUrl)) return false
-        browser.cefBrowser.executeJavaScript(
-            script,
-            OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
-            0,
+        val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
+        if (
+            !OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl) ||
+                OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), pageUrl)
         )
+            return false
+        val resultCallback = chatInputResultQuery.inject("attemptId + '\\n' + result")
         val service = OpenCodeChatInputService.getInstance(project)
-        if (resultCallback != null) {
-            addAlarmRequest(openProjectAlarm, CHAT_INPUT_ACK_TIMEOUT_MILLIS) {
-                if (service.retryInFlight(delivery.attemptID)) scheduleFlushPendingChatInput()
+        if (resultCallback == null) {
+            service.cancel(
+                delivery,
+                "The chat input is unavailable. Reload the OpenCode page and try again.",
+            )
+            return true
+        }
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            val script = runCatching {
+                if (
+                    isContentDisposed() ||
+                        project.isDisposed ||
+                        !TrustedProjects.isProjectTrusted(project) ||
+                        !OpenCodeSettingsState.getInstance().enableChatFileDrop ||
+                        panelBackendIsStale()
+                )
+                    return@runCatching null
+                val directory =
+                    verifiedDraftDirectory(
+                        serverManager.backendId,
+                        connection,
+                        route,
+                        draft.hostIdentity,
+                        rawOpenCodeProjectDirectory(),
+                        ::loadDisplayedSession,
+                    ) ?: return@runCatching null
+                if (!draft.filesCurrent(delivery.batch.text, connection)) {
+                    app.invokeLater {
+                        if (!isContentDisposed() && host.isCurrent(this))
+                            service.cancel(
+                                delivery,
+                                "A selected file changed or is hidden by a sandbox mount. Check the draft and select the files again.",
+                            )
+                    }
+                    return@executeOnPooledThread
+                }
+                OpenCodeBrowserSnippets.frontend(connection.version)
+                    .clipboard
+                    .buildAddToDraftScript(
+                        text = delivery.batch.text,
+                        batchId = delivery.batch.id,
+                        attemptId = delivery.attemptID,
+                        resultCallback = resultCallback,
+                        requiredPageUrl = pageUrl,
+                        enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,
+                        startedAtMillis = draft.startedAtMillis,
+                        validForMillis =
+                            minOf(draft.remainingMillis, CHAT_INPUT_ACK_TIMEOUT_MILLIS),
+                        draftDirectory = directory.takeIf { route.sessionID == null },
+                        projectRoot =
+                            connection.projectRoot?.takeIf {
+                                !serverManager.ownsProcess || it == directory
+                            },
+                        invocationId = delivery.batch.invocationID,
+                        projectID = connection.projectID,
+                        openFromHome = openFromHome,
+                    )
             }
-        } else {
-            service.acknowledge(delivery.attemptID, accepted = true)
+                .getOrNull()
+            app.invokeLater {
+                if (isContentDisposed() || !host.isCurrent(this) || !service.canDeliver(delivery))
+                    return@invokeLater
+                if (
+                    script == null ||
+                        connection != serverManager.getConnection() ||
+                        !TrustedProjects.isProjectTrusted(project) ||
+                        !OpenCodeSettingsState.getInstance().enableChatFileDrop
+                ) {
+                    service.cancel(
+                        delivery,
+                        "Could not verify the chat’s project directory. Open a chat in this project and try again.",
+                    )
+                    return@invokeLater
+                }
+                if (!stillOnSamePage(pageUrl)) {
+                    // A bare Rune session can be normalized while the worker is preparing text.
+                    if (service.retryInFlight(delivery.attemptID)) scheduleFlushPendingChatInput(0)
+                    return@invokeLater
+                }
+                try {
+                    browser.cefBrowser.executeJavaScript(
+                        script,
+                        OpenCodeServerProtocol.buildServerRootUrl(serverUrl),
+                        0,
+                    )
+                } catch (_: IllegalStateException) {
+                    service.cancel(
+                        delivery,
+                        "The OpenCode page closed. Check the draft before trying again.",
+                    )
+                    return@invokeLater
+                }
+                val attemptID = delivery.attemptID
+                addAlarmRequest(openProjectAlarm, CHAT_INPUT_ACK_TIMEOUT_MILLIS) {
+                    service.handleDraftResult(attemptID, "timeout")
+                }
+            }
         }
         return true
     }
 
-    /** Rune keeps the session query parameter while its full-page Settings cover the chat. */
+    /** Only the loaded conversation can receive a prompt, even if a view retains its session ID. */
     private fun promptSessionId(connection: OpenCodeServerConnection): String? {
+        if (!pageLifecycle.loadSucceeded) return null
         if (
             OpenCodeServerProtocol.isRuneWebUi(connection.version) &&
                 !pageLifecycle.receivesEvents(connection.generation)
         )
             return null
-        val url = currentPageUrl()
-        if (OpenCodeBrowserSnippets.isSettingsRoute(knownFrontend(), url)) return null
-        return OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url)
+        return OpenCodeServerProtocol.promptSessionId(connection, currentPageUrl())
     }
 
     override fun captureDirectPromptTarget(
@@ -1287,7 +1381,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             serverManager.backendId,
             connection,
             sessionID,
-            pageLifecycle.browserRevision,
+            pageLifecycle.promptRevision,
         )
     }
 
@@ -1322,7 +1416,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 serverManager.backendId,
                 connection,
                 currentSessionID,
-                pageLifecycle.browserRevision,
+                pageLifecycle.promptRevision,
             ) || displayedSession.displayedSessionID != expected.sessionID
         ) {
             notify(
@@ -1368,7 +1462,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     project.isDisposed ||
                                     !host.isCurrent(this) ||
                                     explanationGeneration.get() != generation ||
-                                    pageLifecycle.browserRevision != expected.browserRevision
+                                    pageLifecycle.promptRevision != expected.promptRevision
                             ) {
                                 return false
                             }
@@ -1384,6 +1478,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     currentSessionID,
                                     rawOpenCodeProjectDirectory(),
                                     TrustedProjects.isProjectTrusted(project),
+                                    request.file,
                                 )
                         }
                         OpenCodeServerProtocol.sendPromptToVerifiedSession(
@@ -1476,7 +1571,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     serverManager.backendId,
                     connection,
                     currentSessionID,
-                    pageLifecycle.browserRevision,
+                    pageLifecycle.promptRevision,
                 ) ||
                 displayedSession.displayedSessionID != expected.sessionID
         ) {
@@ -1523,7 +1618,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     project.isDisposed ||
                                     !host.isCurrent(this) ||
                                     customCommandGeneration.get() != generation ||
-                                    pageLifecycle.browserRevision != expected.browserRevision
+                                    pageLifecycle.promptRevision != expected.promptRevision
                             ) {
                                 return false
                             }
@@ -1540,6 +1635,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                                     sessionID,
                                     rawOpenCodeProjectDirectory(),
                                     TrustedProjects.isProjectTrusted(project),
+                                    request.file,
                                 )
                         }
                         OpenCodeCustomCommandService.send(

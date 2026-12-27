@@ -7,29 +7,37 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.editor.SelectionModel
+import com.intellij.openapi.editor.VisualPosition
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.testFramework.replaceService
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandTestServer
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.awt.EventQueue
 import java.lang.reflect.Proxy
 import java.nio.file.Files
+import java.nio.file.Path
 
 class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
     private val trace = "java.lang.IllegalStateException: failed\n    at app.Main.run(Main.kt:10)"
@@ -37,6 +45,13 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
     private val explain = OpenCodeExplainSelectionAction()
     private val addSelection = OpenCodeAddSelectionToChatAction()
     private val addFile = OpenCodeAddFileToChatAction()
+    private val draftTarget =
+        OpenCodeChatInputService.Target(
+            1,
+            1,
+            OpenCodeServerProtocol.NavigationRoute("ses_current", null),
+            1,
+        )
 
     fun testEditorActionsFollowTheSelectedFileAndContent() {
         withProjectFiles {
@@ -88,10 +103,527 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     shown(action, editor),
                 )
             }
-            withEditor(real, EditorKind.DIFF) { editor ->
-                for (action in listOf(explain, stack, addSelection)) assertFalse(
-                    shown(action, editor),
+            for (kind in listOf(EditorKind.DIFF, EditorKind.PREVIEW)) {
+                withEditor(real, kind) { editor ->
+                    for (action in listOf(explain, stack, addSelection)) assertFalse(
+                        shown(action, editor),
+                    )
+                    editor.selectionModel.removeSelection()
+                    assertFalse(shown(addFile, editor))
+                }
+            }
+        }
+    }
+
+    fun testMultipleSelectionsNeverSendJustOneRangeOrFallBackToTheFile() {
+        withProjectFiles { file ->
+            withEditor(file("Sample.kt", "first\nsecond")) { editor ->
+                editor.selectionModel.setSelection(0, 5)
+                val other = checkNotNull(editor.caretModel.addCaret(VisualPosition(1, 0), true))
+                other.setSelection(6, 12)
+                for (action in listOf(explain, stack, addSelection, addFile)) {
+                    assertFalse(action.javaClass.simpleName, shown(action, editor))
+                }
+                other.removeSelection()
+                assertTrue(editor.selectionModel.hasSelection(true))
+                assertFalse(editor.selectionModel.hasSelection())
+                assertFalse(shown(addFile, editor))
+            }
+        }
+    }
+
+    fun testProjectViewRequiresCompleteBoundedFileSelections() {
+        withProjectFiles { file ->
+            val first = file("First.kt", "one")
+            val second = file("Second.kt", "two")
+            fun offered(files: Array<VirtualFile>): Boolean {
+                val context =
+                    SimpleDataContext.builder()
+                        .add(CommonDataKeys.PROJECT, project)
+                        .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, files)
+                        .build()
+                val e =
+                    AnActionEvent.createEvent(
+                        addFile,
+                        context,
+                        null,
+                        ActionPlaces.PROJECT_VIEW_POPUP,
+                        ActionUiKind.NONE,
+                        null,
+                    )
+                addFile.update(e)
+                return e.presentation.isVisible
+            }
+            assertTrue(offered(arrayOf(first, second)))
+            assertFalse(offered(arrayOf(first, second.parent)))
+            assertFalse(offered(Array(OpenCodeFileDropHandler.MAX_DROPPED_PAYLOADS + 1) { first }))
+        }
+    }
+
+    fun testDraftActionsSnapshotTheEditorAndPreserveInvocationOrder() {
+        withProjectFiles { file ->
+            val first = file("First.kt", "one\ntwo\nthree")
+            val other = file("Other.kt", "other")
+            val delivered = mutableListOf<String>()
+            val chat = OpenCodeChatInputService.getInstance(project)
+            chat.setTargetProvider { draftTarget }
+            chat.setActivator {}
+            chat.setDispatcher {
+                delivered += it.batch.text
+                chat.acknowledge(it.attemptID, true)
+                true
+            }
+            try {
+                withEditor(first) { editor ->
+                    editor.selectionModel.setSelection(4, 8)
+                    addSelection.actionPerformed(event(addSelection, editor, first))
+                    editor.selectionModel.removeSelection()
+                    addFile.actionPerformed(event(addFile, editor, other))
+                    addFile.actionPerformed(event(addFile, editor, first))
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Draft references were not added",
+                    { delivered.size >= 2 },
+                    5,
                 )
+                assertEquals(
+                    listOf("First.kt lines 2:\n```kt\ntwo\n```", "file:First.kt"),
+                    delivered,
+                )
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testColdFileSelectionChecksAllGuestMountsBeforeInsertingTheFirstReference() {
+        withProjectFiles { file ->
+            val first = file("First.kt", "one").toNioPath()
+            val second = file("Second.kt", "two").toNioPath()
+            val server = OpenCodeCommandTestServer(first.parent)
+            Disposer.register(testRootDisposable) { server.close() }
+            val chat = OpenCodeChatInputService.getInstance(project)
+            chat.setActivator {}
+            try {
+                chat.prepareDraft(project) {
+                    prepareFiles(listOf(first.toFile(), second.toFile()), it)
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for the cold draft",
+                    { chat.queuedCount() == 2 },
+                    5,
+                )
+                val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+                chat.setTargetProvider { draftTarget }
+                chat.setDispatcher { submitted.add(it) }
+                chat.dispatchPending()
+                val firstDelivery = submitted.single()
+                val draft = checkNotNull(firstDelivery.batch.draft)
+                val connection = server.connection
+                assertTrue(draft.filesCurrent(firstDelivery.batch.text, connection))
+                assertFalse(
+                    draft.filesCurrent(
+                        firstDelivery.batch.text,
+                        connection.copy(sandboxShadowedRoots = listOf(second)),
+                    ),
+                )
+                chat.acknowledge(firstDelivery.attemptID, true)
+                val next = submitted.last()
+                assertEquals("file:Second.kt", next.batch.text)
+                Files.delete(second)
+                assertFalse(draft.filesCurrent(next.batch.text, connection))
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testUnmappedFileCanStillContributeAnExplicitSelectionWithoutAnAbsolutePath() {
+        withProjectFiles { file ->
+            val source = file("Notes.txt", "selected text")
+            val other = Files.createDirectory(source.parent.toNioPath().resolve("other"))
+            OpenCodeProjectSettingsState.getInstance(project).openCodeProjectDirectory =
+                other.toString()
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setTargetProvider { draftTarget }
+            chat.setActivator {}
+            chat.setDispatcher { submitted.add(it) }
+            try {
+                withEditor(source) { editor ->
+                    assertTrue(shown(addSelection, editor))
+                    assertFalse(shown(explain, editor))
+                    addSelection.actionPerformed(event(addSelection, editor, source))
+                    editor.selectionModel.removeSelection()
+                    assertFalse(shown(addFile, editor))
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for a selection",
+                    { submitted.isNotEmpty() },
+                    5,
+                )
+                assertEquals(
+                    "Notes.txt lines 1:\n```txt\nselected text\n```",
+                    submitted.single().batch.text,
+                )
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testQueuedDraftDoesNotFollowAConversationWhenDeliveryIsRetried() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val route = OpenCodeServerProtocol.NavigationRoute("ses_first", "/workspace")
+            var displayed = OpenCodeChatInputService.Target(1, 1, route, 1)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setTargetProvider { displayed }
+            chat.setActivator {}
+            chat.setDispatcher {
+                submitted += it
+                true
+            }
+            try {
+                chat.prepareDraft(project) { listOf("first", "second") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "The first draft was not offered to the panel",
+                    { submitted.isNotEmpty() },
+                    5,
+                )
+                assertTrue(chat.acknowledge(submitted.single().attemptID, accepted = false))
+                assertEquals(2, chat.queuedCount())
+                displayed =
+                    displayed.copy(route = route.copy(sessionID = "ses_other"), revision = 2)
+                chat.dispatchPending()
+                assertEquals(1, submitted.size)
+                assertEquals(0, chat.queuedCount())
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testColdDraftBindsAtFirstDeliveryAndChecksTheDestinationForEachFile() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            val route = OpenCodeServerProtocol.NavigationRoute(null, "/workspace")
+            var displayed = OpenCodeChatInputService.Target(1, 1, route, 1)
+            var activated = false
+            chat.setActivator { activated = true }
+            chat.setTargetProvider { null }
+            chat.setDispatcher {
+                submitted += it
+                true
+            }
+            try {
+                chat.prepareDraft(project) {
+                    if (EventQueue.isDispatchThread()) error("Draft preparation blocked the EDT")
+                    listOf("first", "second")
+                }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Panel was not activated",
+                    { activated },
+                    5,
+                )
+                assertEquals(2, chat.queuedCount())
+                assertTrue("No destination yet: keep context queued", submitted.isEmpty())
+                val listener =
+                    ApplicationManager.getApplication()
+                        .messageBus
+                        .syncPublisher(OpenCodeSettingsListener.TOPIC)
+                listener.uiSettingChanged(OpenCodeUiSetting.CHAT_FILE_DROP, false)
+                listener.uiSettingChanged(OpenCodeUiSetting.CHAT_FILE_DROP, true)
+                assertEquals(0, chat.queuedCount())
+                chat.prepareDraft(project) { listOf("first", "second") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "New context was not queued",
+                    { chat.queuedCount() == 2 },
+                    5,
+                )
+                chat.setTargetProvider { displayed }
+                chat.dispatchPending()
+                assertEquals("first", submitted.single().batch.text)
+                assertTrue(chat.acknowledge(submitted.single().attemptID, accepted = false))
+                chat.dispatchPending()
+                assertEquals(2, submitted.size)
+                assertSame(submitted.first().batch, submitted.last().batch)
+                displayed = displayed.copy(revision = 2)
+                assertTrue(chat.acknowledge(submitted.last().attemptID, accepted = true))
+                assertEquals(2, submitted.size)
+                assertEquals(0, chat.queuedCount())
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testHomeCanOpenOnlyAnUnsentDraftInTheSameDocument() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val home = draftTarget.copy(route = OpenCodeServerProtocol.NavigationRoute(null, null))
+            val next = home.copy(revision = 2, draftID = "one")
+            var displayed = home
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setActivator {}
+            chat.setTargetProvider { displayed }
+            chat.setDispatcher { submitted.add(it) }
+            try {
+                for ((destination, result) in
+                    listOf(
+                        draftTarget to "opened:one",
+                        next.copy(documentRevision = 1) to "opened:one",
+                        next.copy(revision = 4) to "opened:one",
+                        next to "retry",
+                        next to "opened:another",
+                        next to "opened:one",
+                    )) {
+                    displayed = home
+                    chat.prepareDraft(project) { listOf("first", "second") }
+                    PlatformTestUtil.waitWithEventsDispatching(
+                        "Waiting for Home",
+                        { chat.queuedCount() == 2 },
+                        5,
+                    )
+                    val opening = submitted.single()
+                    assertTrue(opening.batch.draft!!.onHome)
+                    displayed = destination
+                    assertTrue(chat.handleDraftResult(opening.attemptID, result))
+                    chat.dispatchPending()
+                    if (destination == next && result == "opened:one") {
+                        assertSame(opening.batch, submitted[1].batch)
+                        assertFalse(opening.batch.draft.onHome)
+                        displayed = next.copy(draftID = "two")
+                        chat.handleDraftResult(submitted.last().attemptID, "accepted")
+                        assertEquals(2, submitted.size)
+                    } else assertEquals(1, submitted.size)
+                    assertEquals(0, chat.queuedCount())
+                    submitted.clear()
+                }
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testNavigationDuringPreparationAndDisabledDeliveryDoNotBlockANewerDraft() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val settings = OpenCodeSettingsState.getInstance()
+            val route = OpenCodeServerProtocol.NavigationRoute("ses_current", "/workspace")
+            var displayed = OpenCodeChatInputService.Target(1, 1, route, 1)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setTargetProvider { displayed }
+            chat.setActivator {}
+            chat.setDispatcher {
+                submitted += it
+                true
+            }
+            try {
+                chat.prepareDraft(project) { listOf("earlier conversation") }
+                displayed = displayed.copy(revision = 2)
+                chat.prepareDraft(project) { listOf("new first", "new second") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "No draft delivered",
+                    { submitted.isNotEmpty() },
+                    5,
+                )
+                assertEquals("new first", submitted.single().batch.text)
+                settings.enableChatFileDrop = false
+                chat.acknowledge(submitted.single().attemptID, accepted = true)
+                assertEquals(0, chat.queuedCount())
+                assertEquals(1, submitted.size)
+                settings.enableChatFileDrop = true
+                chat.prepareDraft(project) { listOf("later draft") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Stale draft blocked later context",
+                    { submitted.size == 2 },
+                    5,
+                )
+                assertEquals("later draft", submitted.last().batch.text)
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testDiscardAndProjectChangesInvalidatePreparedDrafts() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val settings = OpenCodeProjectSettingsState.getInstance(project)
+            val delivered = mutableListOf<String>()
+            chat.setTargetProvider { draftTarget }
+            chat.setActivator {}
+            chat.setDispatcher {
+                delivered += it.batch.text
+                chat.acknowledge(it.attemptID, true)
+                true
+            }
+            try {
+                chat.prepareDraft(project) { listOf("discarded") }
+                chat.discardPending()
+                chat.prepareDraft(project) { listOf("old workspace") }
+                settings.openCodeProjectDirectory =
+                    Files.createDirectory(Path.of(settings.openCodeProjectDirectory, "another"))
+                        .toString()
+                chat.prepareDraft(project) { listOf("current workspace") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Current draft was not delivered",
+                    { "current workspace" in delivered },
+                    5,
+                )
+                assertEquals(listOf("current workspace"), delivered)
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testUnavailableChatHidesDraftActionsAndCannotRedirectContext() {
+        withProjectFiles { file ->
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setActivator {}
+            chat.setTargetProvider { OpenCodeChatInputService.Unavailable }
+            chat.setDispatcher { submitted.add(it) }
+            try {
+                withEditor(file("Main.kt", "one")) { editor ->
+                    assertFalse(shown(addSelection, editor))
+                    editor.selectionModel.removeSelection()
+                    assertFalse(shown(addFile, editor))
+                }
+                chat.prepareDraft(project) { listOf("blocked") }
+                chat.setTargetProvider { draftTarget }
+                chat.prepareDraft(project) { listOf("first", "second") }
+                chat.prepareDraft(project) { listOf("next action") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for draft dispatch",
+                    { chat.queuedCount() == 3 },
+                    5,
+                )
+                val first = submitted.single()
+                assertEquals("first", first.batch.text)
+                assertTrue(chat.canDeliver(first))
+                assertFalse(chat.handleDraftResult(first.attemptID, "foreign"))
+                assertEquals(listOf("first", "next action"), submitted.map { it.batch.text })
+                assertFalse(chat.canDeliver(first))
+                assertFalse(chat.handleDraftResult(first.attemptID, "interrupted"))
+                assertTrue(chat.canDeliver(submitted.last()))
+                chat.setTargetProvider { null }
+                assertFalse(chat.canDeliver(submitted.last()))
+                assertEquals(0, chat.queuedCount())
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testDraftRetriesStopWhenTheComposerStaysUnavailable() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setActivator {}
+            chat.setTargetProvider { draftTarget }
+            chat.setDispatcher { submitted.add(it) }
+            try {
+                chat.prepareDraft(project) { listOf("cannot focus", "same invocation") }
+                chat.prepareDraft(project) { listOf("new invocation") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for draft dispatch",
+                    { chat.queuedCount() == 3 },
+                    5,
+                )
+                repeat(20) {
+                    if (submitted.last().batch.text == "cannot focus") {
+                        assertTrue(chat.acknowledge(submitted.last().attemptID, false))
+                        chat.dispatchPending()
+                    }
+                }
+                assertEquals("new invocation", submitted.last().batch.text)
+                assertEquals(1, chat.queuedCount())
+                chat.discardPending()
+                assertFalse(chat.canDeliver(submitted.last()))
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
+            }
+        }
+    }
+
+    fun testDraftExpiryAndLostAcknowledgementsNeverReplayOrDiscardAnotherAction() {
+        withProjectFiles {
+            val chat = OpenCodeChatInputService.getInstance(project)
+            val submitted = mutableListOf<OpenCodeChatInputService.Delivery>()
+            chat.setActivator {}
+            chat.setTargetProvider { draftTarget }
+            chat.setDispatcher { submitted.add(it) }
+            try {
+                chat.prepareDraft(project) { listOf("one", "two") }
+                chat.prepareDraft(project) { listOf("three", "four") }
+                chat.prepareDraft(project) { listOf("five", "six") }
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Waiting for the three actions",
+                    { chat.queuedCount() == 6 },
+                    5,
+                )
+                val first = submitted.single()
+                // Simulate a reload with no subsequent page-ready event.
+                chat.requeueInFlight()
+                chat.setDispatcher(null)
+                chat.expireDraft(first.batch.invocationID)
+                assertEquals(4, chat.queuedCount())
+                chat.setDispatcher { submitted.add(it) }
+                chat.dispatchPending()
+                val third = submitted.last()
+                assertEquals("three", third.batch.text)
+                assertFalse(chat.handleDraftResult(third.attemptID, "timeout"))
+                assertFalse(chat.handleDraftResult(third.attemptID, "accepted"))
+                val fifth = submitted.last()
+                assertEquals("five", fifth.batch.text)
+                assertFalse(fifth.batch.invocationID == third.batch.invocationID)
+                chat.expireDraft(third.batch.invocationID)
+                assertTrue(chat.canDeliver(fifth))
+                assertFalse(chat.handleDraftResult(fifth.attemptID, "path"))
+                val sixth = submitted.last()
+                assertEquals(fifth.batch.invocationID, sixth.batch.invocationID)
+                assertFalse(chat.handleDraftResult(sixth.attemptID, "accepted"))
+                assertEquals(listOf("one", "three", "five", "six"), submitted.map { it.batch.text })
+                assertEquals(0, chat.queuedCount())
+            } finally {
+                chat.setTargetProvider(null)
+                chat.setActivator(null)
+                chat.setDispatcher(null)
+                chat.discardPending()
             }
         }
     }
@@ -134,8 +666,22 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertTrue(shown(child, editor))
                     displayed = target.copy(sessionID = "ses_other")
                     assertFalse(shown(child, editor))
-                    displayed = target
+                    val hidden = listOf(markdown.toNioPath())
+                    displayed =
+                        target.copy(connection = connection.copy(sandboxShadowedRoots = hidden))
+                    assertFalse(shown(group, editor))
+                    assertFalse(shown(explain, editor))
+                    assertTrue(shown(addSelection, editor))
                     editor.selectionModel.removeSelection()
+                    val chat = OpenCodeChatInputService.getInstance(project)
+                    chat.setTargetProvider { draftTarget.copy(sandboxShadowedRoots = hidden) }
+                    try {
+                        assertFalse(shown(addFile, editor))
+                        assertFalse(shown(group, editor))
+                    } finally {
+                        chat.setTargetProvider(null)
+                    }
+                    displayed = target
                     assertTrue(shown(group, editor))
                     val vcsEvent = event(group, editor, markdown, "Vcs.Log.ContextMenu")
                     group.update(vcsEvent)

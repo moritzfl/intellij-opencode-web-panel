@@ -14,7 +14,13 @@ import com.intellij.ui.ComboboxSpeedSearch
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.Align
+import com.intellij.ui.dsl.builder.AlignX
+import com.intellij.ui.dsl.builder.AlignY
+import com.intellij.ui.dsl.builder.MAX_LINE_LENGTH_WORD_WRAP
+import com.intellij.ui.dsl.builder.RowLayout
 import com.intellij.ui.dsl.builder.panel
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
@@ -100,6 +106,7 @@ internal class OpenCodeRunCustomCommandAction(
     private val preferred: ApprovedCustomCommand? = null,
     private val menuTarget: OpenCodePromptTargetSnapshot? = null,
     private val initialArguments: String = "",
+    private val file: OpenCodeProjectFile? = null,
 ) :
     DumbAwareAction(
         preferred?.let { "/${it.approval.name}…" } ?: "Run OpenCode Custom Command…",
@@ -172,7 +179,12 @@ internal class OpenCodeRunCustomCommandAction(
                 if (
                     target != project.commandTarget() ||
                         !service.sendCustomCommand(
-                            OpenCodeCustomCommandRequest(selected, dialog.arguments(), target),
+                            OpenCodeCustomCommandRequest(
+                                selected,
+                                dialog.arguments(),
+                                target,
+                                file,
+                            ),
                         )
                 ) {
                     unavailable()
@@ -190,16 +202,14 @@ internal class OpenCodeRunCustomCommandDialog(
     initialArguments: String = "",
 ) : DialogWrapper(project, true) {
     private val commandCombo =
-        ComboBox(
-                commands
-                    .map {
-                        "/${it.approval.name} · ${it.origin} · ${it.approval.fingerprint.take(12)}…"
-                    }
-                    .toTypedArray(),
-            )
-            .apply { ComboboxSpeedSearch.installOn(this) }
+        ComboBox(commands.map { "/${it.approval.name}" }.toTypedArray()).apply {
+            accessibleContext.accessibleName = "OpenCode command"
+            prototypeDisplayValue = "/review-current-changes"
+            ComboboxSpeedSearch.installOn(this)
+        }
     private val argumentsField =
-        JBTextArea(5, 48).apply {
+        // Leave room for multiline arguments even when a newly selected name wraps to five lines.
+        JBTextArea(8, 48).apply {
             accessibleContext.accessibleName = "Arguments"
             lineWrap = true
             wrapStyleWord = true
@@ -223,15 +233,40 @@ internal class OpenCodeRunCustomCommandDialog(
     fun arguments(): String = argumentsField.text
 
     override fun createCenterPanel(): JComponent = panel {
-        row("Command:") {
-            if (commands.size == 1) label(commandCombo.getItemAt(0))
-            else cell(commandCombo).resizableColumn().align(Align.FILL)
+        if (commands.size > 1) {
+            row("Command:") { cell(commandCombo).resizableColumn().align(AlignX.FILL) }
         }
-        row("Arguments:") { cell(JBScrollPane(argumentsField)).resizableColumn().align(Align.FILL) }
+        // The chooser can clip the end of a nested name. Show the complete selection before Run.
+        fun revision() =
+            selected()
+                ?.let {
+                    "/${it.approval.name} · ${it.origin} · ${it.approval.fingerprint.take(12)}…"
+                }
+                .orEmpty()
+        val summary =
+            JBTextArea(revision()).apply {
+                accessibleContext.accessibleName = "Approved command"
+                isEditable = false
+                isOpaque = false
+                border = JBUI.Borders.empty()
+                font = JBFont.label()
+                lineWrap = true
+                wrapStyleWord = true
+            }
+        commandCombo.addActionListener { summary.text = revision() }
+        row(if (commands.size > 1) "Revision:" else "Command:") {
+            cell(summary).resizableColumn().align(AlignX.FILL)
+        }
+        row {
+                label("Arguments:").align(AlignY.TOP).component.labelFor = argumentsField
+                cell(JBScrollPane(argumentsField)).resizableColumn().align(Align.FILL)
+            }
+            .layout(RowLayout.LABEL_ALIGNED)
             .resizableRow()
         row {
             comment(
                 "OpenCode runs the registered command in the current conversation. Shell blocks can use these arguments and run without a separate permission prompt.",
+                MAX_LINE_LENGTH_WORD_WRAP,
             )
         }
     }

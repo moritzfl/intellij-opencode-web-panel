@@ -1,5 +1,5 @@
 // Real Rune controls for duplicate basenames, filtered rows, and narrow Changes.
-async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName = true }) => {
+async (page, { origin, workspace, authorization, snippets, buttonPoint, fileNestedSpecialName = true }) => {
   const assert = (ok, message) => { if (!ok) throw new Error(message); };
   const createContext = () => page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, serviceWorkers: 'block', locale: 'en-US',
@@ -90,7 +90,10 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     await check([nested]);
     await load(1400);
     await openSwitcher('open file');
-    await click(['/sw-command:file.browse', '/palette-row-command:file.browse']);
+    // Filtering the switcher moves this result while the canvas is still animating.
+    const browse = await button(['/sw-command:file.browse', '/palette-row-command:file.browse']);
+    const point = await buttonPoint(tab, await browse.evaluate(row => row._a11yPath));
+    await tab.mouse.click(point.x, point.y);
     await tab.locator('#files-tree-rows').waitFor();
     await tab.keyboard.type('CHANGELOG');
     await click('/#!ff:src%2Fnested%2FCHANGELOG.md');
@@ -127,9 +130,10 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
 
     const changes = async (diffs, route) => {
       await load(530, diffs, route);
+      await button('/narrow-view-review:changes');
+      await button('/narrow-view-session', true);
       await tab.evaluate(snippets.runeCommands.ToggleReviewPanel);
-      const changes = await button('/narrow-view-review:changes');
-      if (await changes.getAttribute('aria-selected') !== 'true') await changes.click({ force: true });
+      await button('/narrow-view-review:changes', true);
     };
     await changes(true);
     const expected = [];

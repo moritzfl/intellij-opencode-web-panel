@@ -21,6 +21,7 @@ internal fun buildOpenCodeExplainSelectionContext(
     startLine: Int,
     endLine: Int,
     fileExtension: String?,
+    source: OpenCodeProjectFile? = null,
 ): OpenCodeExplanation<OpenCodeExplainSelectionContextError> {
     val selection =
         selectedText?.takeIf { it.isNotBlank() }
@@ -78,7 +79,7 @@ internal fun buildOpenCodeExplainSelectionContext(
             OpenCodeExplainSelectionContextError.PROMPT_TOO_LARGE,
         )
     }
-    return OpenCodeExplanation.Ready(prompt)
+    return OpenCodeExplanation.Ready(prompt, source)
 }
 
 internal fun openCodeFenceLanguage(extension: String?): String =

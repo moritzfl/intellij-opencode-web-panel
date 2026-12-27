@@ -1,5 +1,8 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -9,6 +12,150 @@ import org.junit.Test
 class OpenCodePageLifecycleTest {
     private var now = 1L
     private val page = OpenCodePageLifecycle { now }
+
+    @Test
+    fun onlyBareRuneSessionNormalizationPreservesPromptTargets() {
+        val origin = "http://ocwp-test.localhost:4096"
+        val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+                browserUrl = origin,
+                locationDirectory = "/my project",
+            )
+        val original = "$origin/?session=ses_first&directory=%2Fmy+project"
+        fun change(url: String, server: OpenCodeServerConnection? = connection) {
+            page.addressChanged(OpenCodeServerProtocol.promptRoute(server, url))
+        }
+        page.documentStarted()
+        change(original)
+        val initial = page.promptRevision
+        change("$origin/?directory=/my%20project&session=ses_first")
+        assertEquals(initial, page.promptRevision)
+        assertTrue(page.browserRevision > initial)
+        page.invalidatePromptTarget()
+        val moved = page.promptRevision
+        assertTrue(moved > initial)
+        change(original)
+        assertEquals(moved, page.promptRevision)
+
+        for (different in
+            listOf(
+                "$origin/?directory=/my+project&session=ses_other",
+                "$origin/?directory=/other&session=ses_first",
+                "$origin/?directory=/my+project",
+                "$origin/?session=ses_first",
+                "$original&settings=",
+                "$original&view=review",
+                "$original&session=ses_first",
+                "$original&directory=/my+project",
+                "$original#view",
+                "$original%",
+                original.replace(origin, connection.url),
+            )) {
+            val before = page.promptRevision
+            change(different)
+            assertTrue(different, page.promptRevision > before)
+            change(original)
+            assertTrue("Returning must not revive a capture", page.promptRevision > before)
+        }
+        for (other in listOf(null, connection.copy(version = "2.5.1"))) {
+            val before = page.promptRevision
+            change(original, other)
+            assertTrue(page.promptRevision > before)
+            change(original)
+        }
+        val beforeReload = page.promptRevision
+        page.documentStarted()
+        assertTrue(page.promptRevision > beforeReload)
+        change(original)
+        val beforeStop = page.promptRevision
+        page.reset()
+        assertTrue(page.promptRevision > beforeStop)
+    }
+
+    @Test
+    fun lateRuneStartupReplacementKeepsOnlyTheSameProjectDraftInThisDocument() {
+        val origin = "http://ocwp-test.localhost:4096"
+        val connection =
+            OpenCodeServerConnection(
+                origin,
+                "",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+                locationDirectory = "/my project",
+            )
+        fun change(query: String) {
+            page.addressChanged(
+                OpenCodeServerProtocol.promptRoute(connection, "$origin/$query"),
+            )
+        }
+        page.documentStarted()
+        change("?directory=%2Fmy+project")
+        page.visible()
+        val initial = page.promptRevision
+        val browser = page.browserRevision
+        val draft = "?directory=/my%20project"
+        change(draft)
+        assertEquals(initial, page.promptRevision)
+        assertTrue(page.browserRevision > browser)
+        for (different in
+            listOf(
+                "",
+                "?directory=/other",
+                "$draft&settings=1",
+                "$draft&view=files",
+                "$draft&directory=/my%20project",
+                "$draft&session=ses_other",
+                "$draft#fragment",
+            )) {
+            val before = page.promptRevision
+            change(different)
+            assertTrue(different, page.promptRevision > before)
+            change(draft)
+            assertTrue(page.promptRevision > before)
+        }
+        val beforeReload = page.promptRevision
+        page.documentStarted()
+        change(draft)
+        assertTrue(page.promptRevision > beforeReload)
+    }
+
+    @Test
+    fun duplicateSolidCallbacksCountAsOneHomeToDraftTransition() {
+        val origin = "http://127.0.0.1:4096"
+        val server =
+            OpenCodeServerConnection(origin, "", "1.18.0", OpenCodeWireProtocol.V1_18, 1, 0)
+        fun change(path: String) {
+            page.addressChanged(OpenCodeServerProtocol.promptRoute(server, "$origin/$path"))
+        }
+        page.documentStarted()
+        change("")
+        val home = page.promptRevision
+        val browser = page.browserRevision
+        change("")
+        val draft = "new-session?draftId=one"
+        change(draft)
+        change(draft)
+        assertEquals(home + 1, page.promptRevision)
+        assertEquals(browser + 3, page.browserRevision)
+        for (away in listOf("", "new-session?draftId=two", "$draft&view=files", "$draft#view")) {
+            val before = page.promptRevision
+            change(away)
+            change(draft)
+            assertEquals(before + 2, page.promptRevision)
+        }
+        val before = page.promptRevision
+        page.documentStarted()
+        change(draft)
+        assertTrue(page.promptRevision > before)
+    }
 
     @Test
     fun browserMustSubscribeBeforeItCanReceiveExternalReplies() {

@@ -83,7 +83,11 @@ You can assign shortcuts to these additional OpenCode 2 actions under **Settings
 - **Commands and projects:** Command Palette, Choose MCP Servers, Select Project.
 - **New sessions:** Select Worktree, Cycle New Session Location, Choose Branch. Available choices depend on the project and the selected location.
 
-These actions use the commands available in the running OpenCode 2 web app and are disabled on OpenCode 1.x. On Rune, IDE shortcuts that send OpenCode commands pause after you open OpenCode’s own Settings. Close Settings and choose **Reload OpenCode Page** to use the current key bindings. Location shortcuts require a new conversation with the Git location controls visible.
+These actions use the commands available in the running OpenCode 2 web app and are disabled on OpenCode 1.x. Location shortcuts require a new conversation with the Git location controls visible.
+
+On OpenCode 2.6+, **Toggle Review Panel** switches between **Session** and **Changes** in narrow panels. In wide panels it toggles the side panel. Use **Focus Chat Input** to return to the draft.
+
+After you open OpenCode’s own Settings on 2.6+, IDE shortcuts that send OpenCode commands pause. Close Settings and choose **Reload OpenCode Page** to load the current key bindings. Avoid assigning OpenCode commands to Paste or a printable key without a standard physical key code. The panel skips these bindings to protect the draft.
 
 ### OpenCode in the editor
 
@@ -131,7 +135,9 @@ Open <kbd>Settings/Preferences</kbd> > <kbd>Tools</kbd> > <kbd>OpenCode Web Pane
 1. Search the IDE settings for **MCP Server**, enable it and apply the change. In **OpenCode Web Panel → Server → IntelliJ MCP**, choose **Refresh status**.
 2. For host projects, use **Copy endpoint**. OpenCode 2.x requires Streamable HTTP (`/stream`, IDE build 261+). OpenCode 1.18–1.19 also supports `/sse` on older IDEs. The copy link for SSE appears only after the executable check finds a supported 1.x CLI.
 3. If an entry already exists, check its URL and whether it is enabled. To add a new [OpenCode 2.x MCP server](https://opencode.ai/docs/mcp-servers/) for all host projects, replace `<endpoint>` in `opencode mcp add idea --global --url <endpoint>` with the copied URL. Omit `--global` to configure only the current project.
-4. Run `opencode mcp list` in the project to check the connection. The settings page compares the running IDE endpoint with literal URLs in `opencode.json` and `opencode.jsonc` in the global config directory. OpenCode 1.x also reads `config.json`. Project settings can override these entries.
+4. Run `opencode mcp list` in the project to check the connection. The settings page compares the running IDE endpoint with literal URLs in the global `opencode.json` and `opencode.jsonc` files. Project settings can override these entries.
+
+The default directory is `$XDG_CONFIG_HOME/opencode` (usually `~/.config/opencode`). If you set `OPENCODE_CONFIG_DIR`, make sure the IDE inherits it. OpenCode 2.x uses that directory instead. OpenCode 1.x reads `config.json` and the usual files in the default directory first, then applies `opencode.json` and `opencode.jsonc` from the custom directory.
 
 The optional **LLM Subscription Usage** plugin can keep existing URLs in sync when the port changes. For Docker Sandboxes, configure IntelliJ MCP access under **This Project**.
 
@@ -185,7 +191,7 @@ By default, approved commands appear in every applicable IDE menu. To restrict a
 {"contexts":["vcs-history"]}
 ```
 
-Available contexts: `tools`, `editor`, `editor-markdown`, `vcs-history`, or `"*"` for all. `{"hidden":true}` hides IDE shortcuts. These settings leave native OpenCode commands available.
+Available contexts: `tools`, `editor`, `editor-markdown`, `vcs-history`, or `"*"` for all. `{"hidden":true}` hides IDE shortcuts. An unreadable or invalid file, including an unknown setting or duplicate entry, also hides them. These settings leave native OpenCode commands available.
 
 #### Docker Sandbox
 

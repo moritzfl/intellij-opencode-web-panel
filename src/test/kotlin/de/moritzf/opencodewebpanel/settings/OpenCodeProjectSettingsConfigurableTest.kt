@@ -21,6 +21,7 @@ import com.intellij.testFramework.replaceService
 import com.intellij.ui.UiInterceptors
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.table.TableView
+import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
@@ -226,6 +227,84 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertEquals(text + "next line\nfinal line", dialog.arguments())
             } finally {
                 dialog.disposeIfNeeded()
+            }
+        }
+    }
+
+    @Test
+    fun longCommandNamesDoNotWidenTheRunDialog() {
+        SwingUtilities.invokeAndWait {
+            fun command(name: String) =
+                ApprovedCustomCommand(
+                    OpenCodeCustomCommandApproval("b".repeat(64), name, "a".repeat(64)),
+                    "tools",
+                    OpenCodeCommandOrigin(Path.of("$name.md"), false),
+                )
+            val short = command("review")
+            val long = command("W".repeat(OpenCodeCustomCommandSource.MAX_NAME_CHARS))
+            fun width(vararg commands: ApprovedCustomCommand): Int {
+                val dialog = OpenCodeRunCustomCommandDialog(project, commands.toList())
+                try {
+                    val panel =
+                        SwingUtilities.getAncestorOfClass(
+                            com.intellij.openapi.ui.DialogPanel::class.java,
+                            dialog.preferredFocusedComponent,
+                        )
+                    check(panel is JComponent)
+                    val initial = panel.preferredSize
+                    val width = initial.width
+                    panel.size = initial
+                    layoutTree(panel)
+                    val chooser = dialog.preferredFocusedComponent as? javax.swing.JComboBox<*>
+                    if (chooser != null) {
+                        assertEquals("OpenCode command", chooser.accessibleContext.accessibleName)
+                        chooser.selectedIndex = commands.lastIndex
+                    }
+                    val command = commands.last()
+                    assertEquals(command, dialog.selected())
+                    val inputs = UIUtil.findComponentsOfType(panel, JTextArea::class.java)
+                    val revision = inputs.single {
+                        it.accessibleContext.accessibleName == "Approved command"
+                    }
+                    val arguments = inputs.single {
+                        it.accessibleContext.accessibleName == "Arguments"
+                    }
+                    assertFalse(revision.isEditable)
+                    assertTrue(revision.lineWrap)
+                    assertTrue(
+                        revision.text.contains(
+                            "/${command.approval.name} · ${command.origin} · ${command.approval.fingerprint.take(12)}",
+                        ),
+                    )
+                    for (size in listOf(width, com.intellij.util.ui.JBUI.scale(470))) {
+                        repeat(3) {
+                            panel.setSize(size, initial.height)
+                            layoutTree(panel)
+                        }
+                        val last = checkNotNull(revision.modelToView2D(revision.document.length))
+                        assertTrue(
+                            "Clipped command at $size: $last in ${revision.bounds}",
+                            last.maxY <= revision.height,
+                        )
+                        assertTrue(revision.width > 0 && revision.x + revision.width <= size)
+                        val viewport = arguments.parent as javax.swing.JViewport
+                        assertTrue(
+                            "No space for arguments: ${viewport.bounds}",
+                            viewport.height >= 2 * arguments.getFontMetrics(arguments.font).height,
+                        )
+                    }
+                    return width
+                } finally {
+                    dialog.disposeIfNeeded()
+                }
+            }
+            val standard = width(short)
+            assertTrue("Unexpected dialog width: $standard", standard > 0)
+            for (size in listOf(width(long), width(short, long))) {
+                assertTrue(
+                    "Long command widened the dialog from $standard to $size",
+                    size <= standard,
+                )
             }
         }
     }

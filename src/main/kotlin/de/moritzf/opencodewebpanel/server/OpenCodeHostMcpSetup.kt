@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
 import java.net.URI
+import java.nio.file.Path
 
 internal data class OpenCodeMcpEndpoint(val scheme: String, val port: Int, val path: String)
 
@@ -53,13 +54,28 @@ internal object OpenCodeHostMcpSetup {
         val server = IntellijMcpServerStartup.currentStatus()
         if (server.state != IntellijMcpServerStartupState.ENABLED)
             return evaluate(server, emptyList())
-        return with(SbxOpencodeConfigOverlay) {
-            evaluate(
-                server,
-                readHostConfigFiles(hostConfigPath(), hostConfigJsoncPath()),
-                readHostConfigFiles(hostLegacyConfigPath()),
+        return load(
+            server,
+            SbxOpencodeConfigOverlay.hostConfigDir(),
+            OpenCodeHostPaths.globalConfigDir(),
+        )
+    }
+
+    internal fun load(
+        server: IntellijMcpServerStartupStatus,
+        xdg: Path,
+        global: Path,
+    ): OpenCodeHostMcpSetupStatus {
+        fun documents(root: Path) =
+            SbxOpencodeConfigOverlay.readHostConfigFiles(
+                root.resolve("opencode.json"),
+                root.resolve("opencode.jsonc"),
             )
-        }
+        // OPENCODE_CONFIG_DIR replaces XDG on 2.x. On 1.x it adds a final layer after
+        // config.json and the usual XDG documents; it never supplies its own config.json.
+        val legacy = SbxOpencodeConfigOverlay.readHostConfigFiles(xdg.resolve("config.json"))
+        val prefix = if (global == xdg) legacy else legacy + documents(xdg)
+        return evaluate(server, documents(global), prefix)
     }
 
     fun evaluate(

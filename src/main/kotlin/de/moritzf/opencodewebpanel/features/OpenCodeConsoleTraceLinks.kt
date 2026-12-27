@@ -211,7 +211,16 @@ internal fun Document.openCodeTraceAt(headerEnd: Int): String? {
     val start = getLineStartOffset(header)
     var end = getLineEndOffset(header + 1)
     for (line in header + 2 until lineCount) {
-        val text = boundedLine(line) ?: return null
+        val text = boundedLine(line)
+        if (text == null) {
+            // An unrelated large payload after a trace ends it. Never send a truncated frame
+            // or cause, and never materialize an unbounded line on the event thread.
+            val offset = getLineStartOffset(line)
+            val prefix =
+                charsSequence.subSequence(offset, offset + MAX_STACK_TRACE_LINE_CHARS).trimStart()
+            if (prefix.isEmpty() || TRACE_PREFIX.containsMatchIn(prefix)) return null
+            break
+        }
         if (!isOpenCodeTraceContinuation(text)) {
             if (text.trimStart().startsWith("at ") && text.contains('(')) return null
             break
@@ -221,6 +230,8 @@ internal fun Document.openCodeTraceAt(headerEnd: Int): String? {
     }
     return getText(TextRange(start, end))
 }
+
+private val TRACE_PREFIX = Regex("""^(?:at\s|Caused by:|Suppressed:|\.\.\.\s)""")
 
 internal class OpenCodeTraceLink : EditorCustomElementRenderer {
     var hovered = false

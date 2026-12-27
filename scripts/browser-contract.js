@@ -30,6 +30,7 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
     const checkDraft = async (context, entry, expected) => {
       const draft = await context.newPage();
       const script = usesProjectIds ? snippets.sharedSeed : snippets.sharedLegacySeed;
+      await draft.addInitScript({ content: snippets.solidClipboard.draftActivity });
       await draft.addInitScript({ content: script.replaceAll('contractProjectID', location.project.id) });
       const posts = [];
       // Capture the real composer's choice without creating a session or running a model.
@@ -72,6 +73,14 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
       await draft.waitForFunction(() => JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))
         .some(t => t.draftID === new URLSearchParams(location.search).get('draftId')));
       if (entry !== 'other') await ready();
+      await draft.waitForFunction(() => performance.now() - window.__ocwpDraftActivity.changed >= 350);
+      await draft.evaluate(snippets.solidClipboard.draftProject.replaceAll('FIXTURE_URL', draft.url())
+        .replaceAll('contractProjectID', location.project.id)
+        .replace('const startedAt = 0;', 'const startedAt = Date.now();'));
+      const owner = await draft.evaluate(() => window.__draftResult);
+      assert(owner === (entry === 'other' ? 'foreign' : 'accepted'), `${entry}: shared draft owner: ${owner}`);
+      assert((await editor.innerText()).includes('from IDE') === (entry !== 'other'),
+        `${entry}: context reached the wrong project`);
       await editor.pressSequentially('Draft contract');
       const create = draft.waitForRequest(req => req.method() === 'POST' && req.url() === `${origin}/api/session`,
         { timeout: 8000 }).catch(() => null);

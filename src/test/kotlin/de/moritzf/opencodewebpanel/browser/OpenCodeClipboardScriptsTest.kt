@@ -14,6 +14,59 @@ class OpenCodeClipboardScriptsTest {
     private val clipboard = OpenCodeSolidFrontend.clipboard
 
     @Test
+    fun draftActionsRequireAnAcknowledgementChannelAndStayWithinTheirClient() {
+        fun build(
+            frontend: OpenCodeFrontend,
+            enabled: Boolean = true,
+            callback: String? = "window.result = [attemptId, result]",
+            directory: String? = null,
+            home: Boolean = false,
+            validForMillis: Int = 3_000,
+        ) =
+            frontend.clipboard.buildAddToDraftScript(
+                "file:src/A'B.kt",
+                "batch",
+                "attempt",
+                callback,
+                "http://example.test/new-session?draftId=one",
+                enabled,
+                startedAtMillis = 1,
+                validForMillis = validForMillis,
+                draftDirectory = directory,
+                invocationId = "action",
+                openFromHome = home,
+            )
+        for (frontend in listOf(OpenCodeRuneFrontend, OpenCodeSolidFrontend)) {
+            assertNull(frontend.clipboard.buildDraftActivityScript(enabled = false))
+            assertNull(build(frontend, enabled = false))
+            assertNull(build(frontend, callback = null))
+            assertNull(build(frontend, validForMillis = 0))
+            val script = build(frontend)!!
+            assertTrue(script.contains("file:src/A\\'B.kt"))
+            assertTrue(script.contains("location.href !== route"))
+            assertFalse(script.contains("KeyboardEvent"))
+            assertFalse(script.contains("localStorage"))
+        }
+        val rune = build(OpenCodeRuneFrontend, directory = "/project")!!
+        assertTrue(rune.contains("mention-file:"))
+        assertFalse(rune.contains("new DragEvent"))
+        assertTrue(rune.contains("opencode.window."))
+        assertTrue(rune.contains("sessionStorage.getItem"))
+        assertFalse(rune.contains("setItem("))
+        assertFalse(rune.contains("opencode.window.browser.dat:tabs"))
+        val solid = build(OpenCodeSolidFrontend, directory = "/project")!!
+        assertTrue(solid.contains("opencode.window.browser.dat:tabs"))
+        assertTrue(solid.contains("new DragEvent"))
+        assertFalse(solid.contains("data-rune"))
+        assertNull(build(OpenCodeRuneFrontend, home = true))
+        assertNull(build(OpenCodeSolidFrontend, enabled = false, home = true))
+        val home = build(OpenCodeSolidFrontend, home = true)!!
+        assertTrue(home.contains("home-new-session"))
+        assertFalse(home.contains("file:src/"))
+        assertFalse(home.contains("new ClipboardEvent"))
+    }
+
+    @Test
     fun composersUseOnlyTheirOwnClientAndDoNotDependOnTranslatedLabels() {
         fun script(frontend: OpenCodeFrontend) =
             frontend.clipboard.buildDispatchDroppedFilesScript(emptyList(), listOf("example"))!!
