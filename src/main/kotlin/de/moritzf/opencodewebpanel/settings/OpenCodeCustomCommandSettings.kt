@@ -335,7 +335,13 @@ internal class OpenCodeCustomCommandSettings(
                                 if (previous in items) selectedItem = previous
                             }
                     }
-                    render(warning ?: if (stale) "A command changed. Review it again." else null)
+                    render(
+                        when {
+                            warning != null || !stale -> warning
+                            listed == null -> "Review pending approvals again."
+                            else -> "A command changed. Review it again."
+                        },
+                    )
                 },
                 ModalityState.any(),
             )
@@ -452,7 +458,11 @@ internal class OpenCodeCustomCommandSettings(
                     try {
                         if (selectedName != name || currentFolder() != target) return@invokeLater
                         if (!TrustedProjects.isProjectTrusted(project)) return@invokeLater reset()
-                        if (source == null || source.preview() != preview) {
+                        if (source == null) {
+                            reload("Could not verify the command. Review it again.")
+                            return@invokeLater
+                        }
+                        if (source.preview() != preview) {
                             reload("The command changed. Review the refreshed revision.")
                             return@invokeLater
                         }
@@ -541,7 +551,7 @@ internal class OpenCodeCustomCommandSettings(
             // discard pending revocations or unrelated reviews for this same working directory.
             if (target == currentFolder()) reload() else reset()
             throw ConfigurationException(
-                "The project or commands changed. Review the commands again.",
+                "Could not verify the project and command revisions. Refresh the list and review the commands again.",
             )
         }
         return {

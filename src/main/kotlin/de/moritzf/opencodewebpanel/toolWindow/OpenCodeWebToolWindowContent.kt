@@ -33,6 +33,7 @@ import de.moritzf.opencodewebpanel.browser.shared.DRAFT_ACK_TIMEOUT_MILLIS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
@@ -43,7 +44,6 @@ import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusTracker
 import de.moritzf.opencodewebpanel.features.OpenCodeCefFileDialogHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandRequest
-import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDiffNavigation
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
@@ -1647,6 +1647,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     return@invokeLater
                 }
                 customCommandInFlight = false
+                // A definition can disappear between confirmation and dispatch, before OpenCode
+                // broadcasts its next registry update. Refresh shortcuts only, never the command.
+                if (
+                    (result == OpenCodeCustomCommandSendResult.Failure.NOT_DISCOVERED ||
+                        result == OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED ||
+                        result == OpenCodeCustomCommandSendResult.Failure.COMMAND_CHECK_FAILED) &&
+                        serverManager.getConnection() == connection
+                )
+                    refreshCommandMenus()
                 when (result) {
                     OpenCodeCustomCommandSendResult.Sent ->
                         notify(
@@ -1655,7 +1664,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         )
                     OpenCodeCustomCommandSendResult.Failure.NOT_DISCOVERED ->
                         notify(
-                            "OpenCode does not currently expose /${request.commandName} for this exact Location. Let OpenCode finish reloading its configuration, then try again. Nothing was sent.",
+                            "OpenCode hasn’t loaded /${request.commandName} for this project. Wait for the command list to refresh and try again. Nothing was sent.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED ->
                         notify(
@@ -1674,8 +1683,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             "Review the command and its arguments, then try again. Nothing was sent.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER ->
+                        notify("Custom commands require OpenCode 2.x. Nothing was sent.")
+                    OpenCodeCustomCommandSendResult.Failure.COMMAND_CHECK_FAILED ->
                         notify(
-                            "OpenCode could not confirm the command registry for this Location. Nothing was sent.",
+                            "Could not verify commands for this project. Check the OpenCode connection and try again. Nothing was sent.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED ->
                         notify(

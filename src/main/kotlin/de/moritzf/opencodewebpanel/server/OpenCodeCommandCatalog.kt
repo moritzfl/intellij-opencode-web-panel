@@ -24,6 +24,7 @@ internal class OpenCodeCommandCatalog(
     private data class Snapshot(
         val key: OpenCodeCommandSources.Key,
         val previews: Map<String, OpenCodeCustomCommandPreview>,
+        val incomplete: Boolean,
         val refreshed: Long = System.nanoTime(),
     )
 
@@ -88,7 +89,12 @@ internal class OpenCodeCommandCatalog(
         if (!valid()) return null
         synchronized(this) {
             if (ticket <= invalidated || alarm.isDisposed) return null
-            if (ticket == revision) snapshot = Snapshot(sources.key, result.orEmpty())
+            if (ticket == revision) {
+                val incomplete = result == null || (only != null && result.size < only.size)
+                snapshot = Snapshot(sources.key, result.orEmpty(), incomplete)
+                // A failed Settings or confirmation read also hides stale shortcuts.
+                if (incomplete) warm()
+            }
         }
         return result
     }
@@ -131,14 +137,15 @@ internal class OpenCodeCommandCatalog(
         alarm.addRequest(
             {
                 val before = synchronized(this) { invalidated }
-                var incomplete = false
                 try {
-                    incomplete = !refreshApproved()
+                    refreshApproved()
                 } finally {
                     synchronized(this) {
                         warming = false
+                        // A newer confirmation can finish while this worker is still reading.
+                        // Only the latest snapshot determines whether another read is needed.
                         if (before != invalidated) schedule(0)
-                        else if (incomplete) schedule(attempt + 1)
+                        else if (snapshot?.incomplete == true) schedule(attempt + 1)
                     }
                 }
             },
@@ -146,18 +153,18 @@ internal class OpenCodeCommandCatalog(
         )
     }
 
-    private fun refreshApproved(): Boolean {
-        val sources = current() ?: return true
-        if (sources.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) return true
+    private fun refreshApproved() {
+        val sources = current() ?: return
+        if (sources.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) return
         val location =
-            OpenCodeCustomCommandSource.locationKey(sources.directory.toString()) ?: return true
+            OpenCodeCustomCommandSource.locationKey(sources.directory.toString()) ?: return
         val names =
             OpenCodeCustomCommandApprovalStore.getInstance().approvedAt(location).mapTo(
                 mutableSetOf(),
             ) {
                 it.name
             }
-        return names.isEmpty() || refresh(sources, names)?.size == names.size
+        if (names.isNotEmpty()) refresh(sources, names)
     }
 
     private companion object {

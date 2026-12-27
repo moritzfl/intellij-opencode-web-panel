@@ -8,10 +8,10 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
-import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTarget
 import java.net.InetSocketAddress
@@ -46,7 +46,7 @@ class OpenCodeSessionCommandTest {
                     sendReview(target, text, approval, store, shellConfirmed = true) { true },
                 )
                 assertEquals(
-                    OpenCodeSessionCommandResult.Failure.INVALID_REQUEST,
+                    OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST,
                     OpenCodeSessionCommand.send(
                         target.sources(),
                         target.sessionID,
@@ -83,7 +83,7 @@ class OpenCodeSessionCommandTest {
         assertEquals(OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST, run(false))
         assertEquals(1, requests.count { it.method == "POST" })
         assertEquals(
-            OpenCodeSessionCommandResult.Failure.INVALID_REQUEST,
+            OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST,
             OpenCodeSessionCommand.send(
                 target.sources(),
                 target.sessionID,
@@ -226,7 +226,7 @@ class OpenCodeSessionCommandTest {
     fun exactLocationCommandRegistryIsRequiredBeforePost() = withServer { connection, requests ->
         val target = target(connection)
         assertEquals(
-            OpenCodeSessionCommandResult.Sent,
+            OpenCodeCustomCommandSendResult.Sent,
             OpenCodeSessionCommand.send(
                 target.sources(),
                 target.sessionID,
@@ -268,7 +268,7 @@ class OpenCodeSessionCommandTest {
         withServer(commandLocationDirectory = "/workspace/other") { connection, requests ->
             val target = target(connection)
             assertEquals(
-                OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED,
+                OpenCodeCustomCommandSendResult.Failure.COMMAND_CHECK_FAILED,
                 OpenCodeSessionCommand.send(
                     target.sources(),
                     target.sessionID,
@@ -290,7 +290,7 @@ class OpenCodeSessionCommandTest {
         withServer(malformedCommandResponse = true) { connection, requests ->
             val target = target(connection)
             assertEquals(
-                OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED,
+                OpenCodeCustomCommandSendResult.Failure.COMMAND_CHECK_FAILED,
                 OpenCodeSessionCommand.send(
                     target.sources(),
                     target.sessionID,
@@ -533,14 +533,29 @@ class OpenCodeSessionCommandTest {
     }
 
     @Test
+    fun unsupportedServerIsReportedBeforeLookingUpCommands() = withServer { connection, requests ->
+        val target = target(connection.copy(wireProtocol = OpenCodeWireProtocol.V1_18))
+        val approval = approval(target)
+        val store = approved(approval)
+        assertEquals(
+            OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER,
+            sendReview(target, "HEAD", approval, store) { true },
+        )
+        assertEquals("UNSUPPORTED_SERVER", store.audit.single().outcome)
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
     fun duplicateNamesInRegistryAreAmbiguous() =
         withServer(commandNames = listOf("review", "review")) { connection, requests ->
             val target = target(connection)
             val approval = approval(target)
+            val store = approved(approval)
             assertEquals(
-                OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER,
-                sendReview(target, "HEAD", approval, approved(approval)) { true },
+                OpenCodeCustomCommandSendResult.Failure.COMMAND_CHECK_FAILED,
+                sendReview(target, "HEAD", approval, store) { true },
             )
+            assertEquals("COMMAND_CHECK_FAILED", store.audit.single().outcome)
             assertEquals(listOf("GET", "GET"), requests.map { it.method })
         }
 
@@ -604,7 +619,7 @@ class OpenCodeSessionCommandTest {
         withServer(sessionDirectory = { "/workspace/other" }) { connection, requests ->
             val target = target(connection)
             assertEquals(
-                OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED,
+                OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED,
                 OpenCodeSessionCommand.send(
                     target.sources(),
                     target.sessionID,
@@ -625,7 +640,7 @@ class OpenCodeSessionCommandTest {
     fun transportRejectsStaleCaptureWithoutGetOrPost() = withServer { connection, requests ->
         val target = target(connection)
         assertEquals(
-            OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED,
+            OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
             OpenCodeSessionCommand.send(
                 target.sources(),
                 target.sessionID,
@@ -647,7 +662,7 @@ class OpenCodeSessionCommandTest {
         val target = target(connection)
         var checks = 0
         assertEquals(
-            OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED,
+            OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
             OpenCodeSessionCommand.send(
                 target.sources(),
                 target.sessionID,
@@ -670,7 +685,7 @@ class OpenCodeSessionCommandTest {
         withServer(commandStatus = 409) { connection, requests ->
             val target = target(connection)
             assertEquals(
-                OpenCodeSessionCommandResult.Failure.PROMPT_NOT_CONFIRMED,
+                OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED,
                 OpenCodeSessionCommand.send(
                     target.sources(),
                     target.sessionID,

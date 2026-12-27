@@ -2,23 +2,9 @@ package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult.Failure
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
-
-internal sealed interface OpenCodeSessionCommandResult {
-    data object Sent : OpenCodeSessionCommandResult
-
-    enum class Failure : OpenCodeSessionCommandResult {
-        INVALID_REQUEST,
-        UNSUPPORTED_SERVER,
-        WORKSPACE_CHANGED,
-        SOURCE_CHANGED,
-        APPROVAL_REQUIRED,
-        SESSION_NOT_VERIFIED,
-        COMMAND_NOT_REGISTERED,
-        COMMAND_CHECK_FAILED,
-        PROMPT_NOT_CONFIRMED,
-    }
-}
 
 /**
  * Sends one command after verifying the captured session and OpenCode's exact-Location registry.
@@ -41,13 +27,13 @@ internal object OpenCodeSessionCommand {
         arguments: String,
         stillCurrent: () -> Boolean,
         isApproved: () -> Boolean,
-        verifySource: (OpenCodeCustomCommand) -> OpenCodeSessionCommandResult.Failure?,
+        verifySource: (OpenCodeCustomCommand) -> Failure?,
         shellConfirmed: Boolean = false,
         sameDirectory: (String, String) -> Boolean,
-    ): OpenCodeSessionCommandResult {
+    ): OpenCodeCustomCommandSendResult {
         val connection = sources.connection
         if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI) {
-            return OpenCodeSessionCommandResult.Failure.UNSUPPORTED_SERVER
+            return Failure.UNSUPPORTED_SERVER
         }
         if (
             !OpenCodeApiContract.isSessionId(sessionID) ||
@@ -55,12 +41,12 @@ internal object OpenCodeSessionCommand {
                 !OpenCodeCustomCommandSource.validName(commandName) ||
                 !validArguments(arguments)
         ) {
-            return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
+            return Failure.INVALID_REQUEST
         }
-        fun invalidated(): OpenCodeSessionCommandResult.Failure? =
+        fun invalidated(): Failure? =
             when {
-                !stillCurrent() -> OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
-                !isApproved() -> OpenCodeSessionCommandResult.Failure.APPROVAL_REQUIRED
+                !stillCurrent() -> Failure.WORKSPACE_CHANGED
+                !isApproved() -> Failure.APPROVAL_REQUIRED
                 else -> null
             }
         val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
@@ -82,22 +68,19 @@ internal object OpenCodeSessionCommand {
         invalidated()?.let {
             return it
         }
-        val projectID =
-            verifiedProject() ?: return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
+        val projectID = verifiedProject() ?: return Failure.SESSION_NOT_VERIFIED
         invalidated()?.let {
             return it
         }
         val registered =
-            OpenCodeCommandApi.registered(connection)
-                ?: return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
-        if (commandName !in registered)
-            return OpenCodeSessionCommandResult.Failure.COMMAND_NOT_REGISTERED
+            OpenCodeCommandApi.registered(connection) ?: return Failure.COMMAND_CHECK_FAILED
+        if (commandName !in registered) return Failure.NOT_DISCOVERED
         invalidated()?.let {
             return it
         }
         val readSource =
             sources.prepareRegistered(commandName, registered[commandName])
-                ?: return OpenCodeSessionCommandResult.Failure.COMMAND_CHECK_FAILED
+                ?: return Failure.COMMAND_CHECK_FAILED
         val body =
             JsonObject()
                 .apply {
@@ -111,17 +94,17 @@ internal object OpenCodeSessionCommand {
             return it
         }
         if (verifiedProject() != projectID) {
-            return OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED
+            return Failure.SESSION_NOT_VERIFIED
         }
         invalidated()?.let {
             return it
         }
-        val source = readSource() ?: return OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED
+        val source = readSource() ?: return Failure.SOURCE_CHANGED
         verifySource(source)?.let {
             return it
         }
         if (!shellConfirmed && source.shell.requiresConfirmation(arguments))
-            return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
+            return Failure.INVALID_REQUEST
         invalidated()?.let {
             return it
         }
@@ -134,9 +117,9 @@ internal object OpenCodeSessionCommand {
                 TIMEOUT_MILLIS,
             )
         return if (submitted is OpenCodeProtocolResult.Success) {
-            OpenCodeSessionCommandResult.Sent
+            OpenCodeCustomCommandSendResult.Sent
         } else {
-            OpenCodeSessionCommandResult.Failure.PROMPT_NOT_CONFIRMED
+            Failure.PROMPT_NOT_CONFIRMED
         }
     }
 }

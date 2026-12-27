@@ -46,6 +46,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
@@ -77,7 +78,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
-import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommandResult
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -2123,7 +2123,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(before, messages())
 
                     assertEquals(
-                        OpenCodeSessionCommandResult.Failure.SESSION_NOT_VERIFIED,
+                        OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED,
                         OpenCodeSessionCommand.send(
                             sources,
                             "ses_missing_command_fixture",
@@ -2141,7 +2141,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
 
                     var transportChecks = 0
                     assertEquals(
-                        OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED,
+                        OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED,
                         OpenCodeSessionCommand.send(
                             sources,
                             originalId,

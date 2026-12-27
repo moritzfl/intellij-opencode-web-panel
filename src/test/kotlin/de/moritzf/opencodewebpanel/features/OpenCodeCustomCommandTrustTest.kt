@@ -5,6 +5,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.configuration.preview
@@ -306,6 +307,22 @@ class OpenCodeCustomCommandTrustTest {
     }
 
     @Test
+    fun auditRetainsEachCommandOutcomeAndDiscardsUnknownValues() {
+        val store = OpenCodeCustomCommandApprovalStore()
+        val results =
+            listOf(OpenCodeCustomCommandSendResult.Sent) +
+                OpenCodeCustomCommandSendResult.Failure.entries
+        for (result in results) store.recordAudit(null, "a".repeat(64), "review", result)
+        val saved = store.state
+        saved.audit.add(saved.audit.first().copy().apply { outcome = "unknown" })
+        store.loadState(saved)
+        assertEquals(
+            listOf("SENT") + OpenCodeCustomCommandSendResult.Failure.entries.map { it.name },
+            store.audit.map { it.outcome },
+        )
+    }
+
+    @Test
     fun approvalPersistsOnlyHashAndChangedFingerprintRequiresNewApproval() {
         val store = OpenCodeCustomCommandApprovalStore()
         val approval = OpenCodeCustomCommandApproval("b".repeat(64), "review", "a".repeat(64))
@@ -331,7 +348,7 @@ class OpenCodeCustomCommandTrustTest {
                 approval,
                 approval.locationKey,
                 approval.name,
-                de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandAuditOutcome.SENT,
+                OpenCodeCustomCommandSendResult.Sent,
                 index.toLong() + 1,
             )
         }
@@ -344,8 +361,7 @@ class OpenCodeCustomCommandTrustTest {
             approval,
             "/private/project-with-token",
             "secret\ncommand",
-            de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandAuditOutcome
-                .PROMPT_NOT_CONFIRMED,
+            OpenCodeCustomCommandSendResult.Failure.PROMPT_NOT_CONFIRMED,
         )
         assertEquals(beforeInvalid, store.audit.size)
 

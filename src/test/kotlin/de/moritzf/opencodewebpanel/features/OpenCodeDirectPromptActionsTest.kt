@@ -3,6 +3,8 @@ package de.moritzf.opencodewebpanel.features
 import com.intellij.execution.impl.ConsoleViewImpl
 import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.notification.Notification
+import com.intellij.notification.Notifications
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
 import com.intellij.openapi.actionSystem.AnAction
@@ -1000,6 +1002,85 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             } finally {
                 service.setTargetProvider(null)
                 store.revoke(approval.locationKey, approval.name)
+            }
+        }
+    }
+
+    fun testFailedCommandLookupRecoversTheMenuWithoutRunningTheCommand() {
+        withProjectFiles { file ->
+            val source = file("Main.kt", "fun main() = Unit")
+            val root = source.parent.toNioPath()
+            val commands = Files.createDirectories(root.resolve(".opencode/commands"))
+            Files.writeString(commands.resolve("review.md"), "Review the selection")
+            val approval =
+                OpenCodeCustomCommandSource.read(root.toString(), "review")!!.approval(
+                    root.toString(),
+                )!!
+            val store = OpenCodeCustomCommandApprovalStore.getInstance()
+            store.approve(approval)
+            Disposer.register(testRootDisposable) {
+                store.revoke(approval.locationKey, approval.name)
+            }
+            val server = OpenCodeCommandTestServer(root)
+            Disposer.register(testRootDisposable) { server.close() }
+            val runtime = server.runtime(project)
+            project.replaceService(OpenCodeProjectRuntime::class.java, runtime, testRootDisposable)
+            val target = connectedConversation().copy(connection = server.connection)
+            val service = OpenCodeDirectPromptService.getInstance(project)
+            service.setTargetProvider { target }
+            val sent = mutableListOf<OpenCodeCustomCommandRequest>()
+            service.setCustomCommandHandler { sent.add(it) }
+            Disposer.register(testRootDisposable) { service.setCustomCommandHandler(null) }
+            val notices = mutableListOf<String>()
+            project.messageBus
+                .connect(testRootDisposable)
+                .subscribe(
+                    Notifications.TOPIC,
+                    object : Notifications {
+                        override fun notify(notification: Notification) {
+                            if (notification.title == "OpenCode custom command")
+                                notices += notification.content
+                        }
+                    },
+                )
+            val action = OpenCodeRunCustomCommandAction()
+            assertNotNull(runtime.commands.refresh(server.sources()))
+            withFileEditor(source) { editor ->
+                assertTrue(shown(action, editor))
+                server.requests.clear()
+                val reads = AtomicInteger()
+                server.beforeGet = { path ->
+                    server.unavailable = path == "/api/config" && reads.incrementAndGet() == 1
+                }
+                action.actionPerformed(event(action, editor, source))
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Command lookup warning",
+                    { notices.isNotEmpty() },
+                    5,
+                )
+                assertTrue(notices.single(), notices.single().contains("Could not load commands"))
+                assertTrue(store.isApproved(approval))
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Restored command menu",
+                    { shown(action, editor) },
+                    5,
+                )
+                assertEquals(
+                    listOf("/api/command", "/api/config", "/api/command", "/api/config"),
+                    server.requests.toList(),
+                )
+                assertEmpty(sent)
+
+                store.revoke(approval.locationKey, approval.name)
+                action.actionPerformed(event(action, editor, source))
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "Missing approval",
+                    { notices.size == 2 },
+                    5,
+                )
+                assertTrue(notices.last(), notices.last().contains("No approved commands"))
+                assertFalse(shown(action, editor))
+                assertEmpty(sent)
             }
         }
     }

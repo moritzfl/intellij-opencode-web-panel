@@ -127,6 +127,59 @@ class OpenCodeCommandCatalogTest {
     }
 
     @Test
+    fun aFailedConfirmationRecoversEvenWhenAnOlderMenuReadSucceedsLast() {
+        val root = temp.root.toPath().toRealPath()
+        root.command("Review")
+        val approval =
+            OpenCodeCustomCommandSource.read(root.toString(), "review")!!.approval(
+                root.toString(),
+            )!!
+        store.approve(approval)
+        OpenCodeCommandTestServer(root).use { server ->
+            val catalog = server.catalog()
+            val sources = server.sources()
+            assertNotNull(catalog.refresh(sources))
+            server.requests.clear()
+            val started = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val configs = AtomicInteger()
+            server.beforeGet = { path ->
+                if (path == "/api/config" && configs.incrementAndGet() == 1) {
+                    started.countDown()
+                    resume.await(5, TimeUnit.SECONDS)
+                }
+            }
+            catalog.warm()
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                server.unavailable = true
+                assertNull(catalog.refresh(sources, setOf("review")))
+                repeat(25) { assertTrue(catalog.forMenu(sources.key).isEmpty()) }
+            } finally {
+                server.unavailable = false
+                resume.countDown()
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "fresh command after the failed confirmation",
+                    { catalog.forMenu(sources.key)["review"]?.fingerprint == approval.fingerprint },
+                    5,
+                )
+            }
+            assertEquals(
+                listOf(
+                    "/api/command",
+                    "/api/config",
+                    "/api/command",
+                    "/api/command",
+                    "/api/config",
+                ),
+                server.requests.toList(),
+            )
+        }
+    }
+
+    @Test
     fun lateSettingsReadCannotRestoreAnEntryAfterANewerMenuRefreshOrDisposal() {
         val root = temp.root.toPath().toRealPath()
         root.command("Review")

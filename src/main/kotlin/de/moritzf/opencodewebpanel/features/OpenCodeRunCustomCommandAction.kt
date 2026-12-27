@@ -68,22 +68,20 @@ internal fun OpenCodePromptTargetSnapshot.commandSources(
         it.backendId == backendId && it.connection == connection
     }
 
-/** A Tools update needs only the first match; context popups stop after the last shortcut. */
+/** Menus stop after the last shortcut. A failed live lookup is distinct from no approvals. */
 internal fun OpenCodeCommandSources.approvedCommands(
     project: Project,
     contexts: Set<String>,
     refresh: Boolean = false,
-): Sequence<ApprovedCustomCommand> {
-    val location =
-        OpenCodeCustomCommandSource.locationKey(directory.toString()) ?: return emptySequence()
+): Sequence<ApprovedCustomCommand>? {
+    val location = OpenCodeCustomCommandSource.locationKey(directory.toString()) ?: return null
     val store = OpenCodeCustomCommandApprovalStore.getInstance()
     val approved = store.approvedAt(location)
     if (approved.isEmpty()) return emptySequence()
     val catalog = OpenCodeProjectRuntime.getInstance(project).commands
     val previews =
         if (refresh) {
-            catalog.refresh(this, approved.mapTo(mutableSetOf()) { it.name })
-                ?: return emptySequence()
+            catalog.refresh(this, approved.mapTo(mutableSetOf()) { it.name }) ?: return null
         } else catalog.forMenu(key)
     return approved.asSequence().mapNotNull { approval ->
         ProgressManager.checkCanceled()
@@ -156,19 +154,28 @@ internal class OpenCodeRunCustomCommandAction(
                 target
                     .commandSources(project)
                     ?.approvedCommands(project, requested, refresh = true)
-                    .orEmpty()
-                    .filter { preferred == null || it == preferred }
-                    .toList()
+                    ?.filter { preferred == null || it == preferred }
+                    ?.toList()
             app.invokeLater {
                 if (project.isDisposed) return@invokeLater
                 if (target != project.commandTarget()) {
                     unavailable()
                     return@invokeLater
                 }
+                if (commands == null) {
+                    notifyOpenCodeCustomCommand(
+                        project,
+                        "Could not load commands for this project. Check the OpenCode connection and try again. Nothing was sent.",
+                    )
+                    return@invokeLater
+                }
                 if (commands.isEmpty()) {
                     notifyOpenCodeCustomCommand(
                         project,
-                        "No approved commands are available here. Review commands in Settings > Tools > OpenCode Web Panel > This Project.",
+                        if (preferred != null)
+                            "This command is no longer available here. Check its approval in Settings > Tools > OpenCode Web Panel > This Project."
+                        else
+                            "No approved commands are available here. Review commands in Settings > Tools > OpenCode Web Panel > This Project.",
                     )
                     return@invokeLater
                 }

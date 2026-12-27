@@ -856,6 +856,37 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun temporaryReviewFailureDoesNotClaimThatTheDefinitionChanged() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        Files.writeString(commands.resolve("review.md"), "Review")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        OpenCodeCommandTestServer(directory).use { server ->
+            commandServer = server
+            ApplicationManager.getApplication().invokeAndWait {
+                configurable.createComponent()
+                val ui = awaitCommands()
+                val configs = java.util.concurrent.atomic.AtomicInteger()
+                server.beforeGet = { path ->
+                    server.unavailable = path == "/api/config" && configs.incrementAndGet() == 1
+                }
+                ui.review.doClick()
+                PlatformTestUtil.waitWithEventsDispatching(
+                    "failed review followed by a fresh listing",
+                    { ui.status.summary.text.contains("Could not verify the command") },
+                    5,
+                )
+                assertFalse(ui.status.summary.text.contains("changed"))
+                assertFalse(configurable.isModified())
+                assertFalse(store.hasApprovals())
+                assertEquals("Review", reviewCommand())
+                assertTrue(ui.isModified)
+                assertFalse(store.hasApprovals())
+            }
+        }
+    }
+
+    @Test
     fun changedSourceOrPlacementRequiresFreshReview() {
         val commands = Files.createDirectories(temp.root.toPath().resolve(".opencode/commands"))
         val file = Files.writeString(commands.resolve("audit.md"), "First revision")

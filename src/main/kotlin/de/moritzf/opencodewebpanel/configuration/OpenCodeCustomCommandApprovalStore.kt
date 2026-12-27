@@ -77,7 +77,7 @@ internal class OpenCodeCustomCommandApprovalStore :
         approval: OpenCodeCustomCommandApproval?,
         locationKey: String,
         name: String,
-        outcome: OpenCodeCustomCommandAuditOutcome,
+        outcome: OpenCodeCustomCommandSendResult,
         nowMillis: Long = System.currentTimeMillis(),
     ) {
         synchronized(lock) {
@@ -107,16 +107,30 @@ internal class OpenCodeCustomCommandApprovalStore :
     }
 }
 
-internal enum class OpenCodeCustomCommandAuditOutcome {
-    SENT,
-    NOT_DISCOVERED,
-    SOURCE_CHANGED,
-    APPROVAL_REQUIRED,
-    WORKSPACE_CHANGED,
-    INVALID_REQUEST,
-    UNSUPPORTED_SERVER,
-    SESSION_NOT_VERIFIED,
-    PROMPT_NOT_CONFIRMED,
+/**
+ * Preflight, dispatch, notifications and the local audit share one outcome. Failure names persist.
+ */
+internal sealed interface OpenCodeCustomCommandSendResult {
+    data object Sent : OpenCodeCustomCommandSendResult
+
+    enum class Failure : OpenCodeCustomCommandSendResult {
+        NOT_DISCOVERED,
+        SOURCE_CHANGED,
+        APPROVAL_REQUIRED,
+        WORKSPACE_CHANGED,
+        INVALID_REQUEST,
+        UNSUPPORTED_SERVER,
+        COMMAND_CHECK_FAILED,
+        SESSION_NOT_VERIFIED,
+        PROMPT_NOT_CONFIRMED,
+    }
+
+    val auditName: String
+        get() =
+            when (this) {
+                Sent -> "SENT"
+                is Failure -> name
+            }
 }
 
 /**
@@ -146,14 +160,15 @@ internal class OpenCodeCustomCommandAuditEventBean {
             (fingerprint.isEmpty() ||
                 (fingerprint.length == 64 &&
                     fingerprint.all { it in '0'..'9' || it in 'a'..'f' })) &&
-            runCatching { OpenCodeCustomCommandAuditOutcome.valueOf(outcome) }.isSuccess
+            (outcome == OpenCodeCustomCommandSendResult.Sent.auditName ||
+                OpenCodeCustomCommandSendResult.Failure.entries.any { it.name == outcome })
 
     companion object {
         fun from(
             approval: OpenCodeCustomCommandApproval?,
             locationKey: String,
             name: String,
-            outcome: OpenCodeCustomCommandAuditOutcome,
+            outcome: OpenCodeCustomCommandSendResult,
             nowMillis: Long,
         ) =
             OpenCodeCustomCommandAuditEventBean().apply {
@@ -161,7 +176,7 @@ internal class OpenCodeCustomCommandAuditEventBean {
                 this.locationKey = locationKey
                 this.name = name
                 fingerprint = approval?.fingerprint.orEmpty()
-                this.outcome = outcome.name
+                this.outcome = outcome.auditName
             }
     }
 }
