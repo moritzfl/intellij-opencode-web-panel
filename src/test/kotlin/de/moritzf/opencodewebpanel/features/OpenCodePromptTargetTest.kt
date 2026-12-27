@@ -528,6 +528,41 @@ class OpenCodePromptTargetTest {
     }
 
     @Test
+    fun sandboxBackslashesCannotRedirectPromptsOrDraftsToAnotherGuestDirectory() {
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val app = Files.createDirectory(root.resolve("app"))
+        checkNotNull(
+            SbxLaunchSpec.persist(
+                SbxLaunchSpec.defaults(root.toString())
+                    .copy(useSandbox = true, workingDirectory = "./app"),
+            ),
+        )
+        val guest = SbxCli.guestBindPath(root.toString())
+        val server = connection("$guest/app")
+        val session = OpenCodeSessionInfo("Chat", null, "ses_test", "$guest/app", "project")
+        val backend = "sbx:test"
+        val target =
+            checkNotNull(resolveOpenCodePromptTarget(backend, server, session.id, root.toString()))
+        fun draft(info: OpenCodeSessionInfo) =
+            verifiedDraftDirectory(
+                backend,
+                server,
+                OpenCodeServerProtocol.NavigationRoute(info.id, null),
+                app,
+                root.toString(),
+            ) { _, _ ->
+                info
+            }
+        assertEquals(OpenCodeSessionAccess.PROMPT, target.accessTo(session))
+        assertEquals("$guest/app", draft(session))
+        for (path in listOf("$guest\\app", "$guest/app\\")) {
+            val other = session.copy(directory = path)
+            assertEquals(path, OpenCodeSessionAccess.NONE, target.accessTo(other))
+            assertNull(path, draft(other))
+        }
+    }
+
+    @Test
     fun missingDirectoriesAndLocationsFailClosed() {
         val root = temp.newFolder("project").toPath().toRealPath()
         val other = temp.newFolder("other").toPath().toRealPath()

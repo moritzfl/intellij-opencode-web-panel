@@ -347,6 +347,77 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
+    fun oversizedConfigCannotRestoreEarlierMcpEntriesOrDropTheExplicitIdeEndpoint() {
+        val root = temp.newFolder("opencode").toPath()
+        val valid = """{"mcp":{"other":{"type":"remote","url":"http://localhost:1234/stream"}}}"""
+        Files.writeString(root.resolve("opencode.json"), valid)
+        val path = root.resolve("opencode.jsonc")
+        val status =
+            IntellijMcpServerStartupStatus.running(streamUrl = "http://localhost:1234/stream")
+        val atLimit = "{}".padEnd(4 * 1024 * 1024)
+        Files.writeString(path, atLimit)
+        assertEquals(
+            OpenCodeHostMcpEntryState.CURRENT,
+            OpenCodeHostMcpSetup.load(status, root, root).entry,
+        )
+        Files.writeString(path, "$atLimit ")
+        val setup = OpenCodeHostMcpSetup.load(status, root, root)
+        for (version in SbxOpenCodeVersion.entries) {
+            val cli = if (version == SbxOpenCodeVersion.V1) "1.18.31" else "2.6.7"
+            assertEquals(OpenCodeHostMcpEntryState.INVALID, setup.forHostVersion(cli).entry)
+            val warnings = mutableListOf<String>()
+            val env =
+                SbxOpencodeConfigOverlay.environment(
+                    root,
+                    stream,
+                    stream.port,
+                    version,
+                    warnings::add,
+                )
+            assertTrue(warnings.single().contains("MCP"))
+            assertEquals(SbxCli.guestBindPath(root.parent.toString()), env["XDG_CONFIG_HOME"])
+            val content = env.getValue(SbxCli.CONFIG_OVERLAY_ENV)
+            assertTrue(content.contains("host.docker.internal:64342/stream"))
+            assertFalse(content.contains("1234"))
+        }
+    }
+
+    @Test
+    fun loopbackOverridesMustFitTheGuestEnvironmentAfterUtf8EncodingAndFileRebasing() {
+        val root = temp.newFolder("opencode").toPath()
+        for (value in listOf("ü".repeat(65536), "{file:relative}".repeat(4096))) {
+            Files.writeString(
+                root.resolve("opencode.json"),
+                """{"mcp":{"servers":{"other":{"type":"remote","url":"http://localhost:1234/mcp","headers":{"X-Test":"$value"}}}}}""",
+            )
+            for (endpoint in listOf(null, stream)) {
+                val warnings = mutableListOf<String>()
+                val env =
+                    SbxOpencodeConfigOverlay.environment(
+                        root,
+                        endpoint,
+                        stream.port,
+                        SbxOpenCodeVersion.V2,
+                        warnings::add,
+                    )
+                val content = env[SbxCli.CONFIG_OVERLAY_ENV]
+                assertTrue(content == null || content.toByteArray().size < 128 * 1024)
+                assertTrue(warnings.single().contains("MCP"))
+                assertFalse(warnings.single().contains("X-Test"))
+                assertEquals(SbxCli.guestBindPath(root.parent.toString()), env["XDG_CONFIG_HOME"])
+                if (endpoint == null) assertNull(content)
+                else {
+                    val mcp =
+                        com.google.gson.JsonParser.parseString(content)
+                            .asJsonObject
+                            .getAsJsonObject("mcp")
+                    assertEquals(setOf("idea"), mcp.getAsJsonObject("servers").keySet())
+                }
+            }
+        }
+    }
+
+    @Test
     fun fileBasedConfigIsNotReplayedAsInlineOverrides() {
         val overlay =
             overlay(

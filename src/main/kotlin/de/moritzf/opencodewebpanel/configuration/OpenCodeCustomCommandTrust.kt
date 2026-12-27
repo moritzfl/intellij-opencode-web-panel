@@ -49,6 +49,7 @@ internal data class OpenCodeCustomCommand(
     val fingerprint: String,
     val presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
     val shell: OpenCodeCommandShell,
+    val description: String?,
 ) {
     val sourcePath: Path
         get() = origin.path
@@ -148,12 +149,48 @@ internal object OpenCodeCustomCommandSource {
 
     private fun read(root: Path, name: String): OpenCodeCustomCommand? {
         for (folder in markdownFolders) {
-            val path = root.resolve(".opencode/$folder/$name.md")
+            val path = markdownPath(root.resolve(".opencode/$folder"), name) ?: return null
             if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) continue
             // A present but unreadable override cannot authorize the other file.
             return readMarkdown(name, OpenCodeCommandOrigin(path, false))
         }
         return null
+    }
+
+    /** A missing file allows fallback. An ambiguous spelling or inaccessible parent does not. */
+    fun markdownPath(folder: Path, name: String, shadowed: List<Path> = emptyList()): Path? {
+        val file = folder.resolve("$name.md")
+        // A case-insensitive glob can match .MD, but the CLI strips only a lowercase .md suffix.
+        val mixed = name.endsWith(".md", ignoreCase = true) && !name.endsWith(".md")
+        for (mount in shadowed) {
+            if (file.startsWith(mount)) return null
+            if (!mount.startsWith(folder)) continue
+            val alias = folder.relativize(mount).toString().replace('\\', '/')
+            if (alias == "$name.md" || name.startsWith("$alias/") || mixed && name == alias)
+                return null
+        }
+        if (Files.isSymbolicLink(folder.parent)) return null
+        val parts = name.split('/')
+        var parent = folder
+        for (i in parts.indices) {
+            if (!Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS))
+                return file.takeIf { Files.notExists(parent, LinkOption.NOFOLLOW_LINKS) }
+            // OpenCode turns literal POSIX backslashes into '/'. Probe only the first such
+            // component at each level, never the tree or every combination of separators.
+            if (File.separatorChar != '\\') {
+                fun present(part: String) =
+                    !Files.notExists(parent.resolve(part), LinkOption.NOFOLLOW_LINKS)
+                var part = parts[i]
+                for (j in i + 1..parts.lastIndex) {
+                    part += "\\${parts[j]}"
+                    if ((j < parts.lastIndex || mixed) && present(part)) return null
+                    if (j == parts.lastIndex && present("$part.md")) return null
+                }
+            }
+            parent = parent.resolve(parts[i])
+        }
+        if (mixed && !Files.notExists(parent, LinkOption.NOFOLLOW_LINKS)) return null
+        return file
     }
 
     fun locationKey(directory: String): String? = runCatching {
@@ -162,7 +199,7 @@ internal object OpenCodeCustomCommandSource {
         .map { path -> sha256(path.replace(File.separatorChar, '/')) }
         .getOrNull()
 
-    fun readMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
+    private fun markdownText(name: String, origin: OpenCodeCommandOrigin): String? {
         val sourcePath = origin.path
         if (!validName(name) || !sourcePath.endsWith("$name.md")) return null
         // Check the whole path, including .opencode, command(s), and each nested directory.
@@ -180,26 +217,31 @@ internal object OpenCodeCustomCommandSource {
             }
                 .getOrNull() ?: return null
         if (bytes.size > MAX_SOURCE_BYTES) return null
-        val source =
-            runCatching { bytes.decodeToString(throwOnInvalidSequence = true) }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() && '\u0000' !in it } ?: return null
+        return runCatching { bytes.decodeToString(throwOnInvalidSequence = true) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() && '\u0000' !in it }
+    }
+
+    /** Menu updates only need to verify the already parsed revision and reread its sidecar. */
+    fun markdownPresentation(
+        preview: OpenCodeCustomCommandPreview,
+    ): OpenCodeCustomCommandPresentation? {
+        val source = markdownText(preview.name, preview.origin) ?: return null
+        if (fingerprint(preview.origin, source) != preview.fingerprint) return null
+        return readPresentation(preview.origin.presentationPath)
+    }
+
+    fun readMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
+        val source = markdownText(name, origin) ?: return null
+        val markdown = OpenCodeCommandMarkdown.parse(source) ?: return null
         return definition(
             name,
             origin,
             source,
             readPresentation(origin.presentationPath),
-            markdownTemplate(source),
+            markdown.template,
+            markdown.description,
         )
-    }
-
-    // OpenCode expands only the Markdown body. Keep frontmatter in the reviewed revision, but
-    // don't ask for shell permission just because the description mentions a shell block.
-    private fun markdownTemplate(source: String): String {
-        val text = source.removePrefix("\uFEFF")
-        if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return source
-        val end = text.indexOf("\n---")
-        return if (end < 0) source else text.substring(end + 4)
     }
 
     fun definition(
@@ -207,7 +249,8 @@ internal object OpenCodeCustomCommandSource {
         origin: OpenCodeCommandOrigin,
         source: String,
         presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
-        template: String = source,
+        template: String,
+        description: String?,
     ): OpenCodeCustomCommand? {
         if (
             !validName(name) ||
@@ -216,16 +259,21 @@ internal object OpenCodeCustomCommandSource {
                 source.toByteArray(StandardCharsets.UTF_8).size > MAX_SOURCE_BYTES
         )
             return null
-        // The same text arriving from a project override must never inherit global approval.
-        val path = origin.path.toString().replace(File.separatorChar, '/')
         return OpenCodeCustomCommand(
             name,
             origin,
             source,
-            sha256("${origin.global}\u0000$path\u0000$source"),
+            fingerprint(origin, source),
             presentation,
             OpenCodeCommandShell.inspect(template),
+            description,
         )
+    }
+
+    // The same text arriving from a project override must never inherit global approval.
+    private fun fingerprint(origin: OpenCodeCommandOrigin, source: String): String {
+        val path = origin.path.toString().replace(File.separatorChar, '/')
+        return sha256("${origin.global}\u0000$path\u0000$source")
     }
 
     private fun readPresentation(path: Path): OpenCodeCustomCommandPresentation {

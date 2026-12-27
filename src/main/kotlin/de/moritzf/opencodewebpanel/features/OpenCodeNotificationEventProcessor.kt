@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.features
 
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.objectMember
@@ -91,7 +92,7 @@ internal class OpenCodeNotificationEventProcessor(
         val sessionID = properties.stringMember("sessionID").orEmpty()
         val session = if (sessionID.isNotBlank()) fetchSession(directory, sessionID) else null
         if (type == "session.idle" && (session == null || session.parentID != null)) return null
-        if (type == "session.idle" && !markIdle(idleScope, directory, sessionID)) return null
+        if (type == "session.idle" && !markIdle(idleScope, event, sessionID)) return null
         if (type == "session.error" && session?.parentID != null) return null
 
         val sessionTitle = session?.title?.takeIf { it.isNotBlank() }
@@ -187,8 +188,9 @@ internal class OpenCodeNotificationEventProcessor(
         return error.stringMember("name")?.takeIf { it.isNotBlank() }
     }
 
-    private fun markIdle(scope: Any, directory: String, sessionID: String): Boolean {
-        val directoryKey = OpenCodeServerProtocol.filesystemPathKey(directory) ?: directory
+    private fun markIdle(scope: Any, event: OpenCodeGlobalEvent, sessionID: String): Boolean {
+        val directoryKey =
+            OpenCodeHostPaths.serverDirectoryKey(event.backendId, event.directory) ?: return false
         val idleKey = IdleKey(scope, directoryKey, sessionID)
         val now = nowMillis()
         synchronized(recentIdleAtMillis) {

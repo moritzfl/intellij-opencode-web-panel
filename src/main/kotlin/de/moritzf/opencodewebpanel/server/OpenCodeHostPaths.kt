@@ -80,6 +80,17 @@ internal object OpenCodeHostPaths {
     private fun mapDirectory(directory: String, sandbox: Boolean): String =
         if (sandbox) SbxCli.guestBindPath(directory) else directory
 
+    /** Linux guest paths never inherit host aliases, case folding or Windows separators. */
+    fun serverDirectoryKey(backendId: String, path: String?): String? =
+        if (OpenCodeServerBackend.isNative(backendId))
+            OpenCodeServerProtocol.filesystemPathKey(path)
+        else path?.takeIf { it.startsWith('/') && '\u0000' !in it }?.trimEnd('/')
+
+    fun sameServerDirectory(backendId: String, first: String?, second: String?): Boolean {
+        val key = serverDirectoryKey(backendId, first) ?: return false
+        return key == serverDirectoryKey(backendId, second)
+    }
+
     fun serverDirectory(
         backendId: String,
         hostDirectory: String?,
@@ -89,34 +100,46 @@ internal object OpenCodeHostPaths {
         val mapped = mapDirectory(directory, !OpenCodeServerBackend.isNative(backendId))
         // Use the server's spelling only for the configured working directory. The project root
         // can differ, e.g. when serve runs in a subdirectory or linked worktree.
-        return locationDirectory?.takeIf { OpenCodeServerProtocol.isSameFilesystemPath(mapped, it) }
-            ?: mapped
+        return locationDirectory?.takeIf { sameServerDirectory(backendId, mapped, it) } ?: mapped
     }
 
     fun guestToHostPrefixes(
         backendId: String,
-        projectDirectory: String?,
-        mountedWorkspace: String? = projectDirectory,
+        mountedWorkspace: String?,
+        includeIdentity: Boolean = false,
     ): List<Pair<String, String>> {
         val dir = mountedWorkspace?.takeIf { it.isNotBlank() } ?: return emptyList()
         if (OpenCodeServerBackend.isNative(backendId)) return emptyList()
         val spec = (SbxLaunchSpec.inspect(dir) as? SbxLaunchSpecInspection.Valid)?.spec
-        val extra = spec?.let { SbxCli.resolveExtraMounts(it.extraMounts, dir) }.orEmpty()
+        val root = spec?.canonicalDirectory ?: dir
+        val extra = spec?.let { SbxCli.resolveExtraMounts(it.extraMounts, root) }.orEmpty()
         val persist =
             spec
                 ?.takeIf { it.persistSandboxSessions }
                 ?.let { SbxCli.sandboxPersistDataHome(it.name) }
-        return SbxCli.guestToHostPathMappings(dir, extra, persist)
+        return SbxCli.guestToHostPathMappings(root, extra, persist, includeIdentity)
     }
 
     /** Match a complete guest path segment. A more specific mount hides its parent's contents. */
-    fun translateGuestPath(path: String, prefixes: List<Pair<String, String>>): String? {
+    fun translateGuestPath(
+        path: String,
+        prefixes: List<Pair<String, String>>,
+        literal: Boolean = false,
+    ): String? {
         if (prefixes.isEmpty()) return null
-        val posix = path.replace('\\', '/').trimEnd('/')
+        val posix = (if (literal) path else path.replace('\\', '/')).trimEnd('/')
+        if (
+            literal &&
+                (!posix.startsWith('/') ||
+                    '\u0000' in posix ||
+                    "//" in posix ||
+                    posix.split('/').any { it == ".." || it == "." })
+        )
+            return null
         var length = 0
         var result: String? = null
         for ((guest, host) in prefixes) {
-            val prefix = guest.replace('\\', '/').trimEnd('/')
+            val prefix = (if (literal) guest else guest.replace('\\', '/')).trimEnd('/')
             if (prefix.length <= length || host.isBlank()) continue
             val drive =
                 WINDOWS_HOST.containsMatchIn(prefix) ||
@@ -124,9 +147,19 @@ internal object OpenCodeHostPaths {
             if (!posix.equals(prefix, drive) && !posix.startsWith("$prefix/", drive)) continue
             length = prefix.length
             val suffix = posix.substring(length)
-            val root = host.replace('\\', '/').trimEnd('/')
+            val root =
+                (if (literal && host.startsWith('/') && !host.startsWith("//")) host
+                    else host.replace('\\', '/'))
+                    .trimEnd('/')
             result =
-                if (suffix.isEmpty() && (root.isEmpty() || WINDOWS_HOST.matches(root))) "$root/"
+                if (
+                    literal &&
+                        '\\' in suffix &&
+                        (WINDOWS_HOST.containsMatchIn(root) || root.startsWith("//"))
+                )
+                    null
+                else if (suffix.isEmpty() && (root.isEmpty() || WINDOWS_HOST.matches(root)))
+                    "$root/"
                 else root + suffix
         }
         return result

@@ -5,8 +5,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.util.Alarm
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
-import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.stringMember
 
@@ -53,7 +53,8 @@ internal class OpenCodeWorkspaceRefreshCoordinator(
         if (event.backendId != backendId()) return
         if (!triggersRefresh(event)) return
         val directory = serverDirectory() ?: return
-        if (!OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)) return
+        if (!OpenCodeHostPaths.sameServerDirectory(event.backendId, event.directory, directory))
+            return
         requestRefresh()
     }
 

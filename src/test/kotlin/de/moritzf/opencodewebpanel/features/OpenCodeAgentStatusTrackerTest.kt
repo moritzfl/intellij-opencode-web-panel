@@ -5,12 +5,17 @@ import com.google.gson.JsonParser
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeAgentStatusTrackerTest {
+    @get:Rule val temp = TemporaryFolder()
+
     private val server =
         OpenCodeServerConnection(
             "http://127.0.0.1:4096",
@@ -207,6 +212,38 @@ class OpenCodeAgentStatusTrackerTest {
             ),
         )
         assertEquals(listOf(OpenCodeAgentStatusState.BUSY), transitions)
+    }
+
+    @Test
+    fun sandboxEventsDoNotFollowHostSymlinks() {
+        org.junit.Assume.assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val link = root.resolveSibling("alias")
+        try {
+            Files.createSymbolicLink(link, root)
+        } catch (error: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeNoException(error)
+        }
+        val tracker =
+            OpenCodeAgentStatusTracker(
+                projectDirectory = { root.toString() },
+                enabled = { true },
+                onStateChanged = { _, _ -> },
+                connection = { null },
+                backendId = { "sbx:fixture" },
+            )
+        val busy =
+            OpenCodeGlobalEvent(
+                link.toString(),
+                "session.status",
+                "evt_busy",
+                properties("""{"sessionID":"ses_a","status":{"type":"busy"}}"""),
+                backendId = "sbx:fixture",
+            )
+        tracker.eventReceived(busy)
+        assertFalse(tracker.isBusy())
+        tracker.eventReceived(busy.copy(directory = root.toString()))
+        assertTrue(tracker.isBusy())
     }
 
     @Test

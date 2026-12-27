@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.intellij.openapi.application.ApplicationManager
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
@@ -140,7 +141,8 @@ internal class OpenCodeAgentStatusTracker(
         if (event.backendId != backendId()) return
         if (!enabled()) return
         val directory = projectDirectory() ?: return
-        if (!OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)) return
+        if (!OpenCodeHostPaths.sameServerDirectory(event.backendId, event.directory, directory))
+            return
         val transition =
             synchronized(lock) {
                 if (!state.applyEvent(event.type, event.properties)) return
@@ -211,7 +213,7 @@ internal class OpenCodeAgentStatusTracker(
         server: OpenCodeServerConnection,
     ): Boolean {
         if (!enabled() || !server.sameProcess(connection())) return false
-        if (!OpenCodeServerProtocol.isSameFilesystemPath(projectDirectory(), directory))
+        if (!OpenCodeHostPaths.sameServerDirectory(backendId(), projectDirectory(), directory))
             return false
         return synchronized(lock) { seedEpoch == epoch }
     }

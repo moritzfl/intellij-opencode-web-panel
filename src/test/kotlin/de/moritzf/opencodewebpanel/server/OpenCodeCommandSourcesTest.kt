@@ -6,6 +6,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.preview
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -152,10 +153,13 @@ class OpenCodeCommandSourcesTest {
         val command = checkNotNull(shared.read("review"))
         assertEquals("Shared", command.source)
         assertEquals(command, shared.rereadMarkdown("review", command.origin))
+        assertEquals(command.presentation, shared.menuPresentation(command.preview()))
         assertNull(isolated.rereadMarkdown("review", command.origin))
+        assertNull(isolated.menuPresentation(command.preview()))
         val hidden = shared.copy(shadowed = listOf(global.resolve("commands/review.ocwp.json")))
         assertNull(hidden.read("review"))
         assertNull(hidden.rereadMarkdown("review", command.origin))
+        assertNull(hidden.menuPresentation(command.preview()))
         assertNull(shared.copy(shadowed = listOf(project.resolve("commands"))).read("project"))
         config =
             JsonArray().apply {
@@ -167,6 +171,29 @@ class OpenCodeCommandSourcesTest {
     }
 
     @Test
+    fun menuReadsThePlacementOnlyForTheListedMarkdownRevision() = fixture {
+        val commands = directory.resolve(".opencode/commands")
+        val original = "---\nagent: plan\n---\nReview !`git diff`"
+        val source = commands.write("review.md", original)
+        val sources = sources()
+        val listed = sources.discover()!!.getValue("review")
+        assertTrue(listed.shell.requiresConfirmation(""))
+        requests.clear()
+        assertEquals(listed.presentation, sources.menuPresentation(listed))
+        val placement = commands.write("review.ocwp.json", """{"hidden":true}""")
+        assertTrue(sources.menuPresentation(listed)!!.hidden)
+        Files.delete(placement)
+        val time = Files.getLastModifiedTime(source)
+        Files.writeString(source, original.replace("plan", "test"))
+        Files.setLastModifiedTime(source, time)
+        assertNull(sources.menuPresentation(listed))
+        Files.delete(source)
+        Files.createSymbolicLink(source, commands.write("other.md", original))
+        assertNull(sources.menuPresentation(listed))
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
     fun aLocationChangeDuringDiscoveryCancelsTheLocalRead() = fixture {
         val sources = sources()
         directory.resolve(".opencode").write("commands/review.md", "Project")
@@ -175,6 +202,26 @@ class OpenCodeCommandSourcesTest {
         assertNull(sources.discover { current })
         current = true
         assertNull(sources.read("review") { current })
+    }
+
+    @Test
+    fun cancelledDiscoveryStopsBeforeTheNextRequestAndNeverReturnsAPartialList() = fixture {
+        val sources = sources()
+        val names = (1..100).map { "team/review$it" }
+        registry = names.associateWith { null }
+        for (name in names) directory.write(".opencode/commands/$name.md", "Project")
+        val current = AtomicBoolean(true)
+        beforeGet = { current.set(false) }
+        assertNull(sources.discover { current.get() })
+        assertEquals(listOf("/api/command"), requests.toList())
+        current.set(true)
+        assertNull(sources.read(names.first()) { current.get() })
+        assertEquals(listOf("/api/command", "/api/command"), requests.toList())
+        beforeGet = {}
+        var checks = 0
+        assertNull(sources.discover { ++checks < 4 })
+        assertEquals(4, checks)
+        assertEquals(names.toSet(), sources.discover()!!.keys)
     }
 
     @Test
@@ -206,6 +253,80 @@ class OpenCodeCommandSourcesTest {
         }
 
     @Test
+    fun skippedProjectFrontmatterCannotAuthorizeAGlobalCommandWithTheSameDescription() = fixture {
+        val source = directory.write(".opencode/commands/review.md", "Override")
+        global.write("commands/review.md", "Global fallback")
+        config =
+            JsonArray().apply {
+                add(folder(global))
+                add(folder(directory.resolve(".opencode")))
+            }
+        val sources = sources()
+        val invalid =
+            listOf(
+                "subagent: yes",
+                "subtask: no",
+                "subagent: On",
+                "subagent: OFF",
+                "agent: !!bool yes",
+                "subagent: !!bool tRuE",
+                "agent: 1e5",
+                "agent: ${"1".repeat(1_030)}",
+                "other: !!null invalid",
+                "model: {providerID: 'a/b', model: example}",
+                "model: {providerID: 1e5, model: example}",
+                "model: {providerID: p, model: 'example#small'}",
+                "model: {providerID: p, model: example, variant: ''}",
+                "model: {providerID: p, model: ''}",
+            )
+        for (header in invalid) {
+            Files.writeString(source, "---\n$header\n---\nOverride")
+            assertNull(header, sources.read("review"))
+            assertTrue(header, sources.discover()!!.isEmpty())
+        }
+        for (opener in listOf("---yaml", "--- yaml", "---unknown")) {
+            Files.writeString(source, "$opener\nsubagent: yes\n---\nOverride")
+            assertNull(opener, sources.read("review"))
+        }
+        registry = mapOf("review" to "Check: a change")
+        for (opener in listOf("---yaml", "--- ", "---unknown")) {
+            Files.writeString(source, "$opener\ndescription: Check: a change\n---\nOverride")
+            assertNull(opener, sources.read("review"))
+        }
+    }
+
+    @Test
+    fun aFlowCollectionAndAnotherYamlKeyCannotImpersonateAQuotedDescription() = fixture {
+        val project = directory.resolve(".opencode")
+        val source = project.write("commands/review.md", "Override")
+        config =
+            JsonArray().apply {
+                add(folder(global))
+                add(folder(project))
+            }
+        val sources = sources()
+        for (description in
+            listOf(
+                "[Team] Review: code",
+                "{Team} Review:",
+                "[Group: Team] Review: changes",
+                "[Team # comment] Review",
+                "[unclosed 'quote] Review",
+                "[%] # comment",
+                "[Team] ? question",
+            )) {
+            registry = mapOf("review" to description)
+            val quoted = "---\ndescription: \"$description\"\n---\n"
+            global.write("commands/review.md", quoted + "Global fallback")
+            Files.writeString(source, "---\ndescription: $description\n---\nOverride")
+            assertNull(description, sources.read("review"))
+            assertTrue(description, sources.discover()!!.isEmpty())
+            Files.writeString(source, quoted + "Override")
+            assertEquals(description, quoted + "Override", sources.read("review")?.source)
+        }
+    }
+
+    @Test
     fun descriptionsMatchYamlAndInvalidOverridesDoNotExposeAnotherDefinition() = fixture {
         val source = directory.write(".opencode/commands/review.md", "Override")
         global.write("commands/review.md", "Fallback")
@@ -228,6 +349,21 @@ class OpenCodeCommandSourcesTest {
         checkHeader("description: |\n  First\n  Second", "First\nSecond\n", true)
         checkHeader("description: Check: a change", "Check: a change", true)
         checkHeader("description: [Team] Check", "[Team] Check", true)
+        checkHeader("description: [Team: Core] Check", "[Team: Core] Check", true)
+        checkHeader(
+            "description: [API] Check https://example.org",
+            "[API] Check https://example.org",
+            true,
+        )
+        checkHeader("description: {Team} Check", "{Team} Check", true)
+        checkHeader("description: [Team: Check", "[Team: Check", false)
+        checkHeader("description: [Team} Check: a change", "[Team} Check: a change", false)
+        checkHeader("description: \t# : text", "# : text", false)
+        checkHeader("description: Yes\nagent: on", "Yes", true)
+        checkHeader("description: Off\nsubagent: True", "Off", true)
+        checkHeader("agent: !!str yes\nsubagent: !!bool \"true\"", null, true)
+        checkHeader("# Comments only", null, true)
+        checkHeader("model: {providerID: p, model: family/example, variant: small}", null, true)
         checkHeader("model: provider/model#variant\nagent: build\nsubtask: true", null, true)
         checkHeader("description: First\ndescription: Second", "Second", false)
         checkHeader("description: [broken", null, false)
@@ -283,8 +419,111 @@ class OpenCodeCommandSourcesTest {
         Files.createSymbolicLink(alias, other)
         assertNotEquals(before.key, current().key)
         assertNull(before.rereadMarkdown("review", command.origin))
+        assertNull(before.menuPresentation(command.preview()))
         assertNull(resolve())
         assertEquals("Other", current().read("review")?.source)
+    }
+
+    @Test
+    fun normalizedFileNamesCannotAuthorizeAnotherNestedOrGlobalCommand() = fixture {
+        val project = directory.resolve(".opencode")
+        val name = "team/build/review"
+        registry = mapOf(name to null, "team/check" to null, "status.MD" to null)
+        config =
+            JsonArray().apply {
+                add(folder(global))
+                add(folder(project))
+            }
+        global.write("commands/$name.md", "Global")
+        global.write("commands/status.MD.md", "Global")
+        project.write("commands/team/check.md", "Other command")
+        val sources = sources()
+        assertEquals("Global", sources.read("status.MD")?.source)
+        project.write("commands/status.MD", "Mixed case extension")
+        assertNull(sources.read("status.MD"))
+        if (java.io.File.separatorChar == '\\') return@fixture
+
+        assertEquals("Global", sources.read(name)?.source)
+        val resolve = checkNotNull(sources.prepareRegistered(name, null))
+        val alias = project.write("commands/team\\build\\review.md", "Other source")
+        assertNull(resolve())
+        assertEquals(setOf("team/check"), sources.discover()!!.keys)
+        Files.delete(alias)
+        project.write("commands/$name.md", "Nested")
+        val listed = sources.discover()!!.getValue(name)
+        for (path in
+            listOf("team\\build/review.md", "team/build\\review.md", "team\\build\\review.md")) {
+            val override = project.write("commands/$path", "Other source")
+            assertNull(path, sources.read(name))
+            assertNull(path, sources.menuPresentation(listed))
+            assertNull(path, sources.rereadMarkdown(name, listed.origin))
+            assertEquals(path, setOf("team/check"), sources.discover()!!.keys)
+            Files.delete(override)
+            if (path == "team\\build/review.md") Files.delete(override.parent)
+        }
+        assertEquals("Nested", sources.read(name)?.source)
+    }
+
+    @Test
+    fun hiddenOrLinkedCommandPathsDoNotProveTheAbsenceOfAnOverride() = fixture {
+        val project = directory.resolve(".opencode")
+        val commands = Files.createDirectories(project.resolve("commands"))
+        val name = "team/build/review"
+        registry = mapOf(name to null, "status.Md" to null)
+        config =
+            JsonArray().apply {
+                add(folder(global))
+                add(folder(project))
+            }
+        global.write("commands/$name.md", "Global")
+        global.write("commands/status.Md.md", "Global")
+        val sources = sources()
+        assertEquals(registry.keys, sources.discover()!!.keys)
+        val hidden = commands.resolve("status.Md")
+        assertNull(sources.copy(shadowed = listOf(hidden)).read("status.Md"))
+        Files.createSymbolicLink(commands.resolve("team"), directory.resolve("guest-only"))
+        assertNull(sources.read(name))
+        Files.delete(commands.resolve("team"))
+        if (java.io.File.separatorChar == '\\') return@fixture
+
+        val mounted = sources.copy(shadowed = listOf(commands.resolve("team\\build/review.md")))
+        assertNull(mounted.read(name))
+        commands.write("$name.md", "Project")
+        val listed = sources.discover()!!.getValue(name)
+        assertNull(mounted.menuPresentation(listed))
+        assertNull(mounted.read(name))
+        assertEquals("Project", sources.read(name)?.source)
+        registry = mapOf("team/read.MD" to null)
+        commands.write("team/read.MD.md", "Project")
+        for (alias in listOf("team\\read.MD.md", "team\\read.MD")) {
+            val override = commands.write(alias, "Other source")
+            assertNull(alias, sources.read("team/read.MD"))
+            Files.delete(override)
+            assertEquals("Project", sources.read("team/read.MD")?.source)
+        }
+    }
+
+    @Test
+    fun deepCommandsRejectAliasesAtEveryLevelEvenInLargeDirectories() = fixture {
+        if (java.io.File.separatorChar == '\\') return@fixture
+        val root = directory.resolve(".opencode/commands")
+        val name = "a/".repeat(61) + "review"
+        registry = mapOf(name to null)
+        root.write("$name.md", "Nested")
+        val sources = sources()
+        val preview = checkNotNull(sources.discover()).getValue(name)
+        for (depth in 0 until 61) {
+            val alias =
+                root.write("a/".repeat(depth) + "a\\".repeat(61 - depth) + "review.md", "Alias")
+            assertNull("Depth $depth", sources.menuPresentation(preview))
+            Files.delete(alias)
+        }
+        repeat(128) { root.write("other-$it.md", "Unrelated") }
+        assertEquals(preview.presentation, sources.menuPresentation(preview))
+        val alias = root.write(name.replace('/', '\\') + ".md", "Alias")
+        assertNull(sources.read(name))
+        Files.delete(alias)
+        assertEquals("Nested", sources.read(name)?.source)
     }
 
     @Test

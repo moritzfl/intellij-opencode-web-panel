@@ -227,16 +227,32 @@ CANONICAL="$(identity_path "$CANONICAL")"
 NAME="ide-ocwp-$(hash12 "$CANONICAL")"
 
 SPEC=""
+if [[ -L "$CANONICAL/$CONTROL_DIR" ]]; then
+  echo "opencode-sbx: expected a project folder at $CANONICAL/$CONTROL_DIR. Remove the symbolic link first." >&2
+  exit 1
+fi
+if [[ -e "$CANONICAL/$CONTROL_DIR" && ( ! -d "$CANONICAL/$CONTROL_DIR" || ! -x "$CANONICAL/$CONTROL_DIR" ) ]]; then
+  echo "opencode-sbx: cannot open the project folder at $CANONICAL/$CONTROL_DIR." >&2
+  exit 1
+fi
 for candidate in \
   "$CANONICAL/$CONTROL_DIR/$SPEC_NAME" \
   "$CANONICAL/$SPEC_NAME" \
   "$CANONICAL/opencode.sbx.yaml" \
   "$CANONICAL/opencode-web-panel.sbx.yaml" \
   "${OCWP_CONFIG_DIR:-${HOME}/.config/opencode-web-panel}/sbx/${NAME}.yaml"; do
-  if [[ -f "$candidate" ]]; then
-    SPEC="$candidate"
-    break
+  # Match SbxLaunchSpec.inspect: only a missing file permits a lower-priority spec.
+  if [[ -L "$candidate" ]]; then
+    echo "opencode-sbx: replace the symbolic link at $candidate with a regular file." >&2
+    exit 1
   fi
+  if [[ ! -e "$candidate" ]]; then continue; fi
+  if [[ ! -f "$candidate" || ! -r "$candidate" ]]; then
+    echo "opencode-sbx: expected a readable regular file at $candidate." >&2
+    exit 1
+  fi
+  SPEC="$candidate"
+  break
 done
 
 SBX="${OCWP_SBX:-sbx}"
@@ -403,17 +419,23 @@ set_mount_key() {
 
 parse_spec() {
   local file="$1" section="" seen=" " line content key raw val g1 g3
-  local version_raw="" install_v2=""
+  local version_raw="" install_v2="" bytes yaml="" LC_ALL=C
+  # Parse one bounded snapshot. In the C locale read -n and ${#yaml} count bytes.
+  bytes="$(wc -c < "$file")" || spec_error "cannot read the sandbox spec"
+  (( bytes <= 1024 * 1024 )) || spec_error "the sandbox spec exceeds 1 MiB"
+  if IFS= read -r -d '' -n "$((bytes + 1))" yaml < "$file" || (( ${#yaml} != bytes )); then
+    spec_error "the sandbox spec changed while reading or contains a NUL byte"
+  fi
   MOUNT_OPEN=0
   CANONICAL_SET=0
   while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:blank:]]*# ]] && continue
     line="${line%$'\r'}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z "$line" ]] && continue
     [[ "$line" =~ ^([[:blank:]]*)(.*)$ ]]
     local indent_text="${BASH_REMATCH[1]}"
     content="${BASH_REMATCH[2]}"
-    [[ "$content" == "#"* ]] && continue
     [[ "$indent_text" == *$'\t'* ]] && spec_error "tabs are not allowed for indentation"
     if [[ -z "$indent_text" ]]; then
       finish_mount
@@ -508,7 +530,7 @@ parse_spec() {
         spec_error "$section must be a plain value"
         ;;
     esac
-  done < "$file"
+  done <<< "$yaml"
   finish_mount
   [[ "$CANONICAL_SET" -eq 1 && -n "$CANONICAL" ]] || spec_error "canonicalDirectory is required"
   case "$version_raw" in
@@ -536,9 +558,16 @@ parse_spec() {
   done
 }
 
-write_init_spec() {
+write_init_spec() (
   mkdir -p "$CANONICAL/$CONTROL_DIR"
-  cat > "$CANONICAL/$CONTROL_DIR/$SPEC_NAME" <<EOF
+  cd "$CANONICAL/$CONTROL_DIR"
+  if [[ -L "$CANONICAL/$CONTROL_DIR" || ! "$CANONICAL/$CONTROL_DIR" -ef . ]]; then
+    echo "opencode-sbx: the project folder changed during setup. Check $CANONICAL/$CONTROL_DIR." >&2
+    exit 1
+  fi
+  # A concurrent --init or editor save may have created the file since discovery.
+  set -o noclobber
+  cat > "$SPEC_NAME" <<EOF
 schemaVersion: 1
 canonicalDirectory: ./
 workingDirectory: ./
@@ -553,7 +582,7 @@ enableIntellijMcp: false
 protectSandboxFiles: true
 persistSandboxSessions: true
 EOF
-}
+)
 
 if [[ "$INIT" -eq 1 ]]; then
   if [[ -n "$SPEC" ]]; then

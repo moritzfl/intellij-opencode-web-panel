@@ -4,6 +4,9 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionPrompt
 
 internal const val OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS = 50_000
 private const val MAX_FILE_REFERENCE_CHARS = 4_096
+private val README_NAME = Regex("""^readme(?:[._\s-]|$)""", RegexOption.IGNORE_CASE)
+
+internal fun isOpenCodeReadme(name: CharSequence): Boolean = README_NAME.containsMatchIn(name)
 
 internal enum class OpenCodeExplainSelectionContextError {
     EMPTY_SELECTION,
@@ -54,7 +57,9 @@ internal fun buildOpenCodeExplainSelectionContext(
 
     val fence = openCodeCodeFence(selection)
     val language = openCodeFenceLanguage(fileExtension)
-    val prose = language in setOf("md", "markdown", "mdx", "txt", "rst", "adoc")
+    val prose =
+        language in setOf("md", "markdown", "mdx", "txt", "rst", "adoc", "asciidoc") ||
+            isOpenCodeReadme(path.substringAfterLast('/'))
     val lines = if (endLine == startLine) "$startLine" else "$startLine-$endLine"
     val prompt = buildString {
         append(if (prose) "Explain the selected text. " else "Explain the selected code. ")

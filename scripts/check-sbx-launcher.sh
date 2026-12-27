@@ -372,6 +372,13 @@ fixture missing-dir
 invoke --sbx-directory
 result missing-dir test "$STATUS" -eq 2
 
+fixture unusable-project-spec
+mv "$PROJECT/opencode-sbx/opencode-sbx.yaml" "$PROJECT/opencode-sbx.yaml"
+mkdir "$PROJECT/opencode-sbx/opencode-sbx.yaml"
+invoke --init
+result unusable-project-spec test "$STATUS" -eq 1
+result unusable-project-spec-no-fallback test ! -e "$SMOKE_LOG/calls"
+
 fixture failed-inventory
 export SMOKE_LS_FAIL=1
 invoke
@@ -394,9 +401,13 @@ for mount_case in unset empty custom literal; do
   expected="$HOME/.gradle"
   case "$mount_case" in
     empty) export OCWP_SMOKE_GRADLE_HOME='' ;;
-    custom) expected="$CASE/Gradle home ä"; export OCWP_SMOKE_GRADLE_HOME="$(host_path "$expected")" ;;
-    literal) expected="$CASE/\$(touch SHOULD_NOT_EXIST)"; export OCWP_SMOKE_GRADLE_HOME="$(host_path "$expected")" ;;
+    custom) expected="$CASE/Gradle home ä" ;;
+    literal) expected="$CASE/\$(touch SHOULD_NOT_EXIST)" ;;
   esac
+  if [[ "$mount_case" == custom || "$mount_case" == literal ]]; then
+    OCWP_SMOKE_GRADLE_HOME="$(host_path "$expected")"
+    export OCWP_SMOKE_GRADLE_HOME
+  fi
   mkdir -p "$expected"
   cat >> "$PROJECT/opencode-sbx/opencode-sbx.yaml" <<'YAML'
 extraMounts:
@@ -425,7 +436,7 @@ result mount-missing-no-create test ! -e "$SMOKE_LOG/create-argv"
 pty=()
 if [[ "$(uname -s)" == Darwin ]]; then
   pty=(script -q /dev/null bash -c)
-elif command -v script >/dev/null 2>&1 && script --help 2>&1 | grep -q -- '--return'; then
+elif command -v script >/dev/null 2>&1 && [[ "$(script --help 2>&1)" == *--return* ]]; then
   pty=(script -q -e -c)
 fi
 if [[ ${#pty[@]} -gt 0 ]]; then

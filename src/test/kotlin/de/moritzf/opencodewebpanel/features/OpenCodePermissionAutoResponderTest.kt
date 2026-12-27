@@ -148,6 +148,29 @@ class OpenCodePermissionAutoResponderTest {
     }
 
     @Test
+    fun sandboxAutoAcceptMatchesLiteralLinuxDirectoriesForEventsAndQueuedReplies() {
+        val backend = "sbx:fixture"
+        var directory = "/tmp/project"
+        val fixture = fixture(backend = backend, directory = { directory })
+        fun ask(path: String, id: String) {
+            fixture.responder.eventReceived(
+                permissionEvent(path, "ses_a", id).copy(backendId = backend),
+            )
+        }
+        fixture.responder.setSessionEnabled("ses_a", true)
+        fixture.drain()
+        ask("/tmp\\project", "per_other")
+        ask("$directory\\", "per_another")
+        ask("$directory/", "per_here")
+        fixture.drain()
+        assertEquals(listOf("per_here"), fixture.replies.map(Reply::requestID))
+        ask(directory, "per_queued")
+        directory = "/tmp\\project"
+        fixture.drain()
+        assertEquals(listOf("per_here"), fixture.replies.map(Reply::requestID))
+    }
+
+    @Test
     fun foreignEventsCannotReplyOrSeedPermissionLineage() {
         val fixture = fixture()
         fixture.responder.setSessionEnabled("ses_a", true)
@@ -579,6 +602,8 @@ class OpenCodePermissionAutoResponderTest {
         sessionFailures: Int = 0,
         replyFailures: Int = 0,
         failedSessions: Set<String> = emptySet(),
+        backend: String = OpenCodeServerBackend.NATIVE_ID,
+        directory: () -> String = { "/tmp/project" },
         connection: () -> OpenCodeServerConnection? = { legacyConnection },
     ): Fixture {
         val tasks = ArrayDeque<Runnable>()
@@ -588,7 +613,8 @@ class OpenCodePermissionAutoResponderTest {
         var remainingReplyFailures = replyFailures
         val responder =
             OpenCodePermissionAutoResponder(
-                projectDirectory = { "/tmp/project" },
+                projectDirectory = directory,
+                backendId = { backend },
                 serverConnection = connection,
                 executeAsync = tasks::addLast,
                 scheduleAsync = { _, task -> tasks.addLast(task) },

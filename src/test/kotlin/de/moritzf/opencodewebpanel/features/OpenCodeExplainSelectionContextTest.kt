@@ -43,9 +43,13 @@ class OpenCodeExplainSelectionContextTest {
 
     @Test
     fun proseUsesAnExplanationThatFitsDocumentation() {
-        val prompt = readyPrompt("Run the tests.", "file:README.md", 1, 1, "MD")
-        assertTrue(prompt.contains("Explain the selected text"))
-        assertFalse(prompt.contains("edge cases"))
+        for (path in
+            listOf("README.MD", "docs/readme", "README.de.log", "readme-en", "guide.asciidoc")) {
+            val extension = path.substringAfterLast('.', "").ifEmpty { null }
+            val prompt = readyPrompt("Run the tests.", "file:$path", 1, 1, extension)
+            assertTrue(path, prompt.contains("Explain the selected text"))
+            assertFalse(path, prompt.contains("edge cases"))
+        }
     }
 
     @Test

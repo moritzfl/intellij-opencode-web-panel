@@ -38,12 +38,12 @@ class OpenCodeExplainStackTraceContextTest {
         assertTrue(prompt.contains("at com.example.Main.main(Main.kt:10)"))
         assertTrue(prompt.contains("at java.base/java.io.File.read(File.java:100)"))
         assertTrue(prompt.contains("... 2 more"))
-        assertTrue(prompt.contains("redacted", ignoreCase = true))
+        assertEquals(2, prompt.lineSequence().count { it == "[credential redacted]" })
         assertFalse(prompt.contains("[info]"))
         assertFalse(prompt.contains("[debug]"))
         assertFalse(prompt.contains("classes/:na"))
         assertFalse(prompt.contains("dummy-token"))
-        assertFalse(prompt.contains("[REDACTED:known:abb448b6651c]"))
+        assertFalse(prompt.contains("Bearer"))
         assertFalse(prompt.contains("/Users/test"))
     }
 
@@ -100,24 +100,27 @@ class OpenCodeExplainStackTraceContextTest {
 
     @Test
     fun quotedAndEscapedCredentialLinesFailClosed() {
+        val quoted = "two words"
+        val json = "second value"
         val prompt =
             readyPrompt(
                 """
-                java.lang.RuntimeException: "token=[REDACTED:known:b462daa9a289]"
+                java.lang.RuntimeException: "token=$quoted"
                     at a.B(A.kt:1)
                 Caused by: java.io.IOException: {\"token\":\"escaped value\"}
                     at a.C(C.kt:2)
-                Suppressed: java.lang.Exception: {"password":"[REDACTED:env-secret:b462daa9a289]"}
+                Suppressed: java.lang.Exception: {"password":"$json"}
                     at a.D(D.kt:3)
                 """
                     .trimIndent(),
             )
 
-        assertTrue(prompt.contains("redacted", ignoreCase = true))
+        assertEquals(3, prompt.lineSequence().count { it == "[credential redacted]" })
         assertTrue(prompt.contains("at a.B(A.kt:1)"))
         assertTrue(prompt.contains("at a.C(C.kt:2)"))
         assertTrue(prompt.contains("at a.D(D.kt:3)"))
-        assertFalse(prompt.contains("two words"))
+        assertFalse(prompt.contains(quoted))
+        assertFalse(prompt.contains(json))
         assertFalse(prompt.contains("escaped value"))
         assertFalse(prompt.contains("json secret"))
     }
@@ -139,6 +142,38 @@ class OpenCodeExplainStackTraceContextTest {
         assertTrue(prompt.contains("at a.C(C.kt:2)"))
         assertFalse(prompt.contains("camel-value"))
         assertFalse(prompt.contains("json-value"))
+    }
+
+    @Test
+    fun logbackElisionsKeepTheRootCauseAndRedactTabSeparatedAssignments() {
+        val prompt =
+            readyPrompt(
+                "java.lang.IllegalStateException: failed\n" +
+                    "\tat app.Service.run(Service.kt:7)\n" +
+                    "Caused by: java.io.IOException: authorization\t:\tBearer fixture-value\n" +
+                    "\tat app.Client.call(Client.java:12)\n" +
+                    "\t... 3 common frames omitted\n" +
+                    "Caused by: java.net.ConnectException: connection refused\n" +
+                    "\tat app.Client.open(Client.java:23)\n" +
+                    "\t... 4 common frames omitted\n" +
+                    "unrelated log entry\n\tat other.Task.run(Other.java:8)",
+            )
+        assertTrue(prompt.contains("... 3 common frames omitted"))
+        assertTrue(prompt.contains("Caused by: java.net.ConnectException: connection refused"))
+        assertTrue(prompt.contains("at app.Client.open(Client.java:23)"))
+        assertFalse(prompt.contains("fixture-value"))
+        assertFalse(prompt.contains("Other.java"))
+    }
+
+    @Test
+    fun longCredentialSeparatorsStayWithinTheJvmStack() {
+        val padding = " ".repeat(3_800)
+        val prompt =
+            readyPrompt(
+                "java.lang.Exception: authorization$padding: fixture-value\n    at app.Main.run(Main.kt:3)",
+            )
+        assertTrue(prompt.contains("redacted", ignoreCase = true))
+        assertFalse(prompt.contains("fixture-value"))
     }
 
     @Test

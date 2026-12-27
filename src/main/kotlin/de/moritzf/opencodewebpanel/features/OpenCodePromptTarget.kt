@@ -117,5 +117,5 @@ private fun sameServerDirectory(backendId: String, first: String, second: String
     if (OpenCodeServerBackend.isNative(backendId)) {
         runCatching { Files.isSameFile(Path.of(first), Path.of(second)) }.getOrDefault(false)
     } else {
-        first.replace('\\', '/').trimEnd('/') == second.replace('\\', '/').trimEnd('/')
+        OpenCodeHostPaths.sameServerDirectory(backendId, first, second)
     }

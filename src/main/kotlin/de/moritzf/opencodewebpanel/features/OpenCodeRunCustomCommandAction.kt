@@ -30,11 +30,11 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
-import de.moritzf.opencodewebpanel.configuration.preview
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandSources
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import java.awt.KeyboardFocusManager
 import javax.swing.JComponent
 import javax.swing.event.DocumentEvent
 
@@ -88,14 +88,11 @@ internal fun OpenCodeCommandSources.approvedCommands(
         val listed = previews[approval.name] ?: return@mapNotNull null
         if (listed.fingerprint != approval.fingerprint) return@mapNotNull null
         // Changes to an IDE-only placement sidecar do not cause OpenCode registry events.
-        val source =
-            if (!refresh && listed.origin.markdown)
-                rereadMarkdown(approval.name, listed.origin)?.preview() ?: return@mapNotNull null
-            else listed
+        val presentation =
+            if (refresh) listed.presentation else menuPresentation(listed) ?: return@mapNotNull null
         if (!store.isApproved(approval)) return@mapNotNull null
-        if (source.fingerprint != approval.fingerprint) return@mapNotNull null
-        val context = contexts.firstOrNull(source.presentation::visibleIn) ?: return@mapNotNull null
-        ApprovedCustomCommand(approval, context, source.origin, source.shell)
+        val context = contexts.firstOrNull(presentation::visibleIn) ?: return@mapNotNull null
+        ApprovedCustomCommand(approval, context, listed.origin, listed.shell)
     }
 }
 
@@ -105,15 +102,16 @@ internal class OpenCodeRunCustomCommandAction(
     private val preferred: ApprovedCustomCommand? = null,
 ) :
     DumbAwareAction(
-        when {
-            preferred != null -> "/${preferred.approval.name}…"
-            invocation != null -> "All Commands…"
-            else -> "Run OpenCode Custom Command…"
-        },
+        if (invocation != null) "All Commands…" else "Run OpenCode Custom Command…",
         "Run a command approved for this project in the current OpenCode conversation",
         AllIcons.Actions.Execute,
     ) {
     private val contexts = invocation?.contexts ?: setOf(OpenCodeCustomCommandContext.TOOLS)
+
+    init {
+        // Underscores belong to the registered command name. Never interpret them as mnemonics.
+        if (preferred != null) templatePresentation.setText("/${preferred.approval.name}…", false)
+    }
 
     override fun update(e: AnActionEvent) {
         val target = e.commandMenuTarget()
@@ -215,6 +213,9 @@ internal class OpenCodeRunCustomCommandDialog(
     private val argumentsField =
         JBTextArea(argumentRows, 48).apply {
             accessibleContext.accessibleName = "Arguments"
+            // Inherit the dialog's Tab and Shift+Tab navigation. Pasted tabs stay literal.
+            setFocusTraversalKeys(KeyboardFocusManager.FORWARD_TRAVERSAL_KEYS, null)
+            setFocusTraversalKeys(KeyboardFocusManager.BACKWARD_TRAVERSAL_KEYS, null)
             lineWrap = true
             wrapStyleWord = true
             text = initialArguments

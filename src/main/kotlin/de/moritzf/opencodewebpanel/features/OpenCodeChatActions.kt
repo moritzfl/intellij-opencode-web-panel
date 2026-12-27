@@ -182,7 +182,7 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
         val selection = editor.selectionModel
         val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return
         val file = e.openCodeEditorFile(editor) ?: return
-        if (file.isOpenCodeDiagnosticFile(text)) return
+        if (file.isOpenCodeDiagnosticFile(editor.document, text)) return
         val path = File(file.path)
         val extension = file.extension
         val document = editor.document
@@ -219,7 +219,7 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return false
         val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return false
         val file = e.openCodeEditorFile(editor) ?: return false
-        if (file.isOpenCodeDiagnosticFile(text)) return false
+        if (file.isOpenCodeDiagnosticFile(editor.document, text)) return false
         val target = e.promptMenuTarget() ?: return false
         return OpenCodeProjectFile.capture(
             File(file.path),
@@ -233,15 +233,15 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
     private fun OpenCodeExplainSelectionContextError.message(): String =
         when (this) {
             OpenCodeExplainSelectionContextError.EMPTY_SELECTION ->
-                "Select non-blank code to explain. Nothing was sent."
+                "Select text to explain. Nothing was sent."
             OpenCodeExplainSelectionContextError.SELECTION_TOO_LARGE ->
                 "The selection exceeds $OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS characters. Select a smaller region; nothing was sent."
             OpenCodeExplainSelectionContextError.FILE_NOT_IN_PROJECT ->
-                "Select code in a local file inside this project's OpenCode directory. Nothing was sent."
+                "Select text in a local file inside this project's OpenCode directory. Nothing was sent."
             OpenCodeExplainSelectionContextError.FILE_REFERENCE_TOO_LONG ->
                 "The file path is too long to send safely. Nothing was sent."
             OpenCodeExplainSelectionContextError.INVALID_SELECTION ->
-                "The selection changed. Select the code again; nothing was sent."
+                "The selection changed. Select the text again; nothing was sent."
             OpenCodeExplainSelectionContextError.PROMPT_TOO_LARGE ->
                 "The selection and its safe formatting exceed the prompt limit. Select a smaller region; nothing was sent."
         }

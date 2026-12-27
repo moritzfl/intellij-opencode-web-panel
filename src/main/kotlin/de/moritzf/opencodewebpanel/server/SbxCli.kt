@@ -360,12 +360,14 @@ internal object SbxCli {
         primaryWorkspace: String,
         extraMounts: List<SbxExtraMount> = emptyList(),
         persistHostPath: String? = null,
+        includeIdentity: Boolean = false,
     ): List<Pair<String, String>> {
         val maps = LinkedHashMap<String, String>()
         fun add(guest: String, host: String) {
             val prefix = posixPath(guest).trimEnd('/')
             val mapped = posixPath(host).trimEnd('/')
-            if (prefix.isBlank() || mapped.isBlank() || prefix == mapped) return
+            if (prefix.isBlank() || mapped.isBlank() || (!includeIdentity && prefix == mapped))
+                return
             maps.putIfAbsent(prefix, mapped)
         }
         add(guestBindPath(primaryWorkspace), primaryWorkspace)

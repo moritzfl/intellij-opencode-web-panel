@@ -598,12 +598,20 @@ internal object OpenCodeServerProtocol {
     fun filesystemPathKey(path: String?): String? {
         val raw = path?.takeIf { it.isNotBlank() } ?: return null
         return lookupOrCompute(canonicalPathCache, raw) {
-            val lexical = raw.replace('\\', '/').trimEnd('/')
-            if (Regex("^[A-Za-z]:/").containsMatchIn(lexical) || lexical.startsWith("//")) {
-                lexical.lowercase(Locale.ROOT)
+            // Directory identity is also used to route service events and select a backend.
+            // Only Windows drive and UNC paths allow backslashes in place of separators.
+            if (
+                Regex("""^[A-Za-z]:[\\/]""").containsMatchIn(raw) ||
+                    raw.startsWith("//") ||
+                    raw.startsWith("\\\\")
+            ) {
+                raw.replace('\\', '/').trimEnd('/').lowercase(Locale.ROOT)
             } else {
-                runCatching { Path.of(raw).toRealPath().toString().replace('\\', '/').trimEnd('/') }
-                    .getOrElse { lexical }
+                val resolved = runCatching {
+                    Path.of(raw).toRealPath().toString()
+                }
+                    .getOrDefault(raw)
+                resolved.replace(File.separatorChar, '/').trimEnd('/')
             }
         }
     }

@@ -3,14 +3,19 @@ package de.moritzf.opencodewebpanel.features
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorKind
+import com.intellij.openapi.fileTypes.FileTypeRegistry
+import com.intellij.openapi.fileTypes.PlainTextFileType
+import com.intellij.openapi.fileTypes.UnknownFileType
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 
-/** Documentation and source examples should never offer a runtime diagnostic action. */
-internal fun VirtualFile.isOpenCodeDiagnosticFile(text: String): Boolean =
-    when (extension?.lowercase()) {
+/** Documentation and scripts can contain complete JVM traces, even in a file named *.out. */
+internal fun VirtualFile.isOpenCodeDiagnosticFile(document: Document, text: String): Boolean {
+    if (isOpenCodeReadme(nameSequence) || document.charsSequence.startsWith("#!")) return false
+    return when (extension?.lowercase()) {
         "log",
         "out",
         "err",
@@ -19,10 +24,14 @@ internal fun VirtualFile.isOpenCodeDiagnosticFile(text: String): Boolean =
         "dump" -> true
         "txt",
         null ->
-            !nameWithoutExtension.equals("readme", ignoreCase = true) &&
-                text.lineSequence().any(::isOpenCodeStackFrame)
+            when (FileTypeRegistry.getInstance().getFileTypeByFileName(nameSequence)) {
+                PlainTextFileType.INSTANCE,
+                UnknownFileType.INSTANCE -> text.lineSequence().any(::isOpenCodeStackFrame)
+                else -> false
+            }
         else -> false
     }
+}
 
 internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
     override fun actionPerformed(e: AnActionEvent) {
@@ -56,7 +65,8 @@ internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
         val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS) ?: return null
         if (
             editor.editorKind != EditorKind.CONSOLE &&
-                e.openCodeEditorFile(editor)?.isOpenCodeDiagnosticFile(text) != true
+                e.openCodeEditorFile(editor)?.isOpenCodeDiagnosticFile(editor.document, text) !=
+                    true
         )
             return null
         return text

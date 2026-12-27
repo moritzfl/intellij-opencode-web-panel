@@ -170,6 +170,11 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
         assertNull(read("    at example.Main.run(" + "a".repeat(4_000) + ")"))
         assertNull(read("Caused by: java.io.IOException: " + "x".repeat(4_000)))
         assertNull(read("    Suppressed: java.lang.Error: " + "x".repeat(4_000)))
+        val logback =
+            "\t... 2 common frames omitted\nCaused by: java.io.IOException: failed\n$frame"
+        assertEquals("$trace\n$logback", read(logback))
+        assertNull(read("$logback\n" + "$frame\n".repeat(79)))
+        assertEquals(trace, read("... 2 common frames omitted by another process\n$frame"))
         assertNull(read(("$frame\n").repeat(80)))
         assertNull(read(("$frame\n").repeat(2_000)))
         assertNull(

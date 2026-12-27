@@ -165,7 +165,7 @@ internal class OpenCodeProjectSettingsApplier(
                     )
                         throw changed()
                     throw ConfigurationException(
-                        "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log.",
+                        "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log. The file can be up to 1 MiB.",
                     )
                 }
                 val written =

@@ -19,6 +19,7 @@ import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Before
@@ -164,6 +165,24 @@ class OpenCodeCommandCatalogTest {
             assertNull(catalog.refresh(sources))
             assertNull(catalog.current())
             assertTrue(server.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun aClosedSettingsPageDoesNotReadConfigOrEraseTheCurrentMenu() {
+        val root = temp.root.toPath().toRealPath()
+        root.command("Review")
+        OpenCodeCommandTestServer(root).use { server ->
+            val catalog = server.catalog()
+            val sources = checkNotNull(catalog.current())
+            val before = checkNotNull(catalog.refresh(sources))
+            assertEquals(setOf("review"), before.keys)
+            server.requests.clear()
+            val open = AtomicBoolean(true)
+            server.beforeGet = { open.set(false) }
+            assertNull(catalog.refresh(sources) { open.get() })
+            assertEquals(listOf("/api/command"), server.requests.toList())
+            assertEquals(before, catalog.forMenu(sources.key))
         }
     }
 

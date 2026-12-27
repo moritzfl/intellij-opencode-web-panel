@@ -60,6 +60,39 @@ class OpenCodeCustomCommandTrustTest {
         val shell = command("\uFEFF---\r\ndescription: Review\r\n---\r\nReview !`git diff`")
         assertTrue(shell.shell.requiresConfirmation(""))
         assertTrue(command("Review !`git diff`\n---\nDetails").shell.requiresConfirmation(""))
+        assertTrue(command("----\nReview !`git diff`\n---\nDetails").shell.requiresConfirmation(""))
+        val tagged = command("---yaml\ndescription: 'Explain !`git diff`'\n---\nReview")
+        assertFalse(tagged.shell.requiresConfirmation(""))
+    }
+
+    @Test
+    fun offlineReviewOmitsSkippedOrAmbiguousCommandsWithoutFallingBackToLegacyFiles() {
+        val root = temp.root.toPath().toRealPath()
+        val project = Files.createDirectories(root.resolve(".opencode/commands"))
+        val legacy = Files.createDirectories(root.resolve(".opencode/command"))
+        Files.writeString(legacy.resolve("check.md"), "Other command")
+        Files.writeString(project.resolve("review.md"), "---\nagent: on\n---\nReview")
+        for (invalid in
+            listOf(
+                "---\nsubagent: yes\n---\nSkipped",
+                "---yaml\nsubtask: off\n---\nSkipped",
+                "---yaml\ndescription: Check: a change\n---\nSkipped",
+                "---\ndescription: [Unclosed: tag\n---\nSkipped",
+                "---\ndescription: [Team] Review: code\n---\nSkipped",
+                "---\nother: !!null invalid\n---\nSkipped",
+                "---unknown\nagent: build\n---\nUnsupported",
+                "---\nmodel: invalid\n---\nSkipped",
+                "---\ndescription: Missing body\n---\n  ",
+                "---\ndescription: Unclosed\n",
+            )) {
+            Files.writeString(project.resolve("check.md"), invalid)
+            assertNull(invalid, OpenCodeCustomCommandSource.read(root.toString(), "check"))
+            assertEquals(
+                invalid,
+                listOf("review"),
+                OpenCodeCustomCommandSource.discover(root.toString())!!.map { it.name },
+            )
+        }
     }
 
     @Test
@@ -143,6 +176,11 @@ class OpenCodeCustomCommandTrustTest {
         Files.delete(preferred)
         assertEquals(fallback, review()!!.sourcePath)
         assertEquals(review()!!.preview(), discover()["team/review"])
+        if (java.io.File.separatorChar != '\\') {
+            Files.writeString(commands.parent.resolve("team\\review.md"), "Literal backslash")
+            assertNull(review())
+            assertEquals(setOf("team/audit"), discover().keys)
+        }
     }
 
     @Test

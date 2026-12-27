@@ -7,7 +7,7 @@ import java.nio.file.Path
 internal const val OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS = 50_000
 internal const val MAX_STACK_TRACE_FRAMES = 80
 internal const val MAX_STACK_TRACE_LINE_CHARS = 4_000
-private const val REDACTED_CREDENTIAL = "[REDACTED:known:f6db5f5c1e76]"
+private const val REDACTED_CREDENTIAL = "[credential redacted]"
 
 internal enum class OpenCodeExplainStackTraceContextError {
     EMPTY_SELECTION,
@@ -224,11 +224,10 @@ internal fun isOpenCodeTraceDetail(trimmed: String): Boolean =
     ELIDED_FRAMES.matches(trimmed) || isNestedExceptionHeader(trimmed)
 
 private fun sanitizeTraceText(value: String, aliases: List<String>): String {
-    val sanitized = openCodeSingleLineMetadata(value.trim())
     // Credential-like lines fail closed as a whole. This covers quoted spaces, escaped JSON, and
-    // assignment formats that a value-only regular expression cannot safely parse.
-    if (CREDENTIAL_ASSIGNMENT.containsMatchIn(sanitized)) return REDACTED_CREDENTIAL
-    var result = sanitized
+    // tabs between a key and its separator, before formatting escapes those tabs.
+    if (CREDENTIAL_ASSIGNMENT.containsMatchIn(value)) return REDACTED_CREDENTIAL
+    var result = openCodeSingleLineMetadata(value.trim())
     for (alias in aliases) {
         result =
             if (isWindowsRoot(alias)) {
@@ -260,12 +259,13 @@ private val JVM_SOURCE_EXTENSIONS =
 private val FRAME_LINE = Regex("^(.*):([+-]?\\d+)$")
 private val WINDOWS_ABSOLUTE = Regex("^[A-Za-z]:/")
 private val WINDOWS_DRIVE = Regex("^[A-Za-z]:")
-private val ELIDED_FRAMES = Regex("^\\.\\.\\.\\s+\\d+\\s+more$")
+// Both Throwable.printStackTrace and Logback can elide frames before the next nested cause.
+private val ELIDED_FRAMES = Regex("""^\.\.\.\s+\d+\s+(?:more|common frames omitted)$""")
 private val EXCEPTION_HEADER =
     Regex("^(?:Exception in thread \"[^\"]+\"\\s+)?[\\w.$]*(?:Exception|Error|Throwable)(?::.*)?$")
 private val QUALIFIED_EXCEPTION_HEADER =
     Regex("^[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)++:(?:\\s.*)?$")
 private val CREDENTIAL_ASSIGNMENT =
     Regex(
-        "(?i)(?:password|passwd|token|secret|credentials?|api[-_]?key|authorization)(?:\\\\|[\"']|\\s)*[:=]",
+        """(?i)(?:password|passwd|token|secret|credentials?|api[-_]?key|authorization)[\\"'\s]*+[:=]""",
     )

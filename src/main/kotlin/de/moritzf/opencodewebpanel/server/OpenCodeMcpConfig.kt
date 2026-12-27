@@ -11,6 +11,8 @@ import java.nio.file.Path
  * Global MCP documents in CLI order. Never log or cache definitions: they may contain credentials.
  */
 internal object OpenCodeMcpConfig {
+    private const val MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
+
     enum class Layout {
         V1,
         V1_COMPAT,
@@ -46,9 +48,10 @@ internal object OpenCodeMcpConfig {
         val text =
             if (Files.isRegularFile(path, *options)) {
                 runCatching {
-                    Files.newInputStream(path, *options).use {
-                        it.readBytes().decodeToString(throwOnInvalidSequence = true)
-                    }
+                    Files.newInputStream(path, *options)
+                        .use { it.readNBytes(MAX_DOCUMENT_BYTES + 1) }
+                        .takeIf { it.size <= MAX_DOCUMENT_BYTES }
+                        ?.decodeToString(throwOnInvalidSequence = true)
                 }
                     .getOrNull()
             } else null

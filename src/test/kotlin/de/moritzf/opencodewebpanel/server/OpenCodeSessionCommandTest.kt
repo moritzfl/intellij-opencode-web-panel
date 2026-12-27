@@ -447,6 +447,39 @@ class OpenCodeSessionCommandTest {
     }
 
     @Test
+    fun aNewLiteralBackslashAliasDuringPreflightPreventsDispatch() {
+        org.junit.Assume.assumeTrue(java.io.File.separatorChar != '\\')
+        val root = temp.root.toPath().toRealPath()
+        val folder = Files.createDirectories(root.resolve(".opencode/commands/team"))
+        Files.writeString(folder.resolve("review.md"), "Reviewed")
+        val name = "team/review"
+        val command = checkNotNull(OpenCodeCustomCommandSource.read(root.toString(), name))
+        val approval = checkNotNull(command.approval(root.toString()))
+        val selected = ApprovedCustomCommand(approval, "tools", command.origin)
+        withServer(
+            commandNames = listOf(name),
+            beforeConfigReply = {
+                Files.writeString(folder.parent.resolve("team\\review.md"), "Other source")
+            },
+        ) { connection, requests ->
+            val target = target(connection)
+            assertEquals(
+                OpenCodeCustomCommandSendResult.Failure.SOURCE_CHANGED,
+                OpenCodeCustomCommandService.send(
+                    target,
+                    selected,
+                    "HEAD",
+                    approved(approval),
+                    target.sources(),
+                ) {
+                    true
+                },
+            )
+            assertEquals(listOf("GET", "GET", "GET", "GET"), requests.map { it.method })
+        }
+    }
+
+    @Test
     fun configDefinitionCanRunOnceAndChangedTemplateNeedsAnotherReview() {
         var template = "Original"
         withServer(jsonTemplate = { template }) { connection, requests ->

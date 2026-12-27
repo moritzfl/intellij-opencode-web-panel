@@ -75,11 +75,14 @@ internal class OpenCodeCommandCatalog(
     fun refresh(
         sources: OpenCodeCommandSources,
         only: Set<String>? = null,
+        stillCurrent: () -> Boolean = { true },
     ): Map<String, OpenCodeCustomCommandPreview>? {
         val ticket = synchronized(this) { ++revision }
-        if (current() != sources) return null
-        val result = sources.discover(only) { current() == sources }
-        if (current() != sources) return null
+        fun valid() =
+            stillCurrent() && synchronized(this) { ticket > invalidated } && current() == sources
+        if (!valid()) return null
+        val result = sources.discover(only, ::valid)
+        if (!valid()) return null
         synchronized(this) {
             if (ticket <= invalidated || alarm.isDisposed) return null
             if (ticket == revision) snapshot = Snapshot(sources.key, result.orEmpty())

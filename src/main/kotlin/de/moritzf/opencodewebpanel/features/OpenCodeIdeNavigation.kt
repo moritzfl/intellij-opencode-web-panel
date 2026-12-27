@@ -399,11 +399,7 @@ internal class OpenCodeIdeNavigation(
         val root =
             OpenCodeProjectSettingsState.getInstance(project)
                 .effectiveProjectDirectory(project.basePath)
-        return OpenCodeHostPaths.guestToHostPrefixes(
-            serverManager.backendId,
-            projectDirectory(),
-            root,
-        )
+        return OpenCodeHostPaths.guestToHostPrefixes(serverManager.backendId, root)
     }
 }
 

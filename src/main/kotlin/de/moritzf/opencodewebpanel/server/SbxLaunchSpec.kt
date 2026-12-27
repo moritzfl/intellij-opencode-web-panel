@@ -155,6 +155,8 @@ internal data class SbxLaunchSpec(
     companion object {
         const val SCHEMA_VERSION = 1
         const val CONFIG_DIR_ENV = "OCWP_CONFIG_DIR"
+        private const val MAX_SPEC_BYTES = 1024 * 1024
+        private const val SPEC_SIZE_ERROR = "The sandbox spec exceeds 1 MiB."
 
         /**
          * Defaults for a directory without a project spec. The application-level sandbox fields of
@@ -201,6 +203,7 @@ internal data class SbxLaunchSpec(
          * invalid instead of being skipped; `opencode-sbx.sh` mirrors these rules.
          */
         internal fun parseYamlResult(text: String): ParseResult {
+            if ('\u0000' in text) return ParseResult(null, "The sandbox spec contains a NUL byte.")
             fun invalid(line: Int, reason: String) = ParseResult(null, "line $line: $reason")
             val values = LinkedHashMap<String, String>()
             val seenKeys = HashSet<String>()
@@ -531,6 +534,8 @@ internal data class SbxLaunchSpec(
                     path,
                     "Expected a readable project file without symbolic links.",
                 )
+            if (attributes.size() > MAX_SPEC_BYTES)
+                return SbxLaunchSpecInspection.Invalid(path, SPEC_SIZE_ERROR)
             val stamp =
                 Stamp(attributes.fileKey(), attributes.lastModifiedTime(), attributes.size())
             if (allowCached) {
@@ -561,9 +566,16 @@ internal data class SbxLaunchSpec(
             HexFormat.of()
                 .formatHex(MessageDigest.getInstance("SHA-256").digest(text.toByteArray()))
 
+        // The file can grow or be replaced between inspection, merge and migration cleanup.
+        private fun readSpec(path: Path): String? =
+            Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)
+                .use { it.readNBytes(MAX_SPEC_BYTES + 1) }
+                .takeIf { it.size <= MAX_SPEC_BYTES }
+                ?.decodeToString(throwOnInvalidSequence = true)
+
         private fun inspectUncached(directory: String, path: Path): SbxLaunchSpecInspection {
             val text = runCatching {
-                Files.readString(path)
+                readSpec(path) ?: return SbxLaunchSpecInspection.Invalid(path, SPEC_SIZE_ERROR)
             }
                 .getOrElse {
                     return SbxLaunchSpecInspection.Invalid(path, "Could not read sandbox spec.")
@@ -734,18 +746,12 @@ internal data class SbxLaunchSpec(
                 // Settings, port recovery and Start can run on different workers.
                 synchronized(writeLock) {
                     if (!unchanged()) return null
+                    val yaml =
+                        if (writeProjectSpec) projectYaml(named, expected) ?: return null else null
                     Files.createDirectories(projectPath.parent)
                     if (projectPath.parent.toRealPath() != projectPath.parent) return null
                     installLaunchers(projectPath.parent)
-                    if (writeProjectSpec) {
-                        val generated = named.copy(canonicalDirectory = "./").toYaml()
-                        val merged =
-                            if (expected is SbxLaunchSpecInspection.Valid)
-                                mergeYaml(Files.readString(expected.path), generated)
-                            else generated
-                        // Never let comment preservation change what the file means.
-                        val yaml =
-                            if (parseYaml(merged) == parseYaml(generated)) merged else generated
+                    if (yaml != null) {
                         replaceFile(projectPath, yaml) { if (!unchanged()) return null }
                         inspectionCache.remove(projectPath)
                     } else if (!unchanged()) return null
@@ -773,13 +779,28 @@ internal data class SbxLaunchSpec(
 
         private val writeLock = Any()
 
+        private fun projectYaml(spec: SbxLaunchSpec, expected: SbxLaunchSpecInspection): String? {
+            val generated = spec.copy(canonicalDirectory = "./").toYaml()
+            require(generated.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
+            val parsed = parseYaml(generated) ?: return null
+            if (expected !is SbxLaunchSpecInspection.Valid) return generated
+            val previous = readSpec(expected.path) ?: return null
+            if (revision(previous) != expected.revision) return null
+            val merged = mergeYaml(previous, generated)
+            // Refuse the edit instead of dropping comments and unknown keys to make it fit.
+            require(merged.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
+            return if (parseYaml(merged) == parsed) merged else generated
+        }
+
         private fun persistMachineCopy(spec: SbxLaunchSpec) {
             val app = ApplicationManager.getApplication() ?: return
             if (app.isDisposed || app.isUnitTestMode) return
             runCatching {
                 val machinePath = specPath(spec.name)
                 Files.createDirectories(machinePath.parent)
-                replaceFile(machinePath, spec.toYaml())
+                val yaml = spec.toYaml()
+                require(yaml.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
+                replaceFile(machinePath, yaml)
                 installLaunchers(configDir().resolve("bin"))
             }
                 .onFailure { error ->
@@ -990,7 +1011,8 @@ internal data class SbxLaunchSpec(
                     is SbxLaunchSpecInspection.Valid -> expected.path to expected.revision
                 }
             if (path == projectPath || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return
-            if (revision(Files.readString(path)) == stamp) Files.deleteIfExists(path)
+            val current = readSpec(path) ?: return
+            if (revision(current) == stamp) Files.deleteIfExists(path)
         }
 
         private fun removeLegacyLaunchers(directory: Path) {

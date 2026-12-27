@@ -21,6 +21,7 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
@@ -549,7 +550,8 @@ internal class OpenCodeSystemNotifications(
                 targets.firstOrNull { target ->
                     !target.project.isDisposed &&
                         openProjects.contains(target.project) &&
-                        OpenCodeServerProtocol.isSameFilesystemPath(
+                        OpenCodeHostPaths.sameServerDirectory(
+                            target.serverManager.backendId,
                             target.projectDirectory(),
                             directory,
                         )
@@ -563,7 +565,7 @@ internal class OpenCodeSystemNotifications(
                     .asSequence()
                     .filter { !it.project.isDisposed }
                     .mapNotNull { it.projectDirectory()?.takeIf(String::isNotBlank) }
-                    .distinctBy { OpenCodeServerProtocol.filesystemPathKey(it) ?: it }
+                    .distinct()
                     .toList()
             }
         }

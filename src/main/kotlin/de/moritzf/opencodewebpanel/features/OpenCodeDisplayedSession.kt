@@ -34,8 +34,7 @@ internal class OpenCodeDisplayedSession(
     private val loadSession: (OpenCodeServerConnection, String) -> OpenCodeSessionInfo?,
     private val sessionAccess:
         (OpenCodeServerConnection, OpenCodeSessionInfo) -> OpenCodeSessionAccess,
-    private val guestToHostPrefixes: () -> List<Pair<String, String>> = { emptyList() },
-    private val sandboxGuestPath: (workspace: String) -> String? = { null },
+    private val sandboxMounts: (() -> List<Pair<String, String>>)? = null,
     private val executeAsync: (Runnable) -> Unit,
     private val deliver: (Runnable) -> Unit,
     private val retry: (delayMillis: Int, Runnable) -> Unit,
@@ -142,8 +141,7 @@ internal class OpenCodeDisplayedSession(
                         OpenCodeForeignSessionPolicy.isForeign(
                             info?.directory,
                             workspace,
-                            guestToHostPrefixes(),
-                            sandboxGuestPath(workspace),
+                            sandboxMounts?.invoke(),
                         )
                     } catch (error: IllegalArgumentException) {
                         // A mount in an edited spec may no longer resolve. The session itself is
@@ -193,7 +191,8 @@ internal class OpenCodeDisplayedSession(
         val location = server.locationDirectory ?: return info
         val directory = info.directory ?: return info
         if (
-            directory == location ||
+            sandboxMounts != null ||
+                directory == location ||
                 directory.isBlank() ||
                 server.projectID == null ||
                 server.projectID != info.projectID ||
@@ -241,16 +240,17 @@ internal object OpenCodeForeignSessionPolicy {
     fun isForeign(
         sessionDirectory: String?,
         workspaceDirectory: String?,
-        guestToHostPrefixes: List<Pair<String, String>> = emptyList(),
-        sandboxGuestPath: String? = null,
+        guestToHostPrefixes: List<Pair<String, String>>? = null,
     ): Boolean {
         val session = sessionDirectory?.takeIf { it.isNotBlank() } ?: return false
         val workspace = workspaceDirectory?.takeIf { it.isNotBlank() } ?: return false
-        // An extra mount can shadow a path that also exists on the host. Translate first.
-        val mapped = OpenCodeHostPaths.translateGuestPath(session, guestToHostPrefixes)
-        if (mapped == null && sandboxGuestPath != null && sameFolder(session, sandboxGuestPath))
-            return false
-        val translated = mapped ?: session
+        // Only mounted guest paths have a host identity. An unrelated host symlink at the
+        // guest spelling must never make a foreign session look like it belongs here.
+        val translated =
+            if (guestToHostPrefixes == null) session
+            else
+                OpenCodeHostPaths.translateGuestPath(session, guestToHostPrefixes, literal = true)
+                    ?: return true
         if (sameFolder(translated, workspace)) return false
         val sessionWorktree = gitWorktreeRoot(translated) ?: return true
         val workspaceWorktree = gitWorktreeRoot(workspace) ?: return true

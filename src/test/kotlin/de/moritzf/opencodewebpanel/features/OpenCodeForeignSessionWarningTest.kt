@@ -10,6 +10,7 @@ import de.moritzf.opencodewebpanel.server.SbxCli
 import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -23,8 +24,7 @@ class OpenCodeForeignSessionWarningTest {
     private val loaded = mutableListOf<String>()
     private val warnings = mutableListOf<String>()
     private var clears = 0
-    private var prefixes = emptyList<Pair<String, String>>()
-    private var guestPath: String? = null
+    private var prefixes: List<Pair<String, String>>? = null
     private var server =
         OpenCodeServerConnection(
             "http://localhost:1234",
@@ -58,8 +58,7 @@ class OpenCodeForeignSessionWarningTest {
                     else -> OpenCodeSessionAccess.PROMPT
                 }
             },
-            guestToHostPrefixes = { prefixes },
-            sandboxGuestPath = { guestPath },
+            sandboxMounts = prefixes?.let { { it } },
             executeAsync = executeAsync,
             deliver = deliver,
             retry = { _, task -> retries.add(task) },
@@ -107,16 +106,74 @@ class OpenCodeForeignSessionWarningTest {
             OpenCodeForeignSessionPolicy.isForeign(
                 "/c/Users/me/proj",
                 "C:/Users/me/proj",
-                sandboxGuestPath = "/c/Users/me/proj",
+                SbxCli.guestToHostPathMappings("C:/Users/me/proj", includeIdentity = true),
             ),
         )
         assertTrue(
             OpenCodeForeignSessionPolicy.isForeign(
                 "/c/Users/me/other",
                 "C:/Users/me/proj",
-                sandboxGuestPath = "/c/Users/me/proj",
+                SbxCli.guestToHostPathMappings("C:/Users/me/proj", includeIdentity = true),
             ),
         )
+    }
+
+    @Test
+    fun linuxSessionNamesDoNotBorrowWindowsSeparatorsOrHostAliases() {
+        val guest = "/c/Users/me/proj"
+        val host = "C:/Users/me/proj"
+        val mappings = listOf(guest to host)
+        for (path in listOf("/c/Users/me\\proj", "$guest\\")) {
+            assertTrue(path, OpenCodeForeignSessionPolicy.isForeign(path, host, mappings))
+        }
+        assertTrue(
+            OpenCodeForeignSessionPolicy.isForeign(
+                "/repo\\app",
+                "/repo/app",
+                SbxCli.guestToHostPathMappings("/repo/app", includeIdentity = true),
+            ),
+        )
+        assertFalse(OpenCodeForeignSessionPolicy.isForeign("$guest/", host, mappings))
+    }
+
+    @Test
+    fun sessionPathsCannotBypassNestedMountsOrRewriteLiteralHostNames() {
+        val mounts = listOf("/repo" to "/repo", "/repo/docs" to "/external\\docs")
+        for (path in listOf("/repo/./docs", "/repo//docs", "/repo/src/../docs", "/repo/\u0000")) {
+            assertNull(path, OpenCodeHostPaths.translateGuestPath(path, mounts, literal = true))
+        }
+        assertEquals(
+            "/external\\docs/sub\\folder",
+            OpenCodeHostPaths.translateGuestPath("/repo/docs/sub\\folder", mounts, literal = true),
+        )
+    }
+
+    @Test
+    fun sandboxLookupKeepsTheOriginalGuestDirectoryEvenWithWarningsOff() {
+        enabled = false
+        val repo = temp.newFolder("repo").toPath().toRealPath()
+        val alias = repo.resolveSibling("elsewhere")
+        try {
+            Files.createSymbolicLink(alias, repo)
+        } catch (error: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeNoException(error)
+        }
+        val guestPath = SbxCli.guestBindPath(repo.toString())
+        prefixes = SbxCli.guestToHostPathMappings(repo.toString(), includeIdentity = true)
+        assertTrue(
+            OpenCodeForeignSessionPolicy.isForeign(alias.toString(), repo.toString(), prefixes),
+        )
+        assertFalse(OpenCodeForeignSessionPolicy.isForeign(guestPath, repo.toString(), prefixes))
+        server =
+            server.copy(
+                wireProtocol = OpenCodeWireProtocol.V2_CLI,
+                projectID = "project",
+                locationDirectory = guestPath,
+            )
+        val session = info("ses_alias", alias.toString(), "Elsewhere").copy(projectID = "project")
+        sessions[session.id] = session
+        tracker().onDisplayedSessionChanged(session.id)
+        assertEquals(session, resolved.single())
     }
 
     @Test
@@ -171,8 +228,7 @@ class OpenCodeForeignSessionWarningTest {
         Files.writeString(linked.resolve(".git"), "gitdir: ../.git/worktrees/linked-worktree\n")
         val guestRoot = SbxCli.guestBindPath(root.toString())
         val outlines = mutableListOf<String?>()
-        prefixes = listOf(guestRoot to root.toString())
-        guestPath = "$guestRoot/app"
+        prefixes = SbxCli.guestToHostPathMappings(root.toString(), includeIdentity = true)
         sessions["ses_here"] = info("ses_here", "$guestRoot/app", "Here")
         sessions["ses_root"] = info("ses_root", guestRoot, "Root")
         sessions["ses_linked"] = info("ses_linked", "$guestRoot/linked-worktree", "Linked")

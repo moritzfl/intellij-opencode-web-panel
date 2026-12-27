@@ -1337,6 +1337,24 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
+    fun posixDirectoryKeysKeepLiteralBackslashesInExistingAndMissingDirectories() {
+        assumeFalse(com.intellij.openapi.util.SystemInfo.isWindows)
+        val root = tempDir("opencode-directory-names").toRealPath()
+        val nested = Files.createDirectories(root.resolve("one/two"))
+        val literal = Files.createDirectory(root.resolve("one\\two"))
+        assertFalse(
+            OpenCodeServerProtocol.isSameFilesystemPath(nested.toString(), literal.toString()),
+        )
+        assertFalse(
+            OpenCodeServerProtocol.isSameFilesystemPath(
+                nested.resolve("missing").toString(),
+                literal.resolve("missing").toString(),
+            ),
+        )
+        assertTrue(OpenCodeServerProtocol.isSameFilesystemPath(literal.toString(), "$literal/"))
+    }
+
+    @Test
     fun isSameFilesystemPathResolvesSymlinkAliasesWhenAvailable() {
         val root = tempDir("opencode-path-alias")
         try {

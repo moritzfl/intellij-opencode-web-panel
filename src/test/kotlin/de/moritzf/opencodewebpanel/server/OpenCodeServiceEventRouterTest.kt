@@ -29,6 +29,8 @@ class OpenCodeServiceEventRouterTest {
             )
         router.eventReceived(event)
         router.eventReceived(event.copy(directory = "/example/work"))
+        if (!com.intellij.openapi.util.SystemInfo.isWindows)
+            router.eventReceived(event.copy(directory = "/example\\work"))
         assertEquals(listOf("b", "a"), received)
     }
 

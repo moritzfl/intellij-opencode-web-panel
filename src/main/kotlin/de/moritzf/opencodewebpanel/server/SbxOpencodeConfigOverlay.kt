@@ -44,9 +44,9 @@ internal object SbxOpencodeConfigOverlay {
         warn: (String) -> Unit = {},
     ): Map<String, String> = buildMap {
         val mcp = JsonObject()
-        fun servers(nested: Boolean): JsonObject {
-            if (!nested) return mcp
-            return mcp.objectMember("servers") ?: JsonObject().also { mcp.add("servers", it) }
+        fun JsonObject.servers(nested: Boolean): JsonObject {
+            if (!nested) return this
+            return objectMember("servers") ?: JsonObject().also { add("servers", it) }
         }
 
         var nativeIdea = false
@@ -55,7 +55,7 @@ internal object SbxOpencodeConfigOverlay {
             val config = sharedServers(shared, version)
             if (config == null) {
                 warn(
-                    "Cannot verify shared MCP entries. Check the OpenCode config files. Loopback URLs were left unchanged.",
+                    "Cannot verify shared MCP entries. Check the OpenCode config files (up to 4 MiB each). Loopback URLs were left unchanged.",
                 )
             } else {
                 nativeIdea = config.hasNested
@@ -75,24 +75,32 @@ internal object SbxOpencodeConfigOverlay {
                             server.addProperty("enabled", entry.enabled)
                         else server.addProperty("disabled", !entry.enabled)
                     }
-                    servers(entry.nested).add(name, server)
+                    mcp.servers(entry.nested).add(name, server)
                 }
             }
         }
-        if (ideaMcp != null) servers(nativeIdea).add("idea", ideaMcpObject(ideaMcp, nativeIdea))
-        if (mcp.size() > 0) {
-            val document =
-                JsonObject().apply {
+        if (mcp.size() == 0 && ideaMcp == null) return@buildMap
+        fun document(entries: JsonObject): String {
+            if (ideaMcp != null)
+                entries.servers(nativeIdea).add("idea", ideaMcpObject(ideaMcp, nativeIdea))
+            return JsonObject()
+                .apply {
                     // 1.x tries to write a missing schema back to each config file.
                     if (version == SbxOpenCodeVersion.V1)
                         addProperty("\$schema", "https://opencode.ai/config.json")
-                    add("mcp", mcp)
+                    add("mcp", entries)
                 }
-            val content = document.toString()
-            put(
-                SbxCli.CONFIG_OVERLAY_ENV,
-                if (shared == null) content else rebaseFileReferences(content, shared),
+                .toString()
+        }
+        val content = document(mcp)
+        val overlay = if (shared == null) content else sharedOverlay(content, shared)
+        if (overlay != null) {
+            put(SbxCli.CONFIG_OVERLAY_ENV, overlay)
+        } else {
+            warn(
+                "Shared MCP settings exceed the sandbox environment limit. Loopback URLs were left unchanged.",
             )
+            if (ideaMcp != null) put(SbxCli.CONFIG_OVERLAY_ENV, document(JsonObject()))
         }
     }
 
@@ -100,12 +108,20 @@ internal object SbxOpencodeConfigOverlay {
     // relative references anchored at the guest bind. Only OpenCode in the guest reads the file.
     private val relativeFile = Regex("""\{file:(?!/|~/)""")
 
-    private fun rebaseFileReferences(content: String, shared: Path): String {
+    private fun sharedOverlay(content: String, shared: Path): String? {
+        // Linux execve limits each NAME=value\0 string to 32 pages (128 KiB with 4 KiB pages).
+        val limit = 128 * 1024 - SbxCli.CONFIG_OVERLAY_ENV.length - 2
+        if (content.length > limit) return null
+        val available = limit - content.toByteArray().size
+        if (available < 0) return null
         if ("{file:" !in content) return content
         val directory =
             JsonPrimitive(SbxCli.guestBindPath(shared.toString()))
                 .toString()
                 .removeSurrounding("\"")
+        // Check before expanding a long path once for every reference in the document.
+        if (relativeFile.findAll(content).count() > available / (directory.toByteArray().size + 1))
+            return null
         return relativeFile.replace(content) { "{file:$directory/" }
     }
 

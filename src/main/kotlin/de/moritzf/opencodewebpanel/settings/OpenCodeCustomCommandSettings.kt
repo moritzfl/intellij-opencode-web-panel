@@ -275,7 +275,7 @@ internal class OpenCodeCustomCommandSettings(
                             ?.associateBy { it.name }
                     live == null -> null
                     live.connection.wireProtocol != OpenCodeWireProtocol.V2_CLI -> emptyMap()
-                    else -> catalog.refresh(live)
+                    else -> catalog.refresh(live) { revision == generation }
                 }
             val found = listed.orEmpty().filterValues { it.presentation.menus().isNotEmpty() }
             val mode =
@@ -435,7 +435,10 @@ internal class OpenCodeCustomCommandSettings(
                             live == null -> OpenCodeCustomCommandSource.read(directory, name)
                             else ->
                                 live
-                                    .read(name) { target.connected(directory) == live }
+                                    .read(name) {
+                                        revision == generation &&
+                                            target.connected(directory) == live
+                                    }
                                     ?.takeIf { target.connected(directory) == live }
                         }
                     }
@@ -499,10 +502,13 @@ internal class OpenCodeCustomCommandSettings(
                         if (live == null && !catalog.isOffline()) return@Runnable
                         val current =
                             if (live != null)
-                                live.discover(approvals) { target.connected(directory) == live }
-                                    ?: return@Runnable
+                                live.discover(approvals) {
+                                    ProgressManager.checkCanceled()
+                                    revision == generation && target.connected(directory) == live
+                                } ?: return@Runnable
                             else
                                 approvals.associateWith {
+                                    ProgressManager.checkCanceled()
                                     OpenCodeCustomCommandSource.read(directory, it)?.preview()
                                 }
                         valid =
@@ -527,7 +533,9 @@ internal class OpenCodeCustomCommandSettings(
                 target != currentFolder() ||
                 !TrustedProjects.isProjectTrusted(project)
         ) {
-            reset()
+            // Reconcile against fresh previews just like Refresh. One stale revision must not
+            // discard pending revocations or unrelated reviews for this same working directory.
+            if (target == currentFolder()) reload() else reset()
             throw ConfigurationException(
                 "The project or commands changed. Review the commands again.",
             )

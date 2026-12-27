@@ -62,8 +62,12 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             connectedConversation()
             for ((name, text) in
                 listOf(
-                    "README.md" to "Usage instructions",
+                    "README.md" to trace,
+                    "README.de.log" to trace,
+                    "README-example.txt" to trace,
+                    "README_en.txt" to trace,
                     "readme.txt" to trace,
+                    "README.en.txt" to trace,
                     "README" to trace,
                     "examples.markdown" to trace,
                     "Main.kt" to "fun main() = Unit",
@@ -80,7 +84,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertTrue(name, shown(addFile, editor))
                 }
             }
-            for (name in listOf("server.LOG", "failure.txt", "jvm.stacktrace")) {
+            for (name in listOf("server.LOG", "failure.txt", "jvm.stacktrace", "failure")) {
                 withEditor(it(name, trace)) { editor ->
                     assertTrue(name, shown(stack, editor))
                     assertFalse(name, shown(explain, editor))
@@ -89,6 +93,15 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             withEditor(it("messages.log", "Request completed successfully")) { editor ->
                 assertFalse(shown(stack, editor))
                 assertFalse(shown(explain, editor))
+            }
+            val script = "#!/bin/sh\ncat <<'EOF'\n$trace\nEOF\n"
+            for (name in listOf("print-example", "print-example.out", "print-example.txt")) {
+                withEditor(it(name, script)) { editor ->
+                    val start = script.indexOf(trace)
+                    editor.selectionModel.setSelection(start, start + trace.length)
+                    assertFalse(name, shown(stack, editor))
+                    assertTrue(name, shown(explain, editor))
+                }
             }
         }
     }
@@ -847,7 +860,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
             val markdown = file("README.md", "Selected documentation")
             val root = markdown.parent.toNioPath()
             val commands = Files.createDirectories(root.resolve(".opencode/commands/team"))
-            val names = (1..12).map { "team/review${it.toString().padStart(2, '0')}" }
+            val names = (1..12).map { "team/review_item_${it.toString().padStart(2, '0')}" }
             val all = names + listOf("team/tools", "team/history")
             val server = OpenCodeCommandTestServer(root)
             Disposer.register(testRootDisposable) { server.close() }
@@ -907,10 +920,13 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                     assertEquals(discoveryRequests, server.requests.toList())
                     // The chooser must refresh even commands outside the eight shortcuts.
                     Files.writeString(
-                        commands.resolve("review09.md"),
+                        commands.resolve("review_item_09.md"),
                         "Changed after the popup opened",
                     )
-                    Files.writeString(commands.resolve("review10.ocwp.json"), """{"hidden":true}""")
+                    Files.writeString(
+                        commands.resolve("review_item_10.ocwp.json"),
+                        """{"hidden":true}""",
+                    )
                     editor.selectionModel.removeSelection()
                     UiInterceptors.register(
                         object :

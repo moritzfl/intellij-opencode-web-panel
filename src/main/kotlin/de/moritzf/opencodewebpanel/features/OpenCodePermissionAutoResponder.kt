@@ -5,6 +5,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodePendingRequestSummary
 import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
@@ -204,7 +205,8 @@ internal class OpenCodePermissionAutoResponder(
         if (event.type != "session.created" && event.type != "permission.asked") return
         val connection = legacyConnection() ?: return
         val directory = projectDirectory() ?: return
-        if (!OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)) return
+        if (!OpenCodeHostPaths.sameServerDirectory(event.backendId, event.directory, directory))
+            return
         if (event.type == "session.created") {
             rememberCreated(event, connection)
             return
@@ -519,7 +521,7 @@ internal class OpenCodePermissionAutoResponder(
         connection: OpenCodeServerConnection,
     ): Boolean {
         return connection.sameProcess(legacyConnection()) &&
-            OpenCodeServerProtocol.isSameFilesystemPath(projectDirectory(), directory)
+            OpenCodeHostPaths.sameServerDirectory(backendId(), projectDirectory(), directory)
     }
 
     private fun isCurrentForRequest(

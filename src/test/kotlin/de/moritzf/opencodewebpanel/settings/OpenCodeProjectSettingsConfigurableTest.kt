@@ -63,6 +63,7 @@ import de.moritzf.opencodewebpanel.server.writeStampedSpec
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeResetSandboxAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeUpgradeSandboxBinaryAction
 import java.awt.Component
+import java.awt.KeyboardFocusManager
 import java.awt.event.ActionEvent
 import java.nio.file.Files
 import java.nio.file.Path
@@ -72,6 +73,7 @@ import javax.swing.AbstractButton
 import javax.swing.JComponent
 import javax.swing.JTextArea
 import javax.swing.JTextField
+import javax.swing.KeyStroke
 import javax.swing.SwingUtilities
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -156,6 +158,16 @@ class OpenCodeProjectSettingsConfigurableTest {
         registry.dispose()
     }
 
+    // Apply returns before the old backend has stopped and the saved target has been rechecked.
+    // Finish that transition before the next edit or teardown of the project and its files.
+    private fun awaitRestart(count: Int) {
+        PlatformTestUtil.waitWithEventsDispatching(
+            "Missing OpenCode restart #$count",
+            { restarts == count },
+            5,
+        )
+    }
+
     @Test
     fun commandReviewAndRevocationStaySeparateAtNarrowWidths() {
         val directory = temp.root.toPath().toRealPath().toString()
@@ -230,6 +242,15 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertEquals(command, dialog.selected())
                 val field = dialog.preferredFocusedComponent as javax.swing.JTextArea
                 assertEquals("Arguments", field.accessibleContext.accessibleName)
+                // Tab should reach shell consent or Run without modifying the reviewed arguments.
+                assertTrue(
+                    KeyStroke.getKeyStroke("TAB") in
+                        field.getFocusTraversalKeys(KeyboardFocusManager.FORWARD_TRAVERSAL_KEYS),
+                )
+                assertTrue(
+                    KeyStroke.getKeyStroke("shift TAB") in
+                        field.getFocusTraversalKeys(KeyboardFocusManager.BACKWARD_TRAVERSAL_KEYS),
+                )
                 field.append("next line\nfinal line")
                 assertEquals(text + "next line\nfinal line", dialog.arguments())
             } finally {
@@ -830,6 +851,53 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun staleApprovalLeavesUnchangedReviewsAndRevocationsPending() {
+        val directory = temp.root.toPath().toRealPath()
+        val commands = Files.createDirectories(directory.resolve(".opencode/commands"))
+        val edited = Files.writeString(commands.resolve("audit.md"), "Audit before edit")
+        Files.writeString(commands.resolve("review.md"), "Review")
+        Files.writeString(commands.resolve("retire.md"), "Retire")
+        val store = OpenCodeCustomCommandApprovalStore.getInstance()
+        fun approval(name: String) =
+            OpenCodeCustomCommandSource.read(directory.toString(), name)!!.approval(
+                directory.toString(),
+            )!!
+        val retire = approval("retire")
+        val review = approval("review")
+        store.approve(retire)
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val ui = awaitCommands()
+            ui.names.selectedItem = "/review"
+            assertEquals("Review", reviewCommand())
+            ui.names.selectedItem = "/retire"
+            ui.revoke.doClick()
+            ui.names.selectedItem = "/audit"
+            assertEquals("Audit before edit", reviewCommand())
+            Files.writeString(edited, "Audit after edit")
+
+            assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            awaitCommands()
+            assertTrue(store.isApproved(retire))
+            assertFalse(store.isApproved(review))
+            assertTrue(configurable.isModified())
+            assertEquals("/audit", ui.names.selectedItem)
+            assertTrue(ui.status.detail.text.contains("Not approved"))
+            ui.names.selectedItem = "/review"
+            assertEquals("Undo Approval", ui.revoke.text)
+            ui.names.selectedItem = "/retire"
+            assertEquals("Undo Revocation", ui.revoke.text)
+
+            configurable.apply()
+            awaitCommands()
+            assertFalse(store.isApproved(retire))
+            assertTrue(store.isApproved(review))
+            assertFalse(store.isApproved(approval("audit")))
+            assertFalse(configurable.isModified())
+        }
+    }
+
+    @Test
     fun customCommandsFollowTheSandboxWorkingDirectoryAndDiscardStaleResults() {
         val root = temp.root.toPath().toRealPath()
         val commands = Files.createDirectories(root.resolve(".opencode/commands"))
@@ -940,6 +1008,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertFalse(start.isVisible)
             assertTrue(field<JComponent>("actionsHintLabel").isVisible)
             configurable.apply()
+            awaitRestart(1)
             val sandbox = registry.backendFor(project)
             assertEquals("Start OpenCode Server", start.text)
             assertTrue(start.isVisible)
@@ -955,6 +1024,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
             assertFalse(start.isEnabled)
             configurable.apply()
+            awaitRestart(2)
             assertSame(shared, registry.backendFor(project))
             assertEquals("Connect", start.text)
             assertTrue(start.isEnabled)
@@ -976,11 +1046,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             field<JTextField>("fixedPortField").text = "49123"
             configurable.apply()
             assertEquals(OpenCodeServerLifecycleState.STOPPED, native.getLifecycleState())
-            PlatformTestUtil.waitWithEventsDispatching(
-                "Missing Host to Sandbox restart",
-                { restarts == 1 },
-                5,
-            )
+            awaitRestart(1)
             val sandbox = registry.backendFor(project)
             val expected = SbxLaunchSpec.load(project.basePath)!!
             assertEquals("8g", expected.memory)
@@ -996,11 +1062,7 @@ class OpenCodeProjectSettingsConfigurableTest {
 
             field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
             configurable.apply()
-            PlatformTestUtil.waitWithEventsDispatching(
-                "Missing Sandbox to Host restart",
-                { restarts == 2 },
-                5,
-            )
+            awaitRestart(2)
             assertSame(native, registry.backendFor(project))
             assertSame(
                 "Switching back must retain sandbox ownership/backend",
@@ -1152,11 +1214,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             configurable.createComponent()
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             configurable.apply()
-            PlatformTestUtil.waitWithEventsDispatching(
-                "Missing Host to Sandbox restart",
-                { restarts == 1 },
-                5,
-            )
+            awaitRestart(1)
             val hint = field<javax.swing.JEditorPane>("portHint")
             fun hintText() = hint.document.getText(0, hint.document.length)
             assertTrue(hintText(), hintText().contains("keeps the current port"))
@@ -1201,19 +1259,11 @@ class OpenCodeProjectSettingsConfigurableTest {
         ApplicationManager.getApplication().invokeAndWait {
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             configurable.apply()
-            PlatformTestUtil.waitWithEventsDispatching(
-                "Missing initial sandbox restart",
-                { restarts == 1 },
-                5,
-            )
+            awaitRestart(1)
             field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField").text = "./app"
             assertTrue(configurable.isModified())
             configurable.apply()
-            PlatformTestUtil.waitWithEventsDispatching(
-                "Missing cwd-only restart",
-                { restarts == 2 },
-                5,
-            )
+            awaitRestart(2)
             val spec = SbxLaunchSpec.load(project.basePath)!!
             assertEquals(project.basePath, spec.canonicalDirectory)
             assertEquals(workdir.toString(), spec.hostWorkingDirectory())
@@ -1300,6 +1350,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertFalse(configurable.isModified())
             field<JTextField>("fixedPortField").text = "49125"
             configurable.apply()
+            awaitRestart(1)
             assertEquals(49125, SbxLaunchSpec.load(directory)?.hostPort)
             assertFalse(configurable.isModified())
         }
@@ -1387,6 +1438,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         port--
         ApplicationManager.getApplication().invokeAndWait {
             val after = settings.apply(prepared)
+            awaitRestart(1)
             assertTrue(after.spec!!.enableIntellijMcp)
             assertTrue(store.isExposureAcknowledged(directory, prepared.exposure.fingerprint))
             assertFalse(settings.prepare(saved, enabled, after, saved).exposureUnacknowledged)
@@ -1394,6 +1446,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertTrue(revoke.plan.preview.message().contains("Disable IntelliJ MCP access"))
             assertFalse(revoke.exposureUnacknowledged)
             assertFalse(settings.apply(revoke).spec!!.enableIntellijMcp)
+            awaitRestart(2)
             assertTrue(store.state.acknowledgedExposure.isEmpty())
         }
     }
@@ -1511,6 +1564,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertTrue(error.message!!.contains("Docker image"))
             image.editor.item = "2.2.7"
             configurable.apply()
+            awaitRestart(1)
             assertEquals("2.2.7", SbxLaunchSpec.load(project.basePath)!!.openCodeImage)
             assertFalse(configurable.isModified())
             configurable.reset()
@@ -1541,6 +1595,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             // Blank stays lenient and falls back to the default port.
             field<javax.swing.JTextField>("fixedPortField").text = ""
             configurable.apply()
+            awaitRestart(1)
             assertEquals(OpenCodePortMode.FIXED, projectSettings.portModeValue())
             assertEquals(OpenCodeSettingsState.DEFAULT_FIXED_PORT, projectSettings.fixedPort)
         }
@@ -1720,6 +1775,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                     directoryField.textField.focusListeners.forEach { it.focusLost(event) }
                 }
             configurable.apply()
+            awaitRestart(1)
             // Switching directories must move the panel without recreating anything: the
             // destination gets a fresh spec and the old project's VM is left alone.
             val written = SbxLaunchSpec.load(newDirectory)!!
@@ -1763,6 +1819,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                     directoryField.textField.focusListeners.forEach { it.focusLost(event) }
                 }
             configurable.apply()
+            awaitRestart(1)
             assertEquals(listOf("./dest-kit"), SbxLaunchSpec.load(newDirectory)!!.kits)
             assertEquals(listOf("./old-kit"), SbxLaunchSpec.load(oldDirectory)!!.kits)
             assertFalse(configurable.isModified())
@@ -1789,6 +1846,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             // Enter in the field applies before focus-lost or the queued reload ran.
             field<TextFieldWithBrowseButton>("projectDirectoryField").text = newDirectory
             configurable.apply()
+            awaitRestart(1)
             val written = SbxLaunchSpec.load(newDirectory)!!
             assertEquals(listOf("./dest-kit"), written.kits)
             assertEquals("The old form must not leak into the destination", "4g", written.memory)
@@ -2008,6 +2066,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertNull(folder.findChild("opencode-sbx"))
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             configurable.apply()
+            awaitRestart(1)
             PlatformTestUtil.waitWithEventsDispatching(
                 "The IDE never saw opencode-sbx/opencode-sbx.yaml",
                 { folder.findChild("opencode-sbx")?.findChild("opencode-sbx.yaml") != null },
@@ -2145,6 +2204,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertEquals("Empty means the host path", "", table.getValueAt(0, 1))
                 field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
                 configurable.apply()
+                awaitRestart(1)
                 assertEquals(
                     listOf(
                         SbxExtraMount("./shared", "./shared", false),

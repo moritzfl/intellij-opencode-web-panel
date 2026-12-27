@@ -39,7 +39,7 @@ internal class OpenCodeDiffNavigation(
     private val project: Project,
     private val navigation: OpenCodeNavigationRequests,
     private val serverManager: OpenCodeServerBackend,
-    private val projectDirectory: () -> String?,
+    projectDirectory: () -> String?,
     private val serverDirectory: () -> String? = projectDirectory,
 ) {
     fun openDiff(payload: String?) {
@@ -59,7 +59,6 @@ internal class OpenCodeDiffNavigation(
             val prefixes =
                 OpenCodeHostPaths.guestToHostPrefixes(
                     serverManager.backendId,
-                    projectDirectory(),
                     OpenCodeProjectSettingsState.getInstance(project)
                         .effectiveProjectDirectory(project.basePath),
                 )

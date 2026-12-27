@@ -85,7 +85,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionPromptResult
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResumeListener
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
-import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxConflictResolution
 import de.moritzf.opencodewebpanel.server.SbxFailureKind
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
@@ -346,16 +345,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     )
                     ?.accessTo(info) ?: OpenCodeSessionAccess.NONE
             },
-            guestToHostPrefixes = {
-                OpenCodeHostPaths.guestToHostPrefixes(
-                    serverManager.backendId,
-                    sandboxWorkspaceDirectory(),
-                )
-            },
-            sandboxGuestPath = { workspace ->
+            sandboxMounts =
                 if (OpenCodeServerBackend.isNative(serverManager.backendId)) null
-                else SbxCli.guestBindPath(workspace)
-            },
+                else ::sandboxSessionMounts,
             executeAsync = { task ->
                 ApplicationManager.getApplication().executeOnPooledThread(task)
             },
@@ -855,7 +847,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         if (isContentDisposed()) return
                         val directory = openCodeServerDirectory() ?: return
                         if (
-                            !OpenCodeServerProtocol.isSameFilesystemPath(event.directory, directory)
+                            !OpenCodeHostPaths.sameServerDirectory(
+                                event.backendId,
+                                event.directory,
+                                directory,
+                            )
                         )
                             return
                         val serverUrl = serverManager.getBrowserUrl() ?: return
@@ -2470,7 +2466,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         // Blanket-accepting them stranded panels on another project's workspace, e.g. after a
         // project-directory rename or when another IDE project used the shared browser
         // profile last.
-        return OpenCodeServerProtocol.isSameFilesystemPath(
+        return OpenCodeHostPaths.sameServerDirectory(
+            serverManager.backendId,
             OpenCodeServerProtocol.routeDirectoryFromUrl(frameUrl),
             projectDirectory,
         )
@@ -2623,6 +2620,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return OpenCodeProjectSettingsState.getInstance(project)
             .effectiveProjectDirectory(project.basePath)
     }
+
+    private fun sandboxSessionMounts() =
+        OpenCodeHostPaths.guestToHostPrefixes(
+            serverManager.backendId,
+            sandboxWorkspaceDirectory(),
+            includeIdentity = true,
+        )
 
     private fun openCodeServerDirectory(): String? {
         return OpenCodeHostPaths.serverDirectory(

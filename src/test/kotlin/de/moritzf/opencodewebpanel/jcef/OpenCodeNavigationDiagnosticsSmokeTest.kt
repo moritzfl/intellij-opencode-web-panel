@@ -55,7 +55,6 @@ import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
-import de.moritzf.opencodewebpanel.features.OpenCodeExplainSelectionAction
 import de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
@@ -63,6 +62,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeRunCustomCommandDialog
 import de.moritzf.opencodewebpanel.features.OpenCodeTraceLink
 import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
+import de.moritzf.opencodewebpanel.server.OpenCodeCommandApi
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
@@ -142,6 +142,8 @@ import org.junit.rules.TemporaryFolder
 class OpenCodeNavigationDiagnosticsSmokeTest {
     companion object {
         @ClassRule @JvmField val application = ApplicationRule()
+        private const val EXAMPLE_TRACE =
+            "java.lang.IllegalStateException: example\n    at com.example.Main.run(Main.kt:42)"
     }
 
     private data class IdentifiedProcess(
@@ -464,17 +466,42 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 "$relative:${index + 1}"
             }
         val markdownSample = "Fixture text\n!`echo example`\n"
-        val globalSample = "GLOBAL COMMAND FIXTURE !`echo fixture-output`\n"
+        val projectCommandName = "approved_command"
+        val globalSample =
+            "---\ndescription: Yes\n---\nGLOBAL COMMAND FIXTURE !`echo fixture-output`\n"
         var fixtureGlobal: Path? = null
         fun addGlobalCommands(config: Path) {
             if (!withApprovedCommand) return
             fixtureGlobal = config.toAbsolutePath().normalize()
             val commands = Files.createDirectories(config.resolve("commands"))
-            Files.writeString(commands.resolve("approved.md"), "Shadowed by the project")
+            Files.writeString(commands.resolve("$projectCommandName.md"), "Shadowed by the project")
+            // Both lack a description. OpenCode skips the invalid project definition and keeps
+            // the global one, but the registry cannot tell the IDE that it fell back.
+            Files.writeString(commands.resolve("ambiguous.md"), "Global fallback")
+            Files.writeString(
+                workspace.resolve(".opencode/commands/ambiguous.md"),
+                "---\nsubagent: yes\n---\nSkipped project definition",
+            )
+            // js-yaml reads this unquoted value as a sequence followed by another key.
+            Files.writeString(
+                commands.resolve("tagged.md"),
+                "---\ndescription: '[Team] Review: code'\n---\nGlobal fallback",
+            )
+            Files.writeString(
+                workspace.resolve(".opencode/commands/tagged.md"),
+                "---\ndescription: [Team] Review: code\n---\nSkipped project definition",
+            )
             Files.writeString(
                 Files.createDirectories(commands.resolve("team")).resolve("global.md"),
                 globalSample,
             )
+            if (java.io.File.separatorChar != '\\') {
+                Files.writeString(commands.resolve("team/other.md"), "Global")
+                Files.writeString(
+                    workspace.resolve(".opencode/commands/team\\other.md"),
+                    "Project override with the same registered name",
+                )
+            }
             Files.writeString(
                 commands.resolve("team/global.ocwp.json"),
                 """{"contexts":["tools"]}""",
@@ -509,16 +536,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             Files.createDirectories(workspace.resolve("src"))
             Files.writeString(workspace.resolve("src/Main.kt"), "fun main() = Unit\n")
             Files.writeString(workspace.resolve("src/Other.kt"), "package sample\nclass Widget\n")
+            if (withExplainSelection) {
+                Files.writeString(workspace.resolve("README.md"), "```text\n$EXAMPLE_TRACE\n```\n")
+                Files.writeString(workspace.resolve("failure.log"), "$EXAMPLE_TRACE\n")
+            }
             if (withDraft)
                 Files.writeString(workspace.resolve("src/100%20 #.kt"), "package sample\n")
             if (withApprovedCommand) {
                 val commands = Files.createDirectories(workspace.resolve(".opencode/commands"))
                 Files.writeString(
-                    commands.resolve("approved.md"),
+                    commands.resolve("$projectCommandName.md"),
                     "---\ndescription: approved fixture\n---\nCUSTOM COMMAND FIXTURE \$ARGUMENTS\n",
                 )
                 Files.writeString(
-                    commands.resolve("approved.ocwp.json"),
+                    commands.resolve("$projectCommandName.ocwp.json"),
                     """{"contexts":["tools","editor-markdown","vcs-history"]}""",
                 )
                 Files.writeString(workspace.resolve("README.md"), markdownSample)
@@ -824,6 +855,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             projects.openProject(ide, OpenProjectTask.build().withProject(project))
             val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
             val projectFixtures = Disposer.newDisposable(disposable.disposable)
+            val consoles = mutableListOf<ConsoleViewImpl>()
+            fun fixtureConsole() =
+                ConsoleViewImpl(project, true).also {
+                    Disposer.register(projectFixtures, it)
+                    consoles += it
+                }
             fixtureGlobal
                 ?.takeUnless { sandbox }
                 ?.let { config ->
@@ -1127,11 +1164,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         currentTarget(),
                     )
                     app.invokeAndWait {
-                        waitingConsole = ConsoleViewImpl(project, true)
-                        Disposer.register(projectFixtures, waitingConsole)
+                        waitingConsole = fixtureConsole()
                         waitingConsole.component
                         waitingConsole.print(
-                            "java.lang.IllegalStateException: test\n    at app.Main.run(Main.kt:10)\n",
+                            "$EXAMPLE_TRACE\n",
                             ConsoleViewContentType.ERROR_OUTPUT,
                         )
                         waitingConsole.flushDeferredText()
@@ -1476,11 +1512,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                     val source =
                         checkNotNull(
-                            OpenCodeCustomCommandSource.read(workspace.toString(), "approved"),
+                            OpenCodeCustomCommandSource.read(
+                                workspace.toString(),
+                                projectCommandName,
+                            ),
                         )
                     val approval = checkNotNull(source.approval(workspace.toString()))
                     val approvalStore = OpenCodeCustomCommandApprovalStore.getInstance()
-                    reviewFixtureCommand(project, "approved", source.source, global = false)
+                    reviewFixtureCommand(project, projectCommandName, source.source, global = false)
                     assertTrue(approvalStore.isApproved(approval))
                     val selected = ApprovedCustomCommand(approval, "tools", source.origin)
                     val target =
@@ -1543,7 +1582,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             sources,
                             "ses_missing_command_fixture",
                             target.directory,
-                            "approved",
+                            projectCommandName,
                             sensitiveArguments,
                             stillCurrent = { true },
                             isApproved = { approvalStore.isApproved(approval) },
@@ -1561,7 +1600,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             sources,
                             originalId,
                             target.directory,
-                            "approved",
+                            projectCommandName,
                             sensitiveArguments,
                             stillCurrent = { ++transportChecks == 1 },
                             isApproved = { approvalStore.isApproved(approval) },
@@ -1624,7 +1663,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 val children = group.getChildren(popup)
                                 if (children.isEmpty()) return@invokeAndWait
                                 val action = children.single()
-                                assertEquals("/approved…", action.templateText)
+                                assertEquals("/$projectCommandName…", action.templateText)
                                 result = action to event(action)
                             }
                             result != null
@@ -1787,6 +1826,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         assertEquals("SENT", approvalStore.audit.last().outcome)
                     }
                     if (fixtureGlobal != null) {
+                        val registry = checkNotNull(OpenCodeCommandApi.registered(connection))
+                        assertTrue("ambiguous" in registry)
+                        assertNull(sources.read("ambiguous"))
+                        assertEquals("[Team] Review: code", registry["tagged"])
+                        assertNull(sources.read("tagged"))
+                        if (java.io.File.separatorChar != '\\') {
+                            assertTrue("team/other" in registry)
+                            assertNull(sources.read("team/other"))
+                        }
                         runGlobal("team/global", globalSample, 2, "Global command completed")
                         assertTrue(messages().contains("GLOBAL COMMAND FIXTURE fixture-output"))
                         val json = checkNotNull(sources.read("from-config"))
@@ -1805,38 +1853,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 if (withExplainSelection) {
                     assertTrue("Explain Selection smoke uses the fixture model", liveModel == null)
                     val selectedCode = "fun main() = Unit"
-                    val source = workspace.resolve("src/Main.kt")
-                    VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
-                    val virtualFile =
-                        checkNotNull(
-                            LocalFileSystem.getInstance()
-                                .refreshAndFindFileByIoFile(source.toFile()),
-                        )
-                    app.invokeAndWait {
-                        FileEditorManager.getInstance(project).openFile(virtualFile, true)
-                        val editor =
-                            checkNotNull(FileEditorManager.getInstance(project).selectedTextEditor)
-                        editor.selectionModel.setSelection(0, selectedCode.length)
-                        val explainAction = OpenCodeExplainSelectionAction()
-                        val context =
-                            SimpleDataContext.builder()
-                                .add(CommonDataKeys.PROJECT, project)
-                                .add(CommonDataKeys.EDITOR, editor)
-                                .add(CommonDataKeys.VIRTUAL_FILE, virtualFile)
-                                .build()
-                        val explainEvent =
-                            AnActionEvent.createEvent(
-                                explainAction,
-                                context,
-                                null,
-                                ActionPlaces.EDITOR_POPUP,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        explainAction.update(explainEvent)
-                        assertTrue(explainEvent.presentation.isEnabledAndVisible)
-                        explainAction.actionPerformed(explainEvent)
-                    }
+                    explainFromEditor(project, workspace, selectedCode)
                     val explainedPrompt =
                         awaitExplanation(
                             "Explain Selection",
@@ -1859,12 +1876,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         """
                         Exception in thread "main" java.lang.IllegalStateException: failed for ${workspace}/src/Main.kt token=abc123
                             at com.example.Main.run(${workspace}/src/Main.kt:42)
-                        Caused by: java.io.IOException: Authorization: Bearer abc.def
+                        Caused by: java.io.IOException: Authorization${'\t'}: Bearer abc.def
                             at com.example.Main.main(Main.kt:10)
+                            ... 2 common frames omitted
+                        Caused by: java.net.ConnectException: connection refused
+                            at com.example.Client.open(Client.java:23)
                         """
                             .trimIndent()
-                    val console = ConsoleViewImpl(project, true)
-                    Disposer.register(projectFixtures, console)
+                    val console = fixtureConsole()
                     if (inlineTrace) {
                         clickInlineTrace(
                             checkNotNull(frame),
@@ -1935,6 +1954,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         )
                     assertTrue(explainedPrompt.contains("Main.run(Main.kt:42)"))
                     assertTrue(explainedPrompt.contains("Main.main(Main.kt:10)"))
+                    assertTrue(explainedPrompt.contains("... 2 common frames omitted"))
+                    assertTrue(explainedPrompt.contains("connection refused"))
+                    assertTrue(explainedPrompt.contains("Client.open(Client.java:23)"))
                     assertFalse(explainedPrompt.contains("Other.kt"))
                     assertFalse(explainedPrompt.contains("unrelated log"))
                     assertFalse(
@@ -2186,12 +2208,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             } finally {
                 val stopped = CountDownLatch(1)
                 backend.stopServer { stopped.countDown() }
-                assertTrue("Fixture server stop", stopped.await(20, TimeUnit.SECONDS))
-                app.invokeAndWait {
-                    frame?.dispose()
-                    // Unregister project services while their container is still alive.
-                    Disposer.dispose(projectFixtures)
-                    projects.forceCloseProject(project)
+                try {
+                    assertTrue("Fixture server stop", stopped.await(20, TimeUnit.SECONDS))
+                } finally {
+                    app.invokeAndWait {
+                        try {
+                            // JVM filters can request a project service after printing. Let
+                            // native hyperlinks finish while the project is still alive.
+                            consoles.forEach { it.getHyperlinks()?.waitForPendingFilters(10_000) }
+                        } finally {
+                            frame?.dispose()
+                            Disposer.dispose(projectFixtures)
+                            projects.forceCloseProject(project)
+                        }
+                    }
                 }
             }
         } catch (failure: Throwable) {
@@ -2365,6 +2395,54 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         } finally {
             Disposer.dispose(listeners)
             Files.writeString(yaml, saved)
+        }
+    }
+
+    /** Select identical frames in documentation and a log, then send only the Kotlin selection. */
+    private fun explainFromEditor(project: Project, workspace: Path, selectedCode: String) {
+        VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
+        val files =
+            listOf("README.md", "failure.log", "src/Main.kt").map {
+                checkNotNull(
+                    LocalFileSystem.getInstance()
+                        .refreshAndFindFileByNioFile(workspace.resolve(it)),
+                )
+            }
+        ApplicationManager.getApplication().invokeAndWait {
+            val manager = FileEditorManager.getInstance(project)
+            for (file in files) {
+                manager.openFile(file, true)
+                val editor = checkNotNull(manager.selectedTextEditor)
+                val selection = if (file.name == "Main.kt") selectedCode else EXAMPLE_TRACE
+                val start = editor.document.text.indexOf(selection)
+                assertTrue(file.name, start >= 0)
+                editor.selectionModel.setSelection(start, start + selection.length)
+                val context =
+                    SimpleDataContext.builder()
+                        .add(CommonDataKeys.PROJECT, project)
+                        .add(CommonDataKeys.EDITOR, editor)
+                        .add(CommonDataKeys.VIRTUAL_FILE, file)
+                        .build()
+                fun checkAction(id: String, visible: Boolean, invoke: Boolean = false) {
+                    val action =
+                        checkNotNull(ActionManager.getInstance().getAction("OpenCodeWebPanel.$id"))
+                    val event =
+                        AnActionEvent.createEvent(
+                            action,
+                            context,
+                            null,
+                            ActionPlaces.EDITOR_POPUP,
+                            ActionUiKind.NONE,
+                            null,
+                        )
+                    action.update(event)
+                    assertEquals("$id in ${file.name}", visible, event.presentation.isVisible)
+                    if (visible) assertTrue("$id in ${file.name}", event.presentation.isEnabled)
+                    if (invoke) action.actionPerformed(event)
+                }
+                checkAction("ExplainStackTrace", file.name == "failure.log")
+                checkAction("ExplainSelection", file.name != "failure.log", file.name == "Main.kt")
+            }
         }
     }
 

@@ -611,7 +611,6 @@ class SbxLaunchSpecTest {
             val prefixes =
                 OpenCodeHostPaths.guestToHostPrefixes(
                     "sbx:${spec.name}",
-                    workdir.toString(),
                     root.toString(),
                 )
             val guestPath = SbxCli.guestBindPath(file.toString())
@@ -683,6 +682,35 @@ class SbxLaunchSpecTest {
             assertNull(OpenCodeHostPaths.configuredWorkspace(directory))
             assertNull(SbxLaunchSpec.refreshLaunchers(SbxLaunchSpec.defaults(directory)))
             assertNull(SbxLaunchSpec.hostPortArgument(directory, "49123"))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun oversizedSpecsCannotSwitchRuntimesOrBeReplacedByApply() {
+        val root = Files.createTempDirectory("opencode-sbx-large").toRealPath()
+        try {
+            val directory = root.toString()
+            val path = SbxLaunchSpec.projectSpecPath(directory)
+            Files.createDirectories(path.parent)
+            val text = "canonicalDirectory: ./\nuseSandbox: false\n#".padEnd(1024 * 1024, 'x')
+            Files.writeString(path, text)
+            val spec = checkNotNull(SbxLaunchSpec.load(directory))
+            assertFalse(spec.useSandbox)
+            // Keeping the existing comments and adding the new keys would exceed the limit.
+            assertNull(SbxLaunchSpec.persist(spec.copy(hostPort = 49123)))
+            assertEquals(text, Files.readString(path))
+            assertFalse(Files.exists(path.resolveSibling(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
+
+            val oversized = text.dropLast(1) + "ü"
+            Files.writeString(path, oversized)
+            val invalid = SbxLaunchSpec.inspect(directory) as SbxLaunchSpecInspection.Invalid
+            assertTrue(invalid.reason.contains("1 MiB"))
+            assertNull(invalid.revision)
+            assertNull(SbxLaunchSpec.hostPortArgument(directory, "49123"))
+            assertNull(SbxLaunchSpec.persist(spec, invalid))
+            assertEquals(oversized, Files.readString(path))
         } finally {
             root.toFile().deleteRecursively()
         }

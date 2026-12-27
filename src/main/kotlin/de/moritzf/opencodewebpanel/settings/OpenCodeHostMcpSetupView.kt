@@ -68,7 +68,7 @@ internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupVi
         OpenCodeHostMcpEntryState.INVALID ->
             attention(
                 "Running. Cannot verify the global OpenCode config.",
-                "Check the JSON and MCP entries, then refresh.",
+                "Check the JSON and MCP entries, then refresh. Each file can be up to 4 MiB.",
             )
         OpenCodeHostMcpEntryState.V2_CONFIG ->
             attention(

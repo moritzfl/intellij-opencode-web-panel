@@ -1441,10 +1441,69 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun initCannotWriteOutsideTheProjectThroughALinkedControlDirectory() {
+        val project = directory("project")
+        val other = directory("other")
+        Files.createSymbolicLink(SbxLaunchSpec.projectControlDir(project.toString()), other)
+        runLauncher(launcher(directory("bin")), project, "--init", expectedExit = 1)
+        assertTrue(launcherOutput().contains("symbolic link"))
+        assertFalse(Files.exists(other.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME)))
+    }
+
+    @Test
+    fun initDoesNotFollowADanglingSpecLink() {
+        val project = directory("project")
+        val path = SbxLaunchSpec.projectSpecPath(project.toString())
+        val other = directory("other").resolve("unrelated.yaml")
+        Files.createDirectories(path.parent)
+        Files.createSymbolicLink(path, other)
+        runLauncher(launcher(directory("bin")), project, "--init", expectedExit = 1)
+        assertTrue(launcherOutput().contains("symbolic link"))
+        assertTrue(Files.isSymbolicLink(path))
+        assertFalse(Files.exists(other))
+    }
+
+    @Test
+    fun unusableProjectSpecCannotFallThroughToALegacySpec() {
+        val project = directory("project")
+        val path = SbxLaunchSpec.projectSpecPath(project.toString())
+        val legacy =
+            Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val script = launcher(directory("bin"))
+        Files.createDirectories(path)
+        runLauncher(script, project, expectedExit = 1)
+        assertTrue(launcherOutput().contains("regular file"))
+        Files.delete(path)
+        Files.createSymbolicLink(path, legacy)
+        runLauncher(script, project, expectedExit = 1)
+        assertTrue(launcherOutput().contains("symbolic link"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/create.args")))
+    }
+
+    @Test
+    fun oversizedSpecStopsBeforeProvisioning() {
+        val project = directory("project")
+        val text = "canonicalDirectory: ./\n#".padEnd(1024 * 1024 - 1, 'x') + "ü"
+        Files.writeString(project.resolve("opencode-sbx.yaml"), text)
+        runLauncher(launcher(project), project, expectedExit = 1)
+        assertTrue(launcherOutput().contains("1 MiB"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/create.args")))
+    }
+
+    @Test
+    fun specAtTheUtf8ByteLimitStillProvisions() {
+        val project = directory("project")
+        val text = "canonicalDirectory: ./\r\n#".padEnd(1024 * 1024 - 2, 'x') + "ü"
+        Files.writeString(project.resolve("opencode-sbx.yaml"), text)
+        assertEquals(createArgs(project), runLauncher(launcher(project), project))
+    }
+
+    @Test
     fun invalidSpecFailsClosedLikeThePlugin() {
         for (yaml in
             listOf(
                 "canonicalDirectory: ./\nprotectSandboxFiles: yes\n",
+                "canonicalDirectory: ./\n# embedded \u0000 byte\n",
                 "canonicalDirectory: ./\nmemory: 8GB\n",
                 "canonicalDirectory: ./\n<<<<<<< HEAD\n",
                 "memory: 4g\n",

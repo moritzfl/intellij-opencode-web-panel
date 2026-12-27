@@ -5,15 +5,13 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandPresentation
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandPreview
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.preview
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import org.yaml.snakeyaml.LoaderOptions
-import org.yaml.snakeyaml.Yaml
-import org.yaml.snakeyaml.constructor.SafeConstructor
 
 /** Match the CLI's spelling while binding approval and cached menus to the real config root. */
 internal data class OpenCodeCommandConfig(
@@ -101,47 +99,60 @@ internal data class OpenCodeCommandSources(
         stillCurrent: () -> Boolean = { true },
     ): Map<String, OpenCodeCustomCommandPreview>? {
         val registered = OpenCodeCommandApi.registered(connection) ?: return null
+        if (!stillCurrent()) return null
         val names = if (only == null) registered.keys else registered.keys.intersect(only)
         if (names.isEmpty()) return emptyMap()
         val layers = layers() ?: return null
         // A mount or sharing change can arrive while either registry request is in flight.
         if (!stillCurrent() || globalConfig?.isCurrent() == false) return null
         return buildMap {
-            for (name in names) resolve(name, registered[name], layers)?.let {
-                put(name, it.preview())
+            for ((index, name) in names.withIndex()) {
+                // Checking the current workspace can reparse sandbox YAML. Check in small batches.
+                if (index > 0 && index % 16 == 0 && !stillCurrent()) return null
+                resolve(name, registered[name], layers)?.let { put(name, it.preview()) }
             }
         }
     }
 
     fun read(name: String, stillCurrent: () -> Boolean = { true }): OpenCodeCustomCommand? {
         val registry = OpenCodeCommandApi.registered(connection) ?: return null
-        if (name !in registry) return null
+        if (name !in registry || !stillCurrent()) return null
         val resolve = prepareRegistered(name, registry[name]) ?: return null
         return if (stillCurrent()) resolve() else null
     }
 
-    /** A menu or confirmation may still refer to a root the current workspace cannot read. */
+    fun menuPresentation(
+        preview: OpenCodeCustomCommandPreview,
+    ): OpenCodeCustomCommandPresentation? {
+        if (!preview.origin.markdown) return preview.presentation
+        if (!allowsMarkdown(preview.name, preview.origin)) return null
+        return OpenCodeCustomCommandSource.markdownPresentation(preview)
+    }
+
     fun rereadMarkdown(name: String, origin: OpenCodeCommandOrigin): OpenCodeCustomCommand? {
-        if (!OpenCodeCustomCommandSource.validName(name)) return null
+        if (!allowsMarkdown(name, origin)) return null
+        return OpenCodeCustomCommandSource.readMarkdown(name, origin)
+    }
+
+    /** A menu or confirmation may still refer to a root the current workspace cannot read. */
+    private fun allowsMarkdown(name: String, origin: OpenCodeCommandOrigin): Boolean {
+        if (!OpenCodeCustomCommandSource.validName(name)) return false
         if (
             globalConfig != null &&
                 origin.path.startsWith(globalConfig.resolved) &&
                 !globalConfig.isCurrent()
         )
-            return null
-        if (shadowed.any { origin.path.startsWith(it) || origin.presentationPath.startsWith(it) })
-            return null
-        if (
-            roots.values.none { root ->
-                root.markdown &&
-                    root.global == origin.global &&
-                    OpenCodeCustomCommandSource.markdownFolders.any {
-                        root.path.resolve("$it/$name.md") == origin.path
-                    }
-            }
-        )
-            return null
-        return OpenCodeCustomCommandSource.readMarkdown(name, origin)
+            return false
+        if (shadowed.any(origin.presentationPath::startsWith)) return false
+        return roots.values.any { root ->
+            root.markdown &&
+                root.global == origin.global &&
+                OpenCodeCustomCommandSource.markdownFolders.any {
+                    val folder = root.path.resolve(it)
+                    folder.resolve("$name.md") == origin.path &&
+                        OpenCodeCustomCommandSource.markdownPath(folder, name, shadowed) != null
+                }
+        }
     }
 
     /**
@@ -217,17 +228,25 @@ internal data class OpenCodeCommandSources(
                         origin,
                         json.toJson(definition),
                         template = template,
+                        description = description,
                     )
                 }
                 is Layer.Directory -> {
                     // A higher-priority source we cannot inspect must never expose a lower one.
                     val root = layer.root ?: return null
                     for (folder in OpenCodeCustomCommandSource.markdownFolders) {
-                        val file = root.path.resolve("$folder/$name.md")
-                        if (shadowed.any(file::startsWith)) return null
+                        val file =
+                            OpenCodeCustomCommandSource.markdownPath(
+                                root.path.resolve(folder),
+                                name,
+                                shadowed,
+                            ) ?: return null
                         if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) continue
-                        return rereadMarkdown(name, OpenCodeCommandOrigin(file, root.global))
-                            ?.takeIf { matchesRegistration(it.source, description) }
+                        val origin = OpenCodeCommandOrigin(file, root.global)
+                        if (shadowed.any(origin.presentationPath::startsWith)) return null
+                        return OpenCodeCustomCommandSource.readMarkdown(name, origin)?.takeIf {
+                            it.description == description
+                        }
                     }
                 }
             }
@@ -236,70 +255,8 @@ internal data class OpenCodeCommandSources(
         return null
     }
 
-    // Detect stale registrations and skipped definitions (e.g. invalid frontmatter shadowing a
-    // built-in). The registry offers no template hash. Never infer a different winner on mismatch.
-    private fun matchesRegistration(markdown: String, description: String?): Boolean {
-        val lines = markdown.removePrefix("\uFEFF").lineSequence().iterator()
-        if (!lines.hasNext() || lines.next().trimEnd() != "---") return description == null
-        val header = StringBuilder()
-        for (line in lines) {
-            if (line.trimEnd() == "---") break
-            header.appendLine(line)
-        }
-        if (!lines.asSequence().any(String::isNotBlank)) return false
-        if (header.isBlank()) return description == null
-        // Use the platform's safe YAML loader for quoted strings, comments and folded blocks.
-        // Never construct Java objects from frontmatter or include parse errors in diagnostics.
-        val options =
-            LoaderOptions().apply {
-                isAllowDuplicateKeys = false
-                maxAliasesForCollections = 0
-                nestingDepthLimit = 12
-            }
-        fun parse(text: String) = runCatching {
-            Yaml(SafeConstructor(options)).load<Any?>(text) as? Map<*, *>
-        }
-            .getOrNull()
-        val fields =
-            parse(header.toString())
-                ?: run {
-                    // OpenCode retries an unquoted colon or leading [tag] as literal text. Only
-                    // accept that form when the registry confirms this exact single-line value.
-                    if (
-                        description == null ||
-                            '\n' in description ||
-                            !(description.contains(": ") || description.startsWith('['))
-                    )
-                        return false
-                    val literal = "description: $description"
-                    if (header.lineSequence().count { it == literal } != 1) return false
-                    parse(
-                        header.lineSequence().joinToString("\n") {
-                            if (it == literal) "description: |-\n  $description" else it
-                        },
-                    ) ?: return false
-                }
-        if (
-            fields["description"] != description || ("description" in fields && description == null)
-        )
-            return false
-        if ("agent" in fields && fields["agent"] !is String) return false
-        if ("subtask" in fields && fields["subtask"] !is Boolean) return false
-        if ("subagent" in fields && fields["subagent"] !is Boolean) return false
-        if ("model" !in fields) return true
-        return when (val model = fields["model"]) {
-            is String -> MODEL.matches(model)
-            is Map<*, *> ->
-                model["providerID"] is String &&
-                    model["model"] is String &&
-                    ("variant" !in model || model["variant"] is String)
-            else -> false
-        }
-    }
-
     private companion object {
         val PROJECT_ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
-        val MODEL = Regex("[^/#]+/[^#]+(?:#[^#]+)?")
         val json = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
     }
 }
