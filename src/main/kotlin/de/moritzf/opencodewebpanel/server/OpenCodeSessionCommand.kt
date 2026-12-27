@@ -27,6 +27,12 @@ internal object OpenCodeSessionCommand {
     private const val TIMEOUT_MILLIS = 5_000
     const val MAX_ARGUMENT_CHARS = 100_000
 
+    /**
+     * A reviewed template can execute a shell block. Pasted or selected arguments cannot add one.
+     */
+    fun validArguments(arguments: String): Boolean =
+        arguments.length <= MAX_ARGUMENT_CHARS && '\u0000' !in arguments && "!`" !in arguments
+
     fun send(
         sources: OpenCodeCommandSources,
         sessionID: String,
@@ -36,6 +42,7 @@ internal object OpenCodeSessionCommand {
         stillCurrent: () -> Boolean,
         isApproved: () -> Boolean,
         verifySource: (OpenCodeCustomCommand) -> OpenCodeSessionCommandResult.Failure?,
+        shellConfirmed: Boolean = false,
         sameDirectory: (String, String) -> Boolean,
     ): OpenCodeSessionCommandResult {
         val connection = sources.connection
@@ -46,7 +53,7 @@ internal object OpenCodeSessionCommand {
             !OpenCodeApiContract.isSessionId(sessionID) ||
                 !OpenCodeApiContract.isAbsoluteDirectory(directory) ||
                 !OpenCodeCustomCommandSource.validName(commandName) ||
-                arguments.length > MAX_ARGUMENT_CHARS
+                !validArguments(arguments)
         ) {
             return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
         }
@@ -113,6 +120,8 @@ internal object OpenCodeSessionCommand {
         verifySource(source)?.let {
             return it
         }
+        if (!shellConfirmed && source.shell.requiresConfirmation(arguments))
+            return OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
         invalidated()?.let {
             return it
         }

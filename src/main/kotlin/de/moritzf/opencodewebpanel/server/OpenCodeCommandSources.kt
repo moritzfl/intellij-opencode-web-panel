@@ -167,8 +167,9 @@ internal data class OpenCodeCommandSources(
                     if (!layer.commands.has(name)) continue
                     val origin = layer.origin ?: return null
                     val definition = layer.commands.objectMember(name) ?: return null
+                    val template = definition.stringMember("template") ?: return null
                     if (
-                        definition.stringMember("template").isNullOrBlank() ||
+                        template.isBlank() ||
                             definition.has("description") &&
                                 definition.stringMember("description") == null ||
                             definition.stringMember("description") != description
@@ -178,6 +179,7 @@ internal data class OpenCodeCommandSources(
                         name,
                         origin,
                         json.toJson(definition),
+                        template = template,
                     )
                 }
                 is Layer.Directory -> {

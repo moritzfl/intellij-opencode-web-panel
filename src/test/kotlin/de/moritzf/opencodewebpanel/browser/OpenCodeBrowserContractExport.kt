@@ -244,7 +244,7 @@ object OpenCodeBrowserContractExport {
                     "FIXTURE_URL",
                     enabled = true,
                     startedAtMillis = 0,
-                    validForMillis = 3_000,
+                    validForMillis = clipboard.draftAckTimeoutMillis(home),
                     preparedAtMillis = 0,
                     draftDirectory = project,
                     projectRoot = directory,

@@ -52,7 +52,7 @@ internal object OpenCodeSolidClipboard : OpenCodeClipboardScripts() {
           window.navigation.removeEventListener('currententrychange', opened);
           report(result);
         };
-        const timeout = setTimeout(() => finishOpen('interrupted'), 2000);
+        const timeout = setTimeout(() => finishOpen('interrupted'), deadline - Date.now());
         window.navigation.addEventListener('currententrychange', opened);
         button.click();
         """

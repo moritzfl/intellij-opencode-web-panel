@@ -303,6 +303,7 @@ class OpenCodePanelControllerTest {
                 OpenCodeWireProtocol.V2_CLI,
                 1L,
                 0L,
+                locationDirectory = "/workspace",
             )
 
         override fun prepareBrowserForReplacement() = ready

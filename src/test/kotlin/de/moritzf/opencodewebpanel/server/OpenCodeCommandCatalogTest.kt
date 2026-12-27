@@ -291,6 +291,31 @@ class OpenCodeCommandCatalogTest {
             server.connection = server.connection.copy(sandboxShadowedRoots = emptyList())
             checkNotNull(SbxLaunchSpec.persist(spec.copy(shareHostOpencodeConfig = false)))
             assertNull(source())
+            val legacy =
+                server.connection.copy(
+                    locationDirectory = null,
+                    wireProtocol = OpenCodeWireProtocol.V1_18,
+                    ownedHostDirectory = cwd.toString(),
+                )
+            fun workspace() =
+                OpenCodeHostPaths.connectedWorkspace(server.backendId, legacy, root.toString())
+            assertEquals(cwd, workspace()?.directory)
+            val saved = checkNotNull(SbxLaunchSpec.persist(spec.copy(workingDirectory = "./")))
+            assertNull(workspace())
+            assertNull(catalog.current())
+            val host = legacy.copy(ownedHostDirectory = root.toString())
+            fun hostWorkspace() =
+                OpenCodeHostPaths.connectedWorkspace(
+                    OpenCodeServerBackend.NATIVE_ID,
+                    host,
+                    root.toString(),
+                )
+            assertNull(hostWorkspace())
+            Files.writeString(saved, "invalid")
+            assertNull(hostWorkspace())
+            Files.delete(saved)
+            assertEquals(root, hostWorkspace()?.directory)
+            assertNull(workspace())
         }
     }
 }

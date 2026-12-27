@@ -185,6 +185,36 @@ class OpenCodePageLifecycleTest {
     }
 
     @Test
+    fun readinessCallbacksReflectTheCurrentDocumentAndStream() {
+        val ready = mutableListOf<Boolean>()
+        lateinit var lifecycle: OpenCodePageLifecycle
+        lifecycle =
+            OpenCodePageLifecycle(
+                onReadinessChanged = {
+                    ready += lifecycle.loadSucceeded && lifecycle.receivesEvents(1)
+                },
+            )
+        val document = lifecycle.documentStarted()
+        lifecycle.visible()
+        lifecycle.visible()
+        val first = checkNotNull(lifecycle.subscribing(document, 1))
+        first.response(200, "text/event-stream")
+        first.response(200, "text/event-stream")
+        val second = checkNotNull(lifecycle.subscribing(document, 1))
+        second.response(200, "text/event-stream")
+        first.closed()
+        assertTrue(ready.last())
+        second.closed()
+        assertFalse(ready.last())
+        val third = checkNotNull(lifecycle.subscribing(document, 1))
+        third.response(200, "text/event-stream")
+        assertTrue(ready.last())
+        lifecycle.reset()
+        assertFalse(ready.last())
+        assertEquals(listOf(false, true, false, true, false, true, false), ready)
+    }
+
+    @Test
     fun previousDocumentsCannotAcknowledgeAReplacementOrRestart() {
         val revision = page.documentStarted()
         val old = checkNotNull(page.subscribing(revision, 1))

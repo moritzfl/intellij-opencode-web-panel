@@ -26,7 +26,7 @@ internal class OpenCodeContextCustomCommandActionGroup :
         val project = e?.project ?: return emptyArray()
         val target = e.commandMenuTarget() ?: return emptyArray()
         return e.updateSession.sharedData(CHILDREN) {
-            val directory = target.commandDirectory(project) ?: return@sharedData emptyArray()
+            val directory = target.workingDirectory(project) ?: return@sharedData emptyArray()
             val invocation =
                 invocation(e, directory, target.connection.sandboxShadowedRoots)
                     ?: return@sharedData emptyArray()

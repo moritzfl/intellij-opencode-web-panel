@@ -39,13 +39,14 @@ internal class OpenCodeConsoleEditorListener : EditorFactoryListener {
         val project = editor.project ?: return
         if (project.isDisposed || project.isDefault || !TrustedProjects.isProjectTrusted(project))
             return
+        val service = OpenCodeDirectPromptService.getInstance(project)
         val links = ConsoleTraceLinks(editor)
-        Disposer.register(OpenCodeDirectPromptService.getInstance(project), links)
+        Disposer.register(service, links)
         editor.putUserData(LINKS, links)
         editor.document.addDocumentListener(links, links)
         editor.addEditorMouseListener(links, links)
         editor.addEditorMouseMotionListener(links, links)
-        if (editor.document.textLength > 0) links.schedule()
+        service.observeAvailability(links, links::setAvailable)
     }
 
     override fun editorReleased(event: EditorFactoryEvent) {
@@ -59,8 +60,17 @@ private class ConsoleTraceLinks(private val editor: Editor) :
     private var nextOffset = 0
     private var scheduled = false
     private var hovered: Inlay<*>? = null
+    private var available = false
+
+    fun setAvailable(value: Boolean) {
+        if (available == value || editor.isDisposed) return
+        available = value
+        nextOffset = 0
+        if (!value) clearLinks() else if (document.textLength > 0) schedule()
+    }
 
     override fun documentChanged(event: DocumentEvent) {
+        if (!available) return
         // The console trims old output at the front when its cyclic buffer fills.
         nextOffset =
             if (event.offset == 0 && event.newLength == 0) {
@@ -71,12 +81,13 @@ private class ConsoleTraceLinks(private val editor: Editor) :
         schedule()
     }
 
-    fun schedule() {
+    private fun schedule() {
         if (scheduled) return
         scheduled = true
         ApplicationManager.getApplication().invokeLater {
             scheduled = false
-            if (editor.isDisposed || editor.getUserData(LINKS) !== this) return@invokeLater
+            if (!available || editor.isDisposed || editor.getUserData(LINKS) !== this)
+                return@invokeLater
             refresh()
         }
     }
@@ -172,7 +183,10 @@ private class ConsoleTraceLinks(private val editor: Editor) :
 
     override fun dispose() {
         editor.putUserData(LINKS, null)
-        if (editor.isDisposed) return
+        if (!editor.isDisposed && available) clearLinks()
+    }
+
+    private fun clearLinks() {
         hover(null)
         editor.inlayModel
             .getAfterLineEndElementsInRange(0, document.textLength, OpenCodeTraceLink::class.java)

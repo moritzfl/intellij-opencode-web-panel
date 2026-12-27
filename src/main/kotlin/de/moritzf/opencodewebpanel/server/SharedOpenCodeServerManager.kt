@@ -302,6 +302,7 @@ class SharedOpenCodeServerManager(
                 location?.directory,
                 location?.projectID,
                 location?.projectRoot,
+                ownedHostDirectory = canonicalDirectory.ifBlank { null },
             )
         }
 
@@ -709,9 +710,20 @@ class SharedOpenCodeServerManager(
             )
             val port = portArgumentFor(project)
             executable = settings.executablePath()
+            // The registry can outlive a workspace symlink. Pin the child to the same real
+            // directory we advertise to actions, even if the alias changes during startup.
+            val workingDirectory =
+                (projectBasePath ?: canonicalDirectory.ifBlank { null })?.let {
+                    Path.of(it).toRealPath().toString()
+                }
+            if (canonicalDirectory.isNotBlank() && workingDirectory != canonicalDirectory) {
+                throw IOException(
+                    "The OpenCode project directory changed. Select the current folder in This Project and try again.",
+                )
+            }
             val processBuilder =
                 OpenCodeServerProtocol.createProcessBuilder(
-                    projectBasePath,
+                    workingDirectory,
                     password,
                     port,
                     executable,

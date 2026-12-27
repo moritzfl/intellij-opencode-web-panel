@@ -31,9 +31,11 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandTestServer
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import java.awt.EventQueue
 import java.lang.reflect.Proxy
 import java.nio.file.Files
@@ -55,9 +57,12 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
 
     fun testEditorActionsFollowTheSelectedFileAndContent() {
         withProjectFiles {
+            connectedConversation()
             for ((name, text) in
                 listOf(
                     "README.md" to "Usage instructions",
+                    "readme.txt" to trace,
+                    "README" to trace,
                     "examples.markdown" to trace,
                     "Main.kt" to "fun main() = Unit",
                     "example.java" to trace,
@@ -86,8 +91,51 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
         }
     }
 
+    fun testExplanationsNeedAProjectConversationButDraftsCanStartThePanel() {
+        withProjectFiles { file ->
+            val source = file("Main.kt", "fun main() = Unit")
+            val log = file("failure.log", trace)
+            fun checkActions(explainable: Boolean, draft: Boolean = true) {
+                withEditor(source) { editor ->
+                    assertEquals(explainable, shown(explain, editor))
+                    assertEquals(draft, shown(addSelection, editor))
+                    editor.selectionModel.removeSelection()
+                    assertEquals(draft, shown(addFile, editor))
+                }
+                withEditor(log) { editor ->
+                    assertEquals(explainable, shown(stack, editor))
+                    assertFalse(shown(explain, editor))
+                }
+            }
+            checkActions(false)
+            val target = connectedConversation()
+            checkActions(true)
+            val service = OpenCodeDirectPromptService.getInstance(project)
+            for (connection in
+                listOf(
+                    target.connection.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN),
+                    target.connection.copy(projectID = "global"),
+                    target.connection.copy(locationDirectory = null),
+                    target.connection.copy(locationDirectory = source.parent.path + "/elsewhere"),
+                )) {
+                service.setTargetProvider { target.copy(connection = connection) }
+                checkActions(false)
+            }
+            service.setTargetProvider { null }
+            checkActions(false)
+            service.setTargetProvider { target }
+            val spec = SbxLaunchSpec.projectSpecPath(source.parent.path)
+            Files.createDirectories(spec.parent)
+            Files.writeString(spec, "invalid")
+            checkActions(false, draft = false)
+            Files.delete(spec)
+            checkActions(true)
+        }
+    }
+
     fun testMissingMismatchedAndBlankContextsStayHidden() {
         withProjectFiles { file ->
+            connectedConversation()
             val real = file("Main.kt", "fun main() = Unit")
             val other = file("Other.kt", "fun other() = Unit")
             withEditor(real) { editor ->
@@ -117,6 +165,7 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
 
     fun testMultipleSelectionsNeverSendJustOneRangeOrFallBackToTheFile() {
         withProjectFiles { file ->
+            connectedConversation()
             withEditor(file("Sample.kt", "first\nsecond")) { editor ->
                 editor.selectionModel.setSelection(0, 5)
                 val other = checkNotNull(editor.caretModel.addCaret(VisualPosition(1, 0), true))
@@ -740,7 +789,13 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
     }
 
     fun testOnlyRealJvmTracesEnableAnalysisInConsoles() {
-        TrustedProjects.setProjectTrusted(project, true)
+        withProjectFiles {
+            connectedConversation()
+            checkConsoleActions()
+        }
+    }
+
+    private fun checkConsoleActions() {
         val factory = EditorFactory.getInstance()
         for (text in
             listOf(
@@ -767,6 +822,26 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                 factory.releaseEditor(editor)
             }
         }
+    }
+
+    private fun connectedConversation(): OpenCodePromptTargetSnapshot {
+        val directory = OpenCodeProjectSettingsState.getInstance(project).openCodeProjectDirectory
+        val server =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+                locationDirectory = directory,
+                projectID = "project",
+            )
+        val target = OpenCodePromptTargetSnapshot(1, "native", server, "ses_current", 1)
+        val service = OpenCodeDirectPromptService.getInstance(project)
+        service.setTargetProvider { target }
+        Disposer.register(testRootDisposable) { service.setTargetProvider(null) }
+        return target
     }
 
     private fun withProjectFiles(test: ((String, String) -> VirtualFile) -> Unit) {

@@ -35,6 +35,7 @@ internal object OpenCodeCustomCommandService {
         arguments: String,
         approvals: OpenCodeCustomCommandApprovalStore,
         sources: OpenCodeCommandSources,
+        shellConfirmed: Boolean = false,
         stillCurrent: () -> Boolean,
     ): OpenCodeCustomCommandSendResult {
         val approval = command.approval
@@ -59,7 +60,7 @@ internal object OpenCodeCustomCommandService {
             locationKey == null ||
                 approval.locationKey != locationKey ||
                 !OpenCodeCustomCommandSource.validName(commandName) ||
-                arguments.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS
+                !OpenCodeSessionCommand.validArguments(arguments)
         ) {
             return failure(
                 approvals,
@@ -75,6 +76,8 @@ internal object OpenCodeCustomCommandService {
                     OpenCodeSessionCommandResult.Failure.SOURCE_CHANGED
                 !source.presentation.visibleIn(command.context) ->
                     OpenCodeSessionCommandResult.Failure.WORKSPACE_CHANGED
+                !shellConfirmed && source.shell.requiresConfirmation(arguments) ->
+                    OpenCodeSessionCommandResult.Failure.INVALID_REQUEST
                 else -> null
             }
         }
@@ -102,6 +105,7 @@ internal object OpenCodeCustomCommandService {
                     stillCurrent,
                     { approvals.isApproved(approval) },
                     ::verifySource,
+                    shellConfirmed,
                     target::sameDirectory,
                 )
         val outcome =

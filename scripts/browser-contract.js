@@ -491,10 +491,22 @@ async (page, { origin, serverKey, workspace, authorization, snippets, stallOrigi
   await composer.evaluate(input => input.blur());
   await page.evaluate(clipboard.nativePaste);
   assert(await page.evaluate(() => window.__pasteResult) === 'stale', 'Unavailable clipboard replayed into a changed destination');
+  await page.evaluate(clipboard.capturePaste);
+  await page.evaluate(clipboard.mixedPaste);
+  assert(await page.evaluate(() => window.__pasteResult) === 'rejected',
+    'Project file paste outside the composer requested native clipboard access');
   await composer.focus();
   await page.evaluate(clipboard.capturePaste);
   await page.evaluate(clipboard.nativePaste);
   assert(await page.evaluate(() => window.__pasteResult) === 'native', 'Unavailable clipboard did not request native fallback');
+  await page.evaluate(() => {
+    window.__pasteResult = null;
+    window.addEventListener('drop', event => event.stopImmediatePropagation(), { capture: true, once: true });
+  });
+  await page.evaluate(clipboard.capturePaste);
+  await page.evaluate(clipboard.mixedPaste);
+  assert(await page.evaluate(() => window.__pasteResult) === 'rejected',
+    'Solid rejected the first project reference but requested native clipboard access');
   await page.evaluate(clipboard.chat);
   assert(await page.evaluate(() => window.__dropResult) === true &&
     (await composer.textContent()).includes('from IDE'), 'IDE text did not reach the Solid composer');

@@ -255,8 +255,12 @@ async (page, { origin, serverKey, workspace, authorization, snippets, rune, clas
     }
 
     // A new context has no tabs to restore. Exercise the same native Home transition as the IDE.
-    if (!rune) for (const create of legacy ? [false] : [false, true]) {
-      step = create ? 'saved new-worktree default' : 'Solid Home and new draft';
+    if (rune) return;
+    const slowHome = version.join('.') === '1.18.0';
+    const modes = slowHome ? ['slow', 'interrupt'] : legacy ? ['normal'] : ['normal', 'create'];
+    for (const mode of modes) {
+      const create = mode === 'create';
+      step = create ? 'saved new-worktree default' : `Solid Home and new draft (${mode})`;
       const fresh = await newContext();
       try {
         let created = false;
@@ -299,11 +303,39 @@ async (page, { origin, serverKey, workspace, authorization, snippets, rune, clas
             else localStorage.setItem(key, window.__previousTabs);
           });
         }
+        // 1.18 loads the new-session module on first use. Simulate a slow cold load: the
+        // frontend can persist a draft several seconds before it publishes its route.
+        let delayed = false;
+        if (slowHome) await home.route(/\/new-session-[^/]+\.js(?:\?|$)/, async route => {
+          delayed = true;
+          if (mode === 'interrupt') await home.keyboard.press('Shift');
+          else await home.waitForTimeout(3200);
+          await route.continue();
+        }, { times: 1 });
+        await home.evaluate(() => {
+          window.__draftClicks = 0;
+          document.querySelector('main [data-action=home-new-session]')
+            .addEventListener('click', () => window.__draftClicks++);
+        });
         const opened = await deliver('draftHome', 'open');
-        assert(await home.evaluate(result => {
+        if (slowHome) await home.unrouteAll({ behavior: 'wait' });
+        const outcome = await home.evaluate(result => {
           const id = new URLSearchParams(location.search).get('draftId');
-          return !!id && result === 'opened:' + id;
-        }, opened), `No matching new draft: ${opened}`);
+          return {
+            matched: !!id && result === 'opened:' + id,
+            clicks: window.__draftClicks,
+            draft: location.pathname === '/new-session',
+            tabs: JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs'))?.length,
+          };
+        }, opened);
+        assert(!slowHome || delayed, 'Cold draft did not exercise a delayed module');
+        if (mode === 'interrupt') {
+          assert(opened === 'foreign' && outcome.draft && outcome.clicks === 1 && !created,
+            `Navigation followed user input: ${opened.split(':')[0]} ${JSON.stringify(outcome)}`);
+          continue;
+        }
+        assert(outcome.matched && outcome.clicks === 1,
+          `No matching new draft: ${opened.split(':')[0]} ${JSON.stringify(outcome)}`);
         const editor = home.locator('main [contenteditable=true]').last();
         await editor.waitFor();
         await home.waitForFunction(() => location.pathname === '/new-session' &&

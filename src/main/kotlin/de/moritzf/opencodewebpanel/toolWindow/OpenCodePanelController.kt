@@ -271,6 +271,13 @@ internal constructor(
 
     fun isCurrent(candidate: OpenCodePanel): Boolean = panel === candidate
 
+    /**
+     * Re-read the installed panel on the EDT; a pending or disposed browser cannot publish state.
+     */
+    fun refreshPromptAvailability() {
+        if (!isDisposed) OpenCodeDirectPromptService.getInstance(project).refreshAvailability()
+    }
+
     fun isPanelInView(): Boolean =
         !isDisposed &&
             component.isShowing &&
@@ -362,6 +369,7 @@ internal constructor(
         val previous = panel
         panelGeneration++
         panel = null
+        refreshPromptAvailability()
         OpenCodeChatInputService.getInstance(project).requeueInFlight()
         previous?.let(Disposer::dispose)
         component.removeAll()
@@ -389,6 +397,7 @@ internal constructor(
         failureCard = null
         panelGeneration++
         panel = created
+        refreshPromptAvailability()
         component.removeAll()
         component.addToCenter(created.component)
         component.revalidate()

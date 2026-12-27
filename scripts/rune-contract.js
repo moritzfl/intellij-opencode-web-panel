@@ -323,9 +323,18 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       if (expand) await turnPage.keyboard.down('Alt');
       try { await turnPage.mouse.click(x, y); }
       finally { if (expand) await turnPage.keyboard.up('Alt'); }
-      if (expand) await turnPage.waitForFunction(key =>
+      if (!expand) return;
+      await turnPage.waitForFunction(key =>
         [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded="true"]')]
-          .some(row => row._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key)), key, { timeout: 5000 });
+          .some(row => row._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key)), key, { timeout: 5000 })
+        .catch(async error => {
+          const rows = await turnPage.evaluate(() => [...document.querySelectorAll(
+            '[id^="scroll-ses_"] button[aria-expanded]',
+          )].map(b => [b._a11yPath?.slice(-80), b.getAttribute('aria-expanded'), Math.round(b.getBoundingClientRect().y)]));
+          throw new Error(`Native expansion at ${x},${y} for ${key}: ${JSON.stringify(rows)}`, { cause: error });
+        });
+      // Expanding one turn repositions the next while the canvas lays out the nested file rows.
+      await settled(turnPage);
     };
     await turnPage.evaluate(() => { window.__diffCalls = []; });
     await turnPage.evaluate(snippets.runeDiffs);
@@ -2195,6 +2204,14 @@ async (page, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpe
       'Rune plain-text paste was not accepted');
     assert(await rune.evaluate(() => document.activeElement?.value.includes('NEW')),
       'Rune plain-text paste did not reach the Prompt proxy');
+    await rune.evaluate(() => {
+      window.__pasteResult = null;
+      window.addEventListener('drop', event => event.stopImmediatePropagation(), { capture: true, once: true });
+    });
+    await rune.evaluate(clipboard.capturePaste);
+    await rune.evaluate(clipboard.mixedPaste);
+    assert(await rune.evaluate(() => window.__pasteResult) === 'rejected',
+      'Rune rejected the first project reference but requested native clipboard access');
     await rune.evaluate(() => {
       window.__pasteResult = null;
       const canvas = document.querySelector('canvas[data-rune-canvas]');

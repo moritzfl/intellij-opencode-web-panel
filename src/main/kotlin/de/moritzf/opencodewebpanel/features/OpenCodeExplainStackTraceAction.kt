@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.features
 
-import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
@@ -8,7 +7,6 @@ import com.intellij.openapi.editor.EditorKind
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 
 /** Documentation and source examples should never offer a runtime diagnostic action. */
 internal fun VirtualFile.isOpenCodeDiagnosticFile(text: String): Boolean =
@@ -34,11 +32,13 @@ internal class OpenCodeExplainStackTraceAction : DumbAwareAction() {
     }
 
     override fun update(e: AnActionEvent) {
+        val project = e.project
         e.presentation.isEnabledAndVisible =
-            e.project?.let(TrustedProjects::isProjectTrusted) == true &&
+            project != null &&
                 traceContext(e)?.let {
                     buildOpenCodeExplainStackTraceContext(it) is OpenCodeExplanation.Ready
-                } == true
+                } == true &&
+                e.promptMenuTarget()?.workingDirectory(project) != null
     }
 
     private fun traceContext(e: AnActionEvent): String? {
@@ -69,9 +69,7 @@ internal fun explainOpenCodeStackTrace(project: Project, text: String) {
     explainWithOpenCode(project, OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE, { it.message() }) {
         val roots = buildList {
             project.basePath?.let(::add)
-            OpenCodeProjectSettingsState.getInstance(project)
-                .effectiveProjectDirectory(project.basePath)
-                ?.let(::add)
+            project.openCodeWorkspaceDirectory()?.let(::add)
             runCatching { System.getProperty("user.home") }.getOrNull()?.let(::add)
         }
         buildOpenCodeExplainStackTraceContext(text, resolveOpenCodeStackTraceRedactions(roots))

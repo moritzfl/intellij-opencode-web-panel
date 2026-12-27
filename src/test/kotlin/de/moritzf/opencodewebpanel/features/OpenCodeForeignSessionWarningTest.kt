@@ -3,6 +3,7 @@ package de.moritzf.opencodewebpanel.features
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
@@ -49,6 +50,13 @@ class OpenCodeForeignSessionWarningTest {
             loadSession = { _, sessionID ->
                 loaded.add(sessionID)
                 sessions[sessionID]
+            },
+            sessionAccess = { _, info ->
+                when {
+                    info.directory != workspace -> OpenCodeSessionAccess.NONE
+                    info.projectID == "global" -> OpenCodeSessionAccess.DRAFT_ONLY
+                    else -> OpenCodeSessionAccess.PROMPT
+                }
             },
             guestToHostPrefixes = { prefixes },
             sandboxGuestPath = { guestPath },
@@ -268,15 +276,112 @@ class OpenCodeForeignSessionWarningTest {
     }
 
     @Test
-    fun disabledSettingDoesNotLoad() {
+    fun classicConversationIsVerifiedWithWarningsDisabled() {
         enabled = false
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
 
         warning.onDisplayedSessionChanged("ses_other")
 
-        assertTrue(loaded.isEmpty())
+        assertEquals(listOf("ses_other"), loaded)
+        assertFalse(warning.acceptsPrompt(server, "ses_other"))
+        assertEquals("ses_other", warning.rejectedDraftSession(server))
         assertTrue(warnings.isEmpty())
         assertEquals(1, clears)
+    }
+
+    @Test
+    fun promptAvailabilityFollowsOnlyTheVerifiedSessionAndServer() {
+        enabled = false
+        val ui = mutableListOf<Runnable>()
+        val active = tracker(deliver = ui::add)
+        val id = "ses_here"
+        sessions[id] = info(id, workspace, "Here")
+        active.onDisplayedSessionChanged(id)
+        assertFalse(active.acceptsPrompt(server, id))
+        assertEquals(null, active.rejectedDraftSession(server))
+        ui.removeFirst().run()
+        assertTrue(active.acceptsPrompt(server, id))
+        assertEquals(null, active.rejectedDraftSession(server))
+        assertFalse(active.acceptsPrompt(server.copy(generation = 2), id))
+        assertFalse(active.acceptsPrompt(server.copy(url = "http://localhost:4321"), id))
+        assertFalse(active.acceptsPrompt(server.copy(password = "rotated"), id))
+        assertFalse(active.acceptsPrompt(server.copy(locationDirectory = "/other"), id))
+        assertFalse(active.acceptsPrompt(server, "ses_other"))
+        active.suppress()
+        assertTrue(active.acceptsPrompt(server, id))
+        sessions[id] = info(id, "$workspace/nested", "Moved")
+        active.recheck()
+        assertFalse(active.acceptsPrompt(server, id))
+        ui.removeFirst().run()
+        assertFalse(active.acceptsPrompt(server, id))
+        assertEquals(id, active.rejectedDraftSession(server))
+        assertEquals(null, active.rejectedDraftSession(server.copy(generation = 2)))
+        sessions[id] = info(id, workspace, "Back")
+        active.recheck()
+        active.onDisplayedSessionChanged(null)
+        ui.removeFirst().run()
+        assertFalse(active.acceptsPrompt(server, id))
+        assertTrue(warnings.isEmpty())
+    }
+
+    @Test
+    fun aGlobalConversationWithAnExactDirectoryCanAcceptUnsentContext() {
+        server = server.copy(wireProtocol = OpenCodeWireProtocol.V2_CLI, projectID = "global")
+        val id = "ses_global"
+        sessions[id] = info(id, workspace, "Here").copy(projectID = "global")
+        warning.onDisplayedSessionChanged(id)
+        assertFalse(warning.acceptsPrompt(server, id))
+        assertEquals(null, warning.rejectedDraftSession(server))
+        sessions[id] = info(id, "/other", "Other").copy(projectID = "global")
+        warning.recheck()
+        assertEquals(id, warning.rejectedDraftSession(server))
+    }
+
+    @Test
+    fun invalidationRejectsBothResolvedAndPendingResultsBeforeTheUiRechecks() {
+        val ui = mutableListOf<Runnable>()
+        val active = tracker(deliver = ui::add)
+        val id = "ses_here"
+        sessions[id] = info(id, workspace, "Here")
+        active.onDisplayedSessionChanged(id)
+        active.invalidate("ses_elsewhere")
+        ui.removeFirst().run()
+        assertTrue(active.acceptsPrompt(server, id))
+        active.invalidate(id)
+        assertFalse(active.acceptsPrompt(server, id))
+        active.recheck()
+        active.invalidate(id)
+        ui.removeFirst().run()
+        assertFalse(active.acceptsPrompt(server, id))
+        assertEquals(1, resolved.size)
+        active.recheck()
+        ui.removeFirst().run()
+        assertTrue(active.acceptsPrompt(server, id))
+    }
+
+    @Test
+    fun onlyAnUnresolvedSessionNeedsAnEventDrivenRetry() {
+        enabled = false
+        val id = "ses_here"
+        assertFalse(warning.needsLookup())
+        warning.onDisplayedSessionChanged(id)
+        repeat(3) {
+            assertFalse(warning.needsLookup())
+            retries.removeFirst().run()
+        }
+        assertTrue(warning.needsLookup())
+        sessions[id] = info(id, workspace, "Here")
+        warning.recheck()
+        assertFalse(warning.needsLookup())
+        assertTrue(warning.acceptsPrompt(server, id))
+        sessions[id] = info(id, "/other", "Other")
+        warning.recheck()
+        assertFalse(warning.needsLookup())
+        assertFalse(warning.acceptsPrompt(server, id))
+        server = server.copy(generation = 2)
+        assertTrue(warning.needsLookup())
+        warning.onDisplayedSessionChanged(null)
+        assertFalse(warning.needsLookup())
     }
 
     @Test
@@ -308,12 +413,13 @@ class OpenCodeForeignSessionWarningTest {
         enabled = false
         sessions["ses_other"] = info("ses_other", "/Users/me/other", "Other")
         warning.onDisplayedSessionChanged("ses_other")
-        assertTrue(loaded.isEmpty())
+        assertEquals(listOf("ses_other"), loaded)
+        assertTrue(warnings.isEmpty())
 
         enabled = true
         warning.recheck()
 
-        assertEquals(listOf("ses_other"), loaded)
+        assertEquals(listOf("ses_other", "ses_other"), loaded)
         assertEquals(1, warnings.size)
     }
 
@@ -403,12 +509,12 @@ class OpenCodeForeignSessionWarningTest {
         val session = info("ses_new", workspace, "New")
         sessions[session.id] = session
         warning.onDisplayedSessionChanged(session.id)
-        assertTrue(warning.isResolving(session.id))
+        assertFalse(warning.needsLookup(session.id))
         assertTrue(resolved.isEmpty())
         val complete = session.copy(projectID = "project")
         sessions[session.id] = complete
         retries.single().run()
-        assertFalse(warning.isResolving(session.id))
+        assertFalse(warning.needsLookup(session.id))
         assertEquals(listOf(complete), resolved)
     }
 
@@ -484,7 +590,7 @@ class OpenCodeForeignSessionWarningTest {
         enabled = false
         server = server.copy(wireProtocol = OpenCodeWireProtocol.V2_CLI)
         val active = tracker(workspaceDirectory = { error("Unnecessary directory lookup") })
-        sessions["ses_other"] = info("ses_other", "/other", "Other")
+        sessions["ses_other"] = info("ses_other", "/other", "Other").copy(projectID = "project")
         active.onDisplayedSessionChanged("ses_other")
         assertEquals("ses_other", resolved.single().id)
         assertTrue(warnings.isEmpty())

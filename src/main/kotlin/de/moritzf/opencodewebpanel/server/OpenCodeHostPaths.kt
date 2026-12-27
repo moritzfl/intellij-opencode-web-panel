@@ -4,6 +4,63 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 internal object OpenCodeHostPaths {
+    data class Workspace(
+        val root: Path,
+        val directory: Path,
+        val sandbox: SbxLaunchSpec?,
+        val shadowed: List<Path>,
+    ) {
+        val serverDirectory: String = mapDirectory(directory.toString(), sandbox != null)
+    }
+
+    /** A cached spec can outlive a symlink. Pin serve and its consumers to a visible directory. */
+    fun workingDirectory(root: Path, spec: SbxLaunchSpec?, shadowed: List<Path>): Path? {
+        val selected = spec?.let { Path.of(it.hostWorkingDirectory()) } ?: root
+        val real = selected.toRealPath()
+        return real.takeIf {
+            selected.startsWith(root) &&
+                it.startsWith(root) &&
+                Files.isDirectory(it) &&
+                shadowed.none { hidden -> selected.startsWith(hidden) || it.startsWith(hidden) }
+        }
+    }
+
+    /** Resolve the saved working directory off the EDT, even before a panel exists. */
+    fun configuredWorkspace(
+        workspace: String?,
+        shadowed: List<Path> = emptyList(),
+    ): Workspace? {
+        if (workspace.isNullOrBlank()) return null
+        return runCatching {
+            val root = Path.of(workspace).toRealPath()
+            val spec =
+                when (val inspection = SbxLaunchSpec.inspect(root.toString())) {
+                    SbxLaunchSpecInspection.Missing -> null
+                    is SbxLaunchSpecInspection.Invalid -> return null
+                    is SbxLaunchSpecInspection.Valid -> inspection.spec.takeIf { it.useSandbox }
+                }
+            val cwd = workingDirectory(root, spec, shadowed) ?: return null
+            Workspace(root, cwd, spec, shadowed)
+        }
+            .getOrNull()
+    }
+
+    /** The saved runtime, host working directory and live server Location must agree. */
+    fun connectedWorkspace(
+        backendId: String,
+        connection: OpenCodeServerConnection,
+        workspace: String?,
+    ): Workspace? {
+        if (connection.wireProtocol == OpenCodeWireProtocol.UNKNOWN) return null
+        val current = configuredWorkspace(workspace, connection.sandboxShadowedRoots) ?: return null
+        if (OpenCodeServerBackend.isNative(backendId) != (current.sandbox == null)) return null
+        if (!connection.matchesHostDirectory(current.directory)) return null
+        val location = connection.locationDirectory
+        if (location == null && connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) return null
+        if (location != null && location != current.serverDirectory) return null
+        return current
+    }
+
     /** The host CLI can override its config directory independently of sandbox sharing. */
     fun globalConfigDir(): Path =
         System.getenv("OPENCODE_CONFIG_DIR")?.takeIf(String::isNotBlank)?.let {
@@ -18,15 +75,16 @@ internal object OpenCodeHostPaths {
         }
     }
 
+    private fun mapDirectory(directory: String, sandbox: Boolean): String =
+        if (sandbox) SbxCli.guestBindPath(directory) else directory
+
     fun serverDirectory(
         backendId: String,
         hostDirectory: String?,
         locationDirectory: String? = null,
     ): String? {
         val directory = hostDirectory?.takeIf { it.isNotBlank() } ?: return null
-        val mapped =
-            if (OpenCodeServerBackend.isNative(backendId)) directory
-            else SbxCli.guestBindPath(directory)
+        val mapped = mapDirectory(directory, !OpenCodeServerBackend.isNative(backendId))
         // Use the server's spelling only for the configured working directory. The project root
         // can differ, e.g. when serve runs in a subdirectory or linked worktree.
         return locationDirectory?.takeIf { OpenCodeServerProtocol.isSameFilesystemPath(mapped, it) }

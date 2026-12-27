@@ -23,6 +23,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.table.TableView
 import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandShell
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
@@ -40,6 +41,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
@@ -232,6 +234,88 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun runRequiresFreshShellConsentAfterChangingTheCommandOrArguments() {
+        SwingUtilities.invokeAndWait {
+            fun command(name: String, template: String) =
+                ApprovedCustomCommand(
+                    OpenCodeCustomCommandApproval("b".repeat(64), name, "a".repeat(64)),
+                    "tools",
+                    OpenCodeCommandOrigin(Path.of("$name.md"), false),
+                    OpenCodeCommandShell.inspect(template),
+                )
+            val dialog =
+                OpenCodeRunCustomCommandDialog(
+                    project,
+                    listOf(
+                        command("review", "Review \$ARGUMENTS"),
+                        command("log", "Summarize !`git log`"),
+                        command("history", "Summarize !`git show $1`"),
+                        command("conditional", "Review !\$ARGUMENTS"),
+                    ),
+                    "HEAD",
+                )
+            try {
+                val chooser = dialog.preferredFocusedComponent as javax.swing.JComboBox<*>
+                val panel =
+                    SwingUtilities.getAncestorOfClass(
+                        com.intellij.openapi.ui.DialogPanel::class.java,
+                        chooser,
+                    ) as JComponent
+                val allow =
+                    UIUtil.findComponentsOfType(panel, javax.swing.JCheckBox::class.java).single()
+                val field =
+                    UIUtil.findComponentsOfType(panel, JTextArea::class.java).single {
+                        it.isEditable
+                    }
+                assertFalse(allow.isVisible)
+                assertTrue(dialog.isOKActionEnabled)
+                chooser.selectedIndex = 1
+                assertTrue(allow.isVisible)
+                assertFalse(dialog.isOKActionEnabled)
+                for (key in listOf("pressed SPACE", "released SPACE")) {
+                    val action = allow.inputMap.get(javax.swing.KeyStroke.getKeyStroke(key))
+                    allow.actionMap.get(action).actionPerformed(ActionEvent(allow, 0, key))
+                }
+                assertTrue(dialog.isOKActionEnabled)
+                assertTrue(dialog.shellConfirmed())
+                chooser.selectedIndex = 2
+                assertFalse(dialog.shellConfirmed())
+                assertFalse(dialog.isOKActionEnabled)
+                allow.doClick()
+                field.append("~1")
+                assertFalse(dialog.isOKActionEnabled)
+                assertFalse(dialog.shellConfirmed())
+                allow.doClick()
+                assertTrue(dialog.isOKActionEnabled)
+                field.text = "before !`echo example` after"
+                assertFalse(dialog.isOKActionEnabled)
+                assertFalse(dialog.shellConfirmed())
+                assertFalse(allow.isVisible)
+                chooser.selectedIndex = 0
+                assertFalse(dialog.isOKActionEnabled)
+                field.text = "safe"
+                assertTrue(dialog.isOKActionEnabled)
+                chooser.selectedIndex = 3
+                assertFalse(allow.isVisible)
+                field.text = "`git status`"
+                assertTrue(allow.isVisible)
+                assertFalse(dialog.isOKActionEnabled)
+                field.text = "safe"
+                assertTrue(dialog.isOKActionEnabled)
+                assertFalse(allow.isVisible)
+                field.text = "before\u0000after"
+                assertFalse(dialog.isOKActionEnabled)
+                field.text = "x".repeat(OpenCodeSessionCommand.MAX_ARGUMENT_CHARS + 1)
+                assertFalse(dialog.isOKActionEnabled)
+                field.text = ""
+                assertTrue(dialog.isOKActionEnabled)
+            } finally {
+                dialog.disposeIfNeeded()
+            }
+        }
+    }
+
+    @Test
     fun longCommandNamesDoNotWidenTheRunDialog() {
         SwingUtilities.invokeAndWait {
             fun command(name: String) =
@@ -269,6 +353,9 @@ class OpenCodeProjectSettingsConfigurableTest {
                     val arguments = inputs.single {
                         it.accessibleContext.accessibleName == "Arguments"
                     }
+                    val shell =
+                        UIUtil.findComponentsOfType(panel, javax.swing.JCheckBox::class.java)
+                            .single()
                     assertFalse(revision.isEditable)
                     assertTrue(revision.lineWrap)
                     assertTrue(
@@ -288,6 +375,16 @@ class OpenCodeProjectSettingsConfigurableTest {
                         )
                         assertTrue(revision.width > 0 && revision.x + revision.width <= size)
                         val viewport = arguments.parent as javax.swing.JViewport
+                        if (command.shell.requiresConfirmation("")) {
+                            assertTrue(shell.isVisible)
+                            val check =
+                                SwingUtilities.convertRectangle(shell.parent, shell.bounds, panel)
+                            assertTrue(
+                                "Clipped checkbox: $check",
+                                check.maxX <= size && check.maxY <= panel.height,
+                            )
+                            assertTrue(check.width >= shell.preferredSize.width)
+                        }
                         assertTrue(
                             "No space for arguments: ${viewport.bounds}",
                             viewport.height >= 2 * arguments.getFontMetrics(arguments.font).height,
@@ -298,13 +395,17 @@ class OpenCodeProjectSettingsConfigurableTest {
                     dialog.disposeIfNeeded()
                 }
             }
-            val standard = width(short)
-            assertTrue("Unexpected dialog width: $standard", standard > 0)
-            for (size in listOf(width(long), width(short, long))) {
-                assertTrue(
-                    "Long command widened the dialog from $standard to $size",
-                    size <= standard,
-                )
+            for (policy in
+                listOf(OpenCodeCommandShell.NONE, OpenCodeCommandShell.inspect("!`git log`"))) {
+                val standard = width(short.copy(shell = policy))
+                assertTrue("Unexpected dialog width: $standard", standard > 0)
+                val command = long.copy(shell = policy)
+                for (size in listOf(width(command), width(short, command))) {
+                    assertTrue(
+                        "Long command widened the dialog from $standard to $size",
+                        size <= standard,
+                    )
+                }
             }
         }
     }

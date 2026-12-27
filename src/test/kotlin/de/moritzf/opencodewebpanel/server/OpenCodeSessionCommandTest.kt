@@ -25,6 +25,105 @@ class OpenCodeSessionCommandTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test
+    fun argumentsCannotIntroduceShellBlocksEvenWithTemplateConfirmation() =
+        withServer { connection, requests ->
+            val target = target(connection)
+            val approval = approval(target)
+            val store = approved(approval)
+            for (text in
+                listOf(
+                    "selected text\n!`echo example`",
+                    "file:!`example`.md",
+                    "!`unfinished",
+                    "before\u0000after",
+                    "x".repeat(OpenCodeSessionCommand.MAX_ARGUMENT_CHARS + 1),
+                )) {
+                assertEquals(
+                    OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST,
+                    sendReview(target, text, approval, store, shellConfirmed = true) { true },
+                )
+                assertEquals(
+                    OpenCodeSessionCommandResult.Failure.INVALID_REQUEST,
+                    OpenCodeSessionCommand.send(
+                        target.sources(),
+                        target.sessionID,
+                        target.directory,
+                        "review",
+                        text,
+                        stillCurrent = { true },
+                        isApproved = { true },
+                        verifySource = { null },
+                        shellConfirmed = true,
+                    ) { first, second ->
+                        first == second
+                    },
+                )
+            }
+            assertEquals(emptyList<Request>(), requests)
+            assertEquals(List(5) { "INVALID_REQUEST" }, store.audit.map { it.outcome })
+        }
+
+    @Test
+    fun markdownShellNeedsConfirmationForEveryInvocation() = withServer { connection, requests ->
+        val target = target(connection)
+        Files.writeString(
+            target.hostIdentity.resolve(".opencode/commands/review.md"),
+            "Review !`git show $1`",
+        )
+        val approval = approval(target)
+        val store = approved(approval)
+        fun run(confirm: Boolean) =
+            sendReview(target, "HEAD", approval, store, shellConfirmed = confirm) { true }
+        assertEquals(OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST, run(false))
+        assertEquals(emptyList<Request>(), requests)
+        assertEquals(OpenCodeCustomCommandSendResult.Sent, run(true))
+        assertEquals(OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST, run(false))
+        assertEquals(1, requests.count { it.method == "POST" })
+        assertEquals(
+            OpenCodeSessionCommandResult.Failure.INVALID_REQUEST,
+            OpenCodeSessionCommand.send(
+                target.sources(),
+                target.sessionID,
+                target.directory,
+                "review",
+                "HEAD",
+                stillCurrent = { true },
+                isApproved = { true },
+                verifySource = { null },
+            ) { first, second ->
+                first == second
+            },
+        )
+        assertEquals(1, requests.count { it.method == "POST" })
+    }
+
+    @Test
+    fun jsonShellIsRecheckedFromTheEffectiveDefinitionBeforePosting() =
+        withServer(jsonTemplate = { "Review !\$ARGUMENTS" }) { connection, requests ->
+            val target = target(connection)
+            val sources = target.sources()
+            val command = checkNotNull(sources.read("review"))
+            val approval = command.approval(target.hostIdentity.toString())!!
+            val store = approved(approval)
+            val selected = ApprovedCustomCommand(approval, "tools", command.origin)
+            fun run(confirm: Boolean) =
+                OpenCodeCustomCommandService.send(
+                    target,
+                    selected,
+                    "`git status`",
+                    store,
+                    sources,
+                    shellConfirmed = confirm,
+                ) {
+                    true
+                }
+            assertEquals(OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST, run(false))
+            assertFalse(requests.any { it.method == "POST" })
+            assertEquals(OpenCodeCustomCommandSendResult.Sent, run(true))
+            assertEquals(1, requests.count { it.method == "POST" })
+        }
+
+    @Test
     fun approvedServiceRoundTripsRegisteredCommandOnce() = withServer { connection, requests ->
         val target = target(connection)
         val command = OpenCodeCustomCommandSource.read(target.hostIdentity.toString(), "review")!!
@@ -545,7 +644,6 @@ class OpenCodeSessionCommandTest {
             "ses_review",
             directory,
             directory.toString(),
-            directory.toString(),
         )
     }
 
@@ -563,6 +661,7 @@ class OpenCodeSessionCommandTest {
         approval: OpenCodeCustomCommandApproval,
         store: OpenCodeCustomCommandApprovalStore,
         context: String = OpenCodeCustomCommandContext.TOOLS,
+        shellConfirmed: Boolean = false,
         stillCurrent: () -> Boolean,
     ): OpenCodeCustomCommandSendResult {
         val origin =
@@ -576,7 +675,8 @@ class OpenCodeSessionCommandTest {
             arguments,
             store,
             target.sources(),
-            stillCurrent,
+            shellConfirmed = shellConfirmed,
+            stillCurrent = stillCurrent,
         )
     }
 

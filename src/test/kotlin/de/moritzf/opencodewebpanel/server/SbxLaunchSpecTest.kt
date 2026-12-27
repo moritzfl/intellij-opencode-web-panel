@@ -614,6 +614,35 @@ class SbxLaunchSpecTest {
     }
 
     @Test
+    fun serveRechecksAnAliasedWorkingDirectoryEvenWhenTheSpecIsUnchanged() {
+        val parent = Files.createTempDirectory("opencode-working-alias").toRealPath()
+        try {
+            val root = Files.createDirectory(parent.resolve("workspace"))
+            val app = Files.createDirectory(root.resolve("app"))
+            val selected = root.resolve("current")
+            org.junit.Assume.assumeTrue(
+                "Symbolic links are required",
+                runCatching { Files.createSymbolicLink(selected, app) }.isSuccess,
+            )
+            val spec =
+                SbxLaunchSpec.defaults(root.toString())
+                    .copy(useSandbox = true, workingDirectory = "./current")
+            assertNotNull(SbxLaunchSpec.persist(spec))
+            val loaded = checkNotNull(SbxLaunchSpec.load(root.toString()))
+            assertEquals(app, OpenCodeHostPaths.workingDirectory(root, loaded, emptyList()))
+            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, listOf(selected)))
+            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, listOf(app)))
+            Files.delete(selected)
+            Files.createSymbolicLink(selected, parent)
+            assertNull(OpenCodeHostPaths.workingDirectory(root, loaded, emptyList()))
+        } finally {
+            Files.walk(parent).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+            }
+        }
+    }
+
+    @Test
     fun workingDirectoryCannotEscapeTheMountedWorkspaceOrBeMissing() {
         val root = Files.createTempDirectory("opencode-sbx-working-dir-check").toRealPath()
         try {

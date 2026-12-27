@@ -18,11 +18,16 @@ data class OpenCodeServerConnection(
     val sandboxSharedConfig: String? = null,
     /** Host trees hidden by guest mounts at startup. Never infer them from later YAML edits. */
     val sandboxShadowedRoots: List<java.nio.file.Path> = emptyList(),
+    /** Host working directory pinned for this serve. CLI 1.x has no Location endpoint. */
+    val ownedHostDirectory: String? = null,
 ) {
     internal val location: OpenCodeServerProtocol.ServerLocation?
         get() = locationDirectory?.let {
             OpenCodeServerProtocol.ServerLocation(it, projectID, projectRoot)
         }
+
+    internal fun matchesHostDirectory(real: java.nio.file.Path): Boolean =
+        ownedHostDirectory == null || real.toString() == ownedHostDirectory
 
     fun sameProcess(other: OpenCodeServerConnection?): Boolean =
         other != null &&

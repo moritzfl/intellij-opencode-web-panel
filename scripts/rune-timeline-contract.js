@@ -3,7 +3,9 @@
 async (page, { origin, workspace, authorization, snippets, buttonPoint, version }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
-    viewport: { width: 1450, height: 1280 },
+    // Fit the fully expanded mixed turn. Rune 2.6.0 otherwise scrolls to the bottom
+    // after publishing stable row positions, moving a file between sampling and pointerdown.
+    viewport: { width: 1450, height: 1520 },
   });
   const tab = await context.newPage();
   const assert = (ok, message) => { if (!ok) throw new Error(message); };

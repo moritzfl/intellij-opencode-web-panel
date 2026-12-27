@@ -4,6 +4,8 @@ import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserScriptSupport.e
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import org.intellij.lang.annotations.Language
 
+private const val DRAFT_ATTEMPT_MILLIS = 3_000
+
 /**
  * Batch delivery, route checks and acknowledgement are shared. Each frontend resolves the paste
  * field, the node receiving drops and the on-screen drop area. Only IDE-initiated text can request
@@ -26,6 +28,11 @@ internal abstract class OpenCodeClipboardScripts {
     ): String
 
     @get:Language("JavaScript") protected abstract val draftBusy: String
+
+    // Solid can lazy-load a whole page after the native click. Only waiting for navigation
+    // gets the longer deadline; a stalled renderer must never start a late click or insertion.
+    fun draftAckTimeoutMillis(openFromHome: Boolean): Int =
+        if (openFromHome) 10_000 else DRAFT_ATTEMPT_MILLIS
 
     /**
      * A new chat can change projects without changing its URL. Keep only the time of the last
@@ -120,7 +127,8 @@ internal abstract class OpenCodeClipboardScripts {
               if (last?.batchId === batchId) return report(last.result);
               // A stalled renderer may receive an attempt after the IDE timed out, or after a
               // reload at the same address. A cold action can predate the page; this attempt cannot.
-              const fresh = () => performance.timeOrigin <= preparedAt && Date.now() < preparedAt + $validForMillis;
+              const deadline = preparedAt + $validForMillis;
+              const fresh = () => performance.timeOrigin <= preparedAt && Date.now() < deadline;
               if (!fresh()) return report('interrupted');
               $composerTarget
               if ($draftBusy) return report('busy');
@@ -132,7 +140,14 @@ internal abstract class OpenCodeClipboardScripts {
         // until the new tab has its own route and the workspace has been checked again.
         if (openFromHome) {
             val open = openDraftFromHome ?: return null
-            return "(() => {\n$preamble\n$open\n})();"
+            return """
+                (() => {
+                  $preamble
+                  if (Date.now() >= preparedAt + $DRAFT_ATTEMPT_MILLIS) return report('interrupted');
+                  $open
+                })();
+                """
+                .trimIndent()
         }
         val directoryGuard =
             draftDirectory?.let { draftDirectoryGuard(it, projectRoot, projectID) }
@@ -372,6 +387,8 @@ internal abstract class OpenCodeClipboardScripts {
                 "{name:'${escapeJavaScript(file.name)}',type:'${escapeJavaScript(file.mime)}',base64:'${escapeJavaScript(file.base64)}'}"
             }
         val references = fileReferences.joinToString(",") { "'${escapeJavaScript(it)}'" }
+        // Native paste would read the original files from the clipboard, bypassing references.
+        val unhandled = if (fileReferences.isEmpty()) "native" else "rejected"
         val textLiteral = text?.let { "'${escapeJavaScript(it)}'" } ?: "null"
         val routeGuard =
             requiredPageUrl
@@ -398,7 +415,7 @@ internal abstract class OpenCodeClipboardScripts {
                 return;
               }
               if ($nativeFallback) {
-                report('native');
+                report('$unhandled');
                 return;
               }
               $composerTarget
@@ -414,7 +431,7 @@ internal abstract class OpenCodeClipboardScripts {
               const text = $textLiteral;
               if (!editable || (!composer && (entries.length || references.length)) ||
                   typeof DataTransfer !== 'function' || typeof ClipboardEvent !== 'function') {
-                report('native');
+                report('$unhandled');
                 return;
               }
               // An empty prepared batch means the JVM already reported unreadable/oversized files.
@@ -436,7 +453,7 @@ internal abstract class OpenCodeClipboardScripts {
                   const transfer = new DataTransfer();
                   transfer.setData('text/plain', reference);
                   if (!sendDrop(destination, transfer, sameDestination)) {
-                    report(handled ? 'rejected' : sameDestination() ? 'native' : 'stale');
+                    report(handled || sameDestination() ? 'rejected' : 'stale');
                     return;
                   }
                   handled = true;
@@ -464,7 +481,7 @@ internal abstract class OpenCodeClipboardScripts {
                     if (handled && !textAccepted) rejected = true;
                   }
                 }
-                report(rejected ? 'rejected' : (handled ? 'accepted' : 'native'));
+                report(rejected ? 'rejected' : (handled ? 'accepted' : '$unhandled'));
               } catch (_) {
                 // An exception after dispatch cannot prove that nothing was inserted.
                 report('rejected');

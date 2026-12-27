@@ -138,6 +138,7 @@ internal class SbxOpenCodeServerBackend(
     private var location: OpenCodeServerProtocol.ServerLocation? = null
     private var sharedConfigDirectory: String? = null
     private var shadowedRoots: List<Path> = emptyList()
+    private var serveDirectory: String? = null
     private val warnings = OpenCodeBackendWarnings()
     private var wireProtocol = OpenCodeWireProtocol.UNKNOWN
     private var serverGeneration = 0L
@@ -477,6 +478,7 @@ internal class SbxOpenCodeServerBackend(
                 location?.projectRoot,
                 sandboxSharedConfig = sharedConfigDirectory,
                 sandboxShadowedRoots = shadowedRoots,
+                ownedHostDirectory = serveDirectory,
             )
         }
 
@@ -1185,13 +1187,29 @@ internal class SbxOpenCodeServerBackend(
                 extraEnv[SbxOpencodeConfigOverlay.XDG_CONFIG_HOME_ENV] =
                     SbxCli.guestBindPath(Path.of(sharedConfigMount.hostPath).parent.toString())
             }
+            val hidden =
+                OpenCodeHostPaths.shadowedRoots(
+                    SbxCli.guestToHostPathMappings(canonicalDirectory, extraMounts),
+                )
+            val hostDirectory = checkSandboxInputs {
+                requireNotNull(
+                        OpenCodeHostPaths.workingDirectory(
+                            Path.of(canonicalDirectory),
+                            spec,
+                            hidden,
+                        ),
+                    ) {
+                        "The working directory must be inside the workspace and visible in the sandbox."
+                    }
+                    .toString()
+            }
             val password = OpenCodePasswordStore.getInstance().ensurePasswordBlocking()
             val processBuilder =
                 ProcessBuilder(
                         SbxCli.buildExecServeCommand(
                             sbx,
                             name,
-                            spec.hostWorkingDirectory(),
+                            hostDirectory,
                             extraEnvKeys = extraEnv.keys.toList(),
                         ),
                     )
@@ -1318,10 +1336,6 @@ internal class SbxOpenCodeServerBackend(
                 ?.let { current ->
                     recordStore().save(canonicalDirectory, current.copy(hostPort = desiredHostPort))
                 }
-            val hidden =
-                OpenCodeHostPaths.shadowedRoots(
-                    SbxCli.guestToHostPathMappings(canonicalDirectory, extraMounts),
-                )
             val sharedRoot =
                 sharedConfigMount
                     ?.takeIf {
@@ -1334,6 +1348,7 @@ internal class SbxOpenCodeServerBackend(
                 serverUrl = healthyUrl
                 sharedConfigDirectory = sharedRoot
                 shadowedRoots = hidden
+                serveDirectory = hostDirectory
                 rememberBrowserAuth(url = healthyUrl)
             }
             refreshServerConnection()
@@ -1941,6 +1956,7 @@ internal class SbxOpenCodeServerBackend(
             location = null
             sharedConfigDirectory = null
             shadowedRoots = emptyList()
+            serveDirectory = null
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
         }
         if (!url.isNullOrBlank() && !password.isNullOrBlank()) {
@@ -2058,19 +2074,16 @@ internal class SbxOpenCodeServerBackend(
             globalEventStream.stop()
             return
         }
-        val url = getServerUrl()
-        val password = getServerPassword()
-        if (url != null && !password.isNullOrBlank()) {
-            globalEventStream.start(
-                url,
-                OpenCodeServerProtocol.buildBasicAuthHeader(password),
-                backendId,
-                getWireProtocol(),
-                SbxLaunchSpec.load(canonicalDirectory)
-                    ?.hostWorkingDirectory()
-                    ?.let(SbxCli::guestBindPath) ?: SbxCli.guestBindPath(canonicalDirectory),
-            )
-        }
+        val connection = getConnection() ?: return
+        val directory = connection.ownedHostDirectory ?: return
+        if (connection.password.isBlank()) return
+        globalEventStream.start(
+            connection.url,
+            OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
+            backendId,
+            connection.wireProtocol,
+            SbxCli.guestBindPath(directory),
+        )
     }
 
     private fun sbxExecutable(): String {

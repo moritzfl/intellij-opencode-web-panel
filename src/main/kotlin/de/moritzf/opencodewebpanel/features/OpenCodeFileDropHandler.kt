@@ -16,6 +16,7 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import java.awt.Component
@@ -58,7 +59,7 @@ internal class OpenCodeFileDropHandler(
     private val project: Project,
     private val browser: JBCefBrowser,
     private val serverManager: OpenCodeServerBackend,
-    private val openCodeProjectDirectory: () -> String?,
+    private val configuredWorkspace: () -> String?,
     private val browserDocumentRevision: () -> Long,
     private val isDisposed: () -> Boolean,
     private val parentDisposable: Disposable,
@@ -108,15 +109,11 @@ internal class OpenCodeFileDropHandler(
             files: List<File>,
             directory: String?,
             shadowed: List<Path>,
-        ): List<Pair<File, OpenCodeProjectFile?>>? {
-            val root =
-                directory
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { Path.of(it).toAbsolutePath().normalize() }
+            workspaceRoot: Path? = null,
+        ): List<OpenCodeChatFile>? {
             return files.map { file ->
-                val path = file.toPath().toAbsolutePath().normalize()
-                if (root == null || !path.startsWith(root) || Files.isDirectory(path)) file to null
-                else file to (OpenCodeProjectFile.capture(file, directory, shadowed) ?: return null)
+                OpenCodeProjectFile.classify(file, directory, shadowed, workspaceRoot)
+                    ?: return null
             }
         }
 
@@ -151,7 +148,7 @@ internal class OpenCodeFileDropHandler(
             browserUrl: String?,
         ): Boolean {
             val sameDirectory =
-                (initialDirectory == null && currentDirectory == null) ||
+                initialDirectory == currentDirectory ||
                     OpenCodeServerProtocol.isSameFilesystemPath(initialDirectory, currentDirectory)
             return initialDocumentRevision == currentDocumentRevision &&
                 initialServerGeneration == currentServerGeneration &&
@@ -213,7 +210,12 @@ internal class OpenCodeFileDropHandler(
                     pasteAlarm.cancelRequest(pending.timeout)
                     if (!pending.isCurrent()) return@invokeLater
                     when (result) {
-                        "native" -> nativePaste()
+                        "native" ->
+                            if (pending.allowNativePaste) nativePaste()
+                            else
+                                showFileDropWarning(
+                                    listOf("Paste the files into an open chat input."),
+                                )
                         "stale" ->
                             showFileDropWarning(
                                 listOf(
@@ -467,7 +469,10 @@ internal class OpenCodeFileDropHandler(
                 textResult == null
         )
             return false
-        return dispatchDroppedData(files, text, pendingImages, clipboardPaste = true)
+        if (dispatchDroppedData(files, text, pendingImages, clipboardPaste = true)) return true
+        if (files.isEmpty()) return false
+        showFileDropWarning(listOf("Open a conversation before pasting files."))
+        return true
     }
 
     private fun dispatchDroppedData(
@@ -483,7 +488,7 @@ internal class OpenCodeFileDropHandler(
                 !(clipboardPaste && waylandClipboardReader != null)
         )
             return false
-        val projectDirectory = openCodeProjectDirectory()
+        val workspace = configuredWorkspace()
         val connection = serverManager.getConnection() ?: return false
         val serverUrl = connection.browserUrl
         val initialPageUrl = browser.cefBrowser.url ?: return false
@@ -494,7 +499,7 @@ internal class OpenCodeFileDropHandler(
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         val contextIsCurrent = {
             val current = serverManager.getConnection()
-            current != null &&
+            current == connection &&
                 !isDisposed() &&
                 initialPageUrl == browser.cefBrowser.url &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
@@ -505,8 +510,8 @@ internal class OpenCodeFileDropHandler(
                     currentServerGeneration = current.generation,
                     initialServerUrl = serverUrl,
                     currentServerUrl = current.browserUrl,
-                    initialDirectory = projectDirectory,
-                    currentDirectory = openCodeProjectDirectory(),
+                    initialDirectory = workspace,
+                    currentDirectory = configuredWorkspace(),
                     browserUrl = browser.cefBrowser.url,
                 )
         }
@@ -569,27 +574,41 @@ internal class OpenCodeFileDropHandler(
                     data.files.isEmpty() &&
                     data.images.isEmpty() &&
                     data.text == null
-            fun cancelReferences() {
+            fun cancelReferences(
+                message: String =
+                    "A selected file changed or is unavailable in this workspace. Check the files and try again.",
+            ) {
                 ApplicationManager.getApplication().invokeLater {
                     pendingPastes.remove(batchID)?.let { pasteAlarm.cancelRequest(it.timeout) }
-                    if (!isDisposed())
-                        showFileDropWarning(
-                            listOf(
-                                "A selected file changed or is unavailable in this workspace. Check the files and try again.",
-                            ),
-                        )
+                    if (!isDisposed()) showFileDropWarning(listOf(message))
                 }
             }
+            // Text and screenshot pastes need no project I/O. For files, a stale working
+            // directory must never cause a project reference to become a binary attachment.
+            fun fileWorkspace() =
+                OpenCodeHostPaths.connectedWorkspace(serverManager.backendId, connection, workspace)
+            val initial =
+                if (data.files.isEmpty()) null
+                else fileWorkspace() ?: return@execute cancelReferences()
+            if (data.files.any(File::isDirectory))
+                return@execute cancelReferences(
+                    "Select individual files. Folders can’t be added to chat.",
+                )
+            val projectDirectory = initial?.directory?.toString()
             val classifiedFiles =
-                classifyDroppedFiles(data.files, projectDirectory, connection.sandboxShadowedRoots)
-                    ?: return@execute cancelReferences()
-            val references = classifiedFiles.mapNotNull { it.second }
+                classifyDroppedFiles(
+                    data.files,
+                    projectDirectory,
+                    connection.sandboxShadowedRoots,
+                    initial?.root,
+                ) ?: return@execute cancelReferences()
+            val references = classifiedFiles.filterIsInstance<OpenCodeProjectFile>()
             val fileTextDrops = references.map { it.reference }
             val textDrops =
                 if (clipboardPaste) fileTextDrops
                 else fileTextDrops.ifEmpty { droppedTextPlainItems(data.files, data.text) }
-            val filesToForward = classifiedFiles.filter { it.second == null }.map { it.first }
-            val selection = selectDroppedFiles(filesToForward)
+            val attachments = classifiedFiles.filterIsInstance<OpenCodeChatFile.Attachment>()
+            val selection = selectDroppedFiles(attachments)
             val preparedImages =
                 if (
                     data.images.isNotEmpty() &&
@@ -621,30 +640,36 @@ internal class OpenCodeFileDropHandler(
                 }
             val warnings =
                 selection.rejectionMessages + preparedImages.rejectionMessages + capWarning
-            if (warnings.isNotEmpty()) showFileDropWarning(warnings)
+            val readWarnings = mutableListOf<String>()
             val payloads =
-                payloadFiles.mapNotNull {
-                    droppedFilePayload(it).also { payload ->
+                payloadFiles.mapNotNull { attachment ->
+                    droppedFilePayload(attachment).also { payload ->
                         if (payload == null)
-                            showFileDropWarning(
-                                listOf(
-                                    "${it.name} could not be read or exceeds the file size limit.",
-                                ),
-                            )
+                            readWarnings += "${attachment.file.name} changed or could not be read."
                     }
                 } + payloadImages
+            if (
+                initial != null &&
+                    (fileWorkspace() != initial ||
+                        attachments.any { !it.isCurrent() } ||
+                        references.take(counts[0]).any {
+                            !it.isCurrent(initial.directory, connection.sandboxShadowedRoots)
+                        })
+            )
+                return@execute cancelReferences()
+            if (warnings.isNotEmpty() || readWarnings.isNotEmpty())
+                showFileDropWarning(warnings + readWarnings)
             if (!clipboardPaste && payloadTextDrops.isEmpty() && payloads.isEmpty()) return@execute
-            if (references.isNotEmpty()) {
-                val root = projectDirectory?.let { Path.of(it) }
-                if (
-                    references.take(counts[0]).any {
-                        !it.isCurrent(root, connection.sandboxShadowedRoots)
-                    }
-                )
-                    return@execute cancelReferences()
-            }
             ApplicationManager.getApplication().invokeLater {
-                if (clipboardPaste && batchID !in pendingPastes) return@invokeLater
+                if (clipboardPaste) {
+                    val pending = pendingPastes[batchID] ?: return@invokeLater
+                    // Native Paste reads the full clipboard again, including files the IDE
+                    // converted to references or rejected. Only unchanged batches can fall back.
+                    pending.allowNativePaste =
+                        files.isEmpty() &&
+                            warnings.isEmpty() &&
+                            payloads.size == payloadFiles.size + payloadImages.size
+                }
                 if (contextIsCurrent()) {
                     val script =
                         if (clipboardPaste)
@@ -758,21 +783,13 @@ internal class OpenCodeFileDropHandler(
             .getOrDefault(emptyList())
     }
 
-    private fun selectDroppedFiles(files: List<File>): DroppedFileSelection {
-        val acceptedFiles = mutableListOf<File>()
+    private fun selectDroppedFiles(files: List<OpenCodeChatFile.Attachment>): DroppedFileSelection {
+        val acceptedFiles = mutableListOf<OpenCodeChatFile.Attachment>()
         val rejectionMessages = mutableListOf<String>()
         var totalBytes = 0L
-        files.forEach { file ->
-            val path = file.toPath()
-            if (!Files.isRegularFile(path)) {
-                rejectionMessages += "${file.name} is not a regular file."
-                return@forEach
-            }
-            val size = runCatching { Files.size(path) }.getOrNull()
-            if (size == null) {
-                rejectionMessages += "${file.name} could not be read."
-                return@forEach
-            }
+        files.forEach { attachment ->
+            val file = attachment.file
+            val size = attachment.size
             if (size > MAX_DROPPED_FILE_BYTES) {
                 rejectionMessages +=
                     "${file.name} is larger than ${formatFileSize(MAX_DROPPED_FILE_BYTES)}."
@@ -783,7 +800,7 @@ internal class OpenCodeFileDropHandler(
                     "${file.name} would exceed the total drop limit of ${formatFileSize(MAX_DROPPED_FILES_TOTAL_BYTES)}."
                 return@forEach
             }
-            acceptedFiles += file
+            acceptedFiles += attachment
             totalBytes += size
         }
         return DroppedFileSelection(acceptedFiles, rejectionMessages)
@@ -843,11 +860,13 @@ internal class OpenCodeFileDropHandler(
     }
 
     private data class DroppedFileSelection(
-        val acceptedFiles: List<File>,
+        val acceptedFiles: List<OpenCodeChatFile.Attachment>,
         val rejectionMessages: List<String>,
     )
 
-    private data class PendingPaste(val isCurrent: () -> Boolean, val timeout: Runnable)
+    private class PendingPaste(val isCurrent: () -> Boolean, val timeout: Runnable) {
+        var allowNativePaste = false
+    }
 
     private data class PendingDroppedData(
         val files: List<File>,
@@ -866,16 +885,13 @@ internal class OpenCodeFileDropHandler(
         val rejectionMessages: List<String>,
     )
 
-    private fun droppedFilePayload(file: File): OpenCodeServerProtocol.DroppedFilePayload? {
+    private fun droppedFilePayload(
+        attachment: OpenCodeChatFile.Attachment,
+    ): OpenCodeServerProtocol.DroppedFilePayload? {
         return runCatching {
+            val file = attachment.file
             val path = file.toPath()
-            // Re-check the limit while reading: the file may have grown (e.g. an active log
-            // file) between the size pre-check in selectDroppedFiles and this read.
-            val bytes =
-                Files.newInputStream(path).use { stream ->
-                    stream.readNBytes(MAX_DROPPED_FILE_BYTES.toInt() + 1)
-                }
-            if (bytes.size > MAX_DROPPED_FILE_BYTES) return null
+            val bytes = attachment.readBytes(MAX_DROPPED_FILE_BYTES) ?: return null
             OpenCodeServerProtocol.DroppedFilePayload(
                 name = file.name,
                 mime = Files.probeContentType(path) ?: "application/octet-stream",

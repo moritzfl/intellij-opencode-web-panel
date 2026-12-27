@@ -49,33 +49,22 @@ internal class OpenCodeCommandCatalog(
         val directory =
             OpenCodeProjectSettingsState.getInstance(project)
                 .effectiveProjectDirectory(project.basePath) ?: return null
-        val sandbox = !OpenCodeServerBackend.isNative(server.backendId)
-        val spec =
-            if (sandbox) SbxLaunchSpec.load(directory)?.takeIf { it.useSandbox } ?: return null
-            else null
+        val workspace =
+            OpenCodeHostPaths.connectedWorkspace(server.backendId, connection, directory)
+                ?: return null
         return runCatching {
-            val root = Path.of(directory).toRealPath()
-            val cwd = spec?.let { Path.of(it.hostWorkingDirectory()).toRealPath() } ?: root
-            if (
-                !cwd.startsWith(root) ||
-                    OpenCodeHostPaths.isShadowed(cwd, connection.sandboxShadowedRoots) ||
-                    (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
-                        OpenCodeHostPaths.serverDirectory(server.backendId, cwd.toString()) !=
-                            connection.locationDirectory)
-            )
-                return null
             val global =
                 when {
-                    !sandbox -> globalConfig()
-                    spec?.shareHostOpencodeConfig == true ->
+                    workspace.sandbox == null -> globalConfig()
+                    workspace.sandbox.shareHostOpencodeConfig ->
                         connection.sandboxSharedConfig?.let { Path.of(it) }
                     else -> null
                 }
             OpenCodeCommandSources(
                 server.backendId,
                 connection,
-                cwd,
-                root.takeIf { sandbox },
+                workspace.directory,
+                workspace.root.takeIf { workspace.sandbox != null },
                 global,
                 connection.sandboxShadowedRoots,
             )

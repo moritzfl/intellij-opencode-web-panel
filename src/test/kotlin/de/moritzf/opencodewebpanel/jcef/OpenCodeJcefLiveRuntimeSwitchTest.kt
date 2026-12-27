@@ -60,6 +60,7 @@ import java.awt.datatransfer.UnsupportedFlavorException
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.image.BufferedImage
+import java.io.File
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
 import java.net.InetAddress
@@ -108,6 +109,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     private lateinit var executable: String
     private lateinit var origins: List<String>
     private lateinit var workspace: String
+    private lateinit var protocol: OpenCodeWireProtocol
     private lateinit var nativeSession: String
     private val servers = mutableListOf<Process>()
 
@@ -121,11 +123,12 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         executable = checkNotNull(cli)
         workspace = temp.newFolder("workspace").toPath().toRealPath().toString()
         origins = listOf(startServer(executable, "native"), startServer(executable, "sandbox"))
-        val v2 =
+        protocol =
             OpenCodeServerProtocol.detectWireProtocol(
                 origins[0],
                 "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-            ) == OpenCodeWireProtocol.V2_CLI
+            )
+        val v2 = protocol == OpenCodeWireProtocol.V2_CLI
         val path =
             if (v2) "/api/session"
             else "/session?directory=${URLEncoder.encode(workspace, StandardCharsets.UTF_8)}"
@@ -291,7 +294,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
 
     private fun browserBackend(
         connection: OpenCodeServerConnection =
-            OpenCodeServerConnection(origins[0], "", null, OpenCodeWireProtocol.UNKNOWN, 1, 0),
+            OpenCodeServerConnection(origins[0], "", null, protocol, 1, 0, workspace),
     ) =
         Proxy.newProxyInstance(
             OpenCodeServerBackend::class.java.classLoader,
@@ -540,10 +543,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             assertEquals("before NEW afterAB", draft())
             assertEquals("5", evaluate(browser, "window.__pasteEvents"))
 
-            // A copied image file outside the project is attached rather than inserted as its path.
-            val imageFile = temp.newFile("copied-image.png")
-            javax.imageio.ImageIO.write(image, "png", imageFile)
-            paste(
+            fun copiedFile(file: File) =
                 object : Transferable {
                     override fun getTransferDataFlavors() = arrayOf(DataFlavor.javaFileListFlavor)
 
@@ -553,14 +553,42 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     override fun getTransferData(flavor: DataFlavor): Any {
                         if (flavor != DataFlavor.javaFileListFlavor)
                             throw UnsupportedFlavorException(flavor)
-                        return listOf(imageFile)
+                        return listOf(file)
                     }
-                },
-            )
+                }
+            val imageFile = temp.newFile("copied-image.png")
+            javax.imageio.ImageIO.write(image, "png", imageFile)
+            paste(copiedFile(imageFile))
             OpenCodeJcefTestHelper.awaitCondition("copied image file attachment") {
                 attachmentNames().count { it == "copied-image.png" } == 1
             }
             assertEquals("before NEW afterAB", draft())
+            assertEquals("6", evaluate(browser, "window.__pasteEvents"))
+
+            // A project alias can have a different prefix from the real directory sent by the
+            // server. Only a text reference should reach the page, even for an image file.
+            val projectImage = Files.copy(imageFile.toPath(), Path.of(workspace, "sample.png"))
+            val alias = temp.root.toPath().resolve("workspace-link")
+            val selected = runCatching {
+                Files.createSymbolicLink(alias, Path.of(workspace)).resolve("sample.png")
+            }
+                .getOrDefault(projectImage)
+            evaluate(
+                browser,
+                """(() => {
+                    document.querySelector('main [contenteditable=true]').focus();
+                    window.__fileDrops = [];
+                    window.addEventListener('drop', e => {
+                      window.__fileDrops.push([e.dataTransfer.getData('text/plain'), e.dataTransfer.files.length]);
+                    }, true);
+                })()""",
+            )
+            paste(copiedFile(selected.toFile()))
+            OpenCodeJcefTestHelper.awaitCondition("aliased project file pasted as a reference") {
+                evaluate(browser, "JSON.stringify(window.__fileDrops)") ==
+                    """[["file:sample.png",0]]"""
+            }
+            assertFalse(attachmentNames().contains("sample.png"))
             assertEquals("6", evaluate(browser, "window.__pasteEvents"))
         } finally {
             ApplicationManager.getApplication().invokeAndWait {

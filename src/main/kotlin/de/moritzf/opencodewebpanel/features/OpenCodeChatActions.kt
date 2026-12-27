@@ -14,7 +14,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.ToolWindowManager
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
-import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import java.io.File
 
 /**
@@ -54,14 +54,18 @@ internal fun Project.canAddToOpenCodeChat(): Boolean =
         OpenCodeSettingsState.getInstance().enableChatFileDrop &&
         TrustedProjects.isProjectTrusted(this)
 
-private fun AnActionEvent.draftDestination(): OpenCodeChatInputService.Destination? {
-    val project = project ?: return OpenCodeChatInputService.Unavailable
-    if (!project.canAddToOpenCodeChat()) return OpenCodeChatInputService.Unavailable
-    val chat = project.getServiceIfCreated(OpenCodeChatInputService::class.java) ?: return null
+private fun AnActionEvent.draftWorkspace(): OpenCodeHostPaths.Workspace? {
+    val project = project ?: return null
+    if (!project.canAddToOpenCodeChat()) return null
+    val chat = project.getServiceIfCreated(OpenCodeChatInputService::class.java)
     // Capture the installed panel and its URL together. Keep file checks on the update thread.
-    return updateSession.compute(project, "OpenCode draft destination", ActionUpdateThread.EDT) {
-        chat.destination()
-    }
+    val target =
+        updateSession.compute(project, "OpenCode draft destination", ActionUpdateThread.EDT) {
+            chat?.destination()
+        }
+    if (target == OpenCodeChatInputService.Unavailable) return null
+    val hidden = (target as? OpenCodeChatInputService.Target)?.sandboxShadowedRoots.orEmpty()
+    return OpenCodeHostPaths.configuredWorkspace(project.openCodeWorkspaceDirectory(), hidden)
 }
 
 /** Insert references for the selected project files, preserving the Project View selection. */
@@ -83,14 +87,13 @@ internal class OpenCodeAddFileToChatAction : DumbAwareAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     private fun isApplicable(e: AnActionEvent): Boolean {
-        val project = e.project ?: return false
         val files = files(e)
         if (files.isEmpty()) return false
-        val target = e.draftDestination()
-        if (target == OpenCodeChatInputService.Unavailable) return false
-        val hidden = (target as? OpenCodeChatInputService.Target)?.sandboxShadowedRoots.orEmpty()
-        val directory = openCodeProjectDirectory(project)
-        return files.all { OpenCodeProjectFile.capture(it, directory, hidden) != null }
+        val workspace = e.draftWorkspace() ?: return false
+        return files.all {
+            OpenCodeProjectFile.capture(it, workspace.directory.toString(), workspace.shadowed) !=
+                null
+        }
     }
 
     private fun files(e: AnActionEvent): List<File> {
@@ -159,7 +162,7 @@ internal class OpenCodeAddSelectionToChatAction : DumbAwareAction() {
                         editor.selectionModel.selectionEnd,
                     )
                     .isNotBlank() &&
-                e.draftDestination() != OpenCodeChatInputService.Unavailable
+                e.draftWorkspace() != null
     }
 
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
@@ -189,7 +192,7 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
             val source =
                 OpenCodeProjectFile.capture(
                     path,
-                    openCodeProjectDirectory(project),
+                    target.workingDirectory(project),
                     target.connection.sandboxShadowedRoots,
                 )
             buildOpenCodeExplainSelectionContext(
@@ -209,24 +212,15 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
 
     private fun isApplicable(e: AnActionEvent): Boolean {
         val project = e.project ?: return false
-        if (!TrustedProjects.isProjectTrusted(project)) return false
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return false
         val text = editor.boundedSelection(OPEN_CODE_EXPLAIN_SELECTION_MAX_CHARS) ?: return false
         val file = e.openCodeEditorFile(editor) ?: return false
         if (file.isOpenCodeDiagnosticFile(text)) return false
-        val prompts = project.getServiceIfCreated(OpenCodeDirectPromptService::class.java)
-        val hidden =
-            e.updateSession.compute(
-                project,
-                "OpenCode selection destination",
-                ActionUpdateThread.EDT,
-            ) {
-                prompts?.captureTarget()?.connection?.sandboxShadowedRoots.orEmpty()
-            }
+        val target = e.promptMenuTarget() ?: return false
         return OpenCodeProjectFile.capture(
             File(file.path),
-            openCodeProjectDirectory(project),
-            hidden,
+            target.workingDirectory(project) ?: return false,
+            target.connection.sandboxShadowedRoots,
         ) != null
     }
 
@@ -249,12 +243,8 @@ internal class OpenCodeExplainSelectionAction : DumbAwareAction() {
         }
 }
 
-internal fun openCodeProjectDirectory(project: Project): String? {
-    return SbxLaunchSpec.hostOpenCodeDirectory(
-        OpenCodeProjectSettingsState.getInstance(project)
-            .effectiveProjectDirectory(project.basePath),
-    )
-}
+internal fun Project.openCodeWorkspaceDirectory(): String? =
+    OpenCodeProjectSettingsState.getInstance(this).effectiveProjectDirectory(basePath)
 
 internal fun activateOpenCodePanel(project: Project) {
     if (!OpenCodeChatInputService.getInstance(project).activatePanel()) {

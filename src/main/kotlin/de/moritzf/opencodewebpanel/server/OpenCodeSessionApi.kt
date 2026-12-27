@@ -26,6 +26,13 @@ import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryClassifier.normalizeLa
 import java.net.HttpURLConnection
 import java.nio.charset.StandardCharsets
 
+/** A global 2.x conversation can receive unsent context when its directory is verified. */
+internal enum class OpenCodeSessionAccess {
+    NONE,
+    DRAFT_ONLY,
+    PROMPT,
+}
+
 /** Dual-version session REST operations and their loose JSON envelopes. */
 internal object OpenCodeSessionApi {
     const val RECENT_SESSION_WINDOW_MILLIS = 5 * 60 * 1000L
@@ -107,16 +114,31 @@ internal object OpenCodeSessionApi {
         info: OpenCodeSessionInfo?,
         directory: String,
         sameDirectory: (String, String) -> Boolean,
-    ): Boolean {
-        val sessionDirectory = info?.directory?.takeIf { it.isNotBlank() } ?: return false
-        if (!sameDirectory(sessionDirectory, directory)) return false
-        if (connection.wireProtocol != OpenCodeWireProtocol.V2_CLI)
-            return connection.wireProtocol == OpenCodeWireProtocol.V1_18 ||
-                connection.wireProtocol == OpenCodeWireProtocol.V1_18_EMBEDDED_V2
-        val location = connection.locationDirectory ?: return false
-        if (!sameDirectory(sessionDirectory, location)) return false
-        val projectID = info.projectID?.takeIf { it.isNotBlank() && it != "global" } ?: return false
-        return connection.projectID == null || projectID == connection.projectID
+    ): Boolean =
+        sessionAccess(connection, info, directory, sameDirectory) == OpenCodeSessionAccess.PROMPT
+
+    fun sessionAccess(
+        connection: OpenCodeServerConnection,
+        info: OpenCodeSessionInfo?,
+        directory: String,
+        sameDirectory: (String, String) -> Boolean,
+    ): OpenCodeSessionAccess {
+        val path = info?.directory?.takeIf { it.isNotBlank() } ?: return OpenCodeSessionAccess.NONE
+        if (!sameDirectory(path, directory)) return OpenCodeSessionAccess.NONE
+        when (connection.wireProtocol) {
+            OpenCodeWireProtocol.UNKNOWN -> return OpenCodeSessionAccess.NONE
+            OpenCodeWireProtocol.V1_18,
+            OpenCodeWireProtocol.V1_18_EMBEDDED_V2 -> return OpenCodeSessionAccess.PROMPT
+            OpenCodeWireProtocol.V2_CLI -> {
+                val location = connection.locationDirectory ?: return OpenCodeSessionAccess.NONE
+                if (!sameDirectory(path, location)) return OpenCodeSessionAccess.NONE
+                if (connection.projectID != null && connection.projectID != info.projectID)
+                    return OpenCodeSessionAccess.NONE
+                return if (info.projectID.isNullOrBlank() || info.projectID == "global")
+                    OpenCodeSessionAccess.DRAFT_ONLY
+                else OpenCodeSessionAccess.PROMPT
+            }
+        }
     }
 
     fun fetchSessionChildren(

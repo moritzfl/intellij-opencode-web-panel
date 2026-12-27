@@ -8,11 +8,16 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
  * subscription.
  */
 internal class OpenCodePageLifecycle(
+    private val onReadinessChanged: () -> Unit = {},
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     @Volatile
     var loadSucceeded = false
-        private set
+        private set(value) {
+            if (field == value) return
+            field = value
+            onReadinessChanged()
+        }
 
     var loadInProgress = false
         private set
@@ -54,12 +59,19 @@ internal class OpenCodePageLifecycle(
     // own event reader cannot tell us whether this particular browser will receive a fast reply.
     @Volatile private var browserEvents: EventSubscription? = null
 
-    class EventSubscription(val generation: Long) {
+    class EventSubscription(
+        val generation: Long,
+        private val changed: (EventSubscription) -> Unit,
+    ) {
         private var closed = false
 
         @Volatile
         var connected = false
-            private set
+            private set(value) {
+                if (field == value) return
+                field = value
+                changed(this)
+            }
 
         @Synchronized
         fun response(status: Int, mimeType: String?) {
@@ -78,7 +90,11 @@ internal class OpenCodePageLifecycle(
     @Synchronized
     fun subscribing(revision: Long, generation: Long): EventSubscription? {
         if (revision != documentRevision) return null
-        return EventSubscription(generation).also { browserEvents = it }
+        val previous = browserEvents
+        val next = EventSubscription(generation) { if (browserEvents === it) onReadinessChanged() }
+        browserEvents = next
+        if (previous?.connected == true) onReadinessChanged()
+        return next
     }
 
     fun receivesEvents(generation: Long): Boolean =

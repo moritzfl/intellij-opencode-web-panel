@@ -4,11 +4,15 @@ import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
+import com.intellij.openapi.observable.properties.AtomicBooleanProperty
 import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 
 internal enum class OpenCodeDirectPromptKind(
     val actionName: String,
@@ -23,6 +27,17 @@ internal sealed interface OpenCodeExplanation<out E> {
         OpenCodeExplanation<Nothing>
 
     data class Failed<E>(val error: E) : OpenCodeExplanation<E>
+}
+
+/** Only JCEF state needs the EDT. Action updates never wait for the session API. */
+internal fun AnActionEvent.promptMenuTarget(): OpenCodePromptTargetSnapshot? {
+    val project = project ?: return null
+    if (project.isDisposed || !TrustedProjects.isProjectTrusted(project)) return null
+    val service =
+        project.getServiceIfCreated(OpenCodeDirectPromptService::class.java) ?: return null
+    return updateSession.compute(service, "OpenCode conversation", ActionUpdateThread.EDT) {
+        service.captureTarget()
+    }
 }
 
 /** Snapshot the conversation on the EDT before resolving paths or preparing diagnostic data. */
@@ -114,6 +129,7 @@ internal data class OpenCodeCustomCommandRequest(
     val arguments: String,
     val target: OpenCodePromptTargetSnapshot,
     val file: OpenCodeProjectFile? = null,
+    val shellConfirmed: Boolean = false,
 ) {
     val commandName
         get() = command.approval.name
@@ -130,6 +146,7 @@ internal class OpenCodeDirectPromptService : Disposable {
     @Volatile private var handler: ((OpenCodeDirectPromptRequest) -> Boolean)? = null
     @Volatile private var customCommandHandler: ((OpenCodeCustomCommandRequest) -> Boolean)? = null
     @Volatile private var targetProvider: (() -> OpenCodePromptTargetSnapshot?)? = null
+    private val available = AtomicBooleanProperty(false)
 
     internal fun setHandler(handler: ((OpenCodeDirectPromptRequest) -> Boolean)?) {
         this.handler = handler
@@ -141,9 +158,27 @@ internal class OpenCodeDirectPromptService : Disposable {
 
     internal fun setTargetProvider(provider: (() -> OpenCodePromptTargetSnapshot?)?) {
         targetProvider = provider
+        refreshAvailability()
     }
 
-    internal fun captureTarget(): OpenCodePromptTargetSnapshot? = targetProvider?.invoke()
+    internal fun captureTarget(): OpenCodePromptTargetSnapshot? =
+        targetProvider?.invoke()?.takeIf {
+            val server = it.connection
+            OpenCodeServerProtocol.isSessionId(it.sessionID) &&
+                server.wireProtocol != OpenCodeWireProtocol.UNKNOWN &&
+                (server.wireProtocol != OpenCodeWireProtocol.V2_CLI ||
+                    !server.locationDirectory.isNullOrBlank() && server.projectID != "global")
+        }
+
+    /** Console inlays only need a visibility flag. Always recapture the destination on click. */
+    fun refreshAvailability() {
+        available.set(captureTarget() != null)
+    }
+
+    fun observeAvailability(parent: Disposable, listener: (Boolean) -> Unit) {
+        available.afterChange(parent, listener)
+        listener(available.get())
+    }
 
     internal fun send(request: OpenCodeDirectPromptRequest): Boolean =
         handler?.invoke(request) == true

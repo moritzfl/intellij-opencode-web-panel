@@ -11,14 +11,66 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.UIUtil
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 
 class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
     private val header = """Exception in thread "main" java.lang.IllegalStateException: failure"""
     private val frame = "    at example.Main.run(Main.kt:10)"
     private val trace = "$header\n$frame"
 
+    private fun connect() {
+        val service = OpenCodeDirectPromptService.getInstance(project)
+        val server =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1,
+                0,
+                locationDirectory = "/workspace",
+                projectID = "project",
+            )
+        service.setTargetProvider {
+            OpenCodePromptTargetSnapshot(1, "native", server, "ses_test", 1)
+        }
+        Disposer.register(testRootDisposable) { service.setTargetProvider(null) }
+    }
+
+    fun testExistingConsoleFollowsConversationAvailabilityWithoutChangingText() {
+        TrustedProjects.setProjectTrusted(project, true)
+        val factory = EditorFactory.getInstance()
+        val document = factory.createDocument(trace)
+        val console = factory.createViewer(document, project, EditorKind.CONSOLE)
+        try {
+            UIUtil.dispatchAllInvocationEvents()
+            assertEmpty(console.links())
+            connect()
+            UIUtil.dispatchAllInvocationEvents()
+            val link = console.links().single()
+            connect()
+            UIUtil.dispatchAllInvocationEvents()
+            assertSame(link, console.links().single())
+            OpenCodeDirectPromptService.getInstance(project).setTargetProvider(null)
+            UIUtil.dispatchAllInvocationEvents()
+            assertEmpty(console.links())
+            assertFalse(link.isValid)
+            WriteCommandAction.runWriteCommandAction(project) { document.setText("$trace\n$trace") }
+            UIUtil.dispatchAllInvocationEvents()
+            assertEmpty(console.links())
+            connect()
+            UIUtil.dispatchAllInvocationEvents()
+            assertEquals(2, console.links().size)
+            assertEquals("$trace\n$trace", document.text)
+        } finally {
+            factory.releaseEditor(console)
+        }
+    }
+
     fun testRealConsoleAddsOneLinkOnlyAfterTheFirstCompleteFrame() {
         TrustedProjects.setProjectTrusted(project, true)
+        connect()
         val console = ConsoleViewImpl(project, true)
         Disposer.register(testRootDisposable, console)
         console.component
@@ -65,6 +117,7 @@ class OpenCodeConsoleTraceLinksTest : BasePlatformTestCase() {
 
     fun testOnlyConsoleEditorsReceiveLinksAndEditsInvalidateStaleLinks() {
         TrustedProjects.setProjectTrusted(project, true)
+        connect()
         val factory = EditorFactory.getInstance()
         val document = factory.createDocument(trace)
         val main = factory.createViewer(document, project, EditorKind.MAIN_EDITOR)

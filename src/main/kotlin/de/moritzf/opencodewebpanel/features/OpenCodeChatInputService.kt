@@ -10,10 +10,9 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
-import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
-import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import java.io.File
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
@@ -134,14 +133,18 @@ class OpenCodeChatInputService : Disposable {
 
         private var references = emptyList<OpenCodeProjectFile>()
 
-        fun prepare(prepare: Draft.(String?) -> List<String>): List<String> {
+        fun prepare(prepare: Draft.(String) -> List<String>): List<String> {
             if (generation != draftGeneration || !project.canAddToOpenCodeChat()) return emptyList()
-            val directory = SbxLaunchSpec.hostOpenCodeDirectory(workspace)
-            hostIdentity = directory?.let { Path.of(it).toRealPath() }
-            return prepare(directory)
+            val current =
+                OpenCodeHostPaths.configuredWorkspace(
+                    workspace,
+                    target?.sandboxShadowedRoots.orEmpty(),
+                ) ?: return emptyList()
+            hostIdentity = current.directory
+            return prepare(current.directory.toString())
         }
 
-        fun prepareFiles(files: List<File>, directory: String?): List<String> {
+        fun prepareFiles(files: List<File>, directory: String): List<String> {
             references =
                 files.distinct().map {
                     OpenCodeProjectFile.capture(
@@ -213,7 +216,7 @@ class OpenCodeChatInputService : Disposable {
     }
 
     /** Resolve sandbox paths and format immutable editor snapshots off EDT, in invocation order. */
-    internal fun prepareDraft(project: Project, prepare: Draft.(String?) -> List<String>) {
+    internal fun prepareDraft(project: Project, prepare: Draft.(String) -> List<String>) {
         val draft = Draft(project)
         if (draft.status() == Status.CANCELLED) return
         preparation.execute {
@@ -468,7 +471,7 @@ internal fun draftDestination(
     loaded: Boolean,
     panelGeneration: Long,
     revision: Long,
-    session: OpenCodeSessionInfo?,
+    rejectedSessionID: String?,
     documentRevision: Long = 0,
 ): OpenCodeChatInputService.Destination? {
     val unavailable = OpenCodeChatInputService.Unavailable
@@ -480,14 +483,7 @@ internal fun draftDestination(
         if (route.directory == null && OpenCodeServerProtocol.isRuneWebUi(connection.version))
             return null
     }
-    if (
-        session != null &&
-            session.id == route.sessionID &&
-            (connection.projectID != null && connection.projectID != session.projectID ||
-                connection.locationDirectory != null &&
-                    connection.locationDirectory != session.directory)
-    )
-        return unavailable
+    if (rejectedSessionID != null && route.sessionID == rejectedSessionID) return unavailable
     return OpenCodeChatInputService.Target(
         panelGeneration,
         connection.generation,

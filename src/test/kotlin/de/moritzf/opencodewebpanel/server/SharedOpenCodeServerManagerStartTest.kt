@@ -64,7 +64,20 @@ class SharedOpenCodeServerManagerStartTest : BasePlatformTestCase() {
 
         assertEquals("started", awaitStart(manager))
         assertEquals(url, manager.getServerUrl())
+        assertEquals(directory.toString(), manager.getConnection()?.ownedHostDirectory)
         assertNull(manager.startFailureDetail())
+    }
+
+    fun testChangedWorkspaceCannotLaunchAChildUnderTheOldDirectoryIdentity() {
+        useExecutable("opencode")
+        val original = Files.createDirectory(directory.resolve("original"))
+        val manager =
+            SharedOpenCodeServerManager(original.toString()) { error("Unexpected launch") }
+        Disposer.register(testRootDisposable, manager)
+
+        assertEquals("failed", awaitStart(manager))
+        assertNull(manager.getConnection())
+        assertTrue(manager.startFailureDetail().orEmpty().contains("project directory changed"))
     }
 
     fun testServerThatExitsBeforeReportingItsAddressFailsFast() {

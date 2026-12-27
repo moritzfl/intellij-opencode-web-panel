@@ -1,11 +1,14 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -25,13 +28,12 @@ class OpenCodePromptTargetTest {
     fun draftRoutesDistinguishStartupAndHomeFromIneligiblePages() {
         val rune = connection("/workspace")
         val solid = connection(null, OpenCodeWireProtocol.V1_18)
-        val session = OpenCodeSessionInfo("Chat", null, "ses_test", "/workspace", "project")
         fun destination(
             route: String,
             server: OpenCodeServerConnection = rune,
             loaded: Boolean = true,
-            info: OpenCodeSessionInfo? = session,
-        ) = draftDestination(server, server.browserUrl + route, loaded, 5, 6, info)
+            rejectedSessionID: String? = null,
+        ) = draftDestination(server, server.browserUrl + route, loaded, 5, 6, rejectedSessionID)
         val unavailable = OpenCodeChatInputService.Unavailable
         assertNull(destination("/"))
         assertNull(destination("/", solid, loaded = false))
@@ -58,14 +60,16 @@ class OpenCodePromptTargetTest {
                 "/new-session?draftId=one",
                 "/unknown/page",
             )) assertEquals(path, unavailable, destination(path))
-        assertEquals(
-            unavailable,
-            destination("/?session=ses_test", info = session.copy(directory = "/other")),
-        )
-        assertEquals(
-            unavailable,
-            destination("/?session=ses_test", info = session.copy(projectID = "elsewhere")),
-        )
+        val legacyRoute =
+            OpenCodeServerProtocol.buildServerSessionUrl(solid.browserUrl, "ses_test")
+                .removePrefix(solid.browserUrl)
+        for ((server, route) in listOf(solid to legacyRoute, rune to "/?session=ses_test")) {
+            assertEquals(unavailable, destination(route, server, rejectedSessionID = "ses_test"))
+            assertTrue(
+                destination(route, server, rejectedSessionID = "ses_other")
+                    is OpenCodeChatInputService.Target,
+            )
+        }
         assertEquals(
             OpenCodeChatInputService.Target(
                 5,
@@ -162,6 +166,41 @@ class OpenCodePromptTargetTest {
     }
 
     @Test
+    fun actionEligibilityUsesTheSameSessionOwnershipAsPromptDispatch() {
+        val directory = temp.newFolder("chat").toPath().toRealPath()
+        val app = Files.createDirectory(directory.resolve("subproject"))
+        val session = OpenCodeSessionInfo("Chat", null, "ses_test", directory.toString(), "project")
+        val server = connection(directory.toString()).copy(projectID = "project")
+        fun target(current: OpenCodeServerConnection) =
+            checkNotNull(
+                resolveOpenCodePromptTarget("native", current, session.id, directory.toString()),
+            )
+        assertEquals(OpenCodeSessionAccess.PROMPT, target(server).accessTo(session))
+        for (invalid in
+            listOf(
+                session.copy(id = "ses_other"),
+                session.copy(directory = null),
+                session.copy(directory = app.toString()),
+                session.copy(projectID = "global"),
+                session.copy(projectID = "other"),
+                session.copy(projectID = null),
+            )) assertEquals(OpenCodeSessionAccess.NONE, target(server).accessTo(invalid))
+        val global = target(server.copy(projectID = "global"))
+        val nonGitSession = session.copy(projectID = "global")
+        assertEquals(OpenCodeSessionAccess.DRAFT_ONLY, global.accessTo(nonGitSession))
+        assertEquals(
+            OpenCodeSessionAccess.NONE,
+            global.accessTo(nonGitSession.copy(directory = app.toString())),
+        )
+        val classic = target(connection(null, OpenCodeWireProtocol.V1_18))
+        assertEquals(OpenCodeSessionAccess.PROMPT, classic.accessTo(session.copy(projectID = null)))
+        assertEquals(
+            OpenCodeSessionAccess.NONE,
+            classic.accessTo(session.copy(directory = app.toString())),
+        )
+    }
+
+    @Test
     fun draftDirectoryRequiresTheExactWorkspaceAndLiveSession() {
         val root = temp.newFolder("draft").toPath().toRealPath()
         val dir = root.toString()
@@ -203,6 +242,7 @@ class OpenCodePromptTargetTest {
         assertEquals(dir, resolve(server = legacy))
         assertEquals(dir, resolve(server = legacy, target = route.copy(sessionID = null)))
         assertNull(resolve(server = legacy, info = session.copy(directory = other)))
+        assertNull(resolve(server = legacy.copy(ownedHostDirectory = other)))
         assertEquals(
             dir,
             resolve(
@@ -210,6 +250,82 @@ class OpenCodePromptTargetTest {
                 info = session.copy(projectID = "global"),
             ),
         )
+    }
+
+    @Test
+    fun promptsAndDraftsRejectChangedOrInvalidSandboxSettingsEvenAtTheSamePath() {
+        val root = temp.newFolder("runtime").toPath().toRealPath()
+        val directory = root.toString()
+        val backend = OpenCodeServerBackend.NATIVE_ID
+        val server = connection(directory)
+        val id = "ses_test"
+        val route = OpenCodeServerProtocol.NavigationRoute(id, null)
+        val info = OpenCodeSessionInfo("Chat", null, id, directory, "project")
+        fun resolve() = resolveOpenCodePromptTarget(backend, server, id, directory)
+        fun draft(onLookup: () -> Unit = {}) =
+            verifiedDraftDirectory(backend, server, route, root, directory) { _, _ ->
+                onLookup()
+                info
+            }
+        val target = checkNotNull(resolve())
+        assertEquals(directory, draft())
+        val spec = SbxLaunchSpec.defaults(directory).copy(useSandbox = true)
+        assertNull(draft { checkNotNull(SbxLaunchSpec.persist(spec)) })
+        assertNull(resolve())
+        assertFalse(current(target, server, directory))
+        assertNull(draft())
+        val saved = SbxLaunchSpec.projectSpecPath(directory)
+        Files.writeString(saved, "invalid")
+        assertNull(resolve())
+        assertFalse(current(target, server, directory))
+        assertNull(draft())
+        Files.delete(saved)
+        assertTrue(current(target, server, directory))
+        assertEquals(directory, draft())
+    }
+
+    @Test
+    fun sandboxTargetsResolveAndRecheckTheConfiguredSubdirectory() {
+        val root = temp.newFolder("workspace").toPath().toRealPath()
+        val app = Files.createDirectory(root.resolve("app"))
+        val other = Files.createDirectory(root.resolve("other"))
+        val alias = root.resolve("current")
+        assumeTrue("Symbolic links are required", createLink(alias, app))
+        val spec =
+            SbxLaunchSpec.defaults(root.toString())
+                .copy(useSandbox = true, workingDirectory = "./current")
+        checkNotNull(SbxLaunchSpec.persist(spec))
+        val backend = "sbx:test"
+        val guest = SbxCli.guestBindPath(app.toString())
+        val server = connection(guest).copy(ownedHostDirectory = app.toString())
+        val id = "ses_test"
+        fun resolve(connection: OpenCodeServerConnection = server) =
+            resolveOpenCodePromptTarget(backend, connection, id, root.toString())
+        fun draft(connection: OpenCodeServerConnection = server) =
+            verifiedDraftDirectory(
+                backend,
+                connection,
+                OpenCodeServerProtocol.NavigationRoute(null, guest),
+                app,
+                root.toString(),
+            ) { _, _ ->
+                error("A new draft has no session")
+            }
+        val target = checkNotNull(resolve())
+        assertEquals(app, target.hostIdentity)
+        assertEquals(guest, target.directory)
+        assertTrue(current(target, server, root.toString(), backend))
+        assertEquals(guest, draft())
+        for (hidden in listOf(alias, app)) {
+            val shadowed = server.copy(sandboxShadowedRoots = listOf(hidden))
+            assertNull(resolve(shadowed))
+            assertNull(draft(shadowed))
+        }
+        Files.delete(alias)
+        Files.createSymbolicLink(alias, other)
+        assertNull(resolve())
+        assertFalse(current(target, server, root.toString(), backend))
+        assertNull(draft())
     }
 
     @Test
@@ -228,6 +344,11 @@ class OpenCodePromptTargetTest {
         assertFalse(file.isCurrent(directory, listOf(visible)))
         assertFalse(file.isCurrent(directory, listOf(path)))
         assertFalse(file.isCurrent(null, emptyList()))
+        checkNotNull(
+            SbxLaunchSpec.persist(
+                SbxLaunchSpec.defaults(directory.toString()).copy(useSandbox = true),
+            ),
+        )
         val backend = "sbx:test"
         val server =
             connection(SbxCli.guestBindPath(directory.toString()))
@@ -302,6 +423,22 @@ class OpenCodePromptTargetTest {
         val link = temp.getRoot().toPath().resolve("project-link")
         assumeTrue("Symbolic links are required", createLink(link, first))
         val connection = connection(first.toString())
+        val source = Files.writeString(link.resolve("Main.kt"), "first")
+        Files.writeString(second.resolve("Main.kt"), "second")
+        val file = OpenCodeProjectFile.capture(source.toFile(), first.toString())!!
+        fun workspace(server: OpenCodeServerConnection) =
+            OpenCodeHostPaths.connectedWorkspace(
+                OpenCodeServerBackend.NATIVE_ID,
+                server,
+                link.toString(),
+            )
+        assertEquals(first, workspace(connection)?.directory)
+        assertNull(workspace(connection.copy(locationDirectory = null)))
+        assertNull(workspace(connection.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN)))
+        val legacy =
+            connection(null, OpenCodeWireProtocol.V1_18).copy(ownedHostDirectory = first.toString())
+        assertEquals(first, workspace(legacy)?.directory)
+        assertTrue(file.isCurrent(first, emptyList()))
         val target =
             resolveOpenCodePromptTarget(
                 OpenCodeServerBackend.NATIVE_ID,
@@ -317,17 +454,31 @@ class OpenCodePromptTargetTest {
 
         assertFalse(current(target, connection, link.toString()))
         assertFalse(target.sameDirectory(first.toString(), link.toString()))
+        assertFalse(file.isCurrent(first, emptyList()))
+        assertNull(workspace(connection))
+        assertNull(workspace(legacy))
+        assertNull(
+            resolveOpenCodePromptTarget(
+                OpenCodeServerBackend.NATIVE_ID,
+                legacy,
+                "ses_test",
+                link.toString(),
+            ),
+        )
     }
 
     @Test
     fun sandboxUsesLexicalGuestPathsAndStillChecksHostIdentity() {
         val root = temp.newFolder("sandbox-project").toPath().toRealPath()
+        checkNotNull(
+            SbxLaunchSpec.persist(SbxLaunchSpec.defaults(root.toString()).copy(useSandbox = true)),
+        )
         val guest = SbxCli.guestBindPath(root.toString())
         val connection = connection(guest)
         val target =
             resolveOpenCodePromptTarget("sbx:test", connection, "ses_test", root.toString())!!
 
-        assertEquals(guest, target.mappedDirectory)
+        assertEquals(guest, target.directory)
         assertNull(
             resolveOpenCodePromptTarget(
                 "sbx:test",

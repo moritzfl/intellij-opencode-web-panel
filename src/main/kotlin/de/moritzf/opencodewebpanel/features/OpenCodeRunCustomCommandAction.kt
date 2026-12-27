@@ -11,6 +11,8 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.ComboboxSpeedSearch
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.Align
@@ -22,46 +24,37 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandOrigin
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandShell
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandSource
 import de.moritzf.opencodewebpanel.configuration.preview
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
-import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import javax.swing.JComponent
+import javax.swing.event.DocumentEvent
 
 internal data class ApprovedCustomCommand(
     val approval: OpenCodeCustomCommandApproval,
     val context: String,
     val origin: OpenCodeCommandOrigin,
+    val shell: OpenCodeCommandShell = OpenCodeCommandShell.NONE,
 )
 
 private fun Project.commandTarget(): OpenCodePromptTargetSnapshot? {
     if (isDisposed || !TrustedProjects.isProjectTrusted(this)) return null
     return OpenCodeDirectPromptService.getInstance(this).captureTarget()?.takeIf {
-        it.connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
-            it.connection.projectID != "global" &&
-            !it.connection.locationDirectory.isNullOrBlank() &&
-            OpenCodeServerProtocol.isSessionId(it.sessionID)
+        it.connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
     }
 }
 
 /** Snapshot JCEF on the EDT. Directory resolution and command file reads stay on the worker. */
 internal fun AnActionEvent.commandMenuTarget(): OpenCodePromptTargetSnapshot? {
-    val project = project ?: return null
     if (!OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals()) return null
-    return updateSession.compute(project, "OpenCode command target", ActionUpdateThread.EDT) {
-        project.commandTarget()
-    }
+    return promptMenuTarget()?.takeIf { it.connection.wireProtocol == OpenCodeWireProtocol.V2_CLI }
 }
-
-internal fun OpenCodePromptTargetSnapshot.commandDirectory(project: Project): String? =
-    resolveOpenCodePromptTarget(backendId, connection, sessionID, openCodeProjectDirectory(project))
-        ?.hostIdentity
-        ?.toString()
 
 internal fun OpenCodePromptTargetSnapshot.approvedCommands(
     project: Project,
@@ -97,7 +90,7 @@ internal fun OpenCodePromptTargetSnapshot.approvedCommands(
         if (!store.isApproved(approval)) return@mapNotNull null
         if (source.fingerprint != approval.fingerprint) return@mapNotNull null
         val context = contexts.firstOrNull(source.presentation::visibleIn) ?: return@mapNotNull null
-        ApprovedCustomCommand(approval, context, source.origin)
+        ApprovedCustomCommand(approval, context, source.origin, source.shell)
     }
 }
 
@@ -122,7 +115,7 @@ internal class OpenCodeRunCustomCommandAction(
                         OpenCodeCustomCommandApprovalStore.getInstance()
                             .isApproved(preferred.approval)
                 } else {
-                    val directory = target.commandDirectory(e.project!!)
+                    val directory = target.workingDirectory(e.project!!)
                     directory != null &&
                         target
                             .approvedCommands(
@@ -152,7 +145,7 @@ internal class OpenCodeRunCustomCommandAction(
         val app = ApplicationManager.getApplication()
         app.executeOnPooledThread {
             if (project.isDisposed) return@executeOnPooledThread
-            val directory = target.commandDirectory(project)
+            val directory = target.workingDirectory(project)
             val context = preferred?.context ?: OpenCodeCustomCommandContext.TOOLS
             val commands =
                 directory
@@ -184,6 +177,7 @@ internal class OpenCodeRunCustomCommandAction(
                                 dialog.arguments(),
                                 target,
                                 file,
+                                shellConfirmed = dialog.shellConfirmed(),
                             ),
                         )
                 ) {
@@ -207,22 +201,24 @@ internal class OpenCodeRunCustomCommandDialog(
             prototypeDisplayValue = "/review-current-changes"
             ComboboxSpeedSearch.installOn(this)
         }
+    // A long command can wrap to five lines. Reserve room for the confirmation row when a
+    // different command or an edit can reveal it after the dialog has been packed.
+    private val argumentRows = if (commands.any { it.shell != OpenCodeCommandShell.NONE }) 12 else 8
     private val argumentsField =
-        // Leave room for multiline arguments even when a newly selected name wraps to five lines.
-        JBTextArea(8, 48).apply {
+        JBTextArea(argumentRows, 48).apply {
             accessibleContext.accessibleName = "Arguments"
             lineWrap = true
             wrapStyleWord = true
             text = initialArguments
             caretPosition = 0
         }
+    private val allowShell = JBCheckBox("Allow shell execution for this run")
 
     init {
         title = "Run OpenCode Custom Command"
         setOKButtonText("Run")
         init()
         setModal(true)
-        initValidation()
     }
 
     // The test platform's HeadlessDialog ignores setModal. showAndGet checks before interception.
@@ -231,6 +227,8 @@ internal class OpenCodeRunCustomCommandDialog(
     fun selected(): ApprovedCustomCommand? = commands.getOrNull(commandCombo.selectedIndex)
 
     fun arguments(): String = argumentsField.text
+
+    fun shellConfirmed() = allowShell.isSelected
 
     override fun createCenterPanel(): JComponent = panel {
         if (commands.size > 1) {
@@ -253,7 +251,6 @@ internal class OpenCodeRunCustomCommandDialog(
                 lineWrap = true
                 wrapStyleWord = true
             }
-        commandCombo.addActionListener { summary.text = revision() }
         row(if (commands.size > 1) "Revision:" else "Command:") {
             cell(summary).resizableColumn().align(AlignX.FILL)
         }
@@ -263,25 +260,64 @@ internal class OpenCodeRunCustomCommandDialog(
             }
             .layout(RowLayout.LABEL_ALIGNED)
             .resizableRow()
-        row {
-            comment(
-                "OpenCode runs the registered command in the current conversation. Shell blocks can use these arguments and run without a separate permission prompt.",
-                MAX_LINE_LENGTH_WORD_WRAP,
-            )
+        val shellRow = row {
+            cell(allowShell)
+                .comment(
+                    "OpenCode can run shell commands without asking again. Use only arguments you trust.",
+                    MAX_LINE_LENGTH_WORD_WRAP,
+                )
         }
+        fun updateRun() {
+            val text = boundedArguments()
+            val error = argumentError(text)
+            val shell =
+                error == null && selected()?.shell?.requiresConfirmation(text.orEmpty()) == true
+            shellRow.visible(shell)
+            setErrorText(error, argumentsField)
+            setOKActionEnabled(selected() != null && error == null && (!shell || shellConfirmed()))
+        }
+        fun changed() {
+            allowShell.isSelected = false
+            updateRun()
+        }
+        commandCombo.addActionListener {
+            summary.text = revision()
+            changed()
+        }
+        argumentsField.document.addDocumentListener(
+            object : DocumentAdapter() {
+                override fun textChanged(e: DocumentEvent) = changed()
+            },
+        )
+        allowShell.addActionListener { updateRun() }
+        updateRun()
     }
 
     override fun getPreferredFocusedComponent(): JComponent =
         if (commands.size > 1) commandCombo else argumentsField
 
-    override fun doValidate(): ValidationInfo? =
+    private fun boundedArguments() =
+        if (argumentsField.document.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS) null
+        else arguments()
+
+    private fun argumentError(text: String?): String? =
         when {
-            selected() == null -> ValidationInfo("Choose a command", commandCombo)
-            argumentsField.document.length > OpenCodeSessionCommand.MAX_ARGUMENT_CHARS ->
-                ValidationInfo(
-                    "Shorten the arguments to ${OpenCodeSessionCommand.MAX_ARGUMENT_CHARS} characters or fewer",
-                    argumentsField,
-                )
+            text == null ->
+                "Shorten the arguments to ${OpenCodeSessionCommand.MAX_ARGUMENT_CHARS} characters or fewer"
+            '\u0000' in text -> "Remove null characters from the arguments"
+            !OpenCodeSessionCommand.validArguments(text) ->
+                "Remove the shell marker (!`) from the arguments. OpenCode can execute it before sending the prompt."
             else -> null
         }
+
+    override fun doValidate(): ValidationInfo? {
+        val command = selected() ?: return ValidationInfo("Choose a command", commandCombo)
+        val text = boundedArguments()
+        argumentError(text)?.let {
+            return ValidationInfo(it, argumentsField)
+        }
+        if (!shellConfirmed() && command.shell.requiresConfirmation(text.orEmpty()))
+            return ValidationInfo("Confirm shell execution for these arguments", allowShell)
+        return null
+    }
 }

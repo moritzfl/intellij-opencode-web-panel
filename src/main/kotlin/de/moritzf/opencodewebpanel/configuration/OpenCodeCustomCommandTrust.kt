@@ -44,6 +44,7 @@ internal data class OpenCodeCustomCommand(
     val source: String,
     val fingerprint: String,
     val presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
+    val shell: OpenCodeCommandShell,
 ) {
     val sourcePath: Path
         get() = origin.path
@@ -56,6 +57,7 @@ internal data class OpenCodeCustomCommandPreview(
     val fingerprint: String,
     val presentation: OpenCodeCustomCommandPresentation,
     val origin: OpenCodeCommandOrigin,
+    val shell: OpenCodeCommandShell,
 )
 
 internal data class OpenCodeCustomCommandApproval(
@@ -150,7 +152,22 @@ internal object OpenCodeCustomCommandSource {
                 .getOrNull()
                 ?.takeIf { it.isNotBlank() && '\u0000' !in it } ?: return null
         val sibling = real.fileName.toString().removeSuffix(".md") + ".ocwp.json"
-        return definition(name, origin, source, readPresentation(real.resolveSibling(sibling)))
+        return definition(
+            name,
+            origin,
+            source,
+            readPresentation(real.resolveSibling(sibling)),
+            markdownTemplate(source),
+        )
+    }
+
+    // OpenCode expands only the Markdown body. Keep frontmatter in the reviewed revision, but
+    // don't ask for shell permission just because the description mentions a shell block.
+    private fun markdownTemplate(source: String): String {
+        val text = source.removePrefix("\uFEFF")
+        if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) return source
+        val end = text.indexOf("\n---")
+        return if (end < 0) source else text.substring(end + 4)
     }
 
     fun definition(
@@ -158,6 +175,7 @@ internal object OpenCodeCustomCommandSource {
         origin: OpenCodeCommandOrigin,
         source: String,
         presentation: OpenCodeCustomCommandPresentation = OpenCodeCustomCommandPresentation(),
+        template: String = source,
     ): OpenCodeCustomCommand? {
         if (
             !validName(name) ||
@@ -174,6 +192,7 @@ internal object OpenCodeCustomCommandSource {
             source,
             sha256("${origin.global}\u0000$path\u0000$source"),
             presentation,
+            OpenCodeCommandShell.inspect(template),
         )
     }
 
@@ -246,4 +265,4 @@ internal fun OpenCodeCustomCommand.approval(
     }
 
 internal fun OpenCodeCustomCommand.preview() =
-    OpenCodeCustomCommandPreview(name, fingerprint, presentation, origin)
+    OpenCodeCustomCommandPreview(name, fingerprint, presentation, origin, shell)

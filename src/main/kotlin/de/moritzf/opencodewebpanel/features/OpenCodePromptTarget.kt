@@ -1,13 +1,25 @@
 package de.moritzf.opencodewebpanel.features
 
+import com.intellij.openapi.project.Project
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
-import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.nio.file.Files
 import java.nio.file.Path
+
+/** Resolve the project root and any sandbox working directory on the action's background thread. */
+internal fun OpenCodePromptTargetSnapshot.workingDirectory(project: Project): String? =
+    OpenCodeHostPaths.connectedWorkspace(
+            backendId,
+            connection,
+            project.openCodeWorkspaceDirectory(),
+        )
+        ?.directory
+        ?.toString()
 
 /**
  * A captured prompt destination. Resolution and revalidation perform live filesystem checks off
@@ -18,17 +30,20 @@ internal data class OpenCodePromptTarget(
     val connection: OpenCodeServerConnection,
     val sessionID: String,
     val hostIdentity: Path,
-    val mappedDirectory: String,
     val directory: String,
 ) {
     fun sameDirectory(first: String, second: String): Boolean =
         sameServerDirectory(backendId, first, second)
 
+    fun accessTo(info: OpenCodeSessionInfo): OpenCodeSessionAccess =
+        if (info.id != sessionID) OpenCodeSessionAccess.NONE
+        else OpenCodeSessionApi.sessionAccess(connection, info, directory, ::sameDirectory)
+
     fun isCurrent(
         backendId: String,
         connection: OpenCodeServerConnection?,
         sessionID: String?,
-        hostDirectory: String?,
+        workspace: String?,
         trusted: Boolean,
         file: OpenCodeProjectFile? = null,
     ): Boolean {
@@ -36,22 +51,15 @@ internal data class OpenCodePromptTarget(
             !trusted ||
                 backendId != this.backendId ||
                 connection != this.connection ||
-                sessionID != this.sessionID ||
-                hostDirectory.isNullOrBlank()
+                sessionID != this.sessionID
         ) {
             return false
         }
-        val currentIdentity = realDirectory(hostDirectory) ?: return false
-        if (currentIdentity != hostIdentity) return false
-        if (file != null && !file.isCurrent(currentIdentity, connection.sandboxShadowedRoots))
-            return false
-        val currentMapped =
-            OpenCodeHostPaths.serverDirectory(backendId, currentIdentity.toString()) ?: return false
-        if (currentMapped != mappedDirectory) return false
-        val location =
-            connection.locationDirectory
-                ?: return connection.wireProtocol != OpenCodeWireProtocol.V2_CLI
-        return sameDirectory(mappedDirectory, location)
+        val current =
+            OpenCodeHostPaths.connectedWorkspace(backendId, connection, workspace) ?: return false
+        return current.directory == hostIdentity &&
+            current.serverDirectory == directory &&
+            (file == null || file.isCurrent(hostIdentity, connection.sandboxShadowedRoots))
     }
 }
 
@@ -59,26 +67,17 @@ internal fun resolveOpenCodePromptTarget(
     backendId: String,
     connection: OpenCodeServerConnection,
     sessionID: String,
-    hostDirectory: String?,
+    workspace: String?,
 ): OpenCodePromptTarget? {
-    if (hostDirectory.isNullOrBlank()) return null
-    val hostIdentity = realDirectory(hostDirectory) ?: return null
-    if (OpenCodeHostPaths.isShadowed(hostIdentity, connection.sandboxShadowedRoots)) return null
-    val mappedDirectory =
-        OpenCodeHostPaths.serverDirectory(backendId, hostIdentity.toString()) ?: return null
-    val location = connection.locationDirectory
-    if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI && location == null) return null
-    val target =
-        OpenCodePromptTarget(
-            backendId,
-            connection,
-            sessionID,
-            hostIdentity,
-            mappedDirectory,
-            location ?: mappedDirectory,
-        )
-    if (location != null && !target.sameDirectory(mappedDirectory, location)) return null
-    return target
+    val current =
+        OpenCodeHostPaths.connectedWorkspace(backendId, connection, workspace) ?: return null
+    return OpenCodePromptTarget(
+        backendId,
+        connection,
+        sessionID,
+        current.directory,
+        current.serverDirectory,
+    )
 }
 
 /**
@@ -91,44 +90,28 @@ internal fun verifiedDraftDirectory(
     connection: OpenCodeServerConnection,
     route: OpenCodeServerProtocol.NavigationRoute,
     hostIdentity: Path?,
-    currentDirectory: String?,
+    workspace: String?,
     loadSession: (OpenCodeServerConnection, String) -> OpenCodeSessionInfo?,
 ): String? {
-    if (
-        hostIdentity == null ||
-            currentDirectory == null ||
-            realDirectory(currentDirectory) != hostIdentity ||
-            OpenCodeHostPaths.isShadowed(hostIdentity, connection.sandboxShadowedRoots)
-    )
-        return null
-    val mapped =
-        OpenCodeHostPaths.serverDirectory(backendId, hostIdentity.toString()) ?: return null
+    fun current() = OpenCodeHostPaths.connectedWorkspace(backendId, connection, workspace)
+    val initial = current() ?: return null
+    if (initial.directory != hostIdentity) return null
+    val mapped = initial.serverDirectory
     fun matches(path: String?) =
         !path.isNullOrBlank() && sameServerDirectory(backendId, mapped, path)
-    if (
-        connection.wireProtocol == OpenCodeWireProtocol.UNKNOWN ||
-            connection.wireProtocol == OpenCodeWireProtocol.V2_CLI &&
-                !matches(connection.locationDirectory) ||
-            route.directory != null && !matches(route.directory)
-    )
-        return null
+    if (route.directory != null && !matches(route.directory)) return null
     val id = route.sessionID
     if (id != null) {
         val info = loadSession(connection, id) ?: return null
-        if (
-            info.id != id ||
-                !matches(info.directory) ||
-                connection.projectID != null && connection.projectID != info.projectID
-        )
+        val access =
+            OpenCodeSessionApi.sessionAccess(connection, info, mapped) { first, second ->
+                sameServerDirectory(backendId, first, second)
+            }
+        if (info.id != id || access == OpenCodeSessionAccess.NONE || current() != initial)
             return null
     }
-    return connection.locationDirectory ?: mapped
+    return mapped
 }
-
-private fun realDirectory(path: String): Path? = runCatching {
-    Path.of(path).toRealPath().takeIf(Files::isDirectory)
-}
-    .getOrNull()
 
 private fun sameServerDirectory(backendId: String, first: String, second: String): Boolean =
     if (OpenCodeServerBackend.isNative(backendId)) {

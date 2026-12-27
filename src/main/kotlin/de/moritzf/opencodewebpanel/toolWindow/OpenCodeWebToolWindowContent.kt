@@ -56,6 +56,8 @@ import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationRequests
 import de.moritzf.opencodewebpanel.features.OpenCodePermissionAutoResponder
+import de.moritzf.opencodewebpanel.features.OpenCodeProjectFile
+import de.moritzf.opencodewebpanel.features.OpenCodePromptTarget
 import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
@@ -78,6 +80,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionPromptResult
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
@@ -142,7 +145,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
         // Give the SPA time to restore its tabs and initialize the composer.
         private const val PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS = 1_500
-        private const val CHAT_INPUT_ACK_TIMEOUT_MILLIS = 3_000
         private const val VIEWPORT_RASTER_NUDGE_RETRY_MILLIS = 500
 
         @Volatile private var applicationClosing = false
@@ -205,7 +207,16 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     @Volatile private var explanationInFlight = false
     private val customCommandGeneration = AtomicLong()
     @Volatile private var customCommandInFlight = false
-    private val pageLifecycle = OpenCodePageLifecycle()
+    private val pageLifecycle =
+        OpenCodePageLifecycle(
+            onReadinessChanged = {
+                // Load and stream callbacks can arrive on CEF threads and outlive their document.
+                ApplicationManager.getApplication().invokeLater {
+                    if (!isContentDisposed() && host.isCurrent(this))
+                        host.refreshPromptAvailability()
+                }
+            },
+        )
     private val navigationRequests =
         OpenCodeNavigationRequests(
             { browser.cefBrowser.url },
@@ -323,6 +334,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory())
             },
             loadSession = ::loadDisplayedSession,
+            sessionAccess = { connection, info ->
+                resolveOpenCodePromptTarget(
+                        serverManager.backendId,
+                        connection,
+                        info.id,
+                        sandboxWorkspaceDirectory(),
+                    )
+                    ?.accessTo(info) ?: OpenCodeSessionAccess.NONE
+            },
             guestToHostPrefixes = {
                 OpenCodeHostPaths.guestToHostPrefixes(
                     serverManager.backendId,
@@ -343,6 +363,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             },
             retry = { delay, task -> addAlarmRequest(sessionRetryAlarm, delay, task::run) },
             onResolved = { connection, info ->
+                host.refreshPromptAvailability()
                 if (connection.wireProtocol == OpenCodeWireProtocol.V2_CLI) {
                     nativeAutoAcceptSession = OpenCodeAutoAcceptSession(info, connection.generation)
                     refreshNativeAutoAcceptState()
@@ -794,6 +815,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             backendId == serverManager.backendId &&
                                 sessionID == displayedSession.displayedSessionID
                         ) {
+                            displayedSession.invalidate(sessionID)
                             pageLifecycle.invalidatePromptTarget()
                             recheckDisplayedSession(invalidateNavigation = true)
                         }
@@ -807,11 +829,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         )
                             refreshCommandMenus()
                         if (
-                            !serverManager.ownsProcess &&
-                                event.type == "session.status" &&
-                                displayedSession.displayedSessionID != null &&
+                            event.type == "session.status" &&
                                 event.sessionID == displayedSession.displayedSessionID &&
-                                nativeAutoAcceptSession == null
+                                displayedSession.needsLookup()
                         ) {
                             retrySessionLookup()
                         }
@@ -945,8 +965,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             OpenCodeUiSetting.AGENT_STATUS_BADGE -> applyAgentStatusBadge(enabled)
                             OpenCodeUiSetting.FOREIGN_SESSION_WARNING -> {
                                 if (!isContentDisposed()) {
-                                    if (enabled) displayedSession.recheck()
-                                    else displayedSession.suppress()
+                                    if (enabled) {
+                                        displayedSession.recheck()
+                                        host.refreshPromptAvailability()
+                                    } else displayedSession.suppress()
                                 }
                             }
                         }
@@ -1110,7 +1132,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 project,
                 browser,
                 serverManager,
-                ::openCodeProjectDirectory,
+                ::sandboxWorkspaceDirectory,
                 { pageLifecycle.browserRevision },
                 ::isContentDisposed,
                 this,
@@ -1213,7 +1235,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             pageLifecycle.loadSucceeded,
             panelGeneration,
             pageLifecycle.promptRevision,
-            nativeAutoAcceptSession?.takeIf { it.isCurrent(connection, url) }?.info,
+            displayedSession.rejectedDraftSession(connection),
             pageLifecycle.documentRevision,
         )
     }
@@ -1229,6 +1251,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!OpenCodeSettingsState.getInstance().enableChatFileDrop || !pageLifecycle.loadSucceeded)
             return false
         val connection = serverManager.getConnection() ?: return false
+        val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
+        val ackTimeoutMillis = clipboard.draftAckTimeoutMillis(openFromHome)
         val serverUrl = connection.browserUrl
         val pageUrl = browser.cefBrowser.url ?: return false
         val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
@@ -1263,7 +1287,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         connection,
                         route,
                         draft.hostIdentity,
-                        rawOpenCodeProjectDirectory(),
+                        sandboxWorkspaceDirectory(),
                         ::loadDisplayedSession,
                     ) ?: return@runCatching null
                 if (!draft.filesCurrent(delivery.batch.text, connection)) {
@@ -1276,27 +1300,24 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     }
                     return@executeOnPooledThread
                 }
-                OpenCodeBrowserSnippets.frontend(connection.version)
-                    .clipboard
-                    .buildAddToDraftScript(
-                        text = delivery.batch.text,
-                        batchId = delivery.batch.id,
-                        attemptId = delivery.attemptID,
-                        resultCallback = resultCallback,
-                        requiredPageUrl = pageUrl,
-                        enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,
-                        startedAtMillis = draft.startedAtMillis,
-                        validForMillis =
-                            minOf(draft.remainingMillis, CHAT_INPUT_ACK_TIMEOUT_MILLIS),
-                        draftDirectory = directory.takeIf { route.sessionID == null },
-                        projectRoot =
-                            connection.projectRoot?.takeIf {
-                                !serverManager.ownsProcess || it == directory
-                            },
-                        invocationId = delivery.batch.invocationID,
-                        projectID = connection.projectID,
-                        openFromHome = openFromHome,
-                    )
+                clipboard.buildAddToDraftScript(
+                    text = delivery.batch.text,
+                    batchId = delivery.batch.id,
+                    attemptId = delivery.attemptID,
+                    resultCallback = resultCallback,
+                    requiredPageUrl = pageUrl,
+                    enabled = OpenCodeSettingsState.getInstance().enableChatFileDrop,
+                    startedAtMillis = draft.startedAtMillis,
+                    validForMillis = minOf(draft.remainingMillis, ackTimeoutMillis),
+                    draftDirectory = directory.takeIf { route.sessionID == null },
+                    projectRoot =
+                        connection.projectRoot?.takeIf {
+                            !serverManager.ownsProcess || it == directory
+                        },
+                    invocationId = delivery.batch.invocationID,
+                    projectID = connection.projectID,
+                    openFromHome = openFromHome,
+                )
             }
                 .getOrNull()
             app.invokeLater {
@@ -1333,7 +1354,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     return@invokeLater
                 }
                 val attemptID = delivery.attemptID
-                addAlarmRequest(openProjectAlarm, CHAT_INPUT_ACK_TIMEOUT_MILLIS) {
+                addAlarmRequest(openProjectAlarm, ackTimeoutMillis) {
                     service.handleDraftResult(attemptID, "timeout")
                 }
             }
@@ -1364,24 +1385,38 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
         val connection = serverManager.getConnection() ?: return null
         val sessionID = promptSessionId(connection) ?: return null
-        if (displayedSession.displayedSessionID != sessionID) return null
-        val resolved = nativeAutoAcceptSession
-        if (resolved != null && resolved.isCurrent(connection, currentPageUrl())) {
-            val info = resolved.info
-            if (
-                info.projectID == "global" ||
-                    connection.projectID != null && info.projectID != connection.projectID ||
-                    connection.locationDirectory != null &&
-                        info.directory != connection.locationDirectory
-            )
-                return null
-        }
+        if (!displayedSession.acceptsPrompt(connection, sessionID)) return null
         return OpenCodePromptTargetSnapshot(
             panelGeneration,
             serverManager.backendId,
             connection,
             sessionID,
             pageLifecycle.promptRevision,
+        )
+    }
+
+    /** Recheck the same panel, runtime, workspace and editor file at each dispatch boundary. */
+    private fun promptTargetIsCurrent(
+        target: OpenCodePromptTarget,
+        expected: OpenCodePromptTargetSnapshot,
+        file: OpenCodeProjectFile?,
+    ): Boolean {
+        if (
+            isContentDisposed() ||
+                project.isDisposed ||
+                !host.isCurrent(this) ||
+                pageLifecycle.promptRevision != expected.promptRevision ||
+                displayedSession.displayedSessionID != expected.sessionID ||
+                serverManager !== OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+        )
+            return false
+        return target.isCurrent(
+            serverManager.backendId,
+            serverManager.getConnection(),
+            promptSessionId(target.connection),
+            sandboxWorkspaceDirectory(),
+            TrustedProjects.isProjectTrusted(project),
+            file,
         )
     }
 
@@ -1445,42 +1480,19 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 if (!TrustedProjects.isProjectTrusted(project)) {
                     OpenCodeSessionPromptResult.Failure.WORKSPACE_CHANGED
                 } else {
-                    val hostDirectory = SbxLaunchSpec.hostOpenCodeDirectory(workspaceDirectory)
                     val target =
                         resolveOpenCodePromptTarget(
                             serverManager.backendId,
                             connection,
                             sessionID,
-                            hostDirectory,
+                            workspaceDirectory,
                         )
                     if (target == null) {
                         OpenCodeSessionPromptResult.Failure.SESSION_NOT_VERIFIED
                     } else {
-                        fun stillCurrent(): Boolean {
-                            if (
-                                isContentDisposed() ||
-                                    project.isDisposed ||
-                                    !host.isCurrent(this) ||
-                                    explanationGeneration.get() != generation ||
-                                    pageLifecycle.promptRevision != expected.promptRevision
-                            ) {
-                                return false
-                            }
-                            val currentBackend =
-                                OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-                            if (serverManager !== currentBackend) return false
-                            val currentSessionID = promptSessionId(connection)
-                            return displayedSession.displayedSessionID == sessionID &&
-                                currentSessionID == sessionID &&
-                                target.isCurrent(
-                                    currentBackend.backendId,
-                                    serverManager.getConnection(),
-                                    currentSessionID,
-                                    rawOpenCodeProjectDirectory(),
-                                    TrustedProjects.isProjectTrusted(project),
-                                    request.file,
-                                )
-                        }
+                        fun stillCurrent() =
+                            explanationGeneration.get() == generation &&
+                                promptTargetIsCurrent(target, expected, request.file)
                         OpenCodeServerProtocol.sendPromptToVerifiedSession(
                             target.connection,
                             target.sessionID,
@@ -1599,51 +1611,29 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 if (!TrustedProjects.isProjectTrusted(project)) {
                     OpenCodeCustomCommandSendResult.Failure.WORKSPACE_CHANGED
                 } else {
-                    val hostDirectory = SbxLaunchSpec.hostOpenCodeDirectory(workspaceDirectory)
                     val target =
                         resolveOpenCodePromptTarget(
                             serverManager.backendId,
                             connection,
                             expected.sessionID,
-                            hostDirectory,
+                            workspaceDirectory,
                         )
                     val catalog = OpenCodeProjectRuntime.getInstance(project).commands
                     val sources = catalog.current()
                     if (target == null || sources == null) {
                         OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED
                     } else {
-                        fun stillCurrent(): Boolean {
-                            if (
-                                isContentDisposed() ||
-                                    project.isDisposed ||
-                                    !host.isCurrent(this) ||
-                                    customCommandGeneration.get() != generation ||
-                                    pageLifecycle.promptRevision != expected.promptRevision
-                            ) {
-                                return false
-                            }
-                            val currentBackend =
-                                OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-                            if (serverManager !== currentBackend || sources != catalog.current())
-                                return false
-                            val sessionID = promptSessionId(connection)
-                            return displayedSession.displayedSessionID == expected.sessionID &&
-                                sessionID == expected.sessionID &&
-                                target.isCurrent(
-                                    currentBackend.backendId,
-                                    serverManager.getConnection(),
-                                    sessionID,
-                                    rawOpenCodeProjectDirectory(),
-                                    TrustedProjects.isProjectTrusted(project),
-                                    request.file,
-                                )
-                        }
+                        fun stillCurrent() =
+                            customCommandGeneration.get() == generation &&
+                                sources == catalog.current() &&
+                                promptTargetIsCurrent(target, expected, request.file)
                         OpenCodeCustomCommandService.send(
                             target,
                             request.command,
                             request.arguments,
                             OpenCodeCustomCommandApprovalStore.getInstance(),
                             sources,
+                            request.shellConfirmed,
                             ::stillCurrent,
                         )
                     }
@@ -1685,7 +1675,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                             "Project trust, the command, or the conversation target changed. Nothing was sent; try again.",
                         )
                     OpenCodeCustomCommandSendResult.Failure.INVALID_REQUEST ->
-                        notify("The command request was invalid. Nothing was sent.")
+                        notify(
+                            "Review the command and its arguments, then try again. Nothing was sent.",
+                        )
                     OpenCodeCustomCommandSendResult.Failure.UNSUPPORTED_SERVER ->
                         notify(
                             "OpenCode could not confirm the command registry for this Location. Nothing was sent.",
@@ -1732,11 +1724,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     }
 
     fun onPanelShown() {
-        if (
-            serverManager is OpenCodeSharedServiceBackend &&
-                !isContentDisposed() &&
-                !panelBackendIsStale()
-        )
+        if (isContentDisposed()) return
+        if (displayedSession.needsLookup()) retrySessionLookup()
+        if (serverManager is OpenCodeSharedServiceBackend && !panelBackendIsStale())
             serverManager.panelShown()
     }
 
@@ -2565,11 +2555,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
     }
 
-    private fun rawOpenCodeProjectDirectory(): String? =
-        SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory())
-
     private fun openCodeProjectDirectory(): String? {
-        val raw = rawOpenCodeProjectDirectory() ?: return null
+        val raw = SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory()) ?: return null
         return OpenCodeServerProtocol.canonicalOpenCodeDirectory(raw) ?: raw
     }
 
@@ -2941,7 +2928,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             else
                 OpenCodeHostPaths.serverDirectory(
                     serverManager.backendId,
-                    openCodeProjectDirectory(),
+                    connection.ownedHostDirectory ?: openCodeProjectDirectory(),
                     connection.locationDirectory,
                 ) ?: return null
         return OpenCodeServerProtocol.fetchSessionInfo(
@@ -3002,17 +2989,20 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         nativeAutoAcceptSession = null
         nativeAutoAcceptState = false
         displayedSession.onDisplayedSessionChanged(null, force = true)
+        if (!isContentDisposed()) host.refreshPromptAvailability()
     }
 
     private fun recheckDisplayedSession(invalidateNavigation: Boolean) {
         val id = displayedSession.displayedSessionID
-        val revision = pageLifecycle.browserRevision
+        val document = pageLifecycle.documentRevision
         if (invalidateNavigation && id != null) navigationRequests.invalidate()
         ApplicationManager.getApplication().invokeLater {
-            if (isContentDisposed() || revision != pageLifecycle.browserRevision) return@invokeLater
+            if (isContentDisposed() || document != pageLifecycle.documentRevision)
+                return@invokeLater
             if (id != null && displayedSession.displayedSessionID != id) return@invokeLater
             if (invalidateNavigation && id != null) injections.invalidateNavigation()
-            // Route identity is rechecked even for Home, drafts, and Settings with no session ID.
+            // Same-document URL normalization must not discard a pending session invalidation.
+            val revision = pageLifecycle.browserRevision
             onDisplayedSessionChanged(currentPageUrl(), force = true, revision = revision)
         }
     }
@@ -3041,7 +3031,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val changed = sessionID != displayedSession.displayedSessionID
         if (changed) invalidateExplanation()
         // Returning from an unrelated tab to Home also restores the global permission report.
-        if (!changed && !force && sessionID != null) return
+        if (!changed && !force && sessionID != null) {
+            // A Settings overlay may keep the underlying session ID.
+            host.refreshPromptAvailability()
+            return
+        }
         sessionRetryAlarm.cancelAllRequests()
         clearAutoAcceptPreview()
         nativeAutoAcceptRevision++
@@ -3055,6 +3049,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             sessionID?.let(permissionAutoResponder::prepareSession)
         }
         displayedSession.onDisplayedSessionChanged(sessionID, force)
+        host.refreshPromptAvailability()
     }
 
     /**
@@ -3150,11 +3145,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             val id =
                 OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, url)
                     ?: return@invokeLater
-            if (
-                displayedSession.isResolving(id) ||
-                    nativeAutoAcceptSession?.isCurrent(connection, url) == true
-            )
-                return@invokeLater
+            if (!displayedSession.needsLookup(id)) return@invokeLater
             onDisplayedSessionChanged(url, force = true, revision = revision)
         }
     }

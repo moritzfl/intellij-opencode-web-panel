@@ -17,8 +17,10 @@ import com.intellij.openapi.actionSystem.ActionGroup
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
+import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.DataKey
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
@@ -167,6 +169,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     @Test
     fun addsSelectionAndFileToTheUnsentDraft() {
         smoke(sandbox = false, withDraft = true)
+    }
+
+    @Test
+    fun addsSelectionAndFileToTheSharedServiceDraft() {
+        smoke(sandbox = false, sharedService = true, withDraft = true)
+    }
+
+    @Test
+    fun addsSelectionAndFileToTheDisposableSandboxDraft() {
+        assumeTrue(
+            "Opt in to a disposable sandbox with -PsbxJcef",
+            System.getProperty("openCode.sbxJcefTests") == "true",
+        )
+        smoke(sandbox = true, withDraft = true)
     }
 
     @Test
@@ -435,8 +451,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 "$relative:${index + 1}"
             }
-        val markdownSample = "Fixture text\nSecond line\n"
-        val globalSample = "GLOBAL COMMAND FIXTURE\n"
+        val markdownSample = "Fixture text\n!`echo example`\n"
+        val globalSample = "GLOBAL COMMAND FIXTURE !`echo fixture-output`\n"
         var fixtureGlobal: Path? = null
         fun addGlobalCommands(config: Path) {
             if (!withApprovedCommand) return
@@ -806,6 +822,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 val connection = checkNotNull(backend.getConnection())
                 assertEquals(v2, connection.wireProtocol == OpenCodeWireProtocol.V2_CLI)
+                if (!sharedService)
+                    assertEquals(workspace.toString(), connection.ownedHostDirectory)
                 val serverWorkspace =
                     if (sandbox) SbxCli.guestBindPath(workspace.toString())
                     else workspace.toString()
@@ -866,8 +884,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         """(() => {
                             const rune = document.querySelector('textarea[enterkeyhint=send]');
                             const solid = document.querySelector('main [contenteditable=true]');
+                            const id = new URLSearchParams(location.search).get('draftId');
+                            const tabs = id && JSON.parse(localStorage.getItem('opencode.window.browser.dat:tabs') || '[]');
                             return {home: !!document.querySelector('main [data-action=home-new-session]'),
                                 draft: location.pathname === '/new-session' || !!rune,
+                                composer: !!(rune || solid), focused: document.activeElement === (rune || solid),
+                                tracked: !!window.__ocwpDraftActivity,
+                                tabs: tabs?.length, matching: tabs?.filter(t => t.draftID === id).length,
                                 result: window.__ocwpLastDraft?.result,
                                 inserted: (rune?.value ?? solid?.textContent) === 'Initial unsent context'};
                         })()"""
@@ -887,18 +910,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val query =
                     "?directory=" + URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
                 val base = if (v2) "/api/session" else "/session"
-                val seed =
-                    api(
-                        connection,
-                        base + if (v2) "" else query,
+                fun createSession(title: String, directory: String): String {
+                    val body =
                         JsonObject().apply {
-                            addProperty("title", "Original conversation")
+                            addProperty("title", title)
                             if (v2)
                                 add(
                                     "location",
-                                    JsonObject().apply {
-                                        addProperty("directory", serverWorkspace)
-                                    },
+                                    JsonObject().apply { addProperty("directory", directory) },
                                 )
                             if (liveModel != null) {
                                 add(
@@ -908,12 +927,19 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                     ),
                                 )
                             }
-                        },
-                    )
-                val originalId =
-                    (if (v2) seed.asJsonObject.getAsJsonObject("data") else seed.asJsonObject)
+                        }
+                    val path =
+                        if (v2) base
+                        else
+                            "$base?directory=" +
+                                URLEncoder.encode(directory, StandardCharsets.UTF_8)
+                    val seed = api(connection, path, body)
+                    return (if (v2) seed.asJsonObject.getAsJsonObject("data")
+                        else seed.asJsonObject)
                         .get("id")
                         .asString
+                }
+                val originalId = createSession("Original conversation", serverWorkspace)
                 val text =
                     if (liveModel == null) "Render navigation fixture"
                     else
@@ -947,7 +973,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     )
                 }
                 if (delayRuneEvents) holdRuneEvents(browser)
-                app.invokeAndWait {
+                fun openSession(id: String) = app.invokeAndWait {
                     OpenCodeWebToolWindowContent::class
                         .java
                         .getDeclaredMethod(
@@ -956,8 +982,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             String::class.java,
                         )
                         .apply { isAccessible = true }
-                        .invoke(content, connection, originalId)
+                        .invoke(content, connection, id)
                 }
+                openSession(originalId)
                 val conversationAction =
                     withExplainSelection ||
                         withExplainStackTrace ||
@@ -985,6 +1012,22 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     return target
                 }
                 fun currentTarget() = captureTarget()?.sessionID
+                lateinit var waitingConsole: ConsoleViewImpl
+                fun waitingLinks(): Int {
+                    var count = 0
+                    app.invokeAndWait {
+                        val editor = checkNotNull(waitingConsole.editor)
+                        count =
+                            editor.inlayModel
+                                .getAfterLineEndElementsInRange(
+                                    0,
+                                    editor.document.textLength,
+                                    OpenCodeTraceLink::class.java,
+                                )
+                                .size
+                    }
+                    return count
+                }
                 if (delayRuneEvents) {
                     await("history visible before Rune subscribes") {
                         js(
@@ -996,11 +1039,22 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "A fast reply could be lost before the event subscription",
                         currentTarget(),
                     )
+                    app.invokeAndWait {
+                        waitingConsole = ConsoleViewImpl(project, true)
+                        Disposer.register(projectFixtures, waitingConsole)
+                        waitingConsole.component
+                        waitingConsole.print(
+                            "java.lang.IllegalStateException: test\n    at app.Main.run(Main.kt:10)\n",
+                            ConsoleViewContentType.ERROR_OUTPUT,
+                        )
+                        waitingConsole.flushDeferredText()
+                    }
                     js(browser, "void fetch('/api/event').then(r => { window.__probe = r; })")
                     await("unrelated fetch to the same URL") {
                         js(browser, "!!window.__probe") == "true"
                     }
                     assertNull("Only Rune's subscription counts", currentTarget())
+                    assertEquals(0, waitingLinks())
                     js(browser, "void window.__probe.body.cancel()")
                     js(browser, "window.__releaseEvents()")
                 }
@@ -1009,6 +1063,9 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         currentTarget() == originalId
                     }
                 if (delayRuneEvents) {
+                    await("existing console gained its link after Rune subscribed") {
+                        waitingLinks() == 1
+                    }
                     // The initial route can be normalized after Rune starts receiving events.
                     // An IDE action captured during that interval still targets the same session.
                     val captured = checkNotNull(captureTarget())
@@ -1038,12 +1095,31 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "An unrelated session cancelled the action",
                         normalized == captureTarget(),
                     )
-                    publisher.sessionInvalidated(backend.backendId, originalId)
-                    val afterMove = checkNotNull(captureTarget())
-                    assertTrue(
-                        "A session invalidation kept a stale action",
-                        normalized != afterMove,
+                    app.invokeAndWait {
+                        publisher.sessionInvalidated(backend.backendId, originalId)
+                        assertNull(
+                            "An invalidated session is unavailable until reverified",
+                            OpenCodeDirectPromptService.getInstance(project).captureTarget(),
+                        )
+                    }
+                    await("conversation verified again after invalidation") {
+                        currentTarget() == originalId && waitingLinks() == 1
+                    }
+                    assertTrue("The previous capture stayed valid", normalized != captureTarget())
+                    js(
+                        browser,
+                        "history.replaceState(history.state, '', location.href + '#preview')",
                     )
+                    await("leaving the chat hid the console action") {
+                        currentTarget() == null && waitingLinks() == 0
+                    }
+                    js(
+                        browser,
+                        "history.replaceState(history.state, '', location.href.split('#')[0])",
+                    )
+                    await("returning to the chat restored the console action") {
+                        currentTarget() == originalId && waitingLinks() == 1
+                    }
                 }
                 fun awaitRendered(action: String, reply: String) {
                     try {
@@ -1125,6 +1201,30 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(originalId, currentTarget())
                     assertEquals("Adding context submitted the draft", before, messageCount())
                     assertTrue("Unexpected draft warnings: $draftWarnings", draftWarnings.isEmpty())
+                    // This is the same repository and browser, but another working directory.
+                    // Even with the optional warning disabled, neither action can use this chat.
+                    val nested = createSession("Nested conversation", "$serverWorkspace/src")
+                    openSession(nested)
+                    val chat = OpenCodeChatInputService.getInstance(project)
+                    fun destination(): OpenCodeChatInputService.Destination? {
+                        var result: OpenCodeChatInputService.Destination? = null
+                        app.invokeAndWait { result = chat.destination() }
+                        return result
+                    }
+                    await("context actions unavailable in a nested working directory") {
+                        lifecycle.loadSucceeded &&
+                            OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
+                                nested &&
+                            currentTarget() == null &&
+                            destination() == OpenCodeChatInputService.Unavailable
+                    }
+                    openSession(originalId)
+                    await("context actions restored in the original conversation") {
+                        currentTarget() == originalId &&
+                            (destination() as? OpenCodeChatInputService.Target)?.route?.sessionID ==
+                                originalId
+                    }
+                    assertEquals(before, messageCount())
                     return
                 }
                 fun awaitExplanation(action: String, instruction: String, reply: String): String {
@@ -1293,50 +1393,67 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             ActionManager.getInstance()
                                 .getAction("OpenCodeWebPanel.RunCustomCommand"),
                         )
-                    val cancelledArguments = AtomicReference<String>()
-                    await("approved command available after edit and restore") {
-                        catalog.forMenu(backend.backendId, connection)["approved"]?.fingerprint ==
-                            approval.fingerprint
+                    // The file watcher can publish command.updated after the first menu opens.
+                    // Wait for each real popup to become ready; never retry the action itself.
+                    fun approvedAction(
+                        place: String,
+                        context: DataContext,
+                    ): Pair<AnAction, AnActionEvent> {
+                        fun event(action: AnAction, where: String = place) =
+                            AnActionEvent.createEvent(
+                                action,
+                                context,
+                                null,
+                                where,
+                                ActionUiKind.NONE,
+                                null,
+                            )
+                        var result: Pair<AnAction, AnActionEvent>? = null
+                        await("approved command in $place after edit and restore") {
+                            app.invokeAndWait {
+                                val popup = event(group)
+                                group.update(popup)
+                                if (!popup.presentation.isEnabledAndVisible) return@invokeAndWait
+                                val tools = event(toolsAction, ActionPlaces.MAIN_MENU)
+                                toolsAction.update(tools)
+                                if (!tools.presentation.isEnabledAndVisible) return@invokeAndWait
+                                val children = group.getChildren(popup)
+                                if (children.isEmpty()) return@invokeAndWait
+                                val action = children.single()
+                                assertEquals("/approved…", action.templateText)
+                                result = action to event(action)
+                            }
+                            result != null
+                        }
+                        return checkNotNull(result)
                     }
+                    val cancelledArguments = AtomicReference<String>()
+                    lateinit var editorContext: DataContext
                     app.invokeAndWait {
                         val fileManager = FileEditorManager.getInstance(project)
                         fileManager.openFile(markdownFile, true)
                         val editor = checkNotNull(fileManager.selectedTextEditor)
                         editor.selectionModel.setSelection(0, editor.document.textLength)
-                        val editorEvent =
-                            AnActionEvent.createEvent(
-                                group,
-                                SimpleDataContext.builder()
-                                    .add(CommonDataKeys.PROJECT, project)
-                                    .add(CommonDataKeys.VIRTUAL_FILE, markdownFile)
-                                    .add(CommonDataKeys.EDITOR, editor)
-                                    .build(),
-                                null,
-                                ActionPlaces.EDITOR_POPUP,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        val toolsEvent =
-                            AnActionEvent.createEvent(
-                                toolsAction,
-                                editorEvent.dataContext,
-                                null,
-                                ActionPlaces.MAIN_MENU,
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        toolsAction.update(toolsEvent)
-                        assertTrue(toolsEvent.presentation.isEnabledAndVisible)
-                        group.update(editorEvent)
-                        assertTrue(editorEvent.presentation.isEnabledAndVisible)
-                        val editorCommand = group.getChildren(editorEvent).single()
-                        assertEquals("/approved…", editorCommand.templateText)
+                        editorContext =
+                            SimpleDataContext.builder()
+                                .add(CommonDataKeys.PROJECT, project)
+                                .add(CommonDataKeys.VIRTUAL_FILE, markdownFile)
+                                .add(CommonDataKeys.EDITOR, editor)
+                                .build()
+                    }
+                    val (editorCommand, editorEvent) =
+                        approvedAction(ActionPlaces.EDITOR_POPUP, editorContext)
+                    app.invokeAndWait {
                         UiInterceptors.register(
                             object :
                                 UiInterceptors.UiInterceptor<OpenCodeRunCustomCommandDialog>(
                                     OpenCodeRunCustomCommandDialog::class.java,
                                 ) {
                                 override fun doIntercept(dialog: OpenCodeRunCustomCommandDialog) {
+                                    assertFalse(
+                                        "Selected text contains a shell block",
+                                        dialog.isOKActionEnabled,
+                                    )
                                     cancelledArguments.set(dialog.arguments())
                                     dialog.close(DialogWrapper.CANCEL_EXIT_CODE)
                                 }
@@ -1349,8 +1466,6 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(before, messages())
                     val (commitSelectionKey, commitSelection) =
                         vcsSelection("abc123def456", workspaceRoot)
-                    lateinit var commandAction: com.intellij.openapi.actionSystem.AnAction
-                    lateinit var commandEvent: AnActionEvent
                     app.invokeAndWait {
                         val vcsPopup =
                             ActionManager.getInstance().getAction("Vcs.Log.ContextMenu")
@@ -1359,30 +1474,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "VCS Log popup contains the registered command group",
                             group in vcsPopup.getChildren(null),
                         )
-                        val groupEvent =
-                            AnActionEvent.createEvent(
-                                group,
-                                SimpleDataContext.builder()
-                                    .add(CommonDataKeys.PROJECT, project)
-                                    .add(commitSelectionKey, commitSelection)
-                                    .build(),
-                                null,
-                                "Vcs.Log.ContextMenu",
-                                ActionUiKind.NONE,
-                                null,
-                            )
-                        commandAction = group.getChildren(groupEvent).single()
-                        assertEquals("/approved…", commandAction.templateText)
-                        commandEvent =
-                            AnActionEvent.createEvent(
-                                commandAction,
-                                groupEvent.dataContext,
-                                null,
-                                "Vcs.Log.ContextMenu",
-                                ActionUiKind.NONE,
-                                null,
-                            )
                     }
+                    val (commandAction, commandEvent) =
+                        approvedAction(
+                            "Vcs.Log.ContextMenu",
+                            SimpleDataContext.builder()
+                                .add(CommonDataKeys.PROJECT, project)
+                                .add(commitSelectionKey, commitSelection)
+                                .build(),
+                        )
                     val commandArguments = AtomicReference<String>()
                     UiInterceptors.register(
                         object :
@@ -1393,6 +1493,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 commandArguments.set(dialog.arguments())
                                 (dialog.preferredFocusedComponent as JTextArea).text =
                                     "$sensitiveArguments\nsecond argument"
+                                assertTrue(dialog.isOKActionEnabled)
                                 dialog.close(DialogWrapper.OK_EXIT_CODE)
                             }
                         },
@@ -1447,6 +1548,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                         (0 until count).single { chooser.getItemAt(it) == "/$name" }
                                     assertEquals(name, dialog.selected()?.approval?.name)
                                     assertTrue(dialog.selected()!!.origin.global)
+                                    if (name == "team/global") {
+                                        val allow = dialogField(dialog, "allowShell") as JCheckBox
+                                        assertTrue(allow.isVisible)
+                                        assertFalse(dialog.isOKActionEnabled)
+                                        allow.doClick()
+                                        assertTrue(dialog.shellConfirmed())
+                                    }
+                                    assertTrue(dialog.isOKActionEnabled)
                                     dialog.close(DialogWrapper.OK_EXIT_CODE)
                                 }
                             },
@@ -1475,6 +1584,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                     if (fixtureGlobal != null) {
                         runGlobal("team/global", globalSample, 2, "Global command completed")
+                        assertTrue(messages().contains("GLOBAL COMMAND FIXTURE fixture-output"))
                         val json = checkNotNull(sources.read("from-config"))
                         assertTrue(json.origin.global)
                         assertEquals(

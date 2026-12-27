@@ -1,5 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCommandShell
+import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApproval
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandApprovalStore
 import de.moritzf.opencodewebpanel.configuration.OpenCodeCustomCommandContext
@@ -19,6 +21,46 @@ import org.junit.rules.TemporaryFolder
 
 class OpenCodeCustomCommandTrustTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun shellConfirmationCoversBlocksAndDelimitersJoinedBySubstitution() {
+        fun confirm(template: String, arguments: String) =
+            OpenCodeCommandShell.inspect(template).requiresConfirmation(arguments)
+        assertTrue(confirm("Review !`git diff`", ""))
+        assertTrue(confirm("Review !`git show $1`", "HEAD"))
+        assertTrue(confirm("Review !\$ARGUMENTS", "`git status`"))
+        assertTrue(confirm("Review \$ARGUMENTS`git status`", "!"))
+        assertTrue(confirm("Review !$2`git status`", "one"))
+        assertTrue(confirm("Review $1$2", "'!' '`git status`'"))
+        assertTrue(confirm("Review \$ARGUMENTS\$ARGUMENTS", "`git status`!"))
+        assertTrue(confirm("Review $1", "`git status` !\$ARGUMENTS"))
+        assertTrue(confirm("Review !\$ARGU$2", "`git status` MENTS"))
+        assertTrue(confirm("Review $1ARGUMENTS`git status` $2", "$ !"))
+        assertFalse(confirm("Review", "Use `example` here!"))
+        assertFalse(confirm("Review \$ARGUMENTS", "Use `example` here!"))
+        assertFalse(confirm("Review $1 and $2", "Use `example` here!"))
+        assertFalse(confirm("Review $1! See `README.md` for details.", "HEAD"))
+        assertFalse(confirm("Review `$1`!", "HEAD"))
+        assertFalse(confirm("Review !\$ARGUMENTS", "example"))
+        assertFalse(confirm("Review `\$ARGUMENTS`", "example"))
+    }
+
+    @Test
+    fun markdownConfirmationInspectsTheBodyAndApprovalCoversTheWholeFile() {
+        val root = temp.newFolder("repo").toPath().toRealPath()
+        val file = Files.createDirectories(root.resolve(".opencode/commands")).resolve("check.md")
+        fun command(text: String): OpenCodeCustomCommand {
+            Files.writeString(file, text)
+            return OpenCodeCustomCommandSource.read(root.toString(), "check")!!
+        }
+        val plain = command("---\ndescription: 'Explain !`git diff`'\n---\nReview \$ARGUMENTS")
+        assertFalse(plain.shell.requiresConfirmation(""))
+        val renamed = command("---\ndescription: Review\n---\nReview \$ARGUMENTS")
+        assertNotEquals(plain.fingerprint, renamed.fingerprint)
+        val shell = command("\uFEFF---\r\ndescription: Review\r\n---\r\nReview !`git diff`")
+        assertTrue(shell.shell.requiresConfirmation(""))
+        assertTrue(command("Review !`git diff`\n---\nDetails").shell.requiresConfirmation(""))
+    }
 
     @Test
     fun vcsHistoryArgumentsRequireValidHashesFromOneMatchingRepository() {
