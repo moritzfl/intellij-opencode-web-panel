@@ -6,18 +6,30 @@
 
 ### Added
 
-- **Server → IntelliJ MCP** shows the IDE endpoint and checks for an enabled global OpenCode entry. It flags disabled, outdated, or unreadable settings, offers compatible URLs to copy, and links to the optional LLM Subscription Usage companion for URL sync.
-- **Explain Selection with OpenCode** explains selected code or documentation in the current project conversation. Prompts include the project-relative path and line numbers and ask for no edits or shell commands.
-- **Explain with OpenCode** appears beside JVM exceptions in the console. Use **Explain Stack Trace with OpenCode** on an exception header or selected frames in a console, log, or plain-text trace. The plugin excludes unrelated output, strips absolute frame paths, and redacts common credential assignments. Both explanation actions verify the displayed conversation and project before sending.
-- **Run OpenCode Custom Command…** discovers project and global commands from the connected OpenCode 2.x server, including nested Markdown and JSON/JSONC definitions. Review or revoke individual revisions under **This Project → Custom Commands**. Editor and VCS Log menus prefill a selection, file reference, or commit hashes. An optional `<command>.ocwp.json` limits where a Markdown command appears.
+- **Explain Selection with OpenCode** sends selected code or documentation, the project-relative path and line numbers to the verified project conversation.
+- **Explain with OpenCode** appears beside JVM exceptions in consoles. Select specific frames in a console, log or plain-text trace to use **Explain Stack Trace with OpenCode**. The panel strips absolute frame paths and redacts common credential assignments.
+- **Run OpenCode Custom Command…** runs approved OpenCode 2.x commands from Tools, the editor or the VCS Log. Review project and global definitions under **This Project → Custom Commands**. Possible shell execution requires confirmation each time.
+- **Server → IntelliJ MCP** checks your global OpenCode configuration, links to MCP Server settings when disabled and offers compatible URLs to copy. OpenCode 2.x requires `/stream` (IDE 2026.1+). The optional LLM Subscription Usage plugin can keep existing URLs in sync.
+- Docker Sandbox settings add choosers for mounts, kits and the working directory. **Edit Kit Descriptor…** includes unsaved IDE edits and detects conflicts.
 
 ### Changed
 
-- Settings show the executable checks and custom-command approval with the same colored status dot as the server status.
+- **Add Selection to OpenCode Chat** appends one fenced snippet with its file name and line numbers. Adding context preserves existing draft text and `@` references. If the panel is slow to start, it retries only after confirming that nothing was inserted.
+- **Review permission…** shows the requested access and any proposed project rule before you answer. **Auto-Accept** identifies its scope: conversation, OpenCode project or global default.
+- **Resume interrupted conversations automatically** now defaults to off. Enabling it lets Dedicated Server and Docker Sandbox send “Continue” after a restart or wake. This can run tools.
+- Sandbox access to IntelliJ MCP defaults to off. Existing YAML choices are preserved. The panel asks you to review new IDE ports and warns if network access may remain after shutdown.
 
 ### Fixed
 
-- IntelliJ MCP setup now negotiates legacy SSE and Streamable HTTP by IDE and OpenCode version, with explicit guidance for unsupported combinations.
+- Revoking project trust clears pending drafts, links and notifications and cancels recovery and navigation analysis. Moved or archived conversations lose their actions.
+- Shared Service rechecks each project’s directory on reconnect and retries slow registration without restarting OpenCode. On OpenCode 2.6+, local conversations keep receiving updates when the IDE browser reports that the machine is offline.
+- Failed or stopped turns no longer trigger **Response ready**. On OpenCode 2.2.1+, the panel also checks for running subagents before announcing completion. Alerts respect conversation mute and server visibility on supported versions.
+- Rapid runtime switches could leave all panels blank after a browser crash. On Linux, the panel also skips an optional OpenCode 2.6+ startup step that can crash the browser. If the browser crashes again within ten seconds of automatic recovery, **Retry** reopens it while keeping the server running.
+- Dropping an inaccessible project file no longer risks attaching a copy. The panel warns if it could only insert a path as text.
+- Manual Start honors **Automatic** host selection. **Use Automatic Port** retries a failed fixed-port bind even with logging off.
+- Sandbox port changes keep the old connection until the new one works, then reopen the verified conversation. Copy unsent text first.
+- **This Project** protects external YAML edits. **Reset Sandbox** explains which conversations survive. The panel and launcher check VM identity, mounts and storage before replacement.
+- Sandbox file links follow verified mounts. Shared MCP defaults preserve project overrides, relative references and Docker tool permissions.
 - OpenCode 2.6.7: clicking an inline file path such as `CHANGELOG.md` in a reply opens it again, and clicking an activity summary opens the diff for every file it lists, including edits separated by a `wait` call.
 - OpenCode 2.6+: IDE actions mapped to Option plus a letter on macOS or Ctrl+Alt plus a letter on Windows and Linux now work from chat without replacing selected draft text. **Toggle Review Panel** switches between **Session** and **Changes** in narrow panels.
 
