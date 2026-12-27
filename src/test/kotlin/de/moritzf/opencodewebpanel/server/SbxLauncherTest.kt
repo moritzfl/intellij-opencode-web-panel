@@ -76,7 +76,7 @@ class SbxLauncherTest {
                 "--kit",
                 "./kit #1",
                 "--kit",
-                "./kit \"quoted\" #2",
+                "\"./kit \"\"quoted\"\" #2\"",
                 "--kit",
                 "./kit 'quoted' #3",
                 "--kit",
@@ -141,6 +141,12 @@ class SbxLauncherTest {
 
         assertEquals(createArgs(project, "legacy-sandbox-name"), actual)
         assertProvisioningCwd(project)
+        Files.delete(temp.root.toPath().resolve("log/calls"))
+        Files.writeString(
+            specDirectory.resolve("opencode-web-panel.sbx.yaml"),
+            "canonicalDirectory: '$link/.'\n",
+        )
+        assertEquals(createArgs(project), runLauncher(launcher(specDirectory), caller))
     }
 
     @Test
@@ -234,7 +240,7 @@ class SbxLauncherTest {
         Files.createSymbolicLink(project.resolve("kit alias"), kit)
         Files.writeString(
             control.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME),
-            "canonicalDirectory: ./\nkits: [., './kit alias', ./opencode-sbx/../opencode-sbx]\n",
+            "canonicalDirectory: ./\nkits: [., './kit alias', '$kit', ./opencode-sbx/../opencode-sbx]\n",
         )
         val args = runLauncher(launcher(control), project)
         assertEquals(listOf("$control:ro", "$kit:ro"), args.filter { it.endsWith(":ro") })
@@ -256,6 +262,215 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun sharedAliasUsesAnExplicitSourceAndRefusesAnOlderTargetOnReuse() {
+        val project = directory("project")
+        val first = directory("first")
+        val second = directory("second")
+        val config =
+            Files.createDirectories(temp.root.toPath().resolve("home/.config"))
+                .toRealPath()
+                .resolve("opencode")
+        Files.createSymbolicLink(config, first)
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nshareHostOpencodeConfig: true\npersistSandboxSessions: false\n",
+        )
+        val script = launcher(project)
+        val bind = "$first:$config:ro"
+        assertEquals(bind, runLauncher(script, project).last())
+        val name = SbxCli.sandboxName(project.toString())
+        val inventory = inventory(name, project, bind)
+        val args = runLauncher(script, project, serve = true, lsJson = inventory)
+        assertTrue(args.contains("XDG_CONFIG_HOME"))
+        assertEquals(
+            config.parent.toString(),
+            Files.readString(temp.root.toPath().resolve("log/config-home")),
+        )
+        Files.delete(temp.root.toPath().resolve("log/exec.args"))
+        Files.delete(config)
+        Files.createSymbolicLink(config, second)
+        for (old in listOf(bind, "$config:ro", "$second:$config:ro")) {
+            val extras =
+                if (old.startsWith("$second:")) listOf("/other:$config/commands") else emptyList()
+            runLauncher(
+                script,
+                project,
+                expectedExit = 1,
+                lsJson = inventory(name, project, old, *extras.toTypedArray()),
+            )
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/exec.args")))
+        }
+    }
+
+    @Test
+    fun guestMappingsCannotReplaceThePrimaryWorkspaceOrHideTheStore() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val name = SbxCli.sandboxName(project.toString())
+        val store = persistCreateArgs(project).single()
+        for (other in
+            listOf(
+                "/other:$project:ro",
+                "$project:/other",
+                "/other:$store/sub",
+                "$store:/other",
+                "/other:$project/.opencode:ro",
+                "/other:${project.parent}:ro",
+            )) {
+            runLauncher(
+                launcher(project),
+                project,
+                "--recreate",
+                expectedExit = 1,
+                lsJson = inventory(name, project, store, other),
+            )
+            assertFalse(other, Files.exists(temp.root.toPath().resolve("log/rm.args")))
+        }
+    }
+
+    @Test
+    fun aStoreUnderASymlinkedDataRootIsVerifiedBeforeRecreationAndOnReuse() {
+        val project = directory("project")
+        val name = SbxCli.sandboxName(project.toString())
+        val data =
+            Files.createDirectories(temp.root.toPath().resolve("home/.local"))
+                .toRealPath()
+                .resolve("share")
+        val real = directory("installed data")
+        val relative = "opencode-web-panel/sbx/$name"
+        val script = launcher(project)
+        val log = temp.root.toPath().resolve("log")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        Files.createSymbolicLink(data, project)
+        runLauncher(script, project, "--recreate", expectedExit = 1, owned = true)
+        assertFalse(Files.exists(log.resolve("rm.args")))
+        assertFalse(Files.exists(project.resolve(relative)))
+        Files.delete(data)
+        Files.createSymbolicLink(data, real)
+        val bind = "$real/$relative:$data/$relative"
+        Files.delete(log.resolve("calls"))
+        assertEquals(bind, runLauncher(script, project).last())
+        val link =
+            runLauncher(script, project, serve = true, lsJson = inventory(name, project, bind))
+        assertEquals(
+            listOf("opencode-link", "$data/$relative", SbxCli.persistSandboxGuestPath()),
+            link.takeLast(3),
+        )
+        Files.delete(log.resolve("exec.args"))
+        Files.delete(data)
+        Files.createSymbolicLink(data, directory("other data"))
+        Files.createDirectories(data.resolve(relative))
+        runLauncher(
+            script,
+            project,
+            "--recreate",
+            expectedExit = 1,
+            lsJson = inventory(name, project, bind),
+        )
+        assertFalse(Files.exists(log.resolve("rm.args")))
+        assertFalse(Files.exists(log.resolve("exec.args")))
+    }
+
+    @Test
+    fun anExtraFileAliasMustUseTheResolvedBindForBothTheGuestLinkAndReuse() {
+        val project = directory("project")
+        val file = Files.writeString(directory("external").resolve("file.txt"), "mounted")
+        val alias = Files.createSymbolicLink(project.resolve("link.txt"), file)
+        val spec =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    persistSandboxSessions = false,
+                    extraMounts = listOf(SbxExtraMount("./link.txt", "/home/agent/example", true)),
+                )
+        val script = launcher(project)
+        Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+        val mounts = SbxCli.resolveExtraMounts(spec.extraMounts, project.toString())
+        val arg = SbxCli.extraMountCreateArgs(mounts, project.toString()).single()
+        assertEquals("$file:ro", arg)
+        assertEquals(arg, runLauncher(script, project).last())
+        val initial = inventory(spec.name, project, arg)
+        val link = runLauncher(script, project, serve = true, lsJson = initial)
+        assertEquals(
+            listOf("opencode-link", file.toString(), "/home/agent/example"),
+            link.takeLast(3),
+        )
+        val exec = temp.root.toPath().resolve("log/exec.args")
+        Files.delete(exec)
+        Files.delete(alias)
+        Files.createSymbolicLink(
+            alias,
+            Files.writeString(file.resolveSibling("other.txt"), "other"),
+        )
+        for (stale in listOf(initial, inventory(spec.name, project, "$alias:ro"))) {
+            runLauncher(script, project, lsJson = stale, expectedExit = 1)
+            assertFalse(Files.exists(exec))
+        }
+    }
+
+    @Test
+    fun aStoreRootChangedDuringInventoryCannotCreateFilesInTheProject() {
+        val project = directory("project")
+        val home = Files.createDirectories(temp.root.toPath().resolve("home/.local")).toRealPath()
+        val data = Files.createSymbolicLink(home.resolve("share"), directory("data"))
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        runLauncher(
+            launcher(project),
+            project,
+            lsJson = "[]",
+            retargetOnList = data to project,
+            expectedExit = 1,
+        )
+        assertTrue(Files.isSameFile(data, project))
+        assertFalse(Files.exists(project.resolve("opencode-web-panel")))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/create.args")))
+    }
+
+    @Test
+    fun extraMountAliasesCannotSilentlyMergeWithOtherBindsOnRecreation() {
+        val project = directory("project")
+        val shared =
+            Files.createDirectories(temp.root.toPath().resolve("home/.config/opencode"))
+                .toRealPath()
+        val docs = directory("docs")
+        Files.createSymbolicLink(project.resolve("docs"), docs)
+        Files.createSymbolicLink(project.resolve("shared"), shared)
+        val script = launcher(project)
+        val base =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    persistSandboxSessions = false,
+                    shareHostOpencodeConfig = true,
+                )
+        val mount = SbxExtraMount("./docs", "/home/agent/docs", readOnly = true)
+        for (mounts in
+            listOf(
+                listOf(
+                    mount,
+                    mount.copy(hostPath = docs.toString(), sandboxPath = "/home/agent/other"),
+                ),
+                listOf(SbxExtraMount("./shared", "./shared")),
+            )) {
+            val spec = base.copy(extraMounts = mounts)
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                SbxExposure.of(spec, project.toString(), hostConfigDir = shared)
+            }
+            Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+            runLauncher(script, project, "--recreate", expectedExit = 1, owned = true)
+            assertFalse(launcherOutput(), Files.exists(temp.root.toPath().resolve("log/rm.args")))
+        }
+        val links =
+            listOf(
+                mount,
+                mount.copy(hostPath = "$project/./docs", sandboxPath = "/home/agent/other"),
+            )
+        val spec = base.copy(extraMounts = links)
+        SbxExposure.of(spec, project.toString(), hostConfigDir = shared)
+        Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+        Files.deleteIfExists(temp.root.toPath().resolve("log/calls"))
+        assertEquals(1, runLauncher(script, project).count { it == "$docs:ro" })
+    }
+
+    @Test
     fun existingSharedSandboxUsesGlobalConfigWithoutHostCredentials() {
         val project = directory("project")
         val home = Files.createDirectories(temp.root.toPath().resolve("home")).toRealPath()
@@ -268,8 +483,7 @@ class SbxLauncherTest {
             "canonicalDirectory: ./\nshareHostOpencodeConfig: true\n",
         )
         val name = SbxCli.sandboxName(project.toString())
-        val lsJson =
-            """{"sandboxes":[{"name":"$name","workspaces":["$project","${home.resolve(".config/opencode")}:ro"]}]}"""
+        val lsJson = inventory(name, project, "${home.resolve(".config/opencode")}:ro")
         val args = runLauncher(launcher(project), project, "--web", serve = true, lsJson = lsJson)
         assertEquals(
             listOf(
@@ -327,7 +541,8 @@ class SbxLauncherTest {
                 project,
                 "--cli",
                 expectedExit = 1,
-                lsJson = """[{"name":"$name","workspaces":$paths,"extra":["$shared:ro"]}]""",
+                lsJson =
+                    """[{"name":"$name","id":"owned","agent":"opencode","workspaces":$paths,"extra":["$shared:ro"]}]""",
             )
             assertTrue(launcherOutput(), launcherOutput().contains("read-only"))
             assertTrue(launcherOutput(), launcherOutput().contains("--recreate"))
@@ -358,7 +573,7 @@ class SbxLauncherTest {
                 expectedExit = expected,
                 createExit = 0,
                 lsJson = "[]",
-                afterCreate = """[{"name":"$name","workspaces":["$project","$config"]}]""",
+                afterCreate = inventory(name, project, config),
                 acpInput = input,
                 mergeErrorStream = false,
             )
@@ -434,8 +649,7 @@ class SbxLauncherTest {
             launcher(project),
             project,
             serve = true,
-            lsJson =
-                """[{"name":"$name","workspaces":["$project","${home.resolve(".config/opencode")}:ro"]}]""",
+            lsJson = inventory(name, project, "${home.resolve(".config/opencode")}:ro"),
         )
         val forwarded = Files.readString(temp.root.toPath().resolve("log/auth-content"))
         assertEquals("", forwarded)
@@ -656,7 +870,7 @@ class SbxLauncherTest {
             mergeErrorStream = false,
             acpInput = request,
             // The persist relink is a setup exec that writes to stdout.
-            lsJson = """{"sandboxes":[{"name":"$name","workspaces":["$project","$persist"]}]}""",
+            lsJson = inventory(name, project, persist),
         )
         val log = temp.root.toPath().resolve("log")
         assertEquals("", Files.readString(log.resolve("setup-input")))
@@ -833,7 +1047,7 @@ class SbxLauncherTest {
             project,
             serve = true,
             expectedExit = 1,
-            lsJson = """{"sandboxes":[{"name":"$name","workspaces":["$project","$legacy"]}]}""",
+            lsJson = inventory(name, project, legacy.toString()),
         )
         assertTrue(launcherOutput().contains("--recreate"))
         assertTrue(Files.exists(legacy))
@@ -846,7 +1060,7 @@ class SbxLauncherTest {
                 project,
                 "--version",
                 serve = true,
-                lsJson = """{"sandboxes":[{"name":"$name","workspaces":["$project","$legacy"]}]}""",
+                lsJson = inventory(name, project, legacy.toString()),
             )
         assertEquals(
             "1.x never launched that copy",
@@ -1044,7 +1258,11 @@ class SbxLauncherTest {
             "canonicalDirectory: ./\nshareHostOpencodeConfig: true\n",
         )
         val lsJson =
-            """{"sandboxes":[{"name":"${SbxCli.sandboxName(project.toString())}","workspaces":["$project","${home.resolve(".config/opencode")}:ro"]}]}"""
+            inventory(
+                SbxCli.sandboxName(project.toString()),
+                project,
+                "${home.resolve(".config/opencode")}:ro",
+            )
         val args = runLauncher(launcher(project), project, "--cli", serve = true, lsJson = lsJson)
         assertEquals(
             listOf(
@@ -1085,12 +1303,96 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun removalRechecksTheOpenCodeVmIdAndWorkspaceBeforeTouchingTheVmOrHostFiles() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val script = launcher(project)
+        val binary = legacyOpenCodeFixture(project)
+        val name = SbxCli.sandboxName(project.toString())
+        val owned = """[{"id":"one","agent":"opencode","name":"$name","workspaces":["$project"]}]"""
+        val log = temp.root.toPath().resolve("log")
+        for (next in
+            listOf(
+                owned.replace("\"one\"", "\"two\""),
+                owned.replace("\"one\"", "null"),
+                owned.replace("\"opencode\"", "\"other\""),
+                owned.replace("$project", "/elsewhere"),
+                "[]",
+            )) {
+            for (mode in listOf("--rm", "--recreate")) {
+                Files.deleteIfExists(log.resolve("ls.args"))
+                runLauncher(
+                    script,
+                    project,
+                    mode,
+                    lsJson = owned,
+                    afterList = next,
+                    expectedExit = 1,
+                )
+                assertFalse(Files.exists(log.resolve("rm.args")))
+                assertFalse(Files.exists(log.resolve("create.args")))
+                assertEquals("guest-binary", Files.readString(binary))
+            }
+        }
+    }
+
+    @Test
+    fun foreignAgentAndIncompleteIdentityCannotBeUsedAsAnOpenCodeVm() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val script = launcher(project)
+        val name = SbxCli.sandboxName(project.toString())
+        for (fields in
+            listOf(
+                """"id":"one","agent":"other"""",
+                """"agent":"opencode"""",
+                """"id":"one"""",
+                """"id":"","agent":"opencode"""",
+            )) {
+            val inventory = """[{"name":"$name",$fields,"workspaces":["$project"]}]"""
+            for (mode in listOf("--cli", "--rm", "--recreate")) {
+                runLauncher(script, project, mode, lsJson = inventory, expectedExit = 1)
+            }
+        }
+        for (command in listOf("create", "exec", "rm")) assertFalse(
+            Files.exists(temp.root.toPath().resolve("log/$command.args")),
+        )
+    }
+
+    @Test
+    fun aReplacementVmCannotReceiveTheUserInputEvenWithoutAnySharedMounts() {
+        val project = directory("project")
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\npersistSandboxSessions: false\n",
+        )
+        val script = launcher(project)
+        val vm = inventory(SbxCli.sandboxName(project.toString()), project)
+        val log = temp.root.toPath().resolve("log")
+        for (mode in listOf("--cli", "--acp", "--web")) {
+            Files.deleteIfExists(log.resolve("ls.args"))
+            runLauncher(
+                script,
+                project,
+                mode,
+                expectedExit = 1,
+                lsJson = vm,
+                afterList = vm.replace("\"owned\"", "\"replacement\""),
+                acpInput = "request\n",
+            )
+            assertTrue(Files.exists(log.resolve("version-probes")))
+            assertFalse(Files.exists(log.resolve("exec.args")))
+            assertFalse(Files.exists(log.resolve("health-checked")))
+        }
+    }
+
+    @Test
     fun rmDoesNotDeleteWhenNameAndWorkspaceAreInDifferentEntries() {
         val project = directory("project")
         Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
         val name = SbxCli.sandboxName(project.toString())
         val lsJson =
-            """{"sandboxes":[{"name":"$name","workspaces":["/other/project"]},{"name":"other-box","workspaces":["$project"]}]}"""
+            """{"sandboxes":[{"name":"$name","id":"one","agent":"opencode","workspaces":["/other/project"]},{"name":"other-box","workspaces":["$project"]}]}"""
         runLauncher(launcher(project), project, "--rm", expectedExit = 1, lsJson = lsJson)
         assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
         assertTrue(launcherOutput().contains("no owned sandbox"))
@@ -1109,9 +1411,12 @@ class SbxLauncherTest {
                 """"workspaces":[["$project"]]""",
                 """"workspaces":["$project",null]""",
                 """"workspaces":["$project","$project:ro"]""",
+                """"workspaces":["$project","$project:rw"]""",
+                """"workspaces":["$project","$project/.:ro"]""",
+                """"workspaces":["$project","relative"]""",
                 """"workspaces":["$project"]},{"name":"$name","workspaces":["/other"]""",
             )) {
-            val inventory = """[{"name":"$name",$entry}]"""
+            val inventory = """[{"name":"$name","id":"one","agent":"opencode",$entry}]"""
             for (mode in listOf("--rm", "--recreate", "--cli")) runLauncher(
                 script,
                 project,
@@ -1133,7 +1438,7 @@ class SbxLauncherTest {
         val encoded = com.google.gson.Gson().toJson(project.toString())
         val inventory =
             """
-            [{"name":"$name", "workspaces": [
+            [{"name":"$name", "id":"one", "agent":"opencode", "workspaces": [
               "/other", $encoded
             ]}]
         """
@@ -1148,7 +1453,7 @@ class SbxLauncherTest {
         val project = directory("project")
         Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
         val name = SbxCli.sandboxName(project.toString())
-        val lsJson = """{"sandboxes":[{"name":"$name","workspaces":["/other/project"]}]}"""
+        val lsJson = inventory(name, Path.of("/other/project"))
         val binary = legacyOpenCodeFixture(project)
         runLauncher(
             launcher(project),
@@ -1198,6 +1503,40 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun recreateCleansOnlyTheLegacyBinaryAndLeavesUnrelatedOrLinkedFilesAlone() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val script = launcher(project)
+        val binary = legacyOpenCodeFixture(project)
+        fun recreate() =
+            runLauncher(
+                script,
+                project,
+                "--recreate",
+                expectedExit = 23,
+                createExit = 23,
+                lsJson = "[]",
+            )
+        val other = Files.writeString(binary.resolveSibling("keep"), "other")
+        recreate()
+        assertTrue(Files.notExists(binary))
+        assertEquals("other", Files.readString(other))
+        Files.writeString(binary, "unrelated")
+        val legacy = binary.parent.parent
+        for (component in listOf(binary.parent, legacy, legacy.parent, legacy.parent.parent)) {
+            val target = Files.move(component, project.resolveSibling("other"))
+            Files.createSymbolicLink(component, target)
+            try {
+                recreate()
+                assertEquals(component.toString(), "unrelated", Files.readString(binary))
+            } finally {
+                Files.deleteIfExists(component)
+                Files.move(target, component)
+            }
+        }
+    }
+
+    @Test
     fun recreateVerifiedMissingVmDropsLegacyOpenCodeBeforeCreate() {
         val project = directory("project")
         Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
@@ -1212,6 +1551,25 @@ class SbxLauncherTest {
         )
         assertFalse(Files.exists(binary))
         assertTrue(Files.exists(temp.root.toPath().resolve("log/create.args")))
+    }
+
+    @Test
+    fun recreateStopsIfTheNameIsTakenBeforeCreation() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val binary = legacyOpenCodeFixture(project)
+        runLauncher(
+            launcher(project),
+            project,
+            "--recreate",
+            expectedExit = 1,
+            lsJson = "[]",
+            afterList = inventory(SbxCli.sandboxName(project.toString()), project),
+        )
+        assertEquals("guest-binary", Files.readString(binary))
+        for (command in listOf("create", "exec", "rm")) assertFalse(
+            Files.exists(temp.root.toPath().resolve("log/$command.args")),
+        )
     }
 
     /** Binary that releases before Docker's OpenCode kit installed for a sandbox. */
@@ -1233,10 +1591,328 @@ class SbxLauncherTest {
         val name = SbxCli.sandboxName(project.toString())
         val persist = persistCreateArgs(project, name).single()
         val lsJson =
-            """{"sandboxes":[{"name":"$name","workspaces":["$project"]},{"name":"other-box","workspaces":["$persist"]}]}"""
+            """{"sandboxes":[{"name":"$name","id":"one","agent":"opencode","workspaces":["$project"]},{"name":"other-box","workspaces":["$persist"]}]}"""
         val args = runLauncher(launcher(project), project, "--web", serve = true, lsJson = lsJson)
         assertFalse(args.contains("opencode-link"))
         assertTrue(args.contains("serve"))
+    }
+
+    @Test
+    fun newlyCreatedVmNeedsOneVerifiedWritableStoreBeforeAnyGuestSetup() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val script = launcher(project)
+        val name = SbxCli.sandboxName(project.toString())
+        val persist = persistCreateArgs(project, name).single()
+        val alias =
+            Files.createSymbolicLink(project.resolveSibling("other-store"), Path.of(persist))
+        val log = temp.root.toPath().resolve("log")
+        for (workspaces in
+            listOf(
+                listOf(project.toString()),
+                listOf(persist),
+                listOf(project.toString(), "$persist:ro"),
+                listOf(project.toString(), persist, "$persist:ro"),
+                listOf(project.toString(), persist, "$persist/."),
+                listOf(project.toString(), persist, alias.toString()),
+                listOf(project.toString(), persist, "$persist/child"),
+                listOf(project.toString(), persist, SbxCli.persistSandboxGuestPath()),
+            )) {
+            Files.deleteIfExists(log.resolve("create.args"))
+            val paths = workspaces.joinToString(",") { "\"$it\"" }
+            val inventory =
+                """[{"id":"created","name":"$name","agent":"opencode","workspaces":[$paths]}]"""
+            runLauncher(script, project, createExit = 0, afterCreate = inventory, expectedExit = 1)
+            assertTrue(launcherOutput(), Files.exists(log.resolve("create.args")))
+            assertFalse(launcherOutput(), Files.exists(log.resolve("exec.args")))
+            assertFalse(Files.exists(log.resolve("rm.args")))
+        }
+        val created = inventory(name, project, persist)
+        Files.deleteIfExists(log.resolve("create.args"))
+        val link =
+            runLauncher(
+                script,
+                project,
+                createExit = 0,
+                afterCreate = created,
+                resultCommand = "exec",
+            )
+        assertEquals(
+            listOf("opencode-link", persist, SbxCli.persistSandboxGuestPath()),
+            link.takeLast(3),
+        )
+        assertEquals(SbxCli.extraMountLinkScript(true), link[link.indexOf("-c") + 1])
+    }
+
+    @Test
+    fun storeVerificationRejectsAReplacementBeforeRelinking() {
+        val project = directory("project")
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        val name = SbxCli.sandboxName(project.toString())
+        val persist = persistCreateArgs(project, name).single()
+        val owned = inventory(name, project, persist)
+        val log = temp.root.toPath().resolve("log")
+        for (next in
+            listOf(
+                owned.replace("owned", "other"),
+                owned.replace(persist, "$persist:ro"),
+                owned.replace(project.toString(), "/elsewhere"),
+                "[]",
+            )) {
+            Files.deleteIfExists(log.resolve("ls.args"))
+            runLauncher(
+                launcher(project),
+                project,
+                expectedExit = 1,
+                lsJson = owned,
+                afterList = next,
+            )
+            assertTrue(launcherOutput(), launcherOutput().contains("identity and mounts"))
+            assertFalse(Files.exists(log.resolve("exec.args")))
+            assertFalse(Files.exists(log.resolve("rm.args")))
+        }
+    }
+
+    @Test
+    fun failedCopyKeepsTheOriginalAndPreventsPartialDataFromBeingUsedOnRetry() {
+        val project = directory("project")
+        val store = Path.of(persistCreateArgs(project).single())
+        val data = directory("guest")
+        val original = Files.writeString(data.resolve("conversation"), "original")
+        val body = SbxCli.extraMountLinkScript(true)
+        fun attempt(mounted: Boolean): String {
+            // The Linux guest supplies mountpoint and readlink -m. Use a real directory here
+            // and simulate a copy that runs out of space after writing one file.
+            val script =
+                """
+                mountpoint() { $mounted; }
+                readlink() { (cd -P -- "${'$'}3" && pwd -P); }
+                cp() { echo partial > "${'$'}4/fragment"; return 1; }
+                """
+                    .trimIndent() + "\n" + body
+            val process =
+                ProcessBuilder("/bin/sh", "-c", script, "guest", store.toString(), data.toString())
+                    .redirectErrorStream(true)
+                    .start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            assertEquals(output, 1, process.waitFor())
+            assertFalse(Files.isSymbolicLink(data))
+            assertEquals("original", Files.readString(original))
+            return output
+        }
+        assertTrue(attempt(false).contains("writable mount"))
+        assertFalse(Files.exists(store.resolve(".ocwp-copy-pending")))
+        val failed = attempt(true)
+        assertTrue(failed, Files.exists(store.resolve("fragment")))
+        assertTrue(attempt(true).contains("earlier copy"))
+        Files.writeString(project.resolve("opencode-sbx.yaml"), "canonicalDirectory: ./\n")
+        runLauncher(launcher(project), project, "--recreate", expectedExit = 1, owned = true)
+        assertTrue(launcherOutput(), launcherOutput().contains(".ocwp-copy-pending"))
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\npersistSandboxSessions: false\n",
+        )
+        runLauncher(
+            launcher(project),
+            project,
+            "--recreate",
+            expectedExit = 1,
+            lsJson = inventory(SbxCli.sandboxName(project.toString()), project, store.toString()),
+        )
+        assertTrue(launcherOutput(), launcherOutput().contains(".ocwp-copy-pending"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+    }
+
+    @Test
+    fun reuseRequiresTheInstalledStoreEvenWhenPersistenceIsTurnedOff() {
+        val project = directory("project")
+        val name = SbxCli.sandboxName(project.toString())
+        val store = Path.of(persistCreateArgs(project, name).single())
+        val script = launcher(project)
+        val log = temp.root.toPath().resolve("log")
+        val moved = directory("other-data").resolve("sbx/$name")
+        for (enabled in listOf(false, true)) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                "canonicalDirectory: ./\npersistSandboxSessions: $enabled\n",
+            )
+            Files.createDirectories(store)
+            for (mode in listOf("--cli", "--recreate")) {
+                runLauncher(
+                    script,
+                    project,
+                    mode,
+                    expectedExit = 1,
+                    lsJson = inventory(name, project, moved.toString()),
+                )
+                assertTrue(launcherOutput(), launcherOutput().contains("storage folder"))
+            }
+            runLauncher(
+                script,
+                project,
+                expectedExit = 1,
+                lsJson = inventory(name, project, store.toString(), "$store:ro"),
+            )
+            Files.delete(store)
+            runLauncher(
+                script,
+                project,
+                expectedExit = 1,
+                lsJson = inventory(name, project, store.toString()),
+            )
+            assertFalse(Files.exists(store))
+            assertFalse(Files.exists(log.resolve("exec.args")))
+            assertFalse(Files.exists(log.resolve("version-probes")))
+            assertFalse(Files.exists(log.resolve("rm.args")))
+        }
+    }
+
+    @Test
+    fun disablingPersistenceCannotOverwriteAnInstalledGuestLink() {
+        val project = directory("project")
+        val docs = Files.createDirectory(project.resolve("docs"))
+        val name = SbxCli.sandboxName(project.toString())
+        val store = persistCreateArgs(project, name).single()
+        val inventory = inventory(name, project, docs.toString(), store)
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\npersistSandboxSessions: false\nextraMounts:\n  - host: $docs\n    sandbox: ${SbxCli.persistSandboxGuestPath()}\n",
+        )
+        for (mode in listOf("--cli", "--recreate")) {
+            runLauncher(launcher(project), project, mode, expectedExit = 1, lsJson = inventory)
+            assertTrue(
+                launcherOutput(),
+                launcherOutput().contains("overlaps the sandbox conversation storage"),
+            )
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/exec.args")))
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+        }
+    }
+
+    @Test
+    fun recreateKeepsTheOldVmWhenALocalKitIsMissing() {
+        val project = directory("project")
+        for (protect in listOf(false, true)) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                "canonicalDirectory: ./\nprotectSandboxFiles: $protect\nkits: [./missing-kit]\n",
+            )
+            runLauncher(launcher(project), project, "--recreate", expectedExit = 1, owned = true)
+            assertTrue(launcherOutput(), launcherOutput().contains("missing-kit"))
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/create.args")))
+        }
+    }
+
+    @Test
+    fun recreateRejectsInvalidOrRetargetedKitPathsBeforeRemoval() {
+        val project = directory("project")
+        val first = directory("one")
+        val second = directory("two")
+        val link = Files.createSymbolicLink(project.resolve("kit"), first)
+        val script = launcher(project)
+        val invalid = Files.writeString(project.resolve("kit.txt"), "not an archive")
+        fun check(ref: String, retarget: Pair<Path, Path>? = null) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                "canonicalDirectory: ./\nkits: ['./$ref']\n",
+            )
+            runLauncher(
+                script,
+                project,
+                "--recreate",
+                expectedExit = 1,
+                owned = true,
+                retargetOnList = retarget,
+            )
+            assertFalse(launcherOutput(), Files.exists(temp.root.toPath().resolve("log/rm.args")))
+        }
+        check(invalid.fileName.toString())
+        check("kit")
+        Files.writeString(first.resolve("spec.yml"), "kind: mixin\n")
+        Files.writeString(second.resolve("spec.yml"), "kind: mixin\n")
+        check("kit", link to second)
+        assertTrue(Files.isSameFile(link, second))
+    }
+
+    @Test
+    fun recreateRechecksTheResolvedWorkspaceAndControlFolderBeforeRemoval() {
+        val project = directory("project")
+        val other = directory("other")
+        val app = Files.createDirectory(project.resolve("app"))
+        val link = Files.createSymbolicLink(project.resolve("selected"), app)
+        val spec = project.resolve("opencode-sbx.yaml")
+        Files.writeString(spec, "canonicalDirectory: ./\nworkingDirectory: ./selected\n")
+        val script = launcher(project)
+        runLauncher(
+            script,
+            project,
+            "--recreate",
+            expectedExit = 1,
+            owned = true,
+            retargetOnList = link to other,
+        )
+        assertTrue(Files.isSameFile(link, other))
+        assertFalse(launcherOutput(), Files.exists(temp.root.toPath().resolve("log/rm.args")))
+
+        // A machine spec can select a different project after the first directory check.
+        val caller = directory("caller")
+        val config = Files.createDirectories(temp.root.toPath().resolve("config/sbx"))
+        Files.writeString(
+            config.resolve("${SbxCli.sandboxName(caller.toString())}.yaml"),
+            "canonicalDirectory: '$project'\n",
+        )
+        Files.createSymbolicLink(project.resolve(SbxCli.PROJECT_CONTROL_DIR), other)
+        val name = SbxCli.sandboxName(project.toString())
+        runLauncher(
+            launcher(directory("bin")),
+            caller,
+            "--recreate",
+            expectedExit = 1,
+            lsJson = inventory(name, project),
+        )
+        assertTrue(launcherOutput(), launcherOutput().contains("symbolic link"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+    }
+
+    @Test
+    fun recreateAcceptsReadableKitArchivesAndRemoteRefs() {
+        val project = directory("project")
+        Files.createFile(project.resolve("network kit.zip"))
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nkits: ['./network kit.zip', git+https://example.org/kits, registry.example.org/team/kit:stable]\n",
+        )
+        val args =
+            runLauncher(
+                launcher(project),
+                project,
+                "--recreate",
+                owned = true,
+                expectedExit = 1,
+                removeExit = 9,
+                resultCommand = "rm",
+            )
+        assertEquals(listOf("rm", "--force", SbxCli.sandboxName(project.toString())), args)
+    }
+
+    @Test
+    fun extraMountCannotCoverTheSessionDirectoryDuringRecreate() {
+        val project = directory("project")
+        val docs = Files.createDirectory(project.resolve("docs"))
+        val guest = SbxCli.persistSandboxGuestPath()
+        for (path in listOf(guest, "$guest/db", "$guest/../opencode", "/home/agent/.local")) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                "canonicalDirectory: ./\nextraMounts:\n  - host: $docs\n    sandbox: $path\n",
+            )
+            runLauncher(launcher(project), project, "--recreate", expectedExit = 1, owned = true)
+            assertTrue(
+                launcherOutput(),
+                launcherOutput().contains("overlaps the sandbox conversation storage"),
+            )
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+        }
     }
 
     @Test
@@ -1255,6 +1931,52 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun absolutePosixWorkspaceAndMountsKeepLiteralBackslashes() {
+        val project = directory("project\\literal")
+        val docs = directory("docs\\fixture")
+        val guest = "/home/agent/docs\\fixture"
+        val kit = directory("kit\\fixture")
+        val spec =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    useSandbox = true,
+                    kits = listOf(kit.toString()),
+                    extraMounts = listOf(SbxExtraMount(docs.toString(), guest)),
+                    persistSandboxSessions = false,
+                )
+        Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+        val script = launcher(project)
+        val args = runLauncher(script, project)
+        assertTrue(args.contains(kit.toString()))
+        assertTrue(args.contains(docs.toString()))
+        assertTrue(args.contains(project.toString()))
+        val inventory = inventory(spec.name, project, docs.toString())
+        val link =
+            runLauncher(
+                script,
+                project,
+                createExit = 0,
+                afterCreate = inventory,
+                resultCommand = "exec",
+            )
+        assertEquals(listOf("opencode-link", docs.toString(), guest), link.takeLast(3))
+        assertEquals(SbxCli.extraMountLinkScript(false), link[link.indexOf("-c") + 1])
+        val same = spec.copy(extraMounts = listOf(SbxExtraMount(docs.toString(), "$docs/./")))
+        Files.writeString(project.resolve("opencode-sbx.yaml"), same.toYaml())
+        Files.deleteIfExists(temp.root.toPath().resolve("log/create.args"))
+        val launch =
+            runLauncher(
+                script,
+                project,
+                createExit = 0,
+                afterCreate = inventory,
+                resultCommand = "exec",
+            )
+        assertFalse(launch.contains("opencode-link"))
+        assertTrue(launch.contains(project.toString()))
+    }
+
+    @Test
     fun relativeExtraMountIsCanonicalizedBeforeLink() {
         val project = directory("project")
         val docs = Files.createDirectory(project.resolve("docs"))
@@ -1268,7 +1990,17 @@ class SbxLauncherTest {
             """
                 .trimIndent() + "\n",
         )
-        val args = runLauncher(launcher(project), project, createExit = 0, resultCommand = "exec")
+        val name = SbxCli.sandboxName(project.toString())
+        val persist = persistCreateArgs(project, name).single()
+        val inventory = inventory(name, project, docs.toString(), persist)
+        val args =
+            runLauncher(
+                launcher(project),
+                project,
+                createExit = 0,
+                afterCreate = inventory,
+                resultCommand = "exec",
+            )
         assertEquals(
             listOf("exec", "-w", "/", SbxCli.sandboxName(project.toString())),
             args.take(4),
@@ -1294,6 +2026,48 @@ class SbxLauncherTest {
         assertFalse(args.contains(" ./"))
         assertTrue(args.contains("git+https://example.com/kits.git#ref=v1"))
         assertTrue(args.contains("./quoted kit"))
+    }
+
+    @Test
+    fun quotedPathsAndFlowListsGiveTheSameCreateArgumentsAsThePlugin() {
+        val project = directory("project")
+        val directory = Files.createDirectory(project.resolve("O'Brien #1"))
+        val yaml =
+            """
+            canonicalDirectory: ./ # checkout
+            memory: " 512M "
+            cpus: ' 002 '
+            hostPort: 049123
+            kits: ["./first #1",'./O''Brien #1',./team's-kit, "./a,\"b\" #2", .\kit.yaml,] # local kits
+            extraMounts: # shared data
+              - readOnly: ' True '
+                host: './O''Brien #1' # literal hash
+                sandbox: '/home/agent/docs #1'
+            protectSandboxFiles: false
+            persistSandboxSessions: false
+            """
+                .trimIndent()
+        Files.writeString(project.resolve("opencode-sbx.yaml"), yaml)
+        val spec = checkNotNull(SbxLaunchSpec.parseYaml(yaml))
+        val refs =
+            listOf("./first #1", "./O'Brien #1", "./team's-kit", "./a,\"b\" #2", "./kit.yaml")
+        assertEquals(refs, spec.kits)
+        assertEquals(
+            listOf(SbxExtraMount("./O'Brien #1", "/home/agent/docs #1", readOnly = true)),
+            spec.extraMounts,
+        )
+        val expected =
+            SbxCli.buildCreateCommand(
+                name = SbxCli.sandboxName(project.toString()),
+                workspace = project.toString(),
+                memory = "512m",
+                cpus = "2",
+                hostPort = 49123,
+                kits = refs,
+                extraWorkspaces = listOf("$directory:ro"),
+                agent = SbxCli.V1_KIT,
+            )
+        assertEquals(expected.drop(1), runLauncher(launcher(project), project))
     }
 
     @Test
@@ -1430,6 +2204,35 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun ambiguousTcpMappingNeverReceivesTheWebPassword() {
+        val project = directory("project")
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nhostPort: 49123\n",
+        )
+        for (address in listOf("127.0.0.1", "0.0.0.0")) {
+            for (protocol in listOf("\"tcp\"", "\"TCP4\"", "null")) {
+                runLauncher(
+                    launcher(project),
+                    project,
+                    "--web",
+                    serve = true,
+                    expectedExit = 1,
+                    portsJson =
+                        """[
+                        {"host_ip":"127.0.0.1","host_port":49123,"protocol":"tcp4","sandbox_port":4096},
+                        {"host_ip":"$address","host_port":49123,"protocol":$protocol,"sandbox_port":8080}
+                    ]""",
+                )
+                val log = temp.root.toPath().resolve("log")
+                for (file in listOf("port-changes", "exec.args", "curl-config")) assertFalse(
+                    Files.exists(log.resolve(file)),
+                )
+            }
+        }
+    }
+
+    @Test
     fun initDoesNotOverwriteExistingSpec() {
         val project = directory("existing spec project")
         val path = SbxLaunchSpec.projectSpecPath(project.toString())
@@ -1520,6 +2323,76 @@ class SbxLauncherTest {
     }
 
     @Test
+    fun ambiguousScalarsAndListsAreRejectedBeforeSetup() {
+        val project = directory("project")
+        val script = launcher(project)
+        for (invalid in
+            listOf(
+                "kits: [./a]\n  - ./b",
+                "kits: [./a,,./b]",
+                "kits: [./a,'./b]",
+                "kits: [./a, [./b]]",
+                "kits: ['a' 'b']",
+                "kits: [--help]",
+                "kits:\n  - '-x'",
+                "kits:\n  - './unclosed",
+                "kits:\n  - \"./one\"tail",
+                "extraMounts: []\n  - host: ./docs",
+                "extraMounts:\n  - host: \"./docs",
+                "extraMounts:\n  - host: '  '",
+                "extraMounts:\n  - host: ./docs\n    readOnly:",
+                "extraMounts:\n  - host: ./docs\n    readOnly: ''",
+                "extraMounts:\n  - host: ./docs\n    sandbox: [one, two]",
+                "workingDirectory: \"./\" # root\ruseSandbox: true",
+                "workingDirectory: ../project",
+                "name: default",
+                "name: ../bad",
+                "name: bad..name",
+                "name: bad-.name",
+                "name: ${"a".repeat(64)}",
+                "cpus: 18446744073709551618",
+                "hostPort: 18446744073709551617",
+                "memory: 511m",
+                "memory: 18446744073709551617g",
+                "openCodeVersion: 2.x\nopenCodeImage: 18446744073709551618.0.0",
+            )) {
+            val yaml = "canonicalDirectory: ./\n$invalid\n"
+            Files.writeString(project.resolve("opencode-sbx.yaml"), yaml)
+            assertTrue(yaml, SbxLaunchSpec.parseYaml(yaml) == null)
+            runLauncher(script, project, expectedExit = 1)
+            assertTrue(yaml, launcherOutput().contains("invalid spec"))
+            assertFalse(yaml, Files.exists(temp.root.toPath().resolve("log/daemon.args")))
+        }
+    }
+
+    @Test
+    fun invalidUtf8AlsoStopsTheStandaloneLauncherBeforeProvisioning() {
+        val project = directory("project")
+        val spec = project.resolve("opencode-sbx.yaml")
+        Files.write(spec, "canonicalDirectory: ./\n#".toByteArray() + 0xff.toByte())
+        val invalid = SbxLaunchSpec.inspect(project.toString()) as SbxLaunchSpecInspection.Invalid
+        assertTrue(invalid.revision == null)
+        runLauncher(launcher(project), project, expectedExit = 1)
+        assertTrue(launcherOutput(), launcherOutput().contains("UTF-8"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/daemon.args")))
+    }
+
+    @Test
+    fun parentTraversalThroughALinkCannotSelectTwoDifferentWorkingDirectories() {
+        val project = directory("project")
+        val inside = Files.createDirectories(project.resolve("app/nested"))
+        Files.createSymbolicLink(project.resolve("alias"), inside)
+        Files.writeString(
+            project.resolve("opencode-sbx.yaml"),
+            "canonicalDirectory: ./\nworkingDirectory: alias/..\n",
+        )
+        assertTrue(SbxLaunchSpec.inspect(project.toString()) is SbxLaunchSpecInspection.Invalid)
+        runLauncher(launcher(project), project, expectedExit = 1)
+        assertTrue(launcherOutput(), launcherOutput().contains("workingDirectory"))
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/daemon.args")))
+    }
+
+    @Test
     fun readOnlyMountIsPassedWithTheSbxSuffix() {
         val project = directory("project")
         val data = directory("data")
@@ -1530,6 +2403,179 @@ class SbxLauncherTest {
         val args = runLauncher(launcher(project), project)
         assertTrue(args.contains("$data:ro"))
         assertTrue(args.containsAll(listOf("--memory", "8g")))
+    }
+
+    @Test
+    fun launcherRechecksEveryExtraBindAndItsAccessBeforeSendingInput() {
+        val project = directory("project")
+        val docs = directory("docs").toString()
+        val spec = SbxLaunchSpec.defaults(project.toString()).copy(persistSandboxSessions = false)
+        val script = launcher(project)
+        val log = temp.root.toPath().resolve("log")
+        val expected = inventory(spec.name, project, "$docs:ro")
+        for (guest in listOf(docs, "/home/agent/docs")) {
+            val mount = SbxExtraMount(docs, guest, readOnly = true)
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                spec.copy(extraMounts = listOf(mount)).toYaml(),
+            )
+            for (changed in
+                listOf(
+                    inventory(spec.name, project, docs),
+                    inventory(spec.name, project),
+                    inventory(spec.name, project, "$docs:ro", docs),
+                )) {
+                Files.deleteIfExists(log.resolve("ls.args"))
+                runLauncher(
+                    script,
+                    project,
+                    "--acp",
+                    lsJson = expected,
+                    afterList = changed,
+                    acpInput = "fixture",
+                    expectedExit = 1,
+                )
+                assertTrue(launcherOutput(), launcherOutput().contains("mount"))
+                assertFalse(Files.exists(log.resolve("exec.args")))
+                assertFalse(Files.exists(log.resolve("acp-input")))
+            }
+        }
+        runLauncher(
+            script,
+            project,
+            "--acp",
+            lsJson = expected,
+            acpInput = "fixture",
+            serve = true,
+        )
+        assertEquals("fixture", Files.readString(log.resolve("acp-input")))
+    }
+
+    @Test
+    fun aSharedKitBindMustStillMatchTheRequestedReadOnlyMount() {
+        val project = directory("project")
+        val kit = Files.createDirectory(project.resolve("kit"))
+        val mount = SbxExtraMount(kit.toString(), "/home/agent/docs", readOnly = true)
+        val spec =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    persistSandboxSessions = false,
+                    kits = listOf("./kit"),
+                    extraMounts = listOf(mount),
+                )
+        Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+        val script = launcher(project)
+        val args = runLauncher(script, project)
+        assertEquals(1, args.count { it == "$kit:ro" })
+        runLauncher(
+            script,
+            project,
+            "--acp",
+            lsJson = inventory(spec.name, project, kit.toString()),
+            acpInput = "fixture",
+            expectedExit = 1,
+        )
+        assertFalse(Files.exists(temp.root.toPath().resolve("log/exec.args")))
+    }
+
+    @Test
+    fun anUnlinkedExtraBindDoesNotHideTheInstalledConversationStore() {
+        val project = directory("project")
+        val docs = directory("docs").toString()
+        val spec =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    persistSandboxSessions = false,
+                    extraMounts = listOf(SbxExtraMount(docs, docs)),
+                )
+        Files.writeString(project.resolve("opencode-sbx.yaml"), spec.toYaml())
+        val store = persistCreateArgs(project).single()
+        runLauncher(
+            launcher(project),
+            project,
+            "--acp",
+            lsJson = inventory(spec.name, project, store, docs),
+            acpInput = "fixture",
+            serve = true,
+        )
+        assertEquals("fixture", Files.readString(temp.root.toPath().resolve("log/acp-input")))
+    }
+
+    @Test
+    fun launcherRejectsAmbiguousMountsBeforeRemovingTheExistingVm() {
+        val project = directory("project")
+        val first = directory("first").toString()
+        val second = directory("second").toString()
+        val docs = SbxExtraMount(first, "/home/agent/docs", readOnly = true)
+        Files.createDirectories(project.resolve("src/main"))
+        val spec =
+            SbxLaunchSpec.defaults(project.toString())
+                .copy(
+                    persistSandboxSessions = false,
+                    workingDirectory = "./src/main",
+                )
+        val script = launcher(project)
+        for (conflict in
+            listOf(
+                SbxExtraMount(second, "/home/agent/./docs/"),
+                SbxExtraMount(second, first),
+                SbxExtraMount(first, "/home/agent/writable"),
+                SbxExtraMount(second, project.toString()),
+                SbxExtraMount(second, project.parent.toString()),
+                SbxExtraMount(second, "$project/src"),
+                SbxExtraMount(second, "/home/agent/docs/nested"),
+                SbxExtraMount(second, "/home/agent"),
+                SbxExtraMount(second, "/"),
+            )) {
+            Files.writeString(
+                project.resolve("opencode-sbx.yaml"),
+                spec.copy(extraMounts = listOf(docs, conflict)).toYaml(),
+            )
+            runLauncher(script, project, "--recreate", owned = true, expectedExit = 1)
+            assertTrue(launcherOutput(), launcherOutput().contains("mount"))
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/rm.args")))
+            assertFalse(Files.exists(temp.root.toPath().resolve("log/create.args")))
+        }
+    }
+
+    @Test
+    fun guestSetupDoesNotFollowOrOverwriteAnUnrelatedLink() {
+        val source = directory("source")
+        val other = directory("other")
+        val guest = directory("guest")
+        val link = Files.createSymbolicLink(guest.resolve("alias"), other)
+        val body = SbxCli.extraMountLinkScript(false)
+        fun run(path: Path): Int {
+            val script =
+                // Emulate the guest's GNU readlink and ln on macOS with existing test directories.
+                """
+                readlink() {
+                  if [ "${'$'}1" = -m ]; then (cd -P -- "${'$'}3" && pwd -P); else command readlink "${'$'}2"; fi
+                }
+                ln() { command ln -s "${'$'}3" "${'$'}4"; }
+                """
+                    .trimIndent() + "\n" + body
+            return ProcessBuilder(
+                    "/bin/sh",
+                    "-c",
+                    script,
+                    "guest",
+                    source.toString(),
+                    path.toString(),
+                )
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                .start()
+                .waitFor()
+        }
+        assertEquals(1, run(link.resolve("nested")))
+        assertFalse(Files.exists(other.resolve("nested")))
+        assertEquals(1, run(link))
+        assertEquals(other, link.toRealPath())
+        val requested = guest.resolve("requested")
+        assertEquals(0, run(requested))
+        assertEquals(0, run(requested))
+        assertEquals(source, requested.toRealPath())
     }
 
     @Test
@@ -1551,6 +2597,7 @@ class SbxLauncherTest {
             extraMounts:
               - host: ~/data
                 sandbox: ~/data
+                readOnly: true
               - host: ./docs
                 sandbox: ./docs
               - host: ~/data
@@ -1644,10 +2691,6 @@ class SbxLauncherTest {
             "Mount paths must be argv, not interpolated shell",
             script.contains("opencode-link"),
         )
-        assertTrue(
-            "Persist relink must require an attached workspace",
-            script.contains("workspace_has"),
-        )
         assertFalse(
             "Docker's OpenCode kit supplies the binary",
             script.contains("/home/agent/.opencode"),
@@ -1664,6 +2707,11 @@ class SbxLauncherTest {
 
     private fun launcherOutput(): String =
         Files.readString(temp.root.resolve("launcher-output.txt").toPath())
+
+    private fun inventory(name: String, project: Path, vararg mounts: String): String {
+        val paths = com.google.gson.Gson().toJson(listOf(project.toString()) + mounts)
+        return """[{"id":"owned","agent":"opencode","name":"$name","workspaces":$paths}]"""
+    }
 
     private fun createArgs(project: Path, name: String = SbxCli.sandboxName(project.toString())) =
         listOf(
@@ -1720,6 +2768,8 @@ class SbxLauncherTest {
         cliPassword: String? = null,
         lsJson: String? = null,
         afterCreate: String? = null,
+        afterList: String? = null,
+        retargetOnList: Pair<Path, Path>? = null,
         mergeErrorStream: Boolean = true,
         createExit: Int = 37,
         removeExit: Int = 0,
@@ -1740,6 +2790,10 @@ class SbxLauncherTest {
                 #!/bin/bash
                 set -euo pipefail
                 printf '%s\n' "${'$'}1" >> "${'$'}OCWP_TEST_LOG/calls"
+                if [[ "${'$'}1" == ls && -n "${'$'}OCWP_TEST_AFTER_LIST" && -e "${'$'}OCWP_TEST_LOG/ls.args" ]]; then
+                  printf '%s\n' "${'$'}OCWP_TEST_AFTER_LIST"
+                  exit 0
+                fi
                 if [[ "${'$'}1" == exec && "${'$'}2" == -w && "${'$'}3" == / && "${'$'}5" == opencode && "${'$'}6" == --version && ${'$'}# -eq 6 ]]; then
                   echo probe >> "${'$'}OCWP_TEST_LOG/version-probes"
                   printf '%s\n' "${'$'}OCWP_TEST_GUEST_VERSION"
@@ -1760,12 +2814,15 @@ class SbxLauncherTest {
                     fi
                     exit 0 ;;
                   ls)
+                    if [[ -L "${'$'}OCWP_TEST_LINK" ]]; then
+                      ln -sfn "${'$'}OCWP_TEST_TARGET" "${'$'}OCWP_TEST_LINK"
+                    fi
                     if [[ -n "${'$'}OCWP_TEST_AFTER_CREATE" && -e "${'$'}OCWP_TEST_LOG/create.args" ]]; then
                       printf '%s\n' "${'$'}OCWP_TEST_AFTER_CREATE"
                     elif [[ -n "${'$'}OCWP_TEST_LS" ]]; then
                       printf '%s\n' "${'$'}OCWP_TEST_LS"
                     elif [[ "${'$'}OCWP_TEST_SERVE" == true ]]; then
-                      printf '{"sandboxes":[{"name":"%s","workspaces":["%s"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE"
+                      printf '{"sandboxes":[{"id":"owned","agent":"opencode","name":"%s","workspaces":["%s"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE"
                     else
                       printf '{"sandboxes":[]}\n'
                     fi ;;
@@ -1878,10 +2935,13 @@ class SbxLauncherTest {
                                 "OCWP_TEST_MISLEADING_HEALTH" to misleadingHealth.toString(),
                                 "OCWP_TEST_PORTS" to portsJson,
                                 "OCWP_TEST_AFTER_CREATE" to afterCreate.orEmpty(),
+                                "OCWP_TEST_AFTER_LIST" to afterList.orEmpty(),
+                                "OCWP_TEST_LINK" to retargetOnList?.first?.toString().orEmpty(),
+                                "OCWP_TEST_TARGET" to retargetOnList?.second?.toString().orEmpty(),
                                 "OCWP_TEST_LS" to
                                     (lsJson
                                         ?: if (owned) {
-                                            """{"sandboxes":[{"name":"${SbxCli.sandboxName(cwd.toString())}","workspaces":["$cwd"]}]}"""
+                                            inventory(SbxCli.sandboxName(cwd.toString()), cwd)
                                         } else {
                                             ""
                                         }),

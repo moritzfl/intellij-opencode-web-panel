@@ -2207,20 +2207,6 @@ internal object OpenCodeServerProtocol {
             intervalMillis,
         )
 
-    fun isSuspendSeveredLastMessage(
-        messageJson: String,
-        createdBeforeMillis: Long,
-        completedAfterMillis: Long,
-    ): Boolean =
-        OpenCodeRecoveryClassifier.isSuspendSeveredLastMessage(
-            messageJson,
-            createdBeforeMillis,
-            completedAfterMillis,
-        )
-
-    fun isUnsettledTurnFromBefore(messageJson: String, createdBeforeMillis: Long): Boolean =
-        OpenCodeRecoveryClassifier.isUnsettledTurnFromBefore(messageJson, createdBeforeMillis)
-
     // ─── Session lookup for notifications ───────────────────────────────────────
 
     /**
@@ -2511,9 +2497,8 @@ internal object OpenCodeServerProtocol {
      * Fetches recent sessions for a project directory from the v2 API (`GET
      * /api/session?directory=...&order=desc&limit=N`). Returns session IDs with their
      * `time.updated` timestamp and parent ID, filtered to those updated within [maxAgeMillis] of
-     * [nowMillis]. Note (verified against opencode 1.17.13): the listing is ordered by creation,
-     * not by `time.updated`, and includes subagent child sessions — callers that want "most recent
-     * activity" must select by [OpenCodeSessionSummary.updatedMillis] themselves.
+     * [nowMillis]. The listing can include child sessions and does not guarantee update order; use
+     * [OpenCodeSessionSummary.updatedMillis] for recency.
      */
     fun fetchRecentSessionsResult(
         serverUrl: String,
@@ -2551,19 +2536,13 @@ internal object OpenCodeServerProtocol {
         OpenCodeSessionApi.parseSessionDirectory(json)
 
     /**
-     * Fetches the most recent message of a session and returns it in the classifier shape used by
-     * [isInterruptedLastMessage] / [isSuspendSeveredLastMessage] / [isUnsettledTurnFromBefore], or
-     * null when the session has no messages. Transport and malformed-body failures stay distinct so
-     * a recovery pass can retry them.
+     * Fetches the most recent message, or null when the session has no messages. Transport and
+     * malformed-body failures stay distinct so a recovery pass can retry them.
      *
-     * The embedded web app writes sessions through the **v1** API (`POST /session` +
-     * `/session/{id}/prompt_async`), so its turns live in `GET
-     * /session/{id}/message?directory=…&limit=1` (bare array of `{info, parts}`). The v2 store at
-     * `GET /api/session/{id}/message` stays empty for those sessions. This helper reads v1 first
-     * and falls back to v2 only when the v1 list is empty or missing, so both SPA sessions and any
-     * remaining v2-native ones recover.
+     * On 1.x the web app uses `/session`. The embedded `/api/session` store can have an independent
+     * history for the same ID. Never recover one history from the other.
      */
-    fun fetchLastMessageJsonResult(
+    fun fetchLastMessageResult(
         serverUrl: String,
         basicAuthHeader: String,
         directory: String,
@@ -2571,54 +2550,11 @@ internal object OpenCodeServerProtocol {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<String?> =
-        OpenCodeSessionApi.fetchLastMessageJsonResult(
+    ): OpenCodeProtocolResult<OpenCodeRecoveryMessage?> =
+        OpenCodeSessionApi.fetchLastMessageResult(
             serverUrl,
             basicAuthHeader,
             directory,
-            sessionID,
-            connectTimeoutMillis,
-            readTimeoutMillis,
-            wireProtocol,
-        )
-
-    /**
-     * Pulls the most-recent message object out of either list shape the two message stores return:
-     * v1 bare array (newest first with `limit=1`) or v2 `{"data":[…],"cursor":…}`.
-     */
-    @TestOnly
-    fun extractLastMessageRaw(body: String): String? =
-        OpenCodeSessionApi.extractLastMessageRaw(body)
-
-    /** @deprecated Prefer [extractLastMessageRaw]; kept for existing call sites. */
-    @TestOnly fun extractFirstDataObject(body: String): String? = extractLastMessageRaw(body)
-
-    @TestOnly
-    fun normalizeLastMessageForClassification(messageJson: String): String? =
-        OpenCodeRecoveryClassifier.normalizeLastMessageForClassification(messageJson)
-
-    fun isInterruptedLastMessage(
-        messageJson: String,
-        createdBeforeMillis: Long = Long.MAX_VALUE,
-    ): Boolean =
-        OpenCodeRecoveryClassifier.isInterruptedLastMessage(messageJson, createdBeforeMillis)
-
-    /**
-     * Sends a continuation prompt to a session via the v2 API (`POST
-     * /api/session/{sessionID}/prompt`). CLI 2.x uses a flat text body; 1.18 uses the prompt
-     * wrapper.
-     */
-    fun sendContinuePromptResult(
-        serverUrl: String,
-        basicAuthHeader: String,
-        sessionID: String,
-        connectTimeoutMillis: Int = 5000,
-        readTimeoutMillis: Int = 5000,
-        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<Unit> =
-        OpenCodeSessionApi.sendContinuePromptResult(
-            serverUrl,
-            basicAuthHeader,
             sessionID,
             connectTimeoutMillis,
             readTimeoutMillis,

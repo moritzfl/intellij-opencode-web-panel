@@ -83,11 +83,11 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionAccess
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionPromptResult
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
+import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResume
 import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResumeListener
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxConflictResolution
 import de.moritzf.opencodewebpanel.server.SbxFailureKind
-import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.isSuccessfulOpenCodeDocumentLoad
@@ -224,7 +224,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             { pageLifecycle.browserRevision },
             { project.isDisposed || isContentDisposed() },
             ::loadDisplayedSession,
-            { if (serverManager.ownsProcess) serverManager.getBrowserAuth()?.url else null },
+            { if (serverManager.ownsProcess) serverManager.getBrowserAuth() else null },
         )
     private val ideNavigation =
         OpenCodeIdeNavigation(
@@ -268,7 +268,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             ::recoverFromRendererCrash,
         )
     private val interruptedSessionRecovery =
-        OpenCodeInterruptedSessionRecovery(project, serverManager, ::openCodeServerDirectory)
+        OpenCodeInterruptedSessionRecovery(
+            project,
+            serverManager,
+            ::openCodeServerDirectory,
+            ::isContentDisposed,
+        )
     private val permissionAutoResponder =
         OpenCodePermissionAutoResponder(
             ::openCodeServerDirectory,
@@ -331,10 +336,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         OpenCodeDisplayedSession(
             warningEnabled = { OpenCodeSettingsState.getInstance().warnForeignSession },
             connection = serverManager::getConnection,
-            // Compare the current link target, not a cached realpath from the initial launch.
-            workspaceDirectory = {
-                SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory())
-            },
+            // Host sessions compare the current link target. Sandbox sessions use the serve's
+            // binds.
+            workspaceDirectory = ::sandboxWorkspaceDirectory,
             loadSession = ::loadDisplayedSession,
             sessionAccess = { connection, info ->
                 resolveOpenCodePromptTarget(
@@ -345,9 +349,6 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     )
                     ?.accessTo(info) ?: OpenCodeSessionAccess.NONE
             },
-            sandboxMounts =
-                if (OpenCodeServerBackend.isNative(serverManager.backendId)) null
-                else ::sandboxSessionMounts,
             executeAsync = { task ->
                 ApplicationManager.getApplication().executeOnPooledThread(task)
             },
@@ -904,16 +905,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             .connect(this)
             .subscribe(
                 OpenCodeSuspendResumeListener.TOPIC,
-                object : OpenCodeSuspendResumeListener {
-                    override fun resumedFromSuspend(lastAliveMillis: Long, resumedAtMillis: Long) {
-                        interruptedSessionRecovery.onResumedFromSuspend(
-                            lastAliveMillis,
-                            resumedAtMillis,
-                        )
-                        // The page's stream cannot have survived the suspend; cut it now so the SPA
-                        // reconnects at once rather than after the watchdog's silence budget.
-                        forceEventStreamReconnect()
-                    }
+                OpenCodeSuspendResumeListener { wake ->
+                    if (!wake.matches(serverManager.backendId, serverManager.getConnection()))
+                        return@OpenCodeSuspendResumeListener
+                    interruptedSessionRecovery.onResumedFromSuspend(wake)
+                    forceEventStreamReconnect(wake)
                 },
             )
         ApplicationManager.getApplication()
@@ -1725,6 +1721,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                         if (OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
                             OpenCodeProjectRuntime.getInstance(project).commands.warm()
                         recheckDisplayedSession(invalidateNavigation = false)
+                        interruptedSessionRecovery.checkAndContinue()
                     }
                     scheduleFlushPendingChatInput(0)
                 }
@@ -2205,7 +2202,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 serverUrl,
                 sessionId,
                 connection.version,
-                openCodeServerDirectory(),
+                openCodeServerDirectory(connection),
             )
         loadedServerRootUrl = url
         loadedServerGeneration = connection.generation
@@ -2611,8 +2608,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
     }
 
-    private fun openCodeProjectDirectory(): String? {
-        val raw = SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory()) ?: return null
+    private fun openCodeProjectDirectory(
+        connection: OpenCodeServerConnection? = serverManager.getConnection(),
+    ): String? {
+        if (!OpenCodeServerBackend.isNative(serverManager.backendId))
+            return connection?.ownedHostDirectory
+                ?: serverManager.getBrowserAuth()?.sandboxPaths?.hostDirectory
+        val raw = sandboxWorkspaceDirectory() ?: return null
         return OpenCodeServerProtocol.canonicalOpenCodeDirectory(raw) ?: raw
     }
 
@@ -2621,18 +2623,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             .effectiveProjectDirectory(project.basePath)
     }
 
-    private fun sandboxSessionMounts() =
-        OpenCodeHostPaths.guestToHostPrefixes(
-            serverManager.backendId,
-            sandboxWorkspaceDirectory(),
-            includeIdentity = true,
-        )
-
-    private fun openCodeServerDirectory(): String? {
+    private fun openCodeServerDirectory(
+        connection: OpenCodeServerConnection? = serverManager.getConnection(),
+    ): String? {
         return OpenCodeHostPaths.serverDirectory(
             serverManager.backendId,
-            openCodeProjectDirectory(),
-            serverManager.getConnection()?.locationDirectory,
+            openCodeProjectDirectory(connection),
+            connection?.locationDirectory,
         )
     }
 
@@ -2783,11 +2780,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         reloadForEarlyFeatureToggle(injections.pathHoverPreviewFeature)
     }
 
-    private fun forceEventStreamReconnect() {
-        if (!injections.eventStreamWatchdogFeature.enabledInSettings()) return
-        val serverUrl = serverManager.getBrowserUrl() ?: return
+    private fun forceEventStreamReconnect(wake: OpenCodeSuspendResume) {
         ApplicationManager.getApplication().invokeLater {
             if (isContentDisposed()) return@invokeLater
+            if (!injections.eventStreamWatchdogFeature.enabledInSettings()) return@invokeLater
+            val connection = serverManager.getConnection() ?: return@invokeLater
+            if (!wake.matches(serverManager.backendId, connection)) return@invokeLater
+            val serverUrl = connection.browserUrl
             if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, browser.cefBrowser.url))
                 return@invokeLater
             browser.cefBrowser.executeJavaScript(

@@ -45,6 +45,16 @@ internal data class OpenCodeCommandSources(
         val shadowed: List<Path>,
     )
 
+    // Docker can bind a resolved source at the configured XDG path. Never infer the
+    // source of an existing bind by following today's host symlink alone.
+    private val verifiedConfig = globalConfig?.takeIf { (path, real) ->
+        sandboxWorkspace == null ||
+            (connection.sandboxSharedConfig == path.toString() &&
+                connection.sandboxMounts?.singleOrNull { it.first == serverPath(path) }?.second ==
+                    SbxCli.posixPath(real.toString()) &&
+                Files.isDirectory(real))
+    }
+
     val key =
         Key(
             backendId,
@@ -53,7 +63,7 @@ internal data class OpenCodeCommandSources(
             connection.locationDirectory,
             connection.projectID,
             sandboxWorkspace,
-            globalConfig,
+            verifiedConfig,
             shadowed,
         )
 
@@ -72,17 +82,15 @@ internal data class OpenCodeCommandSources(
                 val config = parent.resolve(".opencode")
                 put(serverPath(config), Root(config, false, true))
             }
-            globalConfig?.let { (configured, real) ->
-                // A host alias does not prove which directory was mounted in the guest.
-                if (sandboxWorkspace != null && configured != real) return@let
+            verifiedConfig?.let { (configured, real) ->
                 val global = Root(real, true, true)
                 put(serverPath(configured), global)
-                put(serverPath(real), global)
+                if (sandboxWorkspace == null) put(serverPath(real), global)
                 val id = connection.projectID
                 if (id != null && id != "global" && PROJECT_ID.matches(id)) {
                     val overlay = Root(real.resolve("project/$id"), false, true)
                     put(serverPath(configured.resolve("project/$id")), overlay)
-                    put(serverPath(overlay.path), overlay)
+                    if (sandboxWorkspace == null) put(serverPath(overlay.path), overlay)
                 }
             }
         }

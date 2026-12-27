@@ -8,20 +8,21 @@ import com.intellij.openapi.diagnostic.thisLogger
 internal class SbxServePorts(
     private val runner: SbxCommandRunner,
     private val sbx: String,
-    private val name: String,
-    private val sandboxId: String,
+    private val record: SbxSandboxRecord,
 ) {
+    private val name = record.name
+
     private fun run(command: List<String>) = runner.run(command, emptyMap(), 15_000L)
 
     /** Null while the VM is stopped. Publishing a port would start it. */
-    fun read(): List<SbxPortMapping>? {
+    fun read(verify: (SbxSandboxListEntry) -> Unit = {}): List<SbxPortMapping>? {
         val ports = run(SbxCli.buildPortsCommand(sbx, name))
         val inventory = run(SbxCli.buildLsCommand(sbx))
         val owned =
             inventory
                 .takeIf { it.exitCode == 0 }
                 ?.let { SbxCli.parseLsJsonOrNull(it.stdout, requireUniqueIdentities = true) }
-                ?.singleOrNull { it.id == sandboxId && it.name == name }
+                ?.singleOrNull(record::canAddress)
                 ?: throw SbxCommandFailure(
                     "Verify sandbox ports",
                     -1,
@@ -29,6 +30,7 @@ internal class SbxServePorts(
                     fromSbx = false,
                 )
         if (owned.status != "running") return null
+        verify(owned)
         if (!owned.portsComplete || ports.exitCode != 0) unverifiedPorts()
         val listed = SbxCli.parseCompletePorts(ports.stdout) ?: unverifiedPorts()
         val inventoryBindings = verifiedBindings(owned.ports)

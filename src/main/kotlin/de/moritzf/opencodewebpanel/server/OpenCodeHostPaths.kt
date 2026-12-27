@@ -15,12 +15,16 @@ internal object OpenCodeHostPaths {
 
     /** A cached spec can outlive a symlink. Pin serve and its consumers to a visible directory. */
     fun workingDirectory(root: Path, spec: SbxLaunchSpec?, shadowed: List<Path>): Path? {
-        val selected = spec?.let { Path.of(it.hostWorkingDirectory()) } ?: root
+        val requested = spec?.workingDirectoryPath() ?: root
+        val selected = requested.normalize()
         val real = selected.toRealPath()
         return real.takeIf {
             selected.startsWith(root) &&
                 it.startsWith(root) &&
                 Files.isDirectory(it) &&
+                // A symlink followed by ".." can select a different project in a shell.
+                (requested.none { part -> part.toString() == ".." } ||
+                    requested.toRealPath() == it) &&
                 shadowed.none { hidden -> selected.startsWith(hidden) || it.startsWith(hidden) }
         }
     }
@@ -103,23 +107,6 @@ internal object OpenCodeHostPaths {
         return locationDirectory?.takeIf { sameServerDirectory(backendId, mapped, it) } ?: mapped
     }
 
-    fun guestToHostPrefixes(
-        backendId: String,
-        mountedWorkspace: String?,
-        includeIdentity: Boolean = false,
-    ): List<Pair<String, String>> {
-        val dir = mountedWorkspace?.takeIf { it.isNotBlank() } ?: return emptyList()
-        if (OpenCodeServerBackend.isNative(backendId)) return emptyList()
-        val spec = (SbxLaunchSpec.inspect(dir) as? SbxLaunchSpecInspection.Valid)?.spec
-        val root = spec?.canonicalDirectory ?: dir
-        val extra = spec?.let { SbxCli.resolveExtraMounts(it.extraMounts, root) }.orEmpty()
-        val persist =
-            spec
-                ?.takeIf { it.persistSandboxSessions }
-                ?.let { SbxCli.sandboxPersistDataHome(it.name) }
-        return SbxCli.guestToHostPathMappings(root, extra, persist, includeIdentity)
-    }
-
     /** Match a complete guest path segment. A more specific mount hides its parent's contents. */
     fun translateGuestPath(
         path: String,
@@ -185,9 +172,12 @@ internal object OpenCodeHostPaths {
                 }
                     .getOrNull() ?: continue
             add(path)
-            // A symlink at the mount point hides only the link, never its target.
+            // A symlink in the guest spelling can resolve to this very bind on the host.
             if (!Files.isSymbolicLink(path)) {
-                runCatching { path.toRealPath() }.getOrNull()?.takeIf { it != path }?.let(::add)
+                runCatching { path.toRealPath() }
+                    .getOrNull()
+                    ?.takeIf { it != path && it != Path.of(host).normalize() }
+                    ?.let(::add)
             }
         }
     }

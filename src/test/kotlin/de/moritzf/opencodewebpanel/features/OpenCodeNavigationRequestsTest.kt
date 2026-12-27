@@ -1,16 +1,25 @@
 package de.moritzf.opencodewebpanel.features
 
+import de.moritzf.opencodewebpanel.server.OpenCodeBrowserAuth
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxExtraMount
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxMountedPaths
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OpenCodeNavigationRequestsTest {
+    @get:Rule val temp = TemporaryFolder()
     private val service =
         OpenCodeServerConnection(
             "http://127.0.0.1:4096",
@@ -27,7 +36,7 @@ class OpenCodeNavigationRequestsTest {
     private var url = "${service.browserUrl}/?session=ses_first"
     private var revision = 1L
     private var disposed = false
-    private var parked: String? = null
+    private var parked: OpenCodeBrowserAuth? = null
     private var session: OpenCodeSessionInfo? =
         OpenCodeSessionInfo("", null, "ses_first", "/actual workspace ")
     private var lookups = 0
@@ -166,13 +175,45 @@ class OpenCodeNavigationRequestsTest {
         url = "${service.browserUrl}/L3RtcA/session/ses_first"
         connection = service.copy(wireProtocol = OpenCodeWireProtocol.UNKNOWN)
         assertNull(requests.begin())
-        parked = service.browserUrl
+        parked = OpenCodeBrowserAuth(service.browserUrl, service.password)
         connection = null
         url = "${service.browserUrl}/?session=ses_first&directory=/retained"
         assertNull(requests.begin())
         url = "${service.browserUrl}/?directory=/retained"
         assertEquals(listOf("/retained", "/project"), requests.begin()!!.resolveBases("/project"))
         assertEquals(0, lookups)
+    }
+
+    @Test
+    fun sandboxDraftKeepsItsOwnDirectoryAndAliasesWhileParked() {
+        val repo = temp.newFolder("repo").canonicalPath
+        val directory = SbxCli.guestBindPath(temp.newFolder("repo", "app").canonicalPath)
+        val alias = "/home/agent/docs" to "/shared"
+        val paths =
+            SbxMountedPaths(
+                SbxLaunchSpec.defaults(repo).copy(workingDirectory = "./app"),
+                SbxSandboxRecord("vm", "fixture", "opencode", repo),
+                listOf(SbxExtraMount(alias.second, alias.first)),
+                null,
+                null,
+            )
+        url = service.browserUrl
+        connection =
+            service.copy(ownedHostDirectory = paths.hostDirectory, sandboxMounts = paths.mounts)
+        val live = checkNotNull(requests.begin())
+        assertEquals(listOf(directory), live.resolveBases("/next"))
+        assertTrue(alias in live.guestToHostPrefixes)
+        assertFalse(live.guestToHostPrefixes.any { it.first == it.second })
+        connection =
+            service.copy(ownedHostDirectory = paths.hostDirectory, sandboxMounts = emptyList())
+        assertFalse(live.isCurrent())
+        connection = null
+        parked = OpenCodeBrowserAuth(url, service.password, "vm", paths)
+        val draft = checkNotNull(requests.begin())
+        assertEquals(listOf(directory), draft.resolveBases("/next"))
+        assertEquals(live.guestToHostPrefixes, draft.guestToHostPrefixes)
+        parked = OpenCodeBrowserAuth(url, service.password, "replacement", paths)
+        assertFalse(draft.isCurrent())
     }
 
     @Test
@@ -204,7 +245,7 @@ class OpenCodeNavigationRequestsTest {
         connection = null
         assertFalse(paired.isCurrent())
         assertNull(requests.begin())
-        parked = service.url
+        parked = OpenCodeBrowserAuth(service.url, service.password)
         assertNull(requests.begin())
         url = service.url
         val retained = checkNotNull(requests.begin())

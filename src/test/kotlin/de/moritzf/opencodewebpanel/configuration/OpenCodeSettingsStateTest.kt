@@ -326,6 +326,24 @@ class OpenCodeSettingsStateTest {
     }
 
     @Test
+    fun anAbsolutePosixProjectDirectoryKeepsLiteralBackslashes() {
+        assertEquals(
+            "/project/a\\b",
+            OpenCodeProjectSettingsState.sanitizeProjectDirectory("/project/a\\b"),
+        )
+    }
+
+    @Test
+    fun automaticContinuationRequiresExplicitConsent() {
+        val settings = OpenCodeSettingsState()
+        assertEquals(false, settings.autoContinueInterruptedSessions)
+        settings.loadState(OpenCodeSettingsState().apply { autoContinueInterruptedSessions = true })
+        assertEquals(true, settings.autoContinueInterruptedSessions)
+        settings.loadState(OpenCodeSettingsState())
+        assertEquals(false, settings.autoContinueInterruptedSessions)
+    }
+
+    @Test
     fun systemNotificationsAreEnabledByDefault() {
         assertEquals(true, OpenCodeSettingsState().enableSystemNotifications)
     }

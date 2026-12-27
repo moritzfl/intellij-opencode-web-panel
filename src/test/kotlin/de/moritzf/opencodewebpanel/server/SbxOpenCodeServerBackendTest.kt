@@ -79,6 +79,7 @@ class SbxOpenCodeServerBackendTest {
     private val missNextHealthCheck = AtomicBoolean()
     private var createWorkingDirectory: Path? = null
     private var trusted = true
+    private var onTrustCheck: () -> Unit = {}
     private var mcp =
         IntellijMcpServerStartupStatus.running(streamUrl = "http://127.0.0.1:64342/stream")
     private var behavior: (List<String>) -> SbxCommandResult = { command ->
@@ -153,7 +154,10 @@ class SbxOpenCodeServerBackendTest {
                 },
                 { store },
                 executor,
-                trustCheck = { _, _ -> trusted },
+                trustCheck = { _, _ ->
+                    onTrustCheck()
+                    trusted
+                },
                 projectDirectory = { selectedDirectory },
                 serverLogBuffer = OpenCodeServerLogBuffer(temp.root.toPath().resolve("logs")),
                 startProcess = { builder ->
@@ -365,7 +369,7 @@ class SbxOpenCodeServerBackendTest {
         drain()
         assertNull(backend.getConnection())
         assertFalse(process.isAlive)
-        assertEquals(listOf("ls", "exec", "stop"), calls.toList())
+        assertEquals(listOf("ls", "exec", "ls", "stop"), calls.toList())
     }
 
     @Test
@@ -417,7 +421,7 @@ class SbxOpenCodeServerBackendTest {
         backend.stopServer()
         drain()
         assertFalse(process.isAlive)
-        assertEquals(listOf("ls", "exec", "stop"), calls.takeLast(3))
+        assertEquals(listOf("ls", "exec", "ls", "stop"), calls.takeLast(4))
     }
 
     @Test
@@ -989,7 +993,13 @@ class SbxOpenCodeServerBackendTest {
         var createArgs: List<String>? = null
         behavior = { command ->
             when (command[1]) {
-                "ls" -> if (created) listed("running") else SbxCommandResult(0, "[]")
+                "ls" ->
+                    if (created)
+                        listed(
+                            workspaces =
+                                listOf(directory, SbxCli.sandboxPersistDataHome(record.name)),
+                        )
+                    else SbxCommandResult(0, "[]")
                 "create" -> {
                     created = true
                     createArgs = command
@@ -1004,7 +1014,7 @@ class SbxOpenCodeServerBackendTest {
         val pinned = "docker.io/sbx/opencode:2.2.7"
         assertEquals(
             listOf(pinned, directory),
-            createArgs!!.drop(createArgs!!.indexOf(pinned)).take(2),
+            createArgs!!.drop(createArgs.indexOf(pinned)).take(2),
         )
         assertEquals(pinned, store.recordFor(directory)!!.openCodeImage)
         assertTrue(backend.consumeCreateStaleWarning().isEmpty())
@@ -1203,7 +1213,7 @@ class SbxOpenCodeServerBackendTest {
                         listed(workspaces = listOf(directory, hostConfig.toString()))
                     else SbxCommandResult(0, "[]")
                 "create" -> {
-                    assertTrue(command.contains(SbxCli.readOnlyWorkspaceArg(hostConfig.toString())))
+                    assertTrue(command.contains("${SbxCli.posixPath(hostConfig.toString())}:ro"))
                     SbxCommandResult(0, "")
                 }
                 else -> SbxCommandResult(0, "")
@@ -1264,7 +1274,14 @@ class SbxOpenCodeServerBackendTest {
         )
         behavior = { command ->
             when (command[1]) {
-                "ls" -> listed(workspaces = listOf(directory, "$hostConfig:ro"))
+                "ls" ->
+                    listed(
+                        workspaces =
+                            listOf(
+                                directory,
+                                "$initial:${SbxCli.guestBindPath(hostConfig.toString())}:ro",
+                            ),
+                    )
                 "exec" -> {
                     Files.delete(hostConfig)
                     Files.createSymbolicLink(hostConfig, changed)
@@ -1606,6 +1623,51 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun anExistingVmWithoutSharedMountsIsVerifiedBeforeGuestCleanup() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        saveSandboxSpec()
+        var first = true
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> if (first) listed().also { first = false } else listed(id = "replacement")
+                "exec" -> SbxCommandResult(23, "unexpected cleanup")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertFalse("exec" in calls)
+        assertTrue(forwardedConfig.isEmpty())
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage().orEmpty().contains("changed"))
+    }
+
+    @Test
+    fun replacingAnUnsharedVmDuringGuestCleanupCannotReceiveTheServePassword() {
+        startSandboxFixture(afterKill = { behavior = { listed(id = "replacement") } }) { true }
+        assertTrue(forwardedConfig.isEmpty())
+        assertNull(backend.getConnection())
+        assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+    }
+
+    @Test
+    fun stopCannotFollowAReplacementAfterStoppingTheGuestProcess() {
+        val process = startSandboxFixture { true }
+        assertNotNull(backend.getConnection())
+        calls.clear()
+        behavior = { command ->
+            if (command[1] == "ls") {
+                if ("exec" in calls) listed(id = "replacement") else listed()
+            } else SbxCommandResult(0, "")
+        }
+        backend.stopServer()
+        drain()
+        assertTrue("exec" in calls)
+        assertFalse("stop" in calls)
+        assertFalse(process.isAlive)
+    }
+
+    @Test
     fun cancelledLaunchRollsBackMcpBeforeReturningTheFailure() {
         val policy = McpPolicy(record.name)
         startSandboxFixture(policy = policy, ports = { _, _ -> throw ProcessCanceledException() }) {
@@ -1678,7 +1740,13 @@ class SbxOpenCodeServerBackendTest {
         var created = false
         behavior = { command ->
             when (command[1]) {
-                "ls" -> if (created) listed() else SbxCommandResult(0, "[]")
+                "ls" ->
+                    if (created)
+                        listed(
+                            workspaces =
+                                listOf(directory, SbxCli.sandboxPersistDataHome(record.name)),
+                        )
+                    else SbxCommandResult(0, "[]")
                 "create" -> {
                     created = true
                     mcp =
@@ -1897,6 +1965,7 @@ class SbxOpenCodeServerBackendTest {
             record.copy(kits = SbxCli.normalizeLineList(spec.kits.joinToString("\n"))),
         )
         val persist = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(persist))
         val protect = "$directory/opencode-sbx"
         behavior = { command ->
             when (command[1]) {
@@ -1911,6 +1980,146 @@ class SbxOpenCodeServerBackendTest {
         assertFalse(calls.contains("rm"))
         assertNull(backend.foreignSandbox())
         assertEquals(SbxFailureKind.COMMAND_FAILED, backend.lastFailure())
+    }
+
+    @Test
+    fun namedSandboxUsesTheReviewedNameBeforeAndAfterReset() {
+        store.remove(directory)
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val spec = checkNotNull(SbxLaunchSpec.load(directory)).copy(name = "legacy-${record.name}")
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        acknowledge(spec)
+        val path = SbxCli.sandboxPersistDataHome(spec.name)
+        assertEquals(spec.name, backend.diagnostics().name)
+        assertEquals(path, backend.diagnostics().persistPath)
+        var id: String? = null
+        behavior = { command ->
+            when (command[1]) {
+                "ls" ->
+                    id?.let {
+                        listed(id = it, name = spec.name, workspaces = listOf(directory, path))
+                    } ?: SbxCommandResult(0, "[]")
+                "create" -> {
+                    assertEquals(spec.name, command[command.indexOf("--name") + 1])
+                    assertTrue(command.toString(), path in command)
+                    id = "created-${calls.size}"
+                    SbxCommandResult(0, "")
+                }
+                "rm" -> {
+                    assertEquals(spec.name, command.last())
+                    id = null
+                    SbxCommandResult(0, "")
+                }
+                "exec" -> SbxCommandResult(1, "stop after provisioning")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        val first = target()
+        assertEquals(spec.name, first.record.name)
+        resetSandbox(first)
+        drain()
+        assertNotEquals(first.record.sandboxId, target().record.sandboxId)
+        assertEquals(spec.name, target().record.name)
+        assertEquals(2, calls.count { it == "create" })
+    }
+
+    @Test
+    fun resetChecksForAnOccupiedReplacementNameBeforeDeletingTheOwnedVm() {
+        val desired = SbxCli.sandboxName(directory)
+        record = record.copy(name = "previous-name")
+        store.save(directory, record)
+        val owned = listed().stdout.substringAfter('[').substringBeforeLast(']')
+        val other =
+            listed(name = desired, id = "foreign", workspaces = listOf("/other"))
+                .stdout
+                .substringAfter('[')
+                .substringBeforeLast(']')
+        behavior = { command ->
+            if (command[1] == "ls") SbxCommandResult(0, "[$owned,$other]")
+            else SbxCommandResult(1, "unexpected")
+        }
+        resetSandbox()
+        drain()
+        assertFalse("rm" in calls)
+        assertEquals(record, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage().orEmpty().contains(desired))
+    }
+
+    @Test
+    fun missingVmCannotSilentlySwitchAwayFromItsVerifiedConversations() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val name = "old-${record.name}"
+        val storePath = SbxCli.sandboxPersistDataHome(name)
+        Files.createDirectories(Path.of(storePath))
+        val original =
+            record.copy(
+                name = name,
+                createSnapshot = SbxCli.createSnapshot("4g", "2", true, listOf(storePath)),
+                sessionStoreLinked = true,
+            )
+        store.save(directory, original)
+        behavior = { command ->
+            if (command[1] == "ls") SbxCommandResult(0, "[]") else SbxCommandResult(0, "")
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertFalse("create" in calls)
+        assertEquals(original, store.recordFor(directory))
+        assertTrue(backend.startFailureMessage().orEmpty().contains("Reset"))
+    }
+
+    @Test
+    fun creatingWithoutTheRequestedSessionStoreCannotClaimConversationsAreSafe() {
+        store.remove(directory)
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val expected = SbxCli.sandboxPersistDataHome(record.name)
+        behavior = { command ->
+            when (command[1]) {
+                "ls" ->
+                    if ("create" in calls) listed(workspaces = listOf(directory, "$expected:ro"))
+                    else SbxCommandResult(0, "[]")
+                "create" -> {
+                    assertTrue(expected in command)
+                    SbxCommandResult(0, "")
+                }
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        val created = checkNotNull(store.recordFor(directory))
+        assertTrue(SbxCli.recordHasPersistMount(created, expected) != true)
+        assertEquals(SbxFailureKind.RECREATE_REQUIRED, backend.lastFailure())
+        assertFalse(calls.any { it in setOf("exec", "rm", "policy") })
+        assertTrue(forwardedConfig.isEmpty())
+    }
+
+    @Test
+    fun aReplacementVmOrChangedStoreCannotReceiveTheSessionLink() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val persist = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(persist))
+        for (replaced in listOf(false, true)) {
+            calls.clear()
+            var reads = 0
+            behavior = { command ->
+                when (command[1]) {
+                    "ls" ->
+                        if (++reads == 1) listed(workspaces = listOf(directory, persist))
+                        else if (replaced)
+                            listed(workspaces = listOf(directory, persist), id = "another-id")
+                        else listed(workspaces = listOf(directory, "$persist:ro"))
+                    else -> SbxCommandResult(0, "")
+                }
+            }
+            backend.ensureStarted(project, directory, { false }, {}, {})
+            drain()
+            assertTrue("expected a fresh inventory", reads >= 2)
+            assertFalse(calls.toString(), calls.any { it in setOf("exec", "rm", "policy") })
+            assertTrue(forwardedConfig.isEmpty())
+        }
     }
 
     @Test
@@ -2336,8 +2545,10 @@ class SbxOpenCodeServerBackendTest {
         LivePorts().use(test)
     }
 
-    private inner class LivePorts : AutoCloseable {
-        val process = startSandboxFixture { true }
+    private inner class LivePorts(mounts: List<SbxExtraMount> = emptyList()) : AutoCloseable {
+        var workspaces = listOf(directory) + SbxCli.extraMountCreateArgs(mounts, directory)
+        val process =
+            startSandboxFixture(mounts = mounts, extraWorkspaces = workspaces.drop(1)) { true }
         val original = checkNotNull(backend.getConnection())
         val oldPort = checkNotNull(this@SbxOpenCodeServerBackendTest.health).address.port
         val states = mutableListOf<OpenCodeServerLifecycleState>()
@@ -2377,7 +2588,7 @@ class SbxOpenCodeServerBackendTest {
             assertNotNull(SbxLaunchSpec.persist(before.spec.copy(hostPort = newPort)))
             behavior = { command ->
                 when {
-                    command[1] == "ls" -> listed(id = inventoryId)
+                    command[1] == "ls" -> listed(id = inventoryId, workspaces = workspaces)
                     command[1] == "stop" || command[1] == "exec" -> SbxCommandResult(0, "")
                     "--publish" in command -> {
                         assertEquals(SbxCli.publishSpec(newPort), command.last())
@@ -2547,6 +2758,494 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun missingInstalledDirectoryStopsGuestSetupBeforeAddingKitsOrLinking() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        val snapshot = SbxCli.createSnapshot("4g", "2", true, listOf(path))
+        store.save(directory, record.copy(createSnapshot = snapshot, sessionStoreLinked = true))
+        saveSandboxSpec(listOf("fixture-kit"))
+        acknowledge(checkNotNull(SbxLaunchSpec.load(directory)))
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> listed(workspaces = listOf(directory, path))
+                "exec" -> SbxCommandResult(1, "unexpected")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        assertTrue(Files.notExists(Path.of(path)))
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertFalse(calls.toString(), calls.any { it in setOf("exec", "kit", "rm", "create") })
+        assertTrue(Files.notExists(Path.of(path)))
+        assertTrue(backend.startFailureMessage().orEmpty().contains("storage"))
+    }
+
+    @Test
+    fun disabledPersistenceCannotBypassAnIncompleteCopyDuringReset() {
+        writeStampedSpec(directory, "persistSandboxSessions: false")
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        val marker = Files.createDirectories(Path.of(path, ".ocwp-copy-pending"))
+        val snapshot = SbxCli.createSnapshot("4g", "2", true, listOf(path))
+        behavior = { command ->
+            if (command[1] == "ls") listed(workspaces = listOf(directory, path))
+            else SbxCommandResult(1, "unexpected")
+        }
+        for (created in listOf("", snapshot)) {
+            for (linked in listOf(false, true)) {
+                store.save(
+                    directory,
+                    record.copy(createSnapshot = created, sessionStoreLinked = linked),
+                )
+                resetSandbox()
+                drain()
+                assertFalse("rm" in calls)
+                assertTrue(Files.isDirectory(marker))
+                assertTrue(backend.startFailureMessage().orEmpty().contains(".ocwp-copy-pending"))
+            }
+        }
+    }
+
+    @Test
+    fun resetRechecksTheCopyMarkerAfterTheInventoryRead() {
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(path))
+        val snapshot = SbxCli.createSnapshot("4g", "2", true, listOf(path))
+        store.save(directory, record.copy(createSnapshot = snapshot, sessionStoreLinked = true))
+        behavior = { command ->
+            if (command[1] == "ls") {
+                Files.createDirectory(Path.of(path, ".ocwp-copy-pending"))
+                listed(workspaces = listOf(directory, path))
+            } else SbxCommandResult(1, "unexpected")
+        }
+        resetSandbox()
+        drain()
+        assertFalse("rm" in calls)
+        assertTrue(backend.startFailureMessage().orEmpty().contains(".ocwp-copy-pending"))
+    }
+
+    @Test
+    fun resetRejectsAnAmbiguousInstalledStoreEvenWithoutALinkReceipt() {
+        writeStampedSpec(directory, "persistSandboxSessions: false")
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(path))
+        for ((binds, diagnostic) in
+            listOf(
+                listOf("$path:ro") to "storage",
+                listOf(path, path) to "storage",
+                // Unnormalized paths fail inventory validation before storage can be inspected.
+                listOf("$path/../${record.name}") to "sbx ls --json",
+            )) {
+            calls.clear()
+            behavior = { command ->
+                if (command[1] == "ls") listed(workspaces = listOf(directory) + binds)
+                else SbxCommandResult(1, "unexpected")
+            }
+            resetSandbox()
+            drain()
+            assertFalse(binds.toString(), "rm" in calls)
+            val message = backend.startFailureMessage().orEmpty()
+            assertTrue("$binds: $message", message.contains(diagnostic))
+        }
+    }
+
+    @Test
+    fun replacementProtectsAStoreKnownOnlyFromInventoryEvenWhenPersistenceIsOff() {
+        fun block(conflict: SbxSandboxConflict?) {
+            val docs = temp.root.toPath().toRealPath().resolve("docs")
+            Files.createDirectories(docs)
+            val mount = SbxExtraMount(docs.toString(), SbxCli.persistSandboxGuestPath())
+            val spec =
+                SbxLaunchSpec.defaults(directory)
+                    .copy(
+                        useSandbox = true,
+                        persistSandboxSessions = false,
+                        extraMounts = listOf(mount),
+                    )
+            assertNotNull(SbxLaunchSpec.persist(spec))
+            val path = SbxCli.sandboxPersistDataHome(record.name)
+            Files.createDirectories(Path.of(path))
+            calls.clear()
+            behavior = { command ->
+                if (command[1] == "ls")
+                    listed(
+                        workspaces = listOf(directory, path),
+                        id = conflict?.id ?: record.sandboxId,
+                    )
+                else SbxCommandResult(1, "unexpected")
+            }
+            if (conflict == null) resetSandbox()
+            else
+                backend.resolveSandboxConflict(
+                    project,
+                    conflict,
+                    SbxConflictResolution.DELETE_AND_REPLACE,
+                )
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertTrue(backend.startFailureMessage().orEmpty().contains("conversation storage"))
+            assertEquals(record, store.recordFor(directory))
+        }
+        block(null)
+        block(startWithConflict())
+    }
+
+    @Test
+    fun resetRechecksTheMountDestinationAfterInventory() {
+        val initial = temp.newFolder("inside").toPath().toRealPath()
+        val other = home.newFolder("outside").toPath().toRealPath()
+        val alias = initial.resolveSibling("docs")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, initial) }.isSuccess,
+        )
+        val spec =
+            SbxLaunchSpec.defaults(directory)
+                .copy(
+                    useSandbox = true,
+                    extraMounts = listOf(SbxExtraMount("./docs", "/home/agent/docs")),
+                )
+        assertNotNull(SbxLaunchSpec.persist(spec))
+        behavior = { command ->
+            if (command[1] == "ls") {
+                Files.delete(alias)
+                Files.createSymbolicLink(alias, other)
+                listed()
+            } else SbxCommandResult(1, "unexpected")
+        }
+        resetSandbox()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(SbxFailureKind.EXPOSURE_UNCONFIRMED, backend.lastFailure())
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun replacingAConflictProtectsAnIncompleteCopyEvenWithPersistenceDisabled() {
+        val conflict = startWithConflict()
+        writeStampedSpec(directory, "persistSandboxSessions: false")
+        val path = SbxCli.sandboxPersistDataHome(conflict.name)
+        behavior = { command ->
+            if (command[1] == "ls") {
+                Files.createDirectories(Path.of(path, ".ocwp-copy-pending"))
+                listed(workspaces = listOf(directory, path), id = conflict.id)
+            } else SbxCommandResult(1, "unexpected")
+        }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertFalse("rm" in calls)
+        assertTrue(backend.startFailureMessage().orEmpty().contains(".ocwp-copy-pending"))
+    }
+
+    @Test
+    fun missingVmRecoveryNeverRecreatesAStoreLostDuringAccessReview() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        val folder = Files.createDirectories(Path.of(path))
+        store.save(
+            directory,
+            record.copy(
+                createSnapshot = SbxCli.createSnapshot("4g", "2", true, listOf(path)),
+                sessionStoreLinked = true,
+            ),
+        )
+        var reviews = 0
+        onTrustCheck = { if (++reviews == 2) Files.delete(folder) }
+        behavior = { command ->
+            when (command[1]) {
+                "ls" -> SbxCommandResult(0, "[]")
+                "create" -> SbxCommandResult(1, "unexpected")
+                else -> SbxCommandResult(0, "")
+            }
+        }
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertTrue(reviews >= 2)
+        assertTrue(Files.notExists(folder))
+        assertFalse("create" in calls)
+        assertTrue(backend.startFailureMessage().orEmpty().contains("storage"))
+    }
+
+    @Test
+    fun startupCannotClaimStorageThatChangedWhileOpeningTheLocation() {
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        val folder = Files.createDirectories(Path.of(path))
+        record = record.copy(createSnapshot = SbxCli.createSnapshot("4g", "2", false, listOf(path)))
+        startSandboxFixture(persist = true, extraWorkspaces = listOf(path)) {
+            Files.createDirectories(folder.resolve(".ocwp-copy-pending"))
+            true
+        }
+        assertTrue(Files.exists(folder.resolve(".ocwp-copy-pending")))
+        assertNull(backend.getConnection())
+        assertNull(backend.diagnostics().persistActive)
+        assertTrue(backend.startFailureMessage().orEmpty().contains(".ocwp-copy-pending"))
+    }
+
+    @Test
+    fun navigationKeepsTheInstalledBindsAcrossPendingYamlEditsAndLivePortChanges() {
+        val original = temp.newFolder("original").toPath().toRealPath()
+        val pending = temp.newFolder("pending").toPath().toRealPath()
+        val host = SbxCli.posixPath(original.toString())
+        val guest = SbxCli.guestBindPath(directory)
+        val mount = SbxExtraMount(host, "$guest/docs", readOnly = true)
+        LivePorts(listOf(mount)).use { ports ->
+            val settings = target().spec
+            assertNotNull(
+                SbxLaunchSpec.persist(
+                    settings.copy(
+                        extraMounts =
+                            listOf(mount.copy(hostPath = SbxCli.posixPath(pending.toString()))),
+                        persistSandboxSessions = true,
+                        workingDirectory = "./pending",
+                    ),
+                ),
+            )
+            assertNull(ports.apply())
+            val live = checkNotNull(backend.getConnection())
+            assertNotEquals(ports.original.url, live.url)
+            assertEquals(ports.original.sandboxMounts, live.sandboxMounts)
+            assertEquals(directory, live.ownedHostDirectory)
+            val mounts = checkNotNull(live.sandboxMounts)
+            assertTrue(mounts.contains(guest to SbxCli.posixPath(directory)))
+            assertEquals(
+                "$host/file.kt",
+                OpenCodeHostPaths.translateGuestPath("$guest/docs/file.kt", mounts),
+            )
+            assertNull(
+                OpenCodeHostPaths.translateGuestPath(SbxCli.persistSandboxGuestPath(), mounts),
+            )
+            assertTrue(Path.of(directory, "docs") in live.sandboxShadowedRoots)
+            assertEquals(mounts, backend.getBrowserAuth()?.sandboxPaths?.mounts)
+        }
+    }
+
+    @Test
+    fun absentOptionalBindsNeverBecomeNavigationAliasesAfterLaunch() {
+        val missing = Path.of(directory, "later")
+        val guest = "/home/agent/optional"
+        startSandboxFixture(mounts = listOf(SbxExtraMount(missing.toString(), guest))) { true }
+        Files.createDirectory(missing)
+        val mounts = checkNotNull(backend.getConnection()?.sandboxMounts)
+        assertNull(OpenCodeHostPaths.translateGuestPath(guest, mounts))
+    }
+
+    @Test
+    fun adoptedVmSkipsLinksForUnattachedHostFoldersAndNeverClaimsAStore() {
+        val host = temp.newFolder("docs").toPath().toRealPath()
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(path))
+        record = record.copy(adopted = true)
+        startSandboxFixture(
+            mounts = listOf(SbxExtraMount(host.toString(), "/home/agent/docs")),
+            persist = true,
+            extraWorkspaces = listOf(path),
+        ) {
+            true
+        }
+        val mounts = checkNotNull(backend.getConnection()?.sandboxMounts)
+        assertNull(OpenCodeHostPaths.translateGuestPath("/home/agent/docs", mounts))
+        assertNull(OpenCodeHostPaths.translateGuestPath(SbxCli.persistSandboxGuestPath(), mounts))
+        assertNull(backend.diagnostics().persistActive)
+        assertFalse(target().record.sessionStoreLinked)
+        assertEquals("Only the leftover serve check may run", 1, calls.count { it == "exec" })
+    }
+
+    @Test
+    fun disablingPersistenceKeepsOnlyAPreviouslyLinkedStoreInNavigation() {
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(path))
+        record =
+            record.copy(
+                createSnapshot = SbxCli.createSnapshot("4g", "2", false, listOf(path)),
+                sessionStoreLinked = true,
+            )
+        startSandboxFixture(persist = false, extraWorkspaces = listOf(path)) { true }
+        val mounts = checkNotNull(backend.getConnection()?.sandboxMounts)
+        assertEquals(
+            path,
+            OpenCodeHostPaths.translateGuestPath(SbxCli.persistSandboxGuestPath(), mounts),
+        )
+        assertEquals(true, backend.diagnostics().persistActive)
+    }
+
+    @Test
+    fun attachedButUnlinkedStoreCannotSupplyAConversationPath() {
+        val path = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(path))
+        record = record.copy(createSnapshot = SbxCli.createSnapshot("4g", "2", false, listOf(path)))
+        startSandboxFixture(persist = false, extraWorkspaces = listOf(path)) { true }
+        val mounts = checkNotNull(backend.getConnection()?.sandboxMounts)
+        assertNull(OpenCodeHostPaths.translateGuestPath(SbxCli.persistSandboxGuestPath(), mounts))
+        assertNull(backend.diagnostics().persistActive)
+        assertFalse(target().record.sessionStoreLinked)
+    }
+
+    @Test
+    fun changedBindDuringPortHealthCannotReplaceTheOriginalConnection() {
+        val mount = SbxExtraMount(temp.newFolder("attached").canonicalPath, "/home/agent/docs")
+        LivePorts(listOf(mount)).use { ports ->
+            ports.healthCheck = {
+                ports.workspaces = listOf(directory)
+                true
+            }
+            val error = ports.apply()
+            ports.assertUnchanged()
+            assertTrue(error.orEmpty().contains("mount"))
+        }
+    }
+
+    @Test
+    fun retargetedHostAliasCannotRedirectNavigationOrReplaceTheConnection() {
+        val original = temp.newFolder("original").toPath().toRealPath()
+        val changed = temp.newFolder("changed").toPath().toRealPath()
+        val alias = original.resolveSibling("shared")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, original) }.isSuccess,
+        )
+        val guest = "/home/agent/docs"
+        LivePorts(listOf(SbxExtraMount(alias.toString(), guest))).use { ports ->
+            ports.healthCheck = {
+                Files.delete(alias)
+                Files.createSymbolicLink(alias, changed)
+                true
+            }
+            val error = ports.apply()
+            ports.assertUnchanged()
+            assertTrue(error.orEmpty(), error.orEmpty().contains("mount"))
+            val mappings = checkNotNull(backend.getConnection()?.sandboxMounts)
+            assertEquals(
+                SbxCli.posixPath(original.toString()),
+                OpenCodeHostPaths.translateGuestPath(guest, mappings),
+            )
+        }
+    }
+
+    @Test
+    fun retargetedConfigAliasDuringStartupCannotBePublishedAsTheMountedFolder() {
+        val original = home.newFolder("original").toPath().toRealPath()
+        val changed = home.newFolder("changed").toPath().toRealPath()
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(hostConfig, original) }.isSuccess,
+        )
+        startSandboxFixture(shareConfig = true) {
+            Files.delete(hostConfig)
+            Files.createSymbolicLink(hostConfig, changed)
+            true
+        }
+        assertEquals(changed, hostConfig.toRealPath())
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("mount"))
+    }
+
+    @Test
+    fun startupRechecksExtraBindsBeforePublishingTheirMappings() {
+        val host = temp.newFolder("attached").canonicalPath
+        val mount = SbxExtraMount(host, "/home/agent/docs")
+        val extras = mutableListOf(host)
+        startSandboxFixture(mounts = listOf(mount), extraWorkspaces = extras) {
+            extras.clear()
+            true
+        }
+        assertTrue(extras.isEmpty())
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("mount"))
+    }
+
+    @Test
+    fun startupRechecksTheConfigMountAfterTheLocationIsReady() {
+        Files.createDirectories(hostConfig)
+        startSandboxFixture(shareConfig = true) {
+            behavior = { command ->
+                when (command[1]) {
+                    "ls" -> listed(workspaces = listOf(directory, hostConfig.toString()))
+                    "ports" -> publishedPorts(setOf(checkNotNull(health).address.port))
+                    else -> SbxCommandResult(0, "")
+                }
+            }
+            true
+        }
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("read-only"))
+    }
+
+    @Test
+    fun workingDirectoryAliasCannotSwitchDuringStartupEvenWithinTheWorkspace() {
+        val first = Files.createDirectory(Path.of(directory, "first"))
+        val second = Files.createDirectory(Path.of(directory, "second"))
+        val selected = Path.of(directory, "selected")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(selected, first) }.isSuccess,
+        )
+        startSandboxFixture(workingDirectory = "./selected") {
+            Files.delete(selected)
+            Files.createSymbolicLink(selected, second)
+            true
+        }
+        assertEquals(second, selected.toRealPath())
+        assertNull(backend.getConnection())
+        assertNull(backend.getBrowserAuth())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("working directory"))
+    }
+
+    @Test
+    fun duplicateExtraBindsCannotSupplyAGuestLink() {
+        val docs = temp.newFolder("two-binds").canonicalPath
+        startSandboxFixture(
+            mounts = listOf(SbxExtraMount(docs, "/home/agent/docs")),
+            extraWorkspaces = listOf(docs, "$docs:ro"),
+        ) {
+            true
+        }
+        assertFalse("exec" in calls)
+        assertNull(backend.getConnection())
+        assertTrue(backend.startFailureMessage().orEmpty().contains("mount"))
+    }
+
+    @Test
+    fun changingThePanelDataRootCannotDisconnectTheInstalledStoreOnReset() {
+        val previous = SbxCli.sandboxPersistDataHome(record.name, home.root.toPath().toRealPath())
+        val snapshot = SbxCli.createSnapshot("4g", "2", true, listOf(previous))
+        for (linked in listOf(false, true)) {
+            store.save(
+                directory,
+                record.copy(createSnapshot = snapshot, sessionStoreLinked = linked),
+            )
+            behavior = { command ->
+                if (command[1] == "ls") listed(workspaces = listOf(directory, previous))
+                else SbxCommandResult(1, "unexpected")
+            }
+            resetSandbox()
+            drain()
+            assertFalse("rm" in calls)
+            assertTrue(backend.startFailureMessage().orEmpty().contains("data directory"))
+        }
+    }
+
+    @Test
+    fun aChangedStoreInvalidatesTheResetReviewBeforeRemovingTheVm() {
+        val persist = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(persist))
+        store.save(
+            directory,
+            record.copy(
+                createSnapshot = SbxCli.createSnapshot("4g", "2", true, listOf(persist)),
+                sessionStoreLinked = true,
+            ),
+        )
+        assertEquals(true, backend.diagnostics().persistActive)
+        behavior = { listed(workspaces = listOf(directory, "$persist:ro")) }
+        val reviewed = target()
+        resetSandbox(reviewed)
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertNull(backend.diagnostics().persistActive)
+        assertTrue(backend.startFailureMessage().orEmpty().contains("The VM was kept"))
+        assertFalse(backend.performSandboxAction(project, reviewed, SbxSandboxAction.RESET))
+        assertEquals(record.sandboxId, target().record.sandboxId)
+    }
+
+    @Test
     fun resetRefusesToRemoveAnOldVmWhenItsRecordChangesDuringInventory() {
         val replacement = record.copy(sandboxId = "different-id")
         behavior = { command ->
@@ -2557,6 +3256,71 @@ class SbxOpenCodeServerBackendTest {
         drain()
         assertEquals(listOf("ls"), calls.toList())
         assertEquals(replacement, store.recordFor(directory))
+    }
+
+    @Test
+    fun resetChecksTheVmAfterReviewingAccessForItsReplacement() {
+        var id = record.sandboxId
+        onTrustCheck = { id = "replacement" }
+        behavior = { command ->
+            if (command[1] == "ls") listed(id = id) else SbxCommandResult(1, "unexpected")
+        }
+        resetSandbox()
+        drain()
+        assertEquals("replacement", id)
+        assertFalse("rm" in calls)
+        assertEquals(record, store.recordFor(directory))
+        assertEquals(SbxFailureKind.FOREIGN_SANDBOX, backend.lastFailure())
+    }
+
+    @Test
+    fun resetRequiresTheReviewedNameAgentAndOneWritableProjectWorkspace() {
+        for (invalid in
+            listOf(
+                listed(name = "renamed"),
+                listed(agent = "other"),
+                listed(workspaces = emptyList()),
+                listed(workspaces = listOf("$directory:ro")),
+                listed(workspaces = listOf(directory, directory)),
+                listed(workspaces = listOf(directory, "$directory:ro")),
+                listed(workspaces = listOf(directory, "$directory:rw")),
+                listed(workspaces = listOf(directory, "relative")),
+            )) {
+            calls.clear()
+            behavior = { command ->
+                if (command[1] == "ls") invalid else SbxCommandResult(1, "unexpected")
+            }
+            resetSandbox()
+            drain()
+            assertEquals(invalid.stdout, listOf("ls"), calls.toList())
+            assertEquals(record, store.recordFor(directory))
+        }
+    }
+
+    @Test
+    fun upgradeRequiresTheReviewedWorkspaceAndCurrentTrust() {
+        for (withdrawTrust in listOf(false, true)) {
+            calls.clear()
+            behavior = { command ->
+                if (command[1] == "ls") {
+                    if (withdrawTrust) trusted = false
+                    if (withdrawTrust) listed() else listed(workspaces = listOf("/other"))
+                } else SbxCommandResult(1, "unexpected")
+            }
+            upgradeSandbox()
+            drain()
+            assertEquals(listOf("ls"), calls.toList())
+            assertEquals(record, store.recordFor(directory))
+        }
+    }
+
+    @Test
+    fun stopCannotActOnAnInconsistentInventoryEvenWhenTheIdMatches() {
+        behavior = { listed(name = "unreviewed") }
+        backend.stopServer()
+        drain()
+        assertEquals(listOf("ls"), calls.toList())
+        assertEquals(record, store.recordFor(directory))
     }
 
     @Test
@@ -2872,6 +3636,89 @@ class SbxOpenCodeServerBackendTest {
     }
 
     @Test
+    fun installingAKitRechecksTheVmAfterReviewingAccess() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        saveSandboxSpec(kits = listOf("./new-kit"))
+        acknowledge(checkNotNull(SbxLaunchSpec.load(directory)))
+        var id = record.sandboxId
+        onTrustCheck = { id = "replacement" }
+        behavior = { command ->
+            if (command[1] == "ls") listed(id = id) else SbxCommandResult(0, "")
+        }
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertNotNull(error)
+        assertFalse("kit" in calls)
+        assertEquals(record, store.recordFor(directory))
+        id = record.sandboxId
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertFalse("kit" in calls)
+        assertFalse("exec" in calls)
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
+    fun resetKeepsTheInstalledVmIfTheKitFolderHasNoDescriptor() {
+        saveSandboxSpec(listOf("./new-kit"))
+        Files.createDirectory(Path.of(directory).resolve("new-kit"))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SbxExposure.of(checkNotNull(SbxLaunchSpec.load(directory)), directory)
+        }
+        behavior = { command ->
+            if (command[1] == "ls") listed() else SbxCommandResult(1, "unexpected")
+        }
+        resetSandbox()
+        drain()
+        assertFalse(calls.toString(), "rm" in calls)
+        assertEquals(record, store.recordFor(directory))
+        val message = backend.startFailureMessage().orEmpty()
+        assertTrue(message, message.contains("spec.yaml"))
+    }
+
+    @Test
+    fun kitEditsDuringTheLastInventoryReadCannotBeInstalledOrRemoveTheVm() {
+        OpenCodeSettingsState.getInstance().sbxNetworkPolicyConsent = true
+        saveSandboxSpec(kits = listOf("./new-kit"))
+        val spec = checkNotNull(SbxLaunchSpec.load(directory))
+        val kit = Path.of(directory).resolve("new-kit/spec.yaml")
+        fun editDuringRead(read: Int) {
+            acknowledge(spec)
+            calls.clear()
+            var reads = 0
+            behavior = { command ->
+                when (command[1]) {
+                    "ls" -> {
+                        if (++reads == read) Files.writeString(kit, "kind: other\n")
+                        listed()
+                    }
+                    "kit",
+                    "rm" -> SbxCommandResult(1, "unexpected")
+                    else -> SbxCommandResult(0, "")
+                }
+            }
+        }
+        editDuringRead(2)
+        var error: String? = null
+        backend.applyLiveSettings(project, target()) { error = it }
+        drain()
+        assertFalse("kit" in calls)
+        assertTrue(error.orEmpty(), error.orEmpty().contains("access changed"))
+        editDuringRead(2)
+        backend.ensureStarted(project, directory, { false }, {}, {})
+        drain()
+        assertFalse("kit" in calls)
+        assertEquals(SbxFailureKind.EXPOSURE_UNCONFIRMED, backend.lastFailure())
+        editDuringRead(1)
+        resetSandbox()
+        drain()
+        assertFalse("rm" in calls)
+        assertEquals(SbxFailureKind.EXPOSURE_UNCONFIRMED, backend.lastFailure())
+        assertEquals(record, store.recordFor(directory))
+    }
+
+    @Test
     fun liveApplyNeverChangesPortsAfterSwitchingToHost() {
         val path = writeStampedSpec(directory, "useSandbox:  true\nhostPort: 49123")
         assertTrue(SbxLaunchSpec.usesSandbox(directory))
@@ -2905,7 +3752,7 @@ class SbxOpenCodeServerBackendTest {
         backend.applyLiveSettings(project, target()) { error = it }
         drain()
         assertTrue(error.orEmpty().contains("access changed"))
-        assertEquals(listOf("ls", "kit", "ls"), calls.toList())
+        assertEquals(listOf("ls", "ls", "kit", "ls"), calls.toList())
         assertEquals("./first-kit", store.recordFor(directory)?.kits)
     }
 
@@ -3222,6 +4069,22 @@ class SbxOpenCodeServerBackendTest {
         assertFalse("rm" in calls)
         assertFalse("create" in calls)
         assertEquals(conflict.id, store.recordFor(other)?.sandboxId)
+        assertTrue(backend.hasSandboxConflict())
+    }
+
+    @Test
+    fun conflictResolutionRechecksTheVmAfterReviewingAccess() {
+        val conflict = startWithConflict()
+        var id = conflict.id
+        onTrustCheck = { id = "replacement" }
+        behavior = { command ->
+            if (command[1] == "ls") listed(id = id) else SbxCommandResult(1, "unexpected")
+        }
+        backend.resolveSandboxConflict(project, conflict, SbxConflictResolution.DELETE_AND_REPLACE)
+        drain()
+        assertEquals("replacement", id)
+        assertFalse("rm" in calls)
+        assertEquals(record, store.recordFor(directory))
         assertTrue(backend.hasSandboxConflict())
     }
 
@@ -3682,11 +4545,20 @@ class SbxOpenCodeServerBackendTest {
         ports: (List<String>, Int) -> SbxCommandResult = { _, port -> publishedPorts(setOf(port)) },
         policy: McpPolicy? = null,
         shareConfig: Boolean = false,
+        persist: Boolean = false,
+        workingDirectory: String = "./",
+        mounts: List<SbxExtraMount> = emptyList(),
+        extraWorkspaces: List<String> = emptyList(),
         afterKill: () -> Unit = {},
         ready: () -> Boolean,
     ): SandboxServe {
         val server =
-            startOpenCodeHealthFixture(SbxCli.guestBindPath(directory), ready) {
+            startOpenCodeHealthFixture(
+                SbxCli.guestBindPath(
+                    Path.of(directory).resolve(workingDirectory).toRealPath().toString(),
+                ),
+                ready,
+            ) {
                 !missNextHealthCheck.getAndSet(false)
             }
         health = server
@@ -3696,14 +4568,16 @@ class SbxOpenCodeServerBackendTest {
             SbxLaunchSpec.defaults(directory, hostPort = port)
                 .copy(
                     useSandbox = true,
-                    persistSandboxSessions = false,
+                    persistSandboxSessions = persist,
+                    workingDirectory = workingDirectory,
+                    extraMounts = mounts,
                     protectSandboxFiles = false,
                     enableIntellijMcp = policy != null,
                     shareHostOpencodeConfig = shareConfig,
                     openCodeVersion = SbxOpenCodeVersion.V2,
                 )
         assertNotNull(SbxLaunchSpec.persist(spec))
-        if (policy != null || shareConfig)
+        if (policy != null || shareConfig || mounts.isNotEmpty())
             store.acknowledgeExposure(
                 directory,
                 SbxExposure.of(spec, directory, hostConfigDir = hostConfig) { mcp }.fingerprint,
@@ -3714,14 +4588,21 @@ class SbxOpenCodeServerBackendTest {
                 shareHostConfig = shareConfig,
             )
         store.save(directory, record)
+        val configBind =
+            if (shareConfig && Files.isDirectory(hostConfig))
+                SbxWorkspaceBind.forPath(
+                        hostConfig.toString(),
+                        readOnly = true,
+                        keepGuestPath = true,
+                    )
+                    .argument
+            else null
         behavior = { command ->
             when (command[1]) {
                 "ls" ->
                     listed(
                         workspaces =
-                            if (shareConfig && Files.isDirectory(hostConfig))
-                                listOf(directory, "$hostConfig:ro")
-                            else listOf(directory),
+                            listOf(directory) + extraWorkspaces + listOfNotNull(configBind),
                         id = checkNotNull(store.recordFor(directory)).sandboxId,
                     )
                 "ports" -> ports(command, port)
@@ -3783,6 +4664,7 @@ class SbxOpenCodeServerBackendTest {
             record.copy(kits = SbxCli.normalizeLineList(spec.kits.joinToString("\n"))),
         )
         val persist = SbxCli.sandboxPersistDataHome(record.name)
+        Files.createDirectories(Path.of(persist))
         behavior = { command ->
             when (command[1]) {
                 "ls" -> listed("stopped", listOf(directory, persist))
@@ -3813,10 +4695,12 @@ class SbxOpenCodeServerBackendTest {
         status: String = "running",
         workspaces: List<String> = listOf(directory),
         id: String = "owned-id",
+        name: String = record.name,
+        agent: String = "opencode",
     ): SbxCommandResult {
         return SbxCommandResult(
             0,
-            """{"sandboxes":[{"id":"$id","name":"${record.name}","agent":"opencode","status":"$status","workspaces":${jsonWorkspaces(workspaces)}}]}""",
+            """{"sandboxes":[{"id":"$id","name":"$name","agent":"$agent","status":"$status","workspaces":${jsonWorkspaces(workspaces)}}]}""",
         )
     }
 

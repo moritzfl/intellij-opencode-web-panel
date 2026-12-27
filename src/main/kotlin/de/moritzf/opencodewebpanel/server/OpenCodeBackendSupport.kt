@@ -10,6 +10,8 @@ internal constructor(
     val url: String,
     val password: String,
     internal val sandboxId: String? = null,
+    /** A parked document still resolves local draft links against its own VM. */
+    internal val sandboxPaths: SbxMountedPaths? = null,
 )
 
 /** A single lock-consistent view of one running process. Never log its credentials. */
@@ -30,6 +32,8 @@ data class OpenCodeServerConnection(
     val sandboxShadowedRoots: List<java.nio.file.Path> = emptyList(),
     /** Host working directory pinned for this serve. CLI 1.x has no Location endpoint. */
     val ownedHostDirectory: String? = null,
+    /** Guest → host roots including identity binds. Null for native connections. */
+    val sandboxMounts: List<Pair<String, String>>? = null,
 ) {
     internal val location: OpenCodeServerProtocol.ServerLocation?
         get() = locationDirectory?.let {

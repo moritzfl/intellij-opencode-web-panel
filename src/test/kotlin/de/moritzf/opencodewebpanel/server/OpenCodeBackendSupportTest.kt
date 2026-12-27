@@ -8,6 +8,59 @@ import org.junit.Test
 
 class OpenCodeBackendSupportTest {
     @Test
+    fun ownedChecksReconnectAndPublishOnceBeforeProbingOnlyTheirLiveGeneration() {
+        for (backend in listOf("sbx:fixture", "native:fixture")) {
+            val original =
+                OpenCodeServerConnection(
+                    "http://127.0.0.1:4096",
+                    "fixture",
+                    null,
+                    OpenCodeWireProtocol.V1_18,
+                    2L,
+                    500L,
+                )
+            var live: OpenCodeServerConnection? = original
+            val operations = mutableListOf<String>()
+            val check =
+                OpenCodeHealthCheck(
+                    backend,
+                    original.generation,
+                    { live },
+                    reconnect = { operations += "reconnect" },
+                    health = { operations += "health" },
+                    publish = { wake ->
+                        assertEquals(OpenCodeSuspendResume(backend, 2L, 31_000L, 601_000L), wake)
+                        assertTrue(wake.matches(backend, live))
+                        assertFalse(wake.matches("native:other", live))
+                        assertFalse(wake.matches(backend, original.copy(generation = 3L)))
+                        assertFalse(wake.matches(backend, null))
+                        operations += "wake"
+                    },
+                    lastCheckMillis = 1_000L,
+                )
+            check.check(31_000L)
+            check.check(601_000L)
+            check.check(601_001L)
+            live = null
+            check.check(1_001_000L)
+            live = original.copy(generation = 3L)
+            check.check(1_601_000L)
+            assertEquals(listOf("health", "reconnect", "wake", "health", "health"), operations)
+            live = original
+            OpenCodeHealthCheck(
+                    backend,
+                    original.generation,
+                    { live },
+                    reconnect = { live = it.copy(generation = 3L) },
+                    health = { error("Old schedule probed a replacement") },
+                    publish = { error("Old schedule published a wake for a replacement") },
+                    lastCheckMillis = 1_000L,
+                )
+                .check(601_000L)
+        }
+    }
+
+    @Test
     fun warningHistoryIsBackendLocalAndOnlyConsumedWhenApplicable() {
         val first = OpenCodeBackendWarnings()
         val second = OpenCodeBackendWarnings()

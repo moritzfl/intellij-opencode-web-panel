@@ -127,26 +127,24 @@ internal data class SbxApplyPreview(
                         if (hasVm) SbxApplyEffect.LIVE else SbxApplyEffect.NONE,
                     )
             }
-            fun sameHost(a: SbxExtraMount, b: SbxExtraMount) =
-                OpenCodeServerProtocol.isSameFilesystemPath(a.hostPath, b.hostPath)
-            if (
-                newSpec.extraMounts.any { extra ->
-                    oldSpec.extraMounts.none { sameHost(it, extra) }
-                }
-            ) {
+            // These are portable spec paths, possibly relative or variable-based. Resolving
+            // them in the IDE process directory can merge unrelated entries.
+            val oldMounts = oldSpec.extraMounts.groupBy { SbxCli.posixPath(it.hostPath) }
+            val newMounts = newSpec.extraMounts.groupBy { SbxCli.posixPath(it.hostPath) }
+            if (newMounts.keys.any { it !in oldMounts }) {
                 changes += SbxApplyChange("New extra mount$atCreate", recreate)
             }
-            if (oldSpec.extraMounts.any { old -> newSpec.extraMounts.none { sameHost(it, old) } }) {
+            if (oldMounts.keys.any { it !in newMounts }) {
                 changes += SbxApplyChange("Extra mount removed$atCreate", recreate)
             }
-            val kept =
-                newSpec.extraMounts.mapNotNull { extra ->
-                    oldSpec.extraMounts.firstOrNull { sameHost(it, extra) }?.let { it to extra }
-                }
-            if (kept.any { (old, new) -> old.readOnly != new.readOnly }) {
+            fun <T> changed(value: (SbxExtraMount) -> T) = newMounts.any { (host, mounts) ->
+                val old = oldMounts[host] ?: return@any false
+                old.map(value).toSet() != mounts.map(value).toSet()
+            }
+            if (changed(SbxExtraMount::readOnly)) {
                 changes += SbxApplyChange("Extra mount read-only setting$atCreate", recreate)
             }
-            if (kept.any { (old, new) -> old.sandboxPath != new.sandboxPath }) {
+            if (changed(SbxExtraMount::sandboxPath)) {
                 changes += SbxApplyChange("Extra mount sandbox path", SbxApplyEffect.RESTART)
             }
             val atReset =

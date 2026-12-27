@@ -42,6 +42,9 @@ class SbxSetupDiagnosticsTest {
             listOf(
                 inventory(status = "stopped"),
                 inventory(id = "foreign-id"),
+                inventory().let { it.copy(stdout = it.stdout.replace("opencode", "other")) },
+                inventory().let { it.copy(stdout = it.stdout.replace("/workspace", "/other")) },
+                inventory().let { it.copy(stdout = it.stdout.replace("}]", "},{}]")) },
                 SbxCommandResult(1, "offline"),
                 SbxCommandResult(0, "{}"),
             )) {
@@ -87,6 +90,6 @@ class SbxSetupDiagnosticsTest {
     private fun inventory(status: String = "running", id: String = "owned-id") =
         SbxCommandResult(
             0,
-            """{"sandboxes":[{"id":"$id","name":"sandbox","status":"$status","workspaces":["/workspace"]}]}""",
+            """{"sandboxes":[{"id":"$id","name":"sandbox","agent":"opencode","status":"$status","workspaces":["/workspace"]}]}""",
         )
 }

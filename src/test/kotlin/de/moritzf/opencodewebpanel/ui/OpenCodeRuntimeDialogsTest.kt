@@ -1,11 +1,45 @@
 package de.moritzf.opencodewebpanel.ui
 
+import de.moritzf.opencodewebpanel.server.SbxCli
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
+import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OpenCodeRuntimeDialogsTest {
+    @Test
+    fun resetDistinguishesReusingConversationsFromLeavingThemOnDisk() {
+        val spec = SbxLaunchSpec.defaults("/example/project").copy(useSandbox = true)
+        val store = SbxCli.sandboxPersistDataHome(spec.name)
+        val record =
+            SbxSandboxRecord(
+                "fixture-id",
+                spec.name,
+                SbxCli.AGENT,
+                spec.canonicalDirectory,
+                createSnapshot = SbxCli.createSnapshot("4g", "2", true, listOf(store)),
+                sessionStoreLinked = true,
+            )
+        val reuse = sandboxSessionRetentionSummary(record, spec)
+        assertTrue(reuse, reuse.contains("reuse"))
+        val disable =
+            sandboxSessionRetentionSummary(record, spec.copy(persistSandboxSessions = false))
+        assertTrue(disable, disable.contains(store))
+        assertTrue(disable, disable.contains("only in the new VM"))
+        val changed = sandboxSessionRetentionSummary(record, spec.copy(name = "other"))
+        assertTrue(changed, changed.contains(store))
+        assertTrue(changed, changed.contains(SbxCli.sandboxPersistDataHome("other")))
+        val uncertain =
+            sandboxSessionRetentionSummary(record.copy(sessionStoreLinked = false), spec)
+        assertTrue(uncertain, uncertain.contains("unknown"))
+        val adopted =
+            sandboxSessionRetentionSummary(record.copy(adopted = true), spec.copy(name = "next-vm"))
+        assertTrue(adopted, adopted.contains(record.name) && adopted.contains("next-vm"))
+        assertTrue(adopted, adopted.contains("unknown"))
+    }
+
     @Test
     fun pinnedImagesNeverOfferResetAsAnUpdateEvenWithACachedNewerRelease() {
         val upgradeOnly = listOf("Upgrade in Sandbox", "Cancel")

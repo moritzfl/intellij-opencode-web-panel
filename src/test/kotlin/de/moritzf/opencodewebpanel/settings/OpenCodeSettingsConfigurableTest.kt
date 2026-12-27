@@ -291,6 +291,7 @@ class OpenCodeSettingsConfigurableTest {
         settings.forceCompactLayout = false
         settings.hidePromotionalTips = false
         settings.warnForeignSession = true
+        settings.autoContinueInterruptedSessions = true
         settings.enableServerLogs = false
         settings.logNavigationMisses = true
         settings.uiZoomPercent = 150
@@ -306,6 +307,8 @@ class OpenCodeSettingsConfigurableTest {
                 "Off by default",
                 field<AbstractButton>("warnForeignSessionCheckBox").isSelected,
             )
+            assertFalse(field<AbstractButton>("autoContinueInterruptedSessionsCheckBox").isSelected)
+            assertTrue(settings.autoContinueInterruptedSessions)
             assertEquals(100, field<javax.swing.JSpinner>("uiZoomSpinner").value)
             assertFalse(
                 "Server tab options keep their value",

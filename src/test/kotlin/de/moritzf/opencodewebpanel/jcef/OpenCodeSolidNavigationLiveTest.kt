@@ -310,40 +310,8 @@ class OpenCodeSolidNavigationLiveTest {
                 assertTrue(manager.getSelectedEditor(untrackedFile) is PreviewEditor)
             }
 
-            val devTools = checkNotNull(browser.cefBrowser.devToolsClient)
-            fun clickElement(expression: String, modifiers: Int) {
-                var previousRect: String? = null
-                var stableRect: String? = null
-                OpenCodeJcefTestHelper.awaitCondition("Stable click target: $expression", 20) {
-                    val current =
-                        evaluate(
-                            "JSON.stringify((() => { const element = $expression; " +
-                                "if (!element) return null; const rect = element.getBoundingClientRect(); " +
-                                "return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })())",
-                        )
-                    val stable = current != "null" && current == previousRect
-                    previousRect = current
-                    stableRect = current
-                    stable
-                }
-                val point = JsonParser.parseString(checkNotNull(stableRect)).asJsonObject
-                for (type in listOf("mousePressed", "mouseReleased")) {
-                    val input =
-                        JsonObject().apply {
-                            addProperty("type", type)
-                            addProperty("x", point.get("x").asDouble)
-                            addProperty("y", point.get("y").asDouble)
-                            addProperty("button", "left")
-                            addProperty("buttons", if (type == "mousePressed") 1 else 0)
-                            addProperty("pointerType", "mouse")
-                            addProperty("clickCount", 1)
-                            addProperty("modifiers", modifiers)
-                        }
-                    devTools
-                        .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
-                        .get(5, TimeUnit.SECONDS)
-                }
-            }
+            fun clickElement(expression: String, modifiers: Int) =
+                OpenCodeJcefTestHelper.clickElement(browser, expression, modifiers, hover = false)
 
             fun visibleElement(selector: String) =
                 "(() => [...document.querySelectorAll('$selector')].find(element => { " +

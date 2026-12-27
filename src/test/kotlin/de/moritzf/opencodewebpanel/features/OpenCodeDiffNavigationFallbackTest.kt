@@ -11,6 +11,7 @@ import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.lang.reflect.InvocationHandler
@@ -20,10 +21,16 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 class OpenCodeDiffNavigationFallbackTest : HeavyPlatformTestCase() {
-    fun testUnrenderablePatchOpensVerifiedFileAtApproximateLine() {
+    fun testUnrenderablePatchOpensVerifiedFileAtApproximateLine() = checkFallback(sandbox = false)
+
+    fun testFileAndDiffOpenTheSameMountedSourceInsteadOfTheShadowedFile() =
+        checkFallback(sandbox = true)
+
+    private fun checkFallback(sandbox: Boolean) {
         val content = createTestProjectStructure()
-        val docs = createChildDirectory(content, "docs")
+        val docs = createChildDirectory(content, if (sandbox) "mounted" else "docs")
         val file = createChildData(docs, "validation-limitations.md")
+        if (sandbox) createChildData(createChildDirectory(content, "docs"), file.name)
         val text = (1..12).joinToString("\n") { "line $it" } + "\n"
         ApplicationManager.getApplication().runWriteAction { VfsUtil.saveText(file, text) }
         content.refresh(false, true)
@@ -62,6 +69,10 @@ class OpenCodeDiffNavigationFallbackTest : HeavyPlatformTestCase() {
                     locationDirectory = workspace,
                     projectID = "project",
                     browserUrl = origin,
+                    ownedHostDirectory = workspace,
+                    sandboxMounts =
+                        if (sandbox) listOf(workspace to workspace, "$workspace/docs" to docs.path)
+                        else null,
                 )
             val page =
                 origin +
@@ -104,6 +115,22 @@ class OpenCodeDiffNavigationFallbackTest : HeavyPlatformTestCase() {
             val editor = awaitEditor(file)
             assertEquals(text, editor.editor.document.text)
             assertEquals(9, editor.editor.caretModel.logicalPosition.line)
+            if (sandbox) {
+                FileEditorManager.getInstance(project).closeFile(file)
+                OpenCodeIdeNavigation(
+                        project,
+                        requests,
+                        backend(connection),
+                        { error("Pending settings must not supply a workspace") },
+                    )
+                    .openFileLinkInIde(
+                        OpenCodeServerProtocol.OpenFileLinkPayload(
+                            "docs/${file.name}:10",
+                            workspace,
+                        ),
+                    )
+                assertEquals(text, awaitEditor(file).editor.document.text)
+            }
         } finally {
             server.stop(0)
         }
@@ -124,7 +151,9 @@ class OpenCodeDiffNavigationFallbackTest : HeavyPlatformTestCase() {
     private fun backend(connection: OpenCodeServerConnection): OpenCodeServerBackend {
         val handler = InvocationHandler { _, method, _ ->
             when (method.name) {
-                "getBackendId" -> OpenCodeServerBackend.NATIVE_ID
+                "getBackendId" ->
+                    if (connection.sandboxMounts == null) OpenCodeServerBackend.NATIVE_ID
+                    else "sbx:fixture"
                 "getConnection" -> connection
                 "getServerUrl" -> connection.url
                 "getBrowserUrl" -> connection.browserUrl

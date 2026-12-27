@@ -63,7 +63,8 @@ class OpenCodeSettingsState : PersistentStateComponent<OpenCodeSettingsState> {
      * workspace.
      */
     var warnForeignSession: Boolean = false
-    var autoContinueInterruptedSessions: Boolean = true
+    // Recovery can submit a prompt and resume tool execution without another user action.
+    @Volatile var autoContinueInterruptedSessions: Boolean = false
     var waitForIntellijMcpServer: Boolean = true
     var enableServerLogs: Boolean = true
     var openCodeLocalStorageSnapshot: String = "{}"

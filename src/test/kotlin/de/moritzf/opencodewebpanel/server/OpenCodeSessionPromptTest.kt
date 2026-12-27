@@ -21,6 +21,66 @@ class OpenCodeSessionPromptTest {
     )
 
     @Test
+    fun recoveryWritesToTheSameHistoryAsTheWebPanel() {
+        for (protocol in
+            OpenCodeWireProtocol.entries.filterNot { it == OpenCodeWireProtocol.UNKNOWN }) {
+            withServer(protocol) { connection, requests ->
+                val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+                assertEquals(
+                    OpenCodeProtocolResult.Success(Unit),
+                    OpenCodeSessionPrompt.continueInterrupted(
+                        connection,
+                        auth,
+                        "ses_chat",
+                        directory,
+                    ),
+                )
+                val request = requests.single()
+                assertEquals("POST", request.method)
+                assertEquals(auth, request.auth)
+                if (protocol == OpenCodeWireProtocol.V2_CLI) {
+                    assertEquals("/api/session/ses_chat/prompt", request.path)
+                    assertNull(request.query)
+                    assertEquals("""{"text":"Continue","resume":true}""", request.body.toString())
+                } else {
+                    assertEquals("/session/ses_chat/prompt_async", request.path)
+                    assertEquals("directory=$directory", request.query?.replace('+', ' '))
+                    assertEquals(
+                        """{"parts":[{"type":"text","text":"Continue"}]}""",
+                        request.body.toString(),
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun recoveryRejectsInvalidTargetsAndNeverReplaysAnAmbiguousPost() {
+        for (protocol in listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V2_CLI)) {
+            for (status in listOf(409, 500, null)) {
+                withServer(protocol, promptStatus = status) { connection, requests ->
+                    fun resume(id: String, path: String) =
+                        OpenCodeSessionPrompt.continueInterrupted(
+                            connection,
+                            "Basic fixture",
+                            id,
+                            path,
+                        )
+                    val invalid =
+                        OpenCodeProtocolResult.Failure(
+                            OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
+                        )
+                    assertEquals(invalid, resume("invalid", directory))
+                    assertEquals(invalid, resume("ses_chat", "relative"))
+                    val result = resume("ses_chat", directory) as OpenCodeProtocolResult.Failure
+                    assertEquals(status, result.statusCode)
+                    assertEquals(1, requests.size)
+                }
+            }
+        }
+    }
+
+    @Test
     fun v1ReverifiesSessionAndSendsOneAsyncPrompt() {
         for (protocol in
             listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V1_18_EMBEDDED_V2)) {

@@ -59,6 +59,7 @@ jobs:
           tests=(
             --tests '*OpenCodeNavigationDiagnosticsSmokeTest.explains*InVerifiedPanelSession'
             --tests '*OpenCodeNavigationDiagnosticsSmokeTest.addsSelectionAndFileToTheUnsentDraft'
+            --tests '*OpenCodeNavigationDiagnosticsSmokeTest.resumesOnlyTheCrashedTurnInThePanelHistory'
           )
           if [[ '${{ matrix.version }}' != '1.x' ]]; then
             tests+=(
@@ -98,7 +99,7 @@ jobs:
           const suites = version === '2.x-rune'
             ? { OpenCodeRuneSettingsLiveTest: 3 }
             : { OpenCodeJcefLiveRuntimeSwitchTest: 6 };
-          suites.OpenCodeNavigationDiagnosticsSmokeTest = version === '1.x' ? 4 : version === '2.x-rune' ? 11 : 10;
+          suites.OpenCodeNavigationDiagnosticsSmokeTest = version === '1.x' ? 5 : version === '2.x-rune' ? 12 : 11;
           if (version !== '1.x') suites.OpenCodeSharedServiceLiveTest = 1;
           if (version === '2.5.1-solid') suites.OpenCodeSolidNavigationLiveTest = 1;
           for (const [name, tests] of Object.entries(suites)) {

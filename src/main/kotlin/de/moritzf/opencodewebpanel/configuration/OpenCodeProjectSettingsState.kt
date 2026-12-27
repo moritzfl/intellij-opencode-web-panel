@@ -5,7 +5,10 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.util.io.FileUtil
+
+/** Drive, UNC and portable relative paths accept Windows separators. A POSIX bind is literal. */
+internal fun portablePathSeparators(path: String): String =
+    if (path.startsWith('/') && !path.startsWith("//")) path else path.replace('\\', '/')
 
 // Shareable .idea file for team-visible project settings (custom OpenCode directory, XML port
 // fallback). Path-macro substitution keeps project-relative paths portable. getState() is null
@@ -101,7 +104,7 @@ class OpenCodeProjectSettingsState : PersistentStateComponent<OpenCodeProjectSet
         }
 
         fun sanitizeProjectDirectory(directory: String?): String {
-            return FileUtil.toSystemIndependentName(directory?.trim().orEmpty())
+            return portablePathSeparators(directory?.trim().orEmpty())
         }
 
         fun autoDetectedProjectDirectory(ideProjectBasePath: String?): String? {

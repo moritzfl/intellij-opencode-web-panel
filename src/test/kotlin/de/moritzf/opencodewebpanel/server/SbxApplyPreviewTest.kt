@@ -210,6 +210,31 @@ class SbxApplyPreviewTest {
     }
 
     @Test
+    fun compareAllGuestLinksForOneHostWithoutSpuriousRestarts() {
+        val first = SbxExtraMount("./docs", "/home/agent/docs", readOnly = true)
+        val second = first.copy(sandboxPath = "/home/agent/more")
+        val old = base.copy(extraMounts = listOf(first, second))
+        fun effect(vararg mounts: SbxExtraMount) =
+            SbxApplyPreview.build(
+                    "/tmp/p",
+                    old,
+                    base.copy(extraMounts = mounts.toList()),
+                    false,
+                    false,
+                    "",
+                )
+                .effect
+        assertEquals(SbxApplyEffect.NONE, effect(first, second))
+        assertEquals(SbxApplyEffect.NONE, effect(second, first))
+        assertEquals(SbxApplyEffect.RESTART, effect(first))
+        assertEquals(SbxApplyEffect.RESTART, effect(second))
+        assertEquals(
+            SbxApplyEffect.RECREATE,
+            effect(first.copy(readOnly = false), second.copy(readOnly = false)),
+        )
+    }
+
+    @Test
     fun changingOpenCodeVersionNeedsANewVmFromTheOtherKit() {
         val v2 = base.copy(openCodeVersion = SbxOpenCodeVersion.V2)
         val on = SbxApplyPreview.build("/tmp/p", base, v2, false, false, "")

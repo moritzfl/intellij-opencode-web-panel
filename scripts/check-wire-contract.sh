@@ -76,10 +76,10 @@ else
   curl -fsu "$AUTH" "$BASE_URL/session/status?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/status.json"
   curl -fsu "$AUTH" "$BASE_URL/permission?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/permission.json"
   curl -fsu "$AUTH" "$BASE_URL/question?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/question.json"
-  curl -fsu "$AUTH" "$BASE_URL/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/sessions.json"
   curl -fsu "$AUTH" "$BASE_URL/vcs?directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs.json"
   curl -fsu "$AUTH" "$BASE_URL/vcs/diff?mode=git&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/vcs-diff.json"
 fi
+curl -fsu "$AUTH" "$BASE_URL/api/session?order=desc&limit=1&directory=$ENCODED_DIRECTORY" -o "$WORKDIR/sessions.json"
 
 node --input-type=module - "$WORKDIR" "$IDENTITY" "$FORM_PATH" <<'JS'
 import { readFileSync } from 'node:fs';
@@ -113,8 +113,6 @@ const operations = !identity ? [
   ['/question', 'get', 'question.list'],
   ['/permission/{requestID}/reply', 'post', 'permission.reply'],
   ['/api/session', 'get', 'v2.session.list'],
-  ['/api/session/{sessionID}/message', 'get', 'v2.session.messages'],
-  ['/api/session/{sessionID}/prompt', 'post', 'v2.session.prompt'],
 ] : [
   [identity, 'get'],
   ...(shared ? [
@@ -169,8 +167,14 @@ function finish(summary) {
   }
   console.log(`OK: ${operations.length} operations, ${summary}`);
 }
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const sessions = load('sessions');
+if (!Array.isArray(sessions?.data) || !object(sessions.cursor) ||
+    sessions.data.some(row => typeof row?.id !== 'string' || !Number.isInteger(row?.time?.updated) ||
+      typeof (row.location?.directory ?? row.directory) !== 'string')) {
+  failures.push('/api/session envelope or session identity changed');
+}
 if (!identity) {
-  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const health = load('health');
   if (health?.healthy !== true || typeof health.version !== 'string') failures.push('/global/health root/version shape changed');
   if (!object(status)) failures.push('/session/status root is not object');
@@ -183,8 +187,6 @@ if (!identity) {
       }
     });
   }
-  const sessions = load('sessions');
-  if (!Array.isArray(sessions?.data) || !object(sessions.cursor)) failures.push('/api/session envelope changed');
   const vcs = load('vcs');
   if (!object(vcs) || ['branch', 'default_branch'].some(key => key in vcs && typeof vcs[key] !== 'string')) {
     failures.push('/vcs branch shape changed');
@@ -264,5 +266,5 @@ for (const [name, path] of [
     failures.push(`${path} Location or data envelope changed`);
   }
 }
-finish(`${rune ? 10 : 9} live response roots; OpenCode ${status.version}`);
+finish(`${rune ? 11 : 10} live response roots; OpenCode ${status.version}`);
 JS

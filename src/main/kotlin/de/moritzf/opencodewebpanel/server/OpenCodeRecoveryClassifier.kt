@@ -1,12 +1,55 @@
 package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
+import java.security.MessageDigest
+import java.util.HexFormat
 
-/**
- * Classifies the last session message after a crash, kill, or machine suspend. Call sites still go
- * through [OpenCodeServerProtocol].
- */
+/** Pin the complete message across retries without retaining conversation text or tool output. */
+internal data class OpenCodeRecoveryMessage(
+    val id: String,
+    val createdMillis: Long,
+    val completedMillis: Long?,
+    val state: State,
+    private val revision: String,
+) {
+    enum class State {
+        UNANSWERED,
+        STREAMING,
+        PENDING_TOOL,
+        FAILED,
+        SETTLED,
+    }
+
+    fun interruptedByRestart(startedAt: Long): Boolean =
+        createdMillis < startedAt &&
+            (completedMillis == null || completedMillis < startedAt) &&
+            (state == State.UNANSWERED || state == State.STREAMING || state == State.PENDING_TOOL)
+
+    fun severedBySuspend(createdBefore: Long, completedAfter: Long): Boolean =
+        state == State.FAILED &&
+            createdMillis <= createdBefore &&
+            completedMillis != null &&
+            completedMillis >= completedAfter
+
+    fun streamingBefore(createdBefore: Long): Boolean =
+        state == State.STREAMING && createdMillis <= createdBefore
+
+    fun recent(now: Long, window: Long): Boolean =
+        createdMillis in (now - window)..now && (completedMillis == null || completedMillis <= now)
+
+    /** A pre-sleep stream can still settle. An already eligible message must remain unchanged. */
+    fun matchesRetry(previous: OpenCodeRecoveryMessage, polling: Boolean): Boolean =
+        this == previous ||
+            (polling &&
+                previous.state == State.STREAMING &&
+                id == previous.id &&
+                createdMillis == previous.createdMillis &&
+                (state == State.STREAMING || state == State.FAILED))
+
+    override fun toString(): String = "OpenCodeRecoveryMessage(id=$id, state=$state)"
+}
+
+/** Classifies a single turn from the web client's message store. */
 internal object OpenCodeRecoveryClassifier {
     private const val SUSPEND_DETECTION_SLACK_MILLIS = 60_000L
 
@@ -27,115 +70,79 @@ internal object OpenCodeRecoveryClassifier {
         return gap.takeIf { it > intervalMillis + SUSPEND_DETECTION_SLACK_MILLIS }
     }
 
-    /**
-     * Detects an assistant turn that a machine suspend severed: the turn started before the machine
-     * went to sleep ([createdBeforeMillis]) and settled with an error only after it resumed
-     * ([completedAfterMillis]) — the provider connection cannot survive the gap, and nobody was at
-     * the machine to stop the turn in between. The error payload cannot serve as the discriminator
-     * because a user stop settles with the same `{"type":"unknown",...}` shape (see
-     * [isInterruptedLastMessage]); the timestamps can.
-     */
-    fun isSuspendSeveredLastMessage(
-        messageJson: String,
-        createdBeforeMillis: Long,
-        completedAfterMillis: Long,
-    ): Boolean {
-        val message = parseJsonObject(messageJson) ?: return false
-        if (message.stringMember("type") != "assistant") return false
-        if (message.get("error")?.isJsonNull != false) return false
-        val time = message.objectMember("time") ?: return false
-        val created = time.longMember("created") ?: return false
-        val completed = time.longMember("completed") ?: return false
-        return created <= createdBeforeMillis && completed >= completedAfterMillis
-    }
-
-    /**
-     * An assistant turn that started before [createdBeforeMillis] and has not settled yet (no
-     * `time.completed`). After a resume from suspend such a turn is either hung on a dead provider
-     * connection (and will settle with an error once the server notices) or genuinely survived the
-     * sleep and is still streaming; callers poll until it settles either way.
-     */
-    fun isUnsettledTurnFromBefore(messageJson: String, createdBeforeMillis: Long): Boolean {
-        val message = parseJsonObject(messageJson) ?: return false
-        if (message.stringMember("type") != "assistant") return false
-        val time = message.objectMember("time") ?: return false
-        val created = time.longMember("created") ?: return false
-        return created <= createdBeforeMillis && !time.has("completed")
-    }
-
-    /**
-     * Maps a stored message onto the flat `{type, time, error?, content[]}` shape that
-     * [isInterruptedLastMessage] and friends read.
-     *
-     * - v2 `SessionMessage` already has top-level `type` → returned unchanged.
-     * - v1 `{info:{role,time,error?}, parts:[…]}` → `type` from `info.role`, `content` from `parts`
-     *   (tool parts already carry `state.status` the same way).
-     */
-    fun normalizeLastMessageForClassification(messageJson: String): String? {
-        val message = parseJsonObject(messageJson) ?: return null
-        if (message.stringMember("type") != null) return messageJson
-        val info = message.objectMember("info") ?: return null
-        val role = info.stringMember("role") ?: return null
-        val normalized = JsonObject()
-        normalized.addProperty("type", role)
-        info.objectMember("time")?.let { normalized.add("time", it) }
-        info.get("error")?.takeUnless { it.isJsonNull }?.let { normalized.add("error", it) }
-        message.get("parts")?.takeIf { it.isJsonArray }?.let { normalized.add("content", it) }
-        return normalized.toString()
-    }
-
-    /**
-     * Inspects the last projected session message for signs that the agent turn was interrupted by
-     * a crash or kill (not by a user-initiated stop). Verified against a live opencode 1.17.13
-     * server:
-     * - A hard kill mid-turn never persists the partial assistant reply, so after a crash the last
-     *   message is the unanswered `user` prompt.
-     * - An assistant message missing `time.completed`, or with a tool in `pending`/`running` state,
-     *   is an in-flight projection that only an unclean shutdown leaves behind.
-     * - A user-initiated stop settles the message: it sets both `time.completed` and the top-level
-     *   `error` field, so it is intentionally not treated as a crash here.
-     *
-     * [createdBeforeMillis] bounds the check to turns from before the current server process was
-     * launched: a message created on the live server (a prompt the user just sent, or its
-     * still-streaming reply) can look identical to an interrupted turn but must never be
-     * "continued" — that would steer a spurious prompt into a running turn.
-     */
-    fun isInterruptedLastMessage(
-        messageJson: String,
-        createdBeforeMillis: Long = Long.MAX_VALUE,
-    ): Boolean {
-        val message = parseJsonObject(messageJson) ?: return false
-        if (createdBeforeMillis != Long.MAX_VALUE) {
-            // Without a creation timestamp the pre-restart origin cannot be proven; treat
-            // the message as live rather than risk a false continuation.
-            val created = message.objectMember("time")?.longMember("created")
-            if (created == null || created >= createdBeforeMillis) return false
+    /** CLI 2.x has flat messages. Classic has `{info, parts}` and always names the owner. */
+    fun message(source: JsonObject, cli: Boolean, sessionID: String): OpenCodeRecoveryMessage? {
+        val info = if (cli) source else source.objectMember("info") ?: return null
+        if (!cli && source.has("type")) return null
+        if ((!cli || info.has("sessionID")) && info.stringMember("sessionID") != sessionID)
+            return null
+        val id = info.stringMember("id")?.takeIf(OpenCodeApiContract::isMessageId) ?: return null
+        val role = info.stringMember(if (cli) "type" else "role") ?: return null
+        val time = info.objectMember("time") ?: return null
+        val created = time.longMember("created")?.takeIf { it > 0L } ?: return null
+        val completed =
+            if (!time.has("completed")) null
+            else time.longMember("completed")?.takeIf { it >= created } ?: return null
+        if (cli && role == "user" && info.stringMember("text") == null) return null
+        var pendingTool = false
+        if (!cli || role == "assistant") {
+            val parts =
+                source.get(if (cli) "content" else "parts")?.takeIf { it.isJsonArray }
+                    ?: return null
+            for (item in parts.asJsonArray) {
+                val part = item.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+                if (part.has("sessionID") && part.stringMember("sessionID") != sessionID)
+                    return null
+                if (part.has("messageID") && part.stringMember("messageID") != id) return null
+                val type = part.stringMember("type") ?: return null
+                if (
+                    type == "tool" &&
+                        part.objectMember("state")?.stringMember("status") in
+                            listOf("pending", "running")
+                )
+                    pendingTool = true
+            }
         }
-        // A user prompt with no assistant reply after it: the turn died before any part of
-        // the reply was persisted. Other non-assistant types (compaction, model-switched,
-        // system, ...) do not imply an unanswered prompt.
-        if (message.stringMember("type") == "user") return true
-        if (message.stringMember("type") != "assistant") return false
-        // Top-level error → the turn ended (user stop or provider failure), not a crash.
-        if (message.get("error")?.isJsonNull == false) return false
-        // time.completed missing → turn never finished (process died mid-turn).
-        val time = message.objectMember("time")
-        if (time != null && !time.has("completed")) return true
-        // Any tool part with pending/running state → unsettled work.
-        val content = message.get("content")?.takeIf { it.isJsonArray }?.asJsonArray ?: return false
-        return content.any { part ->
-            val partObject = part.takeIf { it.isJsonObject }?.asJsonObject
-            partObject?.stringMember("type") == "tool" &&
-                partObject.objectMember("state")?.stringMember("status") in
-                    listOf("pending", "running")
-        }
+        val finish = info.stringMember("finish")
+        val state =
+            when {
+                info.has("outcome") || info.has("retry") -> OpenCodeRecoveryMessage.State.SETTLED
+                info.get("error")?.isJsonNull == false ->
+                    if (
+                        role == "assistant" &&
+                            completed != null &&
+                            (!info.has("finish") || finish == "error") &&
+                            isProviderFailure(info.objectMember("error"))
+                    )
+                        OpenCodeRecoveryMessage.State.FAILED
+                    else OpenCodeRecoveryMessage.State.SETTLED
+                role == "user" && completed == null && !info.has("finish") ->
+                    OpenCodeRecoveryMessage.State.UNANSWERED
+                role != "assistant" || (info.has("finish") && finish != "tool-calls") ->
+                    OpenCodeRecoveryMessage.State.SETTLED
+                completed == null -> OpenCodeRecoveryMessage.State.STREAMING
+                pendingTool -> OpenCodeRecoveryMessage.State.PENDING_TOOL
+                else -> OpenCodeRecoveryMessage.State.SETTLED
+            }
+        val revision =
+            if (state == OpenCodeRecoveryMessage.State.SETTLED) ""
+            else
+                HexFormat.of()
+                    .formatHex(
+                        MessageDigest.getInstance("SHA-256")
+                            .digest(source.toString().toByteArray()),
+                    )
+        return OpenCodeRecoveryMessage(id, created, completed, state, revision)
     }
 
-    private fun parseJsonObject(text: String): JsonObject? {
-        if (text.isBlank()) return null
-        return runCatching { JsonParser.parseString(text) }
-            .getOrNull()
-            ?.takeIf { it.isJsonObject }
-            ?.asJsonObject
+    /** A user can stop a turn as soon as the machine wakes. Never undo that decision. */
+    private fun isProviderFailure(error: JsonObject?): Boolean {
+        if (error == null) return false
+        val type = error.stringMember("type") ?: error.stringMember("name") ?: return false
+        return type.isNotBlank() &&
+            type !in setOf("aborted", "interrupted", "MessageAbortedError") &&
+            error.stringMember("name") != "MessageAbortedError" &&
+            error.stringMember("message") != "Provider turn interrupted" &&
+            error.objectMember("data")?.stringMember("message") != "Provider turn interrupted"
     }
 }

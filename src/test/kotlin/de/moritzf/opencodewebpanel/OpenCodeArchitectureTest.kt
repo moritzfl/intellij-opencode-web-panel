@@ -12,6 +12,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodePermissionResponse
 import de.moritzf.opencodewebpanel.server.OpenCodeProcessLaunch
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryClassifier
+import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryMessage
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
@@ -101,6 +102,7 @@ class OpenCodeArchitectureTest {
                 OpenCodeSessionApi::class.java,
                 OpenCodeProcessLaunch::class.java,
                 OpenCodeRecoveryClassifier::class.java,
+                OpenCodeRecoveryMessage::class.java,
                 OpenCodeWireProtocol::class.java,
                 OpenCodeProtocolResult::class.java,
                 OpenCodeSessionInfo::class.java,

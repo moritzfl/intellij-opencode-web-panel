@@ -34,7 +34,6 @@ internal class OpenCodeDisplayedSession(
     private val loadSession: (OpenCodeServerConnection, String) -> OpenCodeSessionInfo?,
     private val sessionAccess:
         (OpenCodeServerConnection, OpenCodeSessionInfo) -> OpenCodeSessionAccess,
-    private val sandboxMounts: (() -> List<Pair<String, String>>)? = null,
     private val executeAsync: (Runnable) -> Unit,
     private val deliver: (Runnable) -> Unit,
     private val retry: (delayMillis: Int, Runnable) -> Unit,
@@ -133,22 +132,17 @@ internal class OpenCodeDisplayedSession(
             val info = session?.let { useLocationSpelling(server, it) }
             val workspace =
                 if (warningEnabled() && !info?.directory.isNullOrBlank())
-                    workspaceDirectory()?.takeIf { it.isNotBlank() }
+                    (if (server.sandboxMounts != null) server.ownedHostDirectory
+                        else workspaceDirectory())
+                        ?.takeIf { it.isNotBlank() }
                 else null
             val foreign =
                 workspace != null &&
-                    try {
-                        OpenCodeForeignSessionPolicy.isForeign(
-                            info?.directory,
-                            workspace,
-                            sandboxMounts?.invoke(),
-                        )
-                    } catch (error: IllegalArgumentException) {
-                        // A mount in an edited spec may no longer resolve. The session itself is
-                        // valid.
-                        thisLogger().debug("Could not resolve workspace mappings", error)
-                        false
-                    }
+                    OpenCodeForeignSessionPolicy.isForeign(
+                        info?.directory,
+                        workspace,
+                        server.sandboxMounts,
+                    )
             deliver {
                 if (!current()) return@deliver
                 // The SPA can select a generated ID before session.create has committed it.
@@ -191,7 +185,7 @@ internal class OpenCodeDisplayedSession(
         val location = server.locationDirectory ?: return info
         val directory = info.directory ?: return info
         if (
-            sandboxMounts != null ||
+            server.sandboxMounts != null ||
                 directory == location ||
                 directory.isBlank() ||
                 server.projectID == null ||

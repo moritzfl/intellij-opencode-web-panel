@@ -15,6 +15,7 @@ class SbxServePortsTest {
     private var listing = SbxCommandResult(0, "[$row]")
     private var status = "running"
     private var id = "owned"
+    private var workspace = "/workspace"
     private var inventoryPorts = "[]"
     private var afterRemove: () -> Unit = {}
     private val writes = mutableListOf<String>()
@@ -23,7 +24,7 @@ class SbxServePortsTest {
             command[1] == "ls" ->
                 SbxCommandResult(
                     0,
-                    """[{"id":"$id","name":"fixture","status":"$status","ports":$inventoryPorts}]""",
+                    """[{"id":"$id","name":"fixture","agent":"opencode","workspaces":["$workspace"],"status":"$status","ports":$inventoryPorts}]""",
                 )
             "--unpublish" in command -> {
                 writes += "remove ${command.last()}"
@@ -38,7 +39,12 @@ class SbxServePortsTest {
             else -> listing
         }
     }
-    private val ports = SbxServePorts(runner, "sbx", "fixture", "owned")
+    private val ports =
+        SbxServePorts(
+            runner,
+            "sbx",
+            SbxSandboxRecord("owned", "fixture", "opencode", "/workspace"),
+        )
 
     @Test
     fun stoppedVmAndUnverifiedInventoryNeverProvideAPort() {
@@ -46,6 +52,9 @@ class SbxServePortsTest {
         assertNull(ports.read())
         status = "running"
         id = "replacement"
+        assertThrows(SbxCommandFailure::class.java) { ports.read() }
+        id = "owned"
+        workspace = "/other"
         assertThrows(SbxCommandFailure::class.java) { ports.read() }
         assertTrue(writes.isEmpty())
     }

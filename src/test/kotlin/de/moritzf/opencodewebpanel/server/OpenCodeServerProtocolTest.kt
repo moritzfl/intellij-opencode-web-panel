@@ -826,6 +826,26 @@ class OpenCodeServerProtocolTest {
         assertNull(OpenCodeServerProtocol.parseSessionInfo("[]"))
         assertNull(OpenCodeServerProtocol.parseSessionInfo("{}"))
         assertNull(OpenCodeServerProtocol.parseSessionInfo("""{"title":"Missing id"}"""))
+        assertNull(OpenCodeServerProtocol.parseSessionInfo("""{"id":"ses_1","time":false}"""))
+        assertNull(OpenCodeServerProtocol.parseSessionInfo("""{id:"ses_1"}"""))
+    }
+
+    @Test
+    fun recoveryRecognizesArchivedAndRevertedSessionsOnBothProtocols() {
+        val session = """{"id":"ses_1","time":{"archived":123},"revert":{"messageID":"msg_2"}}"""
+        for (body in listOf(session, """{"data":$session}""")) {
+            val info = checkNotNull(OpenCodeServerProtocol.parseSessionInfo(body))
+            assertTrue(info.archived)
+            assertTrue(info.hasRevert)
+        }
+        val current =
+            checkNotNull(
+                OpenCodeServerProtocol.parseSessionInfo(
+                    """{"id":"ses_2","time":{"archived":null},"revert":null}""",
+                ),
+            )
+        assertFalse(current.archived)
+        assertFalse(current.hasRevert)
     }
 
     @Test
@@ -3085,6 +3105,7 @@ class OpenCodeServerProtocolTest {
                     0,
                     sandboxSharedConfig = "/config",
                     sandboxShadowedRoots = listOf(java.nio.file.Path.of("/repo/hidden")),
+                    sandboxMounts = listOf("/repo" to "/repo", "/repo/hidden" to "/external"),
                 )
             val result = OpenCodeServerProtocol.probeServerConnection(original)
             assertEquals(OpenCodeWireProtocol.V2_CLI, result.wireProtocol)
@@ -3094,6 +3115,7 @@ class OpenCodeServerProtocolTest {
             )
             assertEquals(original.sandboxSharedConfig, result.sandboxSharedConfig)
             assertEquals(original.sandboxShadowedRoots, result.sandboxShadowedRoots)
+            assertEquals(original.sandboxMounts, result.sandboxMounts)
         }
     }
 
@@ -3410,89 +3432,102 @@ class OpenCodeServerProtocolTest {
 
     // ─── Interrupted-session detection ──────────────────────────────────────────
 
+    private fun interrupted(json: String, startedAt: Long = Long.MAX_VALUE) =
+        recoveryMessageFixture(json)?.interruptedByRestart(startedAt) == true
+
     @Test
     fun userStoppedMessageWithErrorFieldIsNotInterrupted() {
         val json =
             """{"type":"assistant","error":{"type":"unknown","message":"Provider turn interrupted"},"time":{"created":12345}}"""
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertFalse(interrupted(json))
     }
 
     @Test
     fun interruptedMessageWithoutCompletedTimeIsDetected() {
         val json = """{"type":"assistant","time":{"created":12345}}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertTrue(interrupted(json))
     }
 
     @Test
     fun interruptedMessageWithPendingToolIsDetected() {
         val json =
             """{"type":"assistant","time":{"created":12345,"completed":12346},"content":[{"type":"tool","state":{"status":"pending","input":"{}"}}]}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertTrue(interrupted(json))
     }
 
     @Test
     fun interruptedMessageWithRunningToolIsDetected() {
         val json =
             """{"type":"assistant","time":{"created":12345,"completed":12346},"content":[{"type":"tool","state":{"status":"running","input":{},"structured":{},"content":[]}}]}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertTrue(interrupted(json))
     }
 
     @Test
     fun completedAssistantMessageIsNotInterrupted() {
         val json =
             """{"type":"assistant","time":{"created":12345,"completed":12346},"content":[{"type":"tool","state":{"status":"completed","input":{},"content":[],"structured":{}}}]}"""
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertFalse(interrupted(json))
     }
 
     @Test
     fun unansweredUserMessageIsInterrupted() {
-        // Captured from opencode 1.17.13 after a hard kill mid-turn and restart: the partial
-        // assistant reply is never persisted, so the unanswered user prompt is the last message.
+        // A killed 2.5/2.6 server can leave just the user prompt in the projected history.
         val json =
-            """{"id":"msg_f2636da93001Cx6EOSD1Ib7hkV","time":{"created":1783053188346},"text":"Count from one to two hundred as words, one per line.","type":"user"}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+            """{"id":"msg_user","time":{"created":12345},"text":"Explain this","type":"user"}"""
+        assertTrue(interrupted(json))
     }
 
     @Test
     fun nonUserNonAssistantMessageIsNotInterrupted() {
         val json = """{"type":"compaction","time":{"created":12345}}"""
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertFalse(interrupted(json))
     }
 
     @Test
     fun emptyMessageIsNotInterrupted() {
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(""))
+        assertFalse(interrupted(""))
     }
 
     @Test
     fun completedMessageMentioningRunningStatusInTextIsNotInterrupted() {
         val json =
             """{"type":"assistant","time":{"created":1,"completed":2},"content":[{"type":"text","id":"text-0","text":"the part was {\"status\":\"running\"} earlier"}]}"""
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertFalse(interrupted(json))
     }
 
     @Test
-    fun realMidTurnMessageFromOpenCodeIsInterrupted() {
-        // Captured from opencode 1.17.13 while a turn was still streaming.
+    fun persistedPartialReplyIsInterrupted() {
         val json =
-            """{"id":"msg_f2634f542001uygREY9qiW1ixO","time":{"created":1783052432706},"type":"assistant","agent":"build","model":{"id":"north-mini-code-free","providerID":"opencode"},"content":[{"type":"text","id":"text-0","text":""}],"snapshot":{"start":"4b825dc642cb6eb9a060e54bf8d69288fbee4904"}}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+            """{"id":"msg_partial","time":{"created":12345},"type":"assistant","agent":"build","model":{"id":"fixture","providerID":"test"},"content":[{"type":"text","id":"text-0","text":""}]}"""
+        assertTrue(interrupted(json))
     }
 
     @Test
-    fun realUserInterruptedMessageFromOpenCodeIsNotInterrupted() {
-        // Captured from opencode 1.17.13 after POST /api/session/{id}/interrupt: the stop
-        // settles the message with time.completed plus a top-level error.
-        val json =
-            """{"id":"msg_f2634f542001uygREY9qiW1ixO","time":{"created":1783052432706,"completed":1783052433991},"type":"assistant","agent":"build","model":{"id":"north-mini-code-free","providerID":"opencode"},"content":[{"type":"text","id":"text-0","text":"Here are the numbers from one to five hundred as words:\n\none"}],"snapshot":{"start":"4b825dc642cb6eb9a060e54bf8d69288fbee4904"},"finish":"error","error":{"type":"unknown","message":"Provider turn interrupted"}}"""
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+    fun stoppedAndMalformedTurnsNeverAuthorizeRestartPrompts() {
+        val pending = """"content":[{"type":"tool","state":{"status":"running"}}]"""
+        for (json in
+            listOf(
+                """{"id":"msg_stop","type":"idle","time":{"created":1},"outcome":"interrupted"}""",
+                """{"type":"assistant","time":{"created":1},"error":{"name":"MessageAbortedError"}}""",
+                """{"type":"assistant","time":{"created":1},"finish":"stop"}""",
+                """{"type":"assistant","time":{"created":1},"outcome":"interrupted"}""",
+                """{"type":"assistant","time":{"created":1},"retry":{"attempt":2}}""",
+                """{"type":"assistant","time":{"created":1},"finish":"tool-calls","error":{"name":"MessageAbortedError"},$pending}""",
+                """{"type":"assistant","time":{"created":2,"completed":1},$pending}""",
+                """{"type":"assistant","time":{"created":2,"completed":null},$pending}""",
+                """{"type":"assistant","time":{"created":2,"completed":101},$pending}""",
+                """{"type":"user","time":{"created":1,"completed":2}}""",
+                """{"type":"user","time":{"created":18446744073709551617}}""",
+                """{"type":"user","time":{"created":1.5}}""",
+                """{type:"user",time:{created:1}}""",
+            )) assertFalse(json, interrupted(json, 100L))
     }
 
     @Test
     fun nestedErrorObjectDoesNotMaskAnInterruptedMessage() {
         val json =
             """{"type":"assistant","time":{"created":1},"content":[{"type":"tool","state":{"status":"running","input":{}},"metadata":{"error":{"type":"x"}}}]}"""
-        assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(json))
+        assertTrue(interrupted(json))
     }
 
     @Test
@@ -3500,37 +3535,32 @@ class OpenCodeServerProtocolTest {
         // A prompt sent after the current server launched is an in-flight turn, not a
         // restart casualty; continuing it would steer a spurious prompt into a live turn.
         val json = """{"type":"user","time":{"created":2000},"text":"hi"}"""
-        assertFalse(
-            OpenCodeServerProtocol.isInterruptedLastMessage(json, createdBeforeMillis = 1000L),
-        )
+        assertFalse(interrupted(json, 1000L))
     }
 
     @Test
     fun userMessageCreatedBeforeServerStartIsInterruptedWhenBounded() {
         val json = """{"type":"user","time":{"created":500},"text":"hi"}"""
-        assertTrue(
-            OpenCodeServerProtocol.isInterruptedLastMessage(json, createdBeforeMillis = 1000L),
-        )
+        assertTrue(interrupted(json, 1000L))
     }
 
     @Test
     fun streamingAssistantMessageCreatedOnLiveServerIsNotInterrupted() {
         val json = """{"type":"assistant","time":{"created":2000}}"""
-        assertFalse(
-            OpenCodeServerProtocol.isInterruptedLastMessage(json, createdBeforeMillis = 1000L),
-        )
+        assertFalse(interrupted(json, 1000L))
     }
 
     @Test
     fun messageWithoutCreationTimeIsNotInterruptedWhenBounded() {
         // Without a timestamp the pre-restart origin cannot be proven; stay conservative.
         val json = """{"type":"user","text":"hi"}"""
-        assertFalse(
-            OpenCodeServerProtocol.isInterruptedLastMessage(json, createdBeforeMillis = 1000L),
-        )
+        assertFalse(interrupted(json, 1000L))
     }
 
     // ─── Suspend/resume detection ────────────────────────────────────────────────
+
+    private fun severed(json: String) =
+        recoveryMessageFixture(json)?.severedBySuspend(1_000_000L, 1_900_000L) == true
 
     @Test
     fun schedulerJitterGapIsNotASuspend() {
@@ -3556,75 +3586,120 @@ class OpenCodeServerProtocolTest {
         // error-settled after the wake is the suspend-severed signature.
         val json =
             """{"id":"msg_1","time":{"created":900000,"completed":2000000},"type":"assistant","agent":"build","content":[{"type":"text","id":"text-0","text":"partial"}],"finish":"error","error":{"type":"unknown","message":"fetch failed"}}"""
-        assertTrue(OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L))
+        assertTrue(severed(json))
     }
 
     @Test
     fun turnStoppedByTheUserBeforeTheSuspendIsNotSevered() {
         val json =
             """{"id":"msg_1","time":{"created":900000,"completed":950000},"type":"assistant","finish":"error","error":{"type":"unknown","message":"Provider turn interrupted"}}"""
-        assertFalse(
-            OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L),
-        )
+        assertFalse(severed(json))
+    }
+
+    @Test
+    fun explicitAbortAfterWakingDoesNotTriggerAContinuation() {
+        for (error in
+            listOf(
+                """{"type":"aborted"}""",
+                """{"name":"MessageAbortedError"}""",
+                """{"type":"unknown","message":"Provider turn interrupted"}""",
+                """{"name":"UnknownError","data":{"message":"Provider turn interrupted"}}""",
+                """{"type":"unknown","name":"MessageAbortedError"}""",
+                """{"type":"interrupted"}""",
+                "{}",
+            )) {
+            val message =
+                """{"type":"assistant","time":{"created":900000,"completed":2000000},"error":$error}"""
+            assertFalse(severed(message))
+        }
+    }
+
+    @Test
+    fun conflictingCompletionOrRetryMarkersBlockWakeRecovery() {
+        for (marker in
+            listOf(
+                """"finish":"stop"""",
+                """"finish":"tool-calls"""",
+                """"finish":false""",
+                """"outcome":"interrupted"""",
+                """"retry":{"attempt":1}""",
+            )) {
+            val message =
+                """{"type":"assistant","time":{"created":900000,"completed":2000000},"error":{"type":"provider.internal"},$marker}"""
+            assertFalse(marker, severed(message))
+            assertFalse(marker, interrupted(message))
+        }
     }
 
     @Test
     fun turnStartedAfterTheResumeIsNotSevered() {
         val json =
             """{"id":"msg_1","time":{"created":1950000,"completed":1960000},"type":"assistant","finish":"error","error":{"type":"unknown","message":"whatever"}}"""
-        assertFalse(
-            OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L),
-        )
+        assertFalse(severed(json))
     }
 
     @Test
     fun cleanlyCompletedTurnSpanningTheSuspendIsNotSevered() {
         val json =
             """{"id":"msg_1","time":{"created":900000,"completed":2000000},"type":"assistant","content":[{"type":"text","id":"text-0","text":"done"}]}"""
-        assertFalse(
-            OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L),
-        )
+        assertFalse(severed(json))
     }
 
     @Test
     fun unsettledTurnIsNotSeveredYet() {
         val json = """{"id":"msg_1","time":{"created":900000},"type":"assistant"}"""
-        assertFalse(
-            OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L),
-        )
+        assertFalse(severed(json))
     }
 
     @Test
     fun userMessageIsNotSevered() {
         val json = """{"id":"msg_1","time":{"created":900000},"type":"user","text":"prompt"}"""
-        assertFalse(
-            OpenCodeServerProtocol.isSuspendSeveredLastMessage(json, 1_000_000L, 1_900_000L),
-        )
+        assertFalse(severed(json))
     }
 
     @Test
     fun unsettledTurnFromBeforeTheSleepIsAPollingCandidate() {
         val json = """{"id":"msg_1","time":{"created":900000},"type":"assistant"}"""
-        assertTrue(OpenCodeServerProtocol.isUnsettledTurnFromBefore(json, 1_000_000L))
+        assertTrue(checkNotNull(recoveryMessageFixture(json)).streamingBefore(1_000_000L))
     }
 
     @Test
     fun unsettledTurnStartedAfterTheSleepIsNotAPollingCandidate() {
         val json = """{"id":"msg_1","time":{"created":1950000},"type":"assistant"}"""
-        assertFalse(OpenCodeServerProtocol.isUnsettledTurnFromBefore(json, 1_000_000L))
+        assertFalse(checkNotNull(recoveryMessageFixture(json)).streamingBefore(1_000_000L))
     }
 
     @Test
     fun settledTurnIsNotAPollingCandidate() {
         val json =
             """{"id":"msg_1","time":{"created":900000,"completed":950000},"type":"assistant"}"""
-        assertFalse(OpenCodeServerProtocol.isUnsettledTurnFromBefore(json, 1_000_000L))
+        assertFalse(checkNotNull(recoveryMessageFixture(json)).streamingBefore(1_000_000L))
     }
 
     @Test
     fun userMessageIsNotAPollingCandidate() {
         val json = """{"id":"msg_1","time":{"created":900000},"type":"user","text":"prompt"}"""
-        assertFalse(OpenCodeServerProtocol.isUnsettledTurnFromBefore(json, 1_000_000L))
+        assertFalse(checkNotNull(recoveryMessageFixture(json)).streamingBefore(1_000_000L))
+    }
+
+    @Test
+    fun recoverySkipsAmbiguousParentsAndArchivedOrRevertedHistory() {
+        val entries =
+            listOf(
+                """{"id":"ses_bad","time":{"updated":1},"parentID":false}""",
+                """{"id":"ses_blank","time":{"updated":1},"parentID":""}""",
+                """{"id":"ses_archived","time":{"updated":1,"archived":1}}""",
+                """{"id":"ses_reverted","time":{"updated":1},"revert":{"messageID":"msg_2"}}""",
+                """{"id":"ses_stopped","time":{"updated":1},"outcome":"interrupted"}""",
+                """{"id":"ses_future","time":{"updated":12}}""",
+                """{"id":"ses_ok","time":{"updated":1},"parentID":null}""",
+            )
+        val json = """{"data":[${entries.joinToString()}]}"""
+        assertEquals(
+            listOf("ses_ok"),
+            OpenCodeServerProtocol.parseSessionList(json, 10, 10).map { it.id },
+        )
+        assertNull(OpenCodeServerProtocol.parseSessionInfo(entries.first()))
     }
 
     @Test
@@ -3761,25 +3836,27 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun extractFirstDataObjectIgnoresBracesInsideStrings() {
-        val body =
-            """{"data":[{"type":"assistant","text":"fun main() { if (x) { y() } }","time":{"created":12345,"completed":12346}},{"type":"user"}]}"""
-        val extracted = OpenCodeServerProtocol.extractFirstDataObject(body)
-        assertEquals(
-            """{"type":"assistant","text":"fun main() { if (x) { y() } }","time":{"created":12345,"completed":12346}}""",
-            extracted,
-        )
-    }
-
-    @Test
-    fun extractFirstDataObjectIgnoresEscapedQuotesInsideStrings() {
-        val body =
-            """{"data":[{"type":"assistant","text":"say \"}\" now","time":{"created":1,"completed":2}}]}"""
-        val extracted = OpenCodeServerProtocol.extractFirstDataObject(body)
-        assertEquals(
-            """{"type":"assistant","text":"say \"}\" now","time":{"created":1,"completed":2}}""",
-            extracted,
-        )
+    fun recoveryRetainsMessageIdentityAndEscapedTextFromTheSelectedStore() {
+        val text = """fun main() { println(\"}\") }"""
+        val part = """{"type":"text","text":"$text"}"""
+        val cli = """{"type":"user","id":"msg_a","time":{"created":1},"text":"$text"}"""
+        val classic =
+            """{"info":{"id":"msg_a","sessionID":"ses_x","role":"user","time":{"created":1}},"parts":[$part]}"""
+        for ((body, isCli) in
+            listOf("""{"data":[$cli],"cursor":{}}""" to true, "[$classic]" to false)) {
+            fun read(json: String) =
+                checkNotNull(
+                    (OpenCodeSessionApi.parseLastMessageResponse(json, isCli, "ses_x")
+                            as OpenCodeProtocolResult.Success)
+                        .value,
+                )
+            val original = read(body)
+            assertEquals("msg_a", original.id)
+            assertEquals(OpenCodeRecoveryMessage.State.UNANSWERED, original.state)
+            assertEquals(original, read(body))
+            assertFalse(original == read(body.replace(text, "Changed")))
+            assertFalse(original.toString().contains("println"))
+        }
     }
 
     @Test
@@ -3843,70 +3920,41 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun normalizeLastMessageMapsV1InfoPartsOntoClassifierShape() {
-        // Live SPA sessions return `{info:{role,time}, parts:[…]}`; classifiers read the flat
-        // v2 shape. Without this map every real panel session looks empty to recovery.
-        val v1 =
-            """
-            {"info":{"id":"msg_1","role":"assistant","time":{"created":100,"completed":2000},
-              "error":{"name":"FetchError"}},
-             "parts":[]}
-            """
-                .trimIndent()
-        val normalized = OpenCodeServerProtocol.normalizeLastMessageForClassification(v1)
-        assertNotNull(normalized)
-        assertTrue(OpenCodeServerProtocol.isSuspendSeveredLastMessage(normalized!!, 200, 1900))
-        assertFalse(OpenCodeServerProtocol.isInterruptedLastMessage(normalized)) // top-level error
-
-        val running =
-            """
-            {"info":{"role":"assistant","time":{"created":100}},
-             "parts":[{"type":"tool","state":{"status":"running"}}]}
-            """
-                .trimIndent()
+    fun classicMessageUsesInfoForCompletionAndPartsForPendingTools() {
+        fun classic(info: String, parts: String = "[]"): OpenCodeRecoveryMessage {
+            val body = """[{"info":{"id":"msg_1","sessionID":"ses_x",$info},"parts":$parts}]"""
+            return checkNotNull(
+                (OpenCodeSessionApi.parseLastMessageResponse(body, false, "ses_x")
+                        as OpenCodeProtocolResult.Success)
+                    .value,
+            )
+        }
+        val assistant = """"role":"assistant","time":{"created":100,"completed":2000}"""
+        val failed = classic("""$assistant,"error":{"name":"FetchError"}""")
+        assertTrue(failed.severedBySuspend(200, 1900))
+        assertFalse(failed.interruptedByRestart(3000))
+        val stopped = classic("""$assistant,"error":{"name":"MessageAbortedError"}""")
+        assertFalse(stopped.severedBySuspend(200, 1900))
+        val running = """[{"type":"tool","state":{"status":"running"}}]"""
+        assertTrue(classic(assistant, running).interruptedByRestart(3000))
+        assertFalse(classic("""$assistant,"finish":"stop"""", running).interruptedByRestart(3000))
         assertTrue(
-            OpenCodeServerProtocol.isInterruptedLastMessage(
-                OpenCodeServerProtocol.normalizeLastMessageForClassification(running)!!,
-            ),
+            classic(
+                    """"role":"user","time":{"created":50}""",
+                    """[{"type":"text","text":"Hello"}]""",
+                )
+                .interruptedByRestart(100),
         )
-
-        val user = """{"info":{"role":"user","time":{"created":50}},"parts":[]}"""
-        assertTrue(
-            OpenCodeServerProtocol.isInterruptedLastMessage(
-                OpenCodeServerProtocol.normalizeLastMessageForClassification(user)!!,
-            ),
-        )
-
-        // v2 shape is already flat and must pass through unchanged.
-        val v2 = """{"type":"assistant","time":{"created":1}}"""
-        assertEquals(v2, OpenCodeServerProtocol.normalizeLastMessageForClassification(v2))
     }
 
     @Test
-    fun extractLastMessageRawAcceptsV1ArrayAndV2Envelope() {
-        assertEquals(
-            """{"type":"assistant"}""",
-            OpenCodeServerProtocol.extractLastMessageRaw(
-                """[{"type":"assistant"},{"type":"user"}]""",
-            ),
-        )
-        assertEquals(
-            """{"type":"assistant"}""",
-            OpenCodeServerProtocol.extractLastMessageRaw(
-                """{"data":[{"type":"assistant"}],"cursor":{}}""",
-            ),
-        )
-        assertNull(OpenCodeServerProtocol.extractLastMessageRaw("""[]"""))
-        assertNull(OpenCodeServerProtocol.extractLastMessageRaw("""{"data":[]}"""))
-    }
-
-    @Test
-    fun fetchLastMessageJsonPrefersV1StoreAndFallsBackToV2() {
+    fun fetchLastMessageJsonUsesOnlyTheWebPanelsV1Store() {
         val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/session") { exchange ->
             seen.add(exchange.requestURI.path + "?" + exchange.requestURI.rawQuery.orEmpty())
-            val body = """[{"info":{"role":"assistant","time":{"created":99}},"parts":[]}]"""
+            val body =
+                """[{"info":{"role":"assistant","id":"msg_turn","sessionID":"ses_abc123","time":{"created":99}},"parts":[]}]"""
             val bytes = body.toByteArray()
             exchange.sendResponseHeaders(200, bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
@@ -3921,7 +3969,7 @@ class OpenCodeServerProtocolTest {
         server.start()
         try {
             val result =
-                OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                OpenCodeServerProtocol.fetchLastMessageResult(
                     "http://127.0.0.1:${server.address.port}",
                     OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                     "/tmp/project",
@@ -3929,8 +3977,9 @@ class OpenCodeServerProtocolTest {
                 )
             val msg = (result as OpenCodeProtocolResult.Success).value
             assertNotNull(msg)
-            assertTrue(msg!!.contains("\"type\":\"assistant\""))
-            assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(msg))
+            assertEquals(OpenCodeRecoveryMessage.State.STREAMING, msg!!.state)
+            assertEquals("msg_turn", msg.id)
+            assertTrue(msg.interruptedByRestart(100))
             // v1 answered → v2 must not be consulted.
             assertTrue(seen.any { it.startsWith("/session/ses_abc123/message?") })
             assertTrue(seen.none { it.startsWith("v2:") })
@@ -3940,13 +3989,15 @@ class OpenCodeServerProtocolTest {
     }
 
     @Test
-    fun fetchLastMessageJsonFallsBackToV2WhenV1IsEmpty() {
+    fun emptyWebHistoryNeverBorrowsAnUnansweredTurnFromTheEmbeddedV2Store() {
+        val embeddedRequests = java.util.concurrent.atomic.AtomicInteger()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/session") { exchange ->
             exchange.sendResponseHeaders(200, 2)
             exchange.responseBody.use { it.write("[]".toByteArray()) }
         }
         server.createContext("/api/session") { exchange ->
+            embeddedRequests.incrementAndGet()
             val body = """{"data":[{"type":"assistant","time":{"created":12345}}],"cursor":{}}"""
             val bytes = body.toByteArray()
             exchange.sendResponseHeaders(200, bytes.size.toLong())
@@ -3955,54 +4006,16 @@ class OpenCodeServerProtocolTest {
         server.start()
         try {
             val result =
-                OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                OpenCodeServerProtocol.fetchLastMessageResult(
                     "http://127.0.0.1:${server.address.port}",
                     OpenCodeServerProtocol.buildBasicAuthHeader("test"),
                     "/tmp/project",
                     "ses_abc123",
                 )
-            val msg = (result as OpenCodeProtocolResult.Success).value
-            assertNotNull(msg)
-            assertTrue(msg!!.contains("\"type\":\"assistant\""))
-            assertTrue(OpenCodeServerProtocol.isInterruptedLastMessage(msg))
+            assertEquals(OpenCodeProtocolResult.Success(null), result)
+            assertEquals(0, embeddedRequests.get())
         } finally {
             server.stop(0)
-        }
-    }
-
-    @Test
-    fun sendContinuePromptRejectsInvalidSessionId() {
-        val auth = OpenCodeServerProtocol.buildBasicAuthHeader("test")
-        assertEquals(
-            OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER),
-            OpenCodeServerProtocol.sendContinuePromptResult("http://127.0.0.1:1", auth, "invalid"),
-        )
-    }
-
-    @Test
-    fun sendContinuePromptResultPreservesHttpStatus() {
-        for (status in listOf(409, 500)) {
-            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-            server.createContext("/api/session/ses_1/prompt") { exchange ->
-                exchange.sendResponseHeaders(status, -1)
-                exchange.close()
-            }
-            server.start()
-            try {
-                assertEquals(
-                    OpenCodeProtocolResult.Failure(
-                        OpenCodeProtocolResult.Failure.Kind.HTTP,
-                        status,
-                    ),
-                    OpenCodeServerProtocol.sendContinuePromptResult(
-                        "http://127.0.0.1:${server.address.port}",
-                        OpenCodeServerProtocol.buildBasicAuthHeader("test"),
-                        "ses_1",
-                    ),
-                )
-            } finally {
-                server.stop(0)
-            }
         }
     }
 
@@ -4041,37 +4054,6 @@ class OpenCodeServerProtocolTest {
         } finally {
             server.stop(0)
         }
-    }
-
-    @Test
-    fun sendContinuePromptSendsResumeTrueBody() {
-        val (accepted, request) =
-            withCapturedHttpRequest { base ->
-                OpenCodeServerProtocol.sendContinuePromptResult(
-                    base,
-                    OpenCodeServerProtocol.buildBasicAuthHeader("test"),
-                    "ses_abc123",
-                )
-            }
-        assertEquals(OpenCodeProtocolResult.Success(Unit), accepted)
-        assertTrue(request.body.contains("\"resume\":true"))
-        assertTrue(request.body.contains("\"text\":\"Continue\""))
-        assertTrue(request.body.contains("\"prompt\""))
-    }
-
-    @Test
-    fun sendContinuePromptOnCliOmitsPromptWrapper() {
-        val (accepted, request) =
-            withCapturedHttpRequest { base ->
-                OpenCodeServerProtocol.sendContinuePromptResult(
-                    base,
-                    OpenCodeServerProtocol.buildBasicAuthHeader("test"),
-                    "ses_abc123",
-                    wireProtocol = OpenCodeWireProtocol.V2_CLI,
-                )
-            }
-        assertEquals(OpenCodeProtocolResult.Success(Unit), accepted)
-        assertEquals("""{"text":"Continue","resume":true}""", request.body)
     }
 
     @Test
@@ -4690,7 +4672,7 @@ class OpenCodeServerProtocolTest {
         assertEquals("/api/session/ses_1/diff?from=msg_first", diff.target)
         val (_, last) =
             withCapturedHttpRequest(responseBody = """{"data":[]}""") { base ->
-                OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                OpenCodeServerProtocol.fetchLastMessageResult(
                     base,
                     "",
                     "/project",

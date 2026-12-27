@@ -179,7 +179,23 @@ tasks {
                 classpath.filter { it.name == "module-intellij.libraries.jsvg.jar" },
                 classpath,
             )
-        if (providers.gradleProperty("jcef").isPresent) {
+        val jcef = providers.gradleProperty("jcef").isPresent
+        val sandboxJcef = jcef && providers.gradleProperty("sbxJcef").isPresent
+        if (!jcef || sandboxJcef) {
+            // Fixture VMs and unit tests that exercise provisioning must never touch real stores.
+            // Use a fresh root even when reusing the Gradle configuration cache.
+            doFirst {
+                val prefix = if (sandboxJcef) "sbx-xdg-" else "sbx-"
+                val home = Files.createTempDirectory(temporaryDir.toPath(), prefix).toRealPath()
+                environment("OCWP_DATA_DIR", home.resolve("panel-data").toString())
+                environment("OCWP_CONFIG_DIR", home.resolve("panel-config").toString())
+                if (sandboxJcef) {
+                    environment("XDG_CONFIG_HOME", home.toString())
+                    systemProperty("openCode.sbxFixtureHome", home.toString())
+                }
+            }
+        }
+        if (jcef) {
             include("**/jcef/**")
             // Track CLI changes when switching compatibility lanes in the same checkout.
             providers.environmentVariable("OPENCODE_JCEF_EXECUTABLE").orNull?.let {
@@ -188,18 +204,8 @@ tasks {
             systemProperty("java.awt.headless", "false")
             systemProperty("ide.browser.jcef.testMode.enabled", "true")
             systemProperty("openCode.jcefTests", "true")
-            if (providers.gradleProperty("sbxJcef").isPresent) {
+            if (sandboxJcef) {
                 systemProperty("openCode.sbxJcefTests", "true")
-                // Only the disposable fixtures may be shared with a guest. Allocate a fresh XDG
-                // root on every execution, including when reusing the Gradle configuration cache.
-                doFirst {
-                    val config =
-                        Files.createTempDirectory(temporaryDir.toPath(), "sbx-xdg-")
-                            .toRealPath()
-                            .toString()
-                    environment("XDG_CONFIG_HOME", config)
-                    systemProperty("openCode.sbxFixtureHome", config)
-                }
             }
         } else {
             exclude("**/jcef/**")

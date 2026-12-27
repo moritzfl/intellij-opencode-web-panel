@@ -137,7 +137,7 @@ elif [[ "$MODE" != web && ( "$NATIVE_COMMAND" == serve || "$NATIVE_COMMAND" == w
   MODE="command"
 fi
 MODE="${MODE:-cli}"
-if [[ "$REMOVE" -eq 1 && ${#OPENCODE_ARGS[@]} -gt 0 ]]; then usage; fi
+if [[ "$REMOVE" -eq 1 && ( "$RECREATE" -eq 1 || ${#OPENCODE_ARGS[@]} -gt 0 ) ]]; then usage; fi
 if [[ "$MODE" == web && ${#OPENCODE_ARGS[@]} -gt 0 ]]; then
   for arg in "${OPENCODE_ARGS[@]}"; do
     case "$arg" in
@@ -187,10 +187,10 @@ identity_path() {
       fi
       p="${p//\\//}"
       if [[ "$p" =~ ^/([a-zA-Z])(/.*)$ ]]; then
-        drive="$(printf '%s' "${BASH_REMATCH[1]}" | tr 'a-z' 'A-Z')"
+        drive="$(printf '%s' "${BASH_REMATCH[1]}" | LC_ALL=C tr '[:lower:]' '[:upper:]')"
         p="${drive}:${BASH_REMATCH[2]}"
       elif [[ "$p" =~ ^[a-zA-Z]: ]]; then
-        drive="$(printf '%s' "${p:0:1}" | tr 'a-z' 'A-Z')"
+        drive="$(printf '%s' "${p:0:1}" | LC_ALL=C tr '[:lower:]' '[:upper:]')"
         p="${drive}${p:1}"
       fi
       ;;
@@ -202,12 +202,21 @@ is_absolute() {
   [[ "$1" == /* || "$1" =~ ^[A-Za-z]:(/|\\) ]]
 }
 
+posix_path() {
+  # Like portablePathSeparators: a backslash in an absolute POSIX path is a filename character.
+  if [[ "$1" == /* && "$1" != //* ]]; then
+    printf '%s' "$1"
+  else
+    printf '%s' "${1//\\//}"
+  fi
+}
+
 guest_bind_path() {
-  local p="$1"
-  p="${p//\\//}"
+  local p
+  p="$(posix_path "$1")"
   if [[ "$p" =~ ^[A-Za-z]:/ ]]; then
     local drive
-    drive="$(printf '%s' "${p:0:1}" | tr 'A-Z' 'a-z')"
+    drive="$(printf '%s' "${p:0:1}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
     printf '/%s%s' "$drive" "${p:2}"
   else
     printf '%s' "$p"
@@ -226,15 +235,19 @@ hash12() {
 CANONICAL="$(identity_path "$CANONICAL")"
 NAME="ide-ocwp-$(hash12 "$CANONICAL")"
 
+check_control_dir() {
+  if [[ -L "$CANONICAL/$CONTROL_DIR" ]]; then
+    echo "opencode-sbx: expected a project folder at $CANONICAL/$CONTROL_DIR. Remove the symbolic link first." >&2
+    exit 1
+  fi
+  if [[ -e "$CANONICAL/$CONTROL_DIR" && ( ! -d "$CANONICAL/$CONTROL_DIR" || ! -x "$CANONICAL/$CONTROL_DIR" ) ]]; then
+    echo "opencode-sbx: cannot open the project folder at $CANONICAL/$CONTROL_DIR." >&2
+    exit 1
+  fi
+}
+
 SPEC=""
-if [[ -L "$CANONICAL/$CONTROL_DIR" ]]; then
-  echo "opencode-sbx: expected a project folder at $CANONICAL/$CONTROL_DIR. Remove the symbolic link first." >&2
-  exit 1
-fi
-if [[ -e "$CANONICAL/$CONTROL_DIR" && ( ! -d "$CANONICAL/$CONTROL_DIR" || ! -x "$CANONICAL/$CONTROL_DIR" ) ]]; then
-  echo "opencode-sbx: cannot open the project folder at $CANONICAL/$CONTROL_DIR." >&2
-  exit 1
-fi
+check_control_dir
 for candidate in \
   "$CANONICAL/$CONTROL_DIR/$SPEC_NAME" \
   "$CANONICAL/$SPEC_NAME" \
@@ -278,39 +291,44 @@ if [[ "$("$SBX" version 2>/dev/null || true)" =~ $sbx_version_pattern ]]; then
   fi
 fi
 
-yaml_unquote() {
-  local v="$1" quote="" escaped=0 i ch
-  # Only whitespace-separated hashes outside a quoted scalar begin YAML comments.
-  for ((i = 0; i < ${#v}; i++)); do
-    ch="${v:i:1}"
-    if [[ "$escaped" -eq 1 ]]; then
-      escaped=0
-    elif [[ "$quote" == '"' && "$ch" == '\' ]]; then
-      escaped=1
-    elif [[ "$quote" == "'" && "$ch" == "'" && "${v:i+1:1}" == "'" ]]; then
-      i=$((i + 1))
-    elif [[ -n "$quote" ]]; then
-      [[ "$ch" == "$quote" ]] && quote=""
-    elif [[ "$i" -eq 0 && ( "$ch" == '"' || "$ch" == "'" ) ]]; then
-      quote="$ch"
-    elif [[ "$ch" == '#' ]] && { [[ "$i" -eq 0 ]] || [[ "${v:i-1:1}" == [[:space:]] ]]; }; then
-      v="${v:0:i}"
-      break
-    fi
-  done
-  v="${v%"${v##*[![:space:]]}"}"
-  if [[ "$v" == \"*\" && "$v" == *\" ]]; then
-    v="${v#\"}"
-    v="${v%\"}"
-    v="${v//\\\"/\"}"
-    v="${v//\\\\/\\}"
-  elif [[ "$v" == \'*\' ]]; then
-    v="${v#\'}"
-    v="${v%\'}"
-    quote="'"
-    v="${v//$quote$quote/$quote}"
-  fi
-  printf '%s' "$v"
+# Read one scalar without a subshell: invalid input must stop the whole launcher.
+# Quotes can start a scalar, but an apostrophe in a plain path is literal.
+yaml_scalar() {
+  local raw="$1" flow="${2:-}" v quote="'" single="^'([^']|'')*'" double='^"([^"\\]|\\.)*"'
+  YAML_REST=""
+  case "$raw" in
+    \"*|\'*)
+      [[ "$raw" =~ $single || "$raw" =~ $double ]] || spec_error "unterminated quoted value"
+      v="${BASH_REMATCH[0]}"
+      YAML_REST="${raw:${#v}}"
+      if [[ "$v" == \"* ]]; then
+        v="${v:1:${#v}-2}"
+        v="${v//\\\"/\"}"
+        v="${v//\\\\/\\}"
+      else
+        v="${v:1:${#v}-2}"
+        v="${v//$quote$quote/$quote}"
+      fi
+      if [[ -z "$flow" && -n "$YAML_REST" && ! "$YAML_REST" =~ ^[[:blank:]]+# ]]; then
+        spec_error "unexpected text after quoted value"
+      fi
+      ;;
+    *)
+      v="${raw%%[[:blank:]]#*}"
+      [[ "$v" != \#* ]] || v=""
+      if [[ -n "$flow" ]]; then
+        v="${v%%,*}"
+        v="${v%%\]*}"
+        YAML_REST="${raw:${#v}}"
+        [[ "$v" != *"["* ]] || spec_error "invalid kits list"
+      fi
+      v="${v%"${v##*[![:space:]]}"}"
+      case "$v" in
+        "|"|">"|"{"*|"["*) spec_error "expected a plain or quoted value" ;;
+      esac
+      ;;
+  esac
+  YAML_VALUE="$v"
 }
 
 MEMORY="4g"
@@ -327,43 +345,31 @@ MOUNT_HOSTS=()
 MOUNT_SANDBOXES=()
 MOUNT_READONLY=()
 
+add_kit() {
+  local ref="$1"
+  case "$ref" in
+    ""|\#*|-*|[[:space:]]*|*[[:space:]]) spec_error "invalid kit reference" ;;
+  esac
+  ref="$(posix_path "$ref")"
+  if [[ "$ref" == "~" || "$ref" == "~/"* ]]; then ref="${HOME}${ref:1}"; fi
+  [[ "$seen_kits" != *$'\n'"$ref"$'\n'* ]] || return 0
+  seen_kits+="$ref"$'\n'
+  KITS+=("$ref")
+}
+
 parse_flow_kits() {
-  local raw="$1" inner item="" quote="" escaped=0 i ch
-  inner="${raw#\[}"
-  inner="${inner%\]}"
-  KITS=()
-  inner="${inner#"${inner%%[![:space:]]*}"}"
-  inner="${inner%"${inner##*[![:space:]]}"}"
-  [[ -z "$inner" ]] && return 0
-  for ((i = 0; i < ${#inner}; i++)); do
-    ch="${inner:i:1}"
-    if [[ "$escaped" -eq 1 ]]; then
-      item+="$ch"
-      escaped=0
-    elif [[ "$quote" == '"' && "$ch" == '\' ]]; then
-      item+="$ch"
-      escaped=1
-    elif [[ "$quote" == "'" && "$ch" == "'" && "${inner:i+1:1}" == "'" ]]; then
-      item+="''"
-      i=$((i + 1))
-    elif [[ -n "$quote" ]]; then
-      item+="$ch"
-      [[ "$ch" == "$quote" ]] && quote=""
-    elif [[ "$ch" == '"' || "$ch" == "'" ]]; then
-      quote="$ch"
-      item+="$ch"
-    elif [[ "$ch" == "," ]]; then
-      item="${item#"${item%%[![:space:]]*}"}"
-      item="$(yaml_unquote "$item")"
-      [[ -n "$item" ]] && KITS+=("$item")
-      item=""
-    else
-      item+="$ch"
-    fi
+  local rest="${1#\[}"
+  while :; do
+    rest="${rest#"${rest%%[![:blank:]]*}"}"
+    [[ "$rest" != "]"* ]] || break
+    yaml_scalar "$rest" flow
+    add_kit "$YAML_VALUE"
+    rest="${YAML_REST#"${YAML_REST%%[![:blank:]]*}"}"
+    [[ "$rest" != "]"* ]] || break
+    [[ "$rest" == ,* ]] || spec_error "invalid kits list"
+    rest="${rest:1}"
   done
-  item="${item#"${item%%[![:space:]]*}"}"
-  item="$(yaml_unquote "$item")"
-  [[ -n "$item" ]] && KITS+=("$item")
+  [[ "$rest" == "]" || "${rest:1}" =~ ^[[:blank:]]+# ]] || spec_error "invalid kits list"
 }
 
 spec_error() {
@@ -372,7 +378,26 @@ spec_error() {
 }
 
 lower() {
-  printf '%s' "$1" | tr 'A-Z' 'a-z'
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+valid_sandbox_name() {
+  local label='[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?' name
+  [[ ${#1} -ge 2 && ${#1} -le 63 && "$1" =~ ^$label(\.$label)*$ ]] || return 1
+  name="$(lower "$1")"
+  [[ "$name" != default ]] || return 1
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      [[ ! "${name%%.*}" =~ ^(con|prn|aux|nul|com[1-9]|lpt[1-9])$ ]] || return 1 ;;
+  esac
+}
+
+# Bound the number of digits before letting Bash perform any arithmetic.
+positive_decimal() {
+  local digits="${1#+}"
+  [[ "$digits" =~ ^0*([1-9][0-9]*)$ ]] || return 1
+  DECIMAL="${BASH_REMATCH[1]}"
+  [[ ${#DECIMAL} -le ${#2} && "$DECIMAL" -le "$2" ]]
 }
 
 # Same rules as SbxLaunchSpec.parseYamlResult: anything outside the subset the plugin writes
@@ -389,20 +414,19 @@ spec_flag() {
 finish_mount() {
   [[ "$MOUNT_OPEN" -eq 1 ]] || return 0
   MOUNT_OPEN=0
-  [[ -n "$MOUNT_HOST" ]] || spec_error "every extraMounts entry needs a host"
-  local host="${MOUNT_HOST//\\//}" ro="0"
+  local host sandbox ro="0"
+  host="$(posix_path "$MOUNT_HOST")"
   if [[ "$(lower "$host")" == *:ro && "${#host}" -gt 3 ]]; then
     host="${host:0:${#host}-3}"
     ro="1"
   fi
-  case "$(lower "$MOUNT_RO")" in
-    "") ;;
-    true) ro="1" ;;
-    false) ;;
-    *) spec_error "readOnly must be true or false" ;;
-  esac
-  local sandbox="${MOUNT_SANDBOX//\\//}"
-  [[ -n "$sandbox" ]] || sandbox="$host"
+  [[ "$host" == *[![:space:]]* ]] || spec_error "every extraMounts entry needs a host"
+  if [[ -n "$MOUNT_RO_SET" ]]; then
+    spec_flag readOnly "$MOUNT_RO"
+    if [[ "$FLAG_VALUE" == true ]]; then ro="1"; fi
+  fi
+  sandbox="$(posix_path "$MOUNT_SANDBOX")"
+  [[ "$sandbox" == *[![:space:]]* ]] || sandbox="$host"
   MOUNT_HOSTS+=("$host")
   MOUNT_SANDBOXES+=("$sandbox")
   MOUNT_READONLY+=("$ro")
@@ -413,25 +437,38 @@ set_mount_key() {
   case "$key" in
     host) [[ -z "$MOUNT_HOST_SET" ]] || spec_error "duplicate host in mount"; MOUNT_HOST_SET=1; MOUNT_HOST="$val" ;;
     sandbox) [[ -z "$MOUNT_SANDBOX_SET" ]] || spec_error "duplicate sandbox in mount"; MOUNT_SANDBOX_SET=1; MOUNT_SANDBOX="$val" ;;
-    readOnly) [[ -z "$MOUNT_RO_SET" ]] || spec_error "duplicate readOnly in mount"; MOUNT_RO_SET=1; MOUNT_RO="$val" ;;
+    readOnly)
+      [[ -z "$MOUNT_RO_SET" ]] || spec_error "duplicate readOnly in mount"
+      MOUNT_RO_SET=1
+      val="${val#"${val%%[![:space:]]*}"}"
+      MOUNT_RO="${val%"${val##*[![:space:]]}"}"
+      ;;
   esac
 }
 
 parse_spec() {
   local file="$1" section="" seen=" " line content key raw val g1 g3
-  local version_raw="" install_v2="" bytes yaml="" LC_ALL=C
+  local version_raw="" install_v2="" bytes yaml="" LC_ALL=C seen_kits=$'\n'
   # Parse one bounded snapshot. In the C locale read -n and ${#yaml} count bytes.
   bytes="$(wc -c < "$file")" || spec_error "cannot read the sandbox spec"
   (( bytes <= 1024 * 1024 )) || spec_error "the sandbox spec exceeds 1 MiB"
   if IFS= read -r -d '' -n "$((bytes + 1))" yaml < "$file" || (( ${#yaml} != bytes )); then
     spec_error "the sandbox spec changed while reading or contains a NUL byte"
   fi
+  # Bash reads arbitrary bytes. Match the plugin's strict decoder, even in comments.
+  if [[ "$yaml" =~ [^[:print:][:space:]] ]]; then
+    command -v iconv >/dev/null || spec_error "install iconv to check non-ASCII specs"
+    iconv -f UTF-8 -t UTF-8 >/dev/null <<< "$yaml" || spec_error "save the file as UTF-8"
+  fi
   MOUNT_OPEN=0
   CANONICAL_SET=0
   while IFS= read -r line || [[ -n "$line" ]]; do
+    # Bash 3.2 scans every suffix for ${line%...} when it doesn't match. A long
+    # LF-only comment can take seconds even before the parser skips it.
+    if [[ "${line: -1}" == $'\r' ]]; then line="${line:0:${#line}-1}"; fi
+    [[ "$line" != *$'\r'* ]] || spec_error "use LF or CRLF line endings"
     [[ "$line" =~ ^[[:blank:]]*# ]] && continue
-    line="${line%$'\r'}"
-    line="${line%"${line##*[![:space:]]}"}"
+    if [[ "$line" =~ [[:space:]]+$ ]]; then line="${line:0:${#line}-${#BASH_REMATCH[0]}}"; fi
     [[ -z "$line" ]] && continue
     [[ "$line" =~ ^([[:blank:]]*)(.*)$ ]]
     local indent_text="${BASH_REMATCH[1]}"
@@ -445,42 +482,58 @@ parse_spec() {
       [[ "$seen" == *" $key "* ]] && spec_error "duplicate key $key"
       seen="$seen$key "
       section="$key"
-      val="$(yaml_unquote "$raw")"
       case "$key" in
         kits)
           if [[ "$raw" == "["* ]]; then
-            [[ "$raw" == *"]" ]] || spec_error "invalid kits list"
             parse_flow_kits "$raw"
-          elif [[ -n "$val" ]]; then
+            section=""
+          elif [[ -n "$raw" && "$raw" != \#* ]]; then
             spec_error "kits must be a list"
           fi
           ;;
         extraMounts)
-          [[ -z "$val" || "$val" == "[]" ]] || spec_error "extraMounts must be a block list of host/sandbox entries"
+          if [[ -n "$raw" && "$raw" != \#* ]]; then
+            [[ "$raw" == "[]" || "$raw" =~ ^\[\][[:blank:]]+# ]] || spec_error "extraMounts must be a block list of host/sandbox entries"
+            section=""
+          fi
           ;;
         setupCommands|networkAllows|networkAllowPresets|extraNetworkAllows) ;;
         *)
-          case "$val" in
-            "|"|">"|"{"*|"["*) spec_error "$key must be a plain value" ;;
-          esac
+          yaml_scalar "$raw"
+          val="$YAML_VALUE"
+          if [[ "$key" != canonicalDirectory && "$key" != workingDirectory ]]; then
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+          fi
           case "$key" in
-            schemaVersion) [[ "$val" == 1 ]] || spec_error "unsupported schemaVersion $val" ;;
+            schemaVersion) positive_decimal "$val" 1 || spec_error "unsupported schemaVersion $val" ;;
             canonicalDirectory) CANONICAL="$val"; CANONICAL_SET=1 ;;
             workingDirectory) WORKDIR="$val" ;;
-            name) [[ -n "$val" ]] && NAME="$val" ;;
+            name)
+              if [[ -n "$val" ]]; then
+                valid_sandbox_name "$val" || spec_error "invalid sandbox name"
+                NAME="$val"
+              fi
+              ;;
             memory)
               val="$(lower "$val")"
-              [[ "$val" =~ ^[1-9][0-9]*[gm]$ ]] || spec_error "memory must look like 4g or 512m"
+              [[ "$val" =~ ^[1-9][0-9]*[gm]$ ]] || spec_error "memory must be at least 512m, for example 4g"
+              if [[ "$val" == *g ]]; then
+                positive_decimal "${val%g}" 8589934591 || spec_error "memory is too large"
+              else
+                positive_decimal "${val%m}" 8796093022207 && [[ "$DECIMAL" -ge 512 ]] ||
+                  spec_error "memory must be at least 512m and fit in a byte count"
+              fi
               MEMORY="$val"
               ;;
             cpus)
-              [[ "$val" =~ ^[0-9]+$ ]] && [[ "$((10#$val))" -ge 1 && "$((10#$val))" -le 32 ]] || spec_error "cpus must be 1 to 32"
-              CPUS="$((10#$val))"
+              positive_decimal "$val" 32 || spec_error "cpus must be 1 to 32"
+              CPUS="$DECIMAL"
               ;;
             hostPort)
               if [[ -n "$val" ]]; then
-                [[ "$val" =~ ^[0-9]+$ ]] && [[ "$((10#$val))" -ge 1 && "$((10#$val))" -le 65535 ]] || spec_error "hostPort must be 1 to 65535"
-                HOST_PORT="$((10#$val))"
+                positive_decimal "$val" 65535 || spec_error "hostPort must be 1 to 65535"
+                HOST_PORT="$DECIMAL"
               fi
               ;;
             shareHostOpencodeConfig) spec_flag "$key" "$val"; SHARE_CONFIG="$FLAG_VALUE" ;;
@@ -505,8 +558,8 @@ parse_spec() {
       "") spec_error "indented line outside a list: $content" ;;
       kits)
         [[ "$content" =~ ^-[[:space:]]+(.*)$ ]] || spec_error "expected \"- kit\": $content"
-        val="$(yaml_unquote "${BASH_REMATCH[1]}")"
-        [[ -n "$val" ]] && KITS+=("$val")
+        yaml_scalar "${BASH_REMATCH[1]}"
+        add_kit "$YAML_VALUE"
         ;;
       extraMounts)
         if [[ "$content" =~ ^-[[:space:]]+(host|sandbox|readOnly):([[:space:]]+(.*))?$ ]]; then
@@ -523,7 +576,8 @@ parse_spec() {
         else
           spec_error "expected host, sandbox or readOnly: $content"
         fi
-        set_mount_key "$g1" "$(yaml_unquote "$g3")"
+        yaml_scalar "$g3"
+        set_mount_key "$g1" "$YAML_VALUE"
         ;;
       setupCommands|networkAllows|networkAllowPresets|extraNetworkAllows) ;;
       schemaVersion|canonicalDirectory|workingDirectory|name|memory|cpus|openCodeVersion|openCodeImage|hostPort|shareHostOpencodeConfig|protectSandboxFiles|persistSandboxSessions|useSandbox|enableIntellijMcp|installOpenCodeV2)
@@ -532,7 +586,7 @@ parse_spec() {
     esac
   done <<< "$yaml"
   finish_mount
-  [[ "$CANONICAL_SET" -eq 1 && -n "$CANONICAL" ]] || spec_error "canonicalDirectory is required"
+  [[ "$CANONICAL_SET" -eq 1 && "$CANONICAL" == *[![:space:]]* ]] || spec_error "canonicalDirectory is required"
   case "$version_raw" in
     2|2.x|v2) OPENCODE_VERSION="2.x" ;;
     1|1.x|v1) OPENCODE_VERSION="1.x" ;;
@@ -545,17 +599,10 @@ parse_spec() {
     local release_tag='^([0-9]+)\.[0-9]+\.[0-9]+$'
     [[ "$OPENCODE_IMAGE" =~ $image_tag || "$OPENCODE_IMAGE" =~ $image_digest ]] ||
       spec_error "openCodeImage must be a Docker tag such as 2.2.7 or a sha256: digest"
-    if [[ "$OPENCODE_IMAGE" =~ $release_tag && "$((10#${BASH_REMATCH[1]}))" -ne 2 ]]; then
+    if [[ "$OPENCODE_IMAGE" =~ $release_tag && ! "${BASH_REMATCH[1]}" =~ ^0*2$ ]]; then
       spec_error "openCodeImage $OPENCODE_IMAGE is not an OpenCode 2 image"
     fi
   fi
-  local i
-  for ((i = 0; i < ${#KITS[@]}; i++)); do
-    KITS[$i]="${KITS[$i]//\\//}"
-    if [[ "${KITS[$i]}" == "~" || "${KITS[$i]}" == "~/"* ]]; then
-      KITS[$i]="${HOME}${KITS[$i]:1}"
-    fi
-  done
 }
 
 write_init_spec() (
@@ -599,6 +646,7 @@ if [[ -z "$SPEC" || ! -f "$SPEC" ]]; then
   echo "Ask a teammate to commit $CONTROL_DIR/$SPEC_NAME, or run: opencode-sbx.sh --init" >&2
   exit 1
 fi
+NAME=""
 parse_spec "$SPEC"
 OPENCODE_VERSION="${OPENCODE_VERSION:-1.x}"
 if [[ "$OPENCODE_VERSION" != "2.x" ]]; then
@@ -617,6 +665,7 @@ if [[ "$(basename "$spec_dir")" == "$CONTROL_DIR" && "$(basename "$SPEC")" == "$
 else
   spec_base="$spec_dir"
 fi
+CANONICAL="$(posix_path "$CANONICAL")"
 if ! is_absolute "$CANONICAL"; then
   resolved="$(cd "$spec_base/$CANONICAL" && pwd -P)" || exit 1
   CANONICAL="$(identity_path "$resolved")"
@@ -624,18 +673,32 @@ if ! is_absolute "$CANONICAL"; then
 else
   resolved="$(cd "$CANONICAL" && pwd -P)" || exit 1
   CANONICAL="$(identity_path "$resolved")"
+  if [[ -z "$NAME" ]]; then NAME="ide-ocwp-$(hash12 "$CANONICAL")"; fi
   if [[ "$CANONICAL" != "$(identity_path "$spec_base")" ]]; then
     echo "opencode-sbx: note: $SPEC mounts $CANONICAL read-write as the workspace." >&2
   fi
 fi
-WORKDIR="${WORKDIR//\\//}"
-if [[ -z "$WORKDIR" || "$WORKDIR" == "~"* || "$WORKDIR" =~ ^[A-Za-z]: ]] || is_absolute "$WORKDIR"; then
+WORKDIR="$(posix_path "$WORKDIR")"
+if [[ "$WORKDIR" != *[![:space:]]* || "$WORKDIR" == "~"* || "$WORKDIR" =~ ^[A-Za-z]: ]] || is_absolute "$WORKDIR"; then
   spec_error "workingDirectory must be a relative path inside the workspace"
+fi
+if [[ "/$WORKDIR/" == */../* ]] && ! awk -F/ '{
+  for (i = 1; i <= NF; i++) {
+    if ($i == "" || $i == ".") continue
+    if ($i == "..") { if (!depth) exit 1; depth-- }
+    else depth++
+  }
+}' <<< "$WORKDIR"; then
+  spec_error "workingDirectory must stay inside the workspace"
 fi
 if [[ ! -d "$CANONICAL/$WORKDIR" ]]; then
   spec_error "workingDirectory does not exist inside the workspace: $WORKDIR"
 fi
-resolved_workdir="$(cd "$CANONICAL/$WORKDIR" && pwd -P)"
+selected_workdir="$CANONICAL/$WORKDIR"
+resolved_workdir="$(cd -P "$selected_workdir" && pwd -P)"
+if [[ "/$WORKDIR/" == */../* && "$resolved_workdir" != "$(cd -L "$CANONICAL/$WORKDIR" && pwd -P)" ]]; then
+  spec_error "workingDirectory resolves to different folders through symbolic links"
+fi
 resolved_workdir="$(identity_path "$resolved_workdir")"
 case "$resolved_workdir" in
   "$CANONICAL"|"$CANONICAL/"*) WORKDIR="$resolved_workdir" ;;
@@ -654,18 +717,8 @@ if [[ "$MODE" == cli && "$PROJECT_INDEX" -ge 0 ]]; then
     project_arg="$CALLER_CWD/$project_arg"
   fi
   if [[ -d "$project_arg" ]]; then
-    OPENCODE_ARGS[$PROJECT_INDEX]="$(guest_bind_path "$(identity_path "$(cd "$project_arg" && pwd -P)")")"
+    OPENCODE_ARGS[PROJECT_INDEX]="$(guest_bind_path "$(identity_path "$(cd "$project_arg" && pwd -P)")")"
   fi
-fi
-# NAME is joined into host paths below (persist store, --recreate cleanup).
-# Same rule as SbxCli.isValidSandboxName.
-case "$NAME" in
-  [Dd][Ee][Ff][Aa][Uu][Ll][Tt]) valid_name=0 ;;
-  *) valid_name=1 ;;
-esac
-if [[ "$valid_name" -ne 1 || ! "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9.-]+$ ]]; then
-  echo "opencode-sbx: invalid sandbox name in spec: $NAME" >&2
-  exit 1
 fi
 # Local kit and mount paths are project-relative, including for the machine launcher.
 cd "$CANONICAL"
@@ -719,7 +772,7 @@ sbx_json_rows() {
     # a path, or a nested array in some other field, as a workspace.
     function workspace(token,    s,path,i,escaped,windows) {
       s = substr(token, 2, length(token)-2)
-      windows = s ~ /^[a-zA-Z]:/
+      windows = s ~ /^[a-zA-Z]:/ || substr(s, 1, 4) == "\\\\\\\\"
       while ((i = index(s, "\\"))) {
         path = path substr(s, 1, i-1)
         escaped = substr(s, i+1, 1)
@@ -796,16 +849,24 @@ sbx_json_rows() {
                        !(mode == "api-health" && pid && fields["\"healthy\""] == "")) fail()
           } else if (rows && mode == "ports") {
             host = fields["\"host_port\""]
-            proto = fields["\"protocol\""]
-            if (fields["\"host_ip\""] == "\"127.0.0.1\"" && fields["\"sandbox_port\""] "" == wanted &&
-                host ~ /^[1-9][0-9]*$/ && host + 0 <= 65535 && proto ~ /^"tcp4?"$/)
-              objects[++count] = host " " substr(proto, 2, length(proto)-2)
+            proto = tolower(fields["\"protocol\""])
+            ip = fields["\"host_ip\""]
+            if (ip == "\"127.0.0.1\"" || ip == "\"0.0.0.0\"") {
+              if (host !~ /^[1-9][0-9]*$/ || host + 0 > 65535 || proto !~ /^"(tcp|udp)[46]?"$/) fail()
+            }
+            if ((ip == "\"127.0.0.1\"" || ip == "\"0.0.0.0\"") && proto ~ /^"tcp4?"$/) {
+              if (listeners[host]++) fail()
+              if (ip == "\"127.0.0.1\"" && fields["\"sandbox_port\""] "" == wanted)
+                objects[++count] = host " " substr(proto, 2, length(proto)-2)
+            }
           } else if (rows) {
             rowName = fields["\"name\""]
             if (rowName !~ /^".+"$/ || names[rowName]++) fail()
+            if ("\"id\"" in fields && ids[fields["\"id\""]]++) fail()
             if (mode != "workspaces" && (wanted == "" || rowName == "\"" wanted "\"")) {
+              if (wanted != "" && (fields["\"id\""] !~ /^"[a-zA-Z0-9_-]+"$/ ||
+                  fields["\"agent\""] != "\"opencode\"")) fail()
               if (mode == "id") {
-                if (count || fields["\"id\""] !~ /^"[a-zA-Z0-9_-]+"$/) fail()
                 objects[++count] = fields["\"id\""]
               } else objects[++count] = substr(text, start, pos - start)
             }
@@ -841,40 +902,123 @@ sbx_json_rows() {
 sandbox_entry_for_name() {
   local name="$1" json obj
   if [[ $# -ge 2 ]]; then json="$2"; else json="$(sandbox_json)" || return 2; fi
-  obj="$(sbx_json_rows "$json" "$name")" || return 2
+  if ! obj="$(sbx_json_rows "$json" "$name")"; then
+    echo "opencode-sbx: cannot verify $name as an OpenCode sandbox. Check its ID and agent in sbx ls --json." >&2
+    return 2
+  fi
   [[ -n "$obj" ]] || return 1
   printf '%s' "$obj"
 }
 
+valid_bind_path() {
+  local path="${1#[A-Za-z]:}"
+  [[ "$path" == /* && "$path" != *:* && "$path" != *$'\n'* && "$path" != *$'\r'* &&
+     "$path/" != */../* && "$path/" != */./* && "${path#/}" != *//* ]]
+}
+
+# sbx workspaces are source[:/guest/path][:ro]. Keep the Windows drive colon.
+split_workspace() {
+  local paths="${1%:[rR][oO]}" pattern='^([A-Za-z]:)?(/[^:]*)(:(/[^:]*))?$'
+  [[ "$paths" =~ $pattern ]] || return 1
+  BIND_SOURCE="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  BIND_DEFAULT="$BIND_SOURCE"
+  if [[ "$BIND_SOURCE" != /* ]]; then BIND_DEFAULT="$(guest_bind_path "$BIND_SOURCE")"; fi
+  BIND_GUEST="${BASH_REMATCH[4]:-$BIND_DEFAULT}"
+  valid_bind_path "$BIND_SOURCE" && valid_bind_path "$BIND_GUEST"
+}
+
+check_bind_path() {
+  valid_bind_path "$1" || spec_error "use an absolute, normalized sandbox mount path without a colon or line break: $1"
+}
+
+# Keep XDG and the generated session link at the configured path. Docker retains
+# the original source after a symlink moves; record that source in the inventory.
+fixed_workspace() {
+  local source
+  source="$(resolve_host_path "$1")" || return 1
+  check_bind_path "$source"
+  if [[ "$source" == "$1" ]]; then printf '%s' "$source"
+  else printf '%s:%s' "$source" "$(guest_bind_path "$1")"
+  fi
+}
+
+# 1 means absent, 2 means the inventory is ambiguous or could not be verified.
 entry_has_workspace() {
-  local paths item found=0
-  paths="$(sbx_json_rows "[$1]" "" workspaces)" || return 1
+  local paths item host guest expected="${2%:ro}" arg="$2" found=0 BIND_SOURCE BIND_GUEST
+  local source target BIND_DEFAULT
+  if [[ "${3:-}" == config || "${3:-}" == store ]]; then
+    arg="$(fixed_workspace "$expected")" || return 2
+    if [[ "${3:-}" == config ]]; then arg+=":ro"; fi
+  fi
+  split_workspace "$arg" || return 2
+  source="$BIND_SOURCE"
+  target="$BIND_GUEST"
+  paths="$(sbx_json_rows "[$1]" "" workspaces)" || return 2
   while IFS= read -r item; do
-    if [[ "${item%:ro}" == "${2%:ro}" ]]; then
-      [[ "$found" -eq 0 && "$item" == "$2" ]] || return 1
+    split_workspace "$item" || return 2
+    host="$BIND_SOURCE"
+    guest="$BIND_GUEST"
+    if [[ "$host" == "$source" || "$host" -ef "$source" || "${guest%/}" == "${target%/}" ]]; then
+      [[ "$found" -eq 0 && "$item" == "$arg" ]] || return 2
       found=1
-    elif [[ "${3:-}" == config ]] && overlaps_config "${item%:ro}"; then
-      return 1
+    elif [[ "$guest" != "$BIND_DEFAULT" &&
+            ( "${guest%/}/" == "${target%/}/"* || "${target%/}/" == "${guest%/}/"* ) ]]; then
+      # A mapped subtree can hide the working directory or .opencode.
+      return 2
+    elif [[ "${3:-}" == config ]]; then
+      if overlaps_config "$host" || { [[ "$host" != "$guest" ]] && overlaps_config "$guest"; }; then return 2; fi
+      if [[ -e "$host" ]] && overlaps_config "$(resolve_host_path "$host")"; then return 2; fi
+    elif [[ "${3:-}" == store && ( "$host" == */sbx/"$NAME" || "$guest" == */sbx/"$NAME" ) ]]; then
+      # A changed data root must not silently disconnect an existing store.
+      return 2
+    elif [[ "${3:-}" == store && -n "${STORE_BIND:-}" ]]; then
+      if overlaps_store "$host" || overlaps_mount "$guest" "$PERSIST_HOME" "$STORE_BIND" "$PERSIST_GUEST"; then return 2; fi
     fi
   done <<< "$paths"
   [[ "$found" -eq 1 ]]
 }
 
-workspace_has() {
-  local obj
-  obj="$(sandbox_entry_for_name "$NAME")" || return 1
-  entry_has_workspace "$obj" "$1"
+# Local sbx commands address a VM by name. Recheck its ID after slow setup and before removal.
+refresh_sandbox_identity() {
+  local current id expected
+  expected="$(sbx_json_rows "[$EXISTING_ENTRY]" "$NAME" id)" || return 1
+  current="$(sandbox_entry_for_name "$NAME")" || return 1
+  id="$(sbx_json_rows "[$current]" "$NAME" id)" || return 1
+  [[ -n "$id" && "$id" == "$expected" ]] || return 1
+  entry_has_workspace "$current" "$CANONICAL" || return 1
+  EXISTING_ENTRY="$current"
 }
 
-if [[ "$REMOVE" -eq 1 ]]; then
-  if ! workspace_has "$CANONICAL"; then
-    echo "opencode-sbx: no owned sandbox $NAME for $CANONICAL" >&2
+is_local_kit() {
+  case "$1" in
+    [Gg][Ii][Tt]+*|*'://'*) return 1 ;;
+    .|..|./*|../*|/*|"~"*|[A-Za-z]:/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+remove_sandbox() {
+  if ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL" || ! refresh_sandbox_identity; then
+    echo "opencode-sbx: no owned sandbox $NAME for $CANONICAL with a verified ID. Nothing was removed." >&2
     exit 1
+  fi
+  if [[ "$RECREATE" -eq 1 ]]; then
+    verify_mount_sources provision
+    check_installed_store
+    if [[ "$STORE_ATTACHED" == true || "$PERSIST_SESSIONS" == true ]]; then check_store_setup; fi
   fi
   if ! "$SBX" rm --force "$NAME"; then
     echo "opencode-sbx: could not remove sandbox $NAME" >&2
     exit 1
   fi
+}
+
+if [[ "$REMOVE" -eq 1 ]]; then
+  if ! EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")"; then
+    echo "opencode-sbx: no owned sandbox $NAME for $CANONICAL" >&2
+    exit 1
+  fi
+  remove_sandbox
   echo "Removed sandbox $NAME"
   exit 0
 fi
@@ -882,35 +1026,62 @@ fi
 serve_env=()
 HOST_CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
 HOST_CONFIG_DIR="${HOST_CONFIG_DIR%/}/opencode"
-HOST_CONFIG_DIR="${HOST_CONFIG_DIR//\\//}"
+HOST_CONFIG_DIR="$(posix_path "$HOST_CONFIG_DIR")"
 HOST_CONFIG_DIR="$(identity_path "$HOST_CONFIG_DIR")"
 PERSIST_GUEST="/home/agent/.local/share/opencode"
 uname_s="$(uname -s 2>/dev/null || true)"
 if [[ -n "${OCWP_DATA_DIR:-}" ]]; then
-  PERSIST_ROOT="${OCWP_DATA_DIR//\\//}"
+  PERSIST_ROOT="$(posix_path "$OCWP_DATA_DIR")"
 elif [[ "$uname_s" == MINGW* || "$uname_s" == MSYS* || "$uname_s" == CYGWIN* ]]; then
   PERSIST_ROOT="${LOCALAPPDATA:-$HOME}/opencode-web-panel"
-  PERSIST_ROOT="${PERSIST_ROOT//\\//}"
+  PERSIST_ROOT="$(posix_path "$PERSIST_ROOT")"
 else
   PERSIST_ROOT="${XDG_DATA_HOME:-${HOME}/.local/share}/opencode-web-panel"
 fi
-PERSIST_HOME="$PERSIST_ROOT/sbx/$NAME"
+PERSIST_ROOT="$(identity_path "$PERSIST_ROOT")"
+while [[ "$PERSIST_ROOT" == */ && "$PERSIST_ROOT" != / && "$PERSIST_ROOT" != [A-Za-z]:/ ]]; do
+  PERSIST_ROOT="${PERSIST_ROOT%/}"
+done
+PERSIST_HOME="${PERSIST_ROOT%/}/sbx/$NAME"
 # Older releases installed OpenCode 2 here instead of using Docker's kit (SbxCli.legacyGuestOpenCodeDataHome).
-LEGACY_GUEST_OPENCODE_HOME="$PERSIST_ROOT/sbx-opencode/$NAME"
+LEGACY_GUEST_OPENCODE_HOME="${PERSIST_ROOT%/}/sbx-opencode/$NAME"
 
 resolve_host_path() {
-  local host="${1//\\//}"
+  local host suffix="" spelling=-P
+  host="$(posix_path "$1")"
   if [[ "$host" == "~" || "$host" == "~/"* ]]; then
     host="${HOME}${host:1}"
   fi
   if ! is_absolute "$host"; then
     host="$CANONICAL/${host#./}"
   fi
-  if [[ -d "$host" ]]; then
-    host="$(identity_path "$(cd "$host" && pwd -P)")"
-  elif [[ -e "$host" ]]; then
-    host="$(identity_path "$(cd "$(dirname -- "$host")" && pwd -P)/$(basename -- "$host")")"
+  # Keep the normalized request as well as the actual source: two different
+  # aliases cannot share a bind, but several links from one request can.
+  if [[ "${2:-}" == requested ]]; then spelling=-L; fi
+  # A new store may not exist yet. Resolve the existing prefix before --recreate.
+  if [[ "${2:-}" == planned ]]; then
+    while [[ ! -e "$host" ]]; do
+      [[ ! -L "$host" && "$host" != */ ]] || return 1
+      suffix="/${host##*/}$suffix"
+      host="${host%/*}"
+      if [[ -z "$host" || "$host" == [A-Za-z]: ]]; then host+=/; fi
+    done
+    [[ -d "$host" ]] || return 1
   fi
+  if [[ -d "$host" ]]; then
+    host="$(cd "$host" && pwd "$spelling")" || return 1
+    host="$(identity_path "$host")"
+  elif [[ -e "$host" ]]; then
+    if [[ -L "$host" && "$spelling" == -P ]]; then
+      host="$(realpath "$host")" || return 1
+      host="$(identity_path "$host")"
+    else
+      local parent
+      parent="$(cd "$(dirname -- "$host")" && pwd "$spelling")" || return 1
+      host="$(identity_path "${parent%/}/${host##*/}")"
+    fi
+  fi
+  if [[ -n "$suffix" ]]; then host="${host%/}$suffix"; fi
   printf '%s' "$host"
 }
 
@@ -919,9 +1090,9 @@ resolve_host_path() {
 expand_host_mount_path() {
   local raw="$1" variable fallback has_fallback suffix value
   local pattern='^\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^{}]*))?\}(.*)$'
-  if [[ "$raw" == '${'* ]]; then
+  if [[ "$raw" == "\${"* ]]; then
     if [[ ! "$raw" =~ $pattern ]]; then
-      echo 'opencode-sbx: invalid host mount variable; use ${NAME} or ${NAME:-fallback}' >&2
+      echo "opencode-sbx: invalid host mount variable; use \${NAME} or \${NAME:-fallback}" >&2
       return 1
     fi
     variable="${BASH_REMATCH[1]}"
@@ -942,41 +1113,78 @@ expand_host_mount_path() {
   printf '%s' "$raw"
 }
 
-# Same guest scripts as SbxCli.extraMountLinkScript. The persist replace variant copies
-# guest data onto the host only when the host store is still empty.
+# SbxCli reads these literal blocks from the packaged resource too. Keep this launcher standalone.
 link_mount() {
   local host sandbox replace script
   host="$(guest_bind_path "$1")"
   sandbox="$2"
   replace="${3:-}"
   if [[ "$replace" == replace ]]; then
-    script='mkdir -p -- "$(dirname -- "$2")"
-if [ -d "$2" ] && [ ! -L "$2" ]; then
-  mkdir -p -- "$1"
-  if [ -z "$(ls -A -- "$1" 2>/dev/null)" ]; then
-    cp -a -- "$2"/. "$1"/ || exit 1
+    [[ "$1" == "$PERSIST_HOME" && "$2" == "$PERSIST_GUEST" && "$LINK_STORE" == true ]] || return 1
+    script="$(cat <<'OCWP_SESSION_LINK'
+set -eu
+fail() { echo "opencode-link: $1" >&2; exit 1; }
+[ -d "$1" ] && [ -w "$1" ] && [ ! -L "$1" ] && mountpoint -q -- "$1" ||
+  fail "Conversation storage is not a writable mount: $1"
+parent=$(dirname -- "$2")
+[ "$(readlink -m -- "$parent")" = "$parent" ] ||
+  fail "The sandbox data directory goes through a symbolic link: $parent"
+mkdir -p -- "$parent"
+pending="$1/.ocwp-copy-pending"
+[ ! -e "$pending" ] && [ ! -L "$pending" ] ||
+  fail "An earlier copy did not finish. Check $1 and $2 before removing $pending."
+if [ -L "$2" ]; then
+  [ "$(readlink -- "$2")" = "$1" ] && [ "$1" -ef "$2" ] ||
+    fail "The sandbox already links $2 to another folder."
+  exit 0
+fi
+if [ -e "$2" ]; then
+  [ -d "$2" ] && [ ! "$1" -ef "$2" ] || fail "Cannot replace $2."
+  backup="$2.ocwp-backup"
+  [ ! -e "$backup" ] && [ ! -L "$backup" ] || fail "Check the existing backup at $backup."
+  # Older kits seed this folder. Never merge two stores or discard the original.
+  contents=$(ls -A -- "$1")
+  if [ -z "$contents" ]; then
+    mkdir -- "$pending"
+    cp -a -- "$2"/. "$1"/
+    rmdir -- "$pending"
   fi
-  rm -rf -- "$2"
+  mv -nT -- "$2" "$backup"
 fi
-ln -sfn -- "$1" "$2"'
+ln -sT -- "$1" "$2"
+[ -L "$2" ] && [ "$1" -ef "$2" ] || fail "Could not link conversation storage."
+OCWP_SESSION_LINK
+)"
   else
-    script='mkdir -p -- "$(dirname -- "$2")" || exit 1
-if [ -d "$2" ] && [ ! -L "$2" ]; then
-  echo "opencode-link: $2 already exists as a directory in the sandbox" >&2
-  exit 1
+    script="$(cat <<'OCWP_EXTRA_LINK'
+set -eu
+fail() { echo "opencode-link: $1" >&2; exit 1; }
+[ -e "$1" ] || fail "The sandbox mount is missing: $1"
+parent=$(dirname -- "$2")
+[ "$(readlink -m -- "$parent")" = "$parent" ] ||
+  fail "The sandbox mount path goes through a symbolic link: $parent"
+mkdir -p -- "$parent"
+if [ -L "$2" ] && [ "$(readlink -- "$2")" = "$1" ] && [ "$1" -ef "$2" ]; then
+  exit 0
 fi
-ln -sfn -- "$1" "$2"'
+[ ! -e "$2" ] && [ ! -L "$2" ] ||
+  fail "$2 already exists in the sandbox. Choose another mount path."
+ln -sT -- "$1" "$2"
+OCWP_EXTRA_LINK
+)"
   fi
   "$SBX" exec -w / "$NAME" sh -c "$script" opencode-link "$host" "$sandbox"
 }
 
 # Resolve mounts like SbxCli.resolveExtraMounts: the same raw host and sandbox path means
 # "mount as-is" (no link); `~` and relative sandbox paths are under the guest home.
+MOUNT_REQUESTS=()
 for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
   raw_host="${MOUNT_HOSTS[$i]}"
   raw_sandbox="${MOUNT_SANDBOXES[$i]}"
   expanded_host="$(expand_host_mount_path "$raw_host")" || exit 1
-  host="$(resolve_host_path "$expanded_host")"
+  MOUNT_REQUESTS[i]="$(resolve_host_path "$expanded_host" requested)"
+  host="$(resolve_host_path "${MOUNT_REQUESTS[$i]}")"
   if [[ -z "$raw_sandbox" || "$raw_sandbox" == "$raw_host" ]]; then
     sandbox="$host"
   else
@@ -987,23 +1195,27 @@ for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
       sandbox="/home/agent/${sandbox#./}"
     fi
   fi
-  MOUNT_HOSTS[$i]="$host"
-  MOUNT_SANDBOXES[$i]="$sandbox"
+  MOUNT_HOSTS[i]="$host"
+  MOUNT_SANDBOXES[i]="$sandbox"
 done
 
 protected_kits=()
-if [[ "$PROTECT_FILES" == true ]]; then
-  for kit in "${KITS[@]+"${KITS[@]}"}"; do
-    case "$kit" in
-      git+*|*'://'*) continue ;;
-      .|..|./*|../*|/*|~*|[A-Za-z]:/*) ;;
-      *) continue ;;
-    esac
+kit_sources=()
+if [[ "$PROTECT_FILES" == true || "$RECREATE" -eq 1 ]]; then
+  protected_paths=$'\n'
+  for ((i = 0; i < ${#KITS[@]}; i++)); do
+    kit="${KITS[$i]}"
+    is_local_kit "$kit" || continue
     kit_host="$(resolve_host_path "$kit")"
+    kit_sources[i]="$kit_host"
+    [[ "$PROTECT_FILES" == true ]] || continue
     case "$kit_host" in
       "$CANONICAL"|"$CANONICAL/$CONTROL_DIR"|"$CANONICAL/$CONTROL_DIR"/*) continue ;;
     esac
-    if [[ -d "$kit_host" ]]; then protected_kits+=("$kit_host"); fi
+    if [[ -d "$kit_host" && "$protected_paths" != *$'\n'"$kit_host"$'\n'* ]]; then
+      protected_paths+="$kit_host"$'\n'
+      protected_kits+=("$kit_host")
+    fi
   done
 fi
 
@@ -1020,13 +1232,44 @@ normalized_guest_path() {
 
 # Check both host binds and guest links before creating or replacing a VM. A
 # second mount can cover the config, expose a writable alias or replace a file.
-overlaps_config() {
+overlaps_mount() {
   local path root
   path="$(normalized_guest_path "$1")" || return 0
-  for root in "$CONFIG_GUEST" "$CONFIG_REAL_GUEST"; do
+  shift
+  local host="$1"
+  shift
+  for root in "$@"; do
+    if [[ "$host" == [A-Za-z]:/* || "$host" == //* ]]; then
+      path="$(lower "$path")"
+      root="$(lower "$root")"
+    fi
     if [[ "$root/" == "$path/"* || "$path/" == "$root/"* ]]; then return 0; fi
   done
   return 1
+}
+
+overlaps_config() {
+  overlaps_mount "$1" "$HOST_CONFIG_DIR" "$CONFIG_GUEST" "$CONFIG_REAL_GUEST"
+}
+
+overlaps_store() {
+  local host="${1%:rw}" real
+  overlaps_mount "$host" "$PERSIST_HOME" "$STORE_BIND" "$STORE_REAL_BIND" "$PERSIST_GUEST" && return 0
+  # A second host bind can point at the same store through a symlink.
+  if [[ -d "$host" ]]; then
+    real="$(resolve_host_path "$host")" || return 0
+    if [[ "$real" != "$host" ]]; then
+      overlaps_mount "$real" "$PERSIST_HOME" "$STORE_REAL_BIND" && return 0
+    fi
+  fi
+  return 1
+}
+
+check_store_mount() {
+  if overlaps_store "$1"; then
+    echo "opencode-sbx: $1 overlaps the sandbox conversation storage. Change the mount or turn off persistence." >&2
+    exit 1
+  fi
 }
 
 check_config_mount() {
@@ -1041,6 +1284,8 @@ if [[ "$SHARE_CONFIG" == true && ! -d "$HOST_CONFIG_DIR" ]]; then
   SHARE_CONFIG=false
 fi
 if [[ "$SHARE_CONFIG" == true ]]; then
+  check_bind_path "$HOST_CONFIG_DIR"
+  CONFIG_BIND="$(fixed_workspace "$HOST_CONFIG_DIR")"
   CONFIG_GUEST="$(normalized_guest_path "$HOST_CONFIG_DIR")"
   CONFIG_REAL_GUEST="$(normalized_guest_path "$(resolve_host_path "$HOST_CONFIG_DIR")")"
   check_config_mount "$CANONICAL"
@@ -1051,10 +1296,11 @@ if [[ "$SHARE_CONFIG" == true ]]; then
   for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
     host="${MOUNT_HOSTS[$i]}"
     [[ -e "$host" ]] || continue
-    if [[ "$host" == "$HOST_CONFIG_DIR" && "$host" == "${MOUNT_SANDBOXES[$i]}" ]]; then
+    if [[ "${MOUNT_REQUESTS[$i]}" == "$HOST_CONFIG_DIR" && "$host" == "${MOUNT_SANDBOXES[$i]}" ]]; then
       # The single read-only share below supplies this bind.
       MOUNT_HOSTS[i]=""
     else
+      check_config_mount "${MOUNT_REQUESTS[$i]}"
       check_config_mount "$host"
       if [[ "$host" != "${MOUNT_SANDBOXES[$i]}" ]]; then
         check_config_mount "${MOUNT_SANDBOXES[$i]}"
@@ -1066,29 +1312,194 @@ if [[ "$SHARE_CONFIG" == true ]]; then
   done
 fi
 
+STORE_BIND=""
+STORE_SOURCE=""
+check_store_directory() {
+  local source
+  check_bind_path "$PERSIST_HOME"
+  if ! is_absolute "$PERSIST_HOME" || [[ -L "${PERSIST_HOME%/*}" || -L "$PERSIST_HOME" ||
+     ( -e "$PERSIST_HOME" && ( ! -d "$PERSIST_HOME" || ! -w "$PERSIST_HOME" ) ) ]]; then
+    echo "opencode-sbx: sandbox conversation storage needs a writable folder without symbolic links: $PERSIST_HOME" >&2
+    exit 1
+  fi
+  if [[ -e "$PERSIST_HOME/.ocwp-copy-pending" || -L "$PERSIST_HOME/.ocwp-copy-pending" ]]; then
+    echo "opencode-sbx: an earlier copy did not finish. Check $PERSIST_HOME and the VM's conversations before removing .ocwp-copy-pending." >&2
+    exit 1
+  fi
+  STORE_BIND="$(normalized_guest_path "$PERSIST_HOME")"
+  source="$(resolve_host_path "$PERSIST_HOME" planned)" || spec_error "cannot resolve the sandbox conversation storage at $PERSIST_HOME"
+  check_bind_path "$source"
+  if [[ -n "$STORE_SOURCE" && "$source" != "$STORE_SOURCE" ]]; then
+    spec_error "the sandbox conversation storage changed during setup. Check $PERSIST_HOME and retry."
+  fi
+  STORE_SOURCE="$source"
+  STORE_REAL_BIND="$(normalized_guest_path "$source")"
+}
+
+check_store_setup() {
+  check_store_directory
+  if [[ "$SHARE_CONFIG" == true ]]; then
+    check_config_mount "$PERSIST_HOME"
+    check_config_mount "$STORE_REAL_BIND"
+    check_config_mount "$PERSIST_GUEST"
+  fi
+  check_store_mount "$CANONICAL"
+  for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
+    host="${MOUNT_HOSTS[$i]}"
+    [[ -n "$host" ]] || continue
+    check_store_mount "${MOUNT_REQUESTS[$i]}"
+    check_store_mount "$host"
+    if [[ -n "${MOUNT_SANDBOXES[$i]}" && "$host" != "${MOUNT_SANDBOXES[$i]}" ]]; then
+      check_store_mount "${MOUNT_SANDBOXES[$i]}"
+    fi
+  done
+  for kit_host in "${protected_kits[@]+"${protected_kits[@]}"}"; do
+    check_store_mount "$kit_host"
+  done
+}
+
+# A VM keeps its original bind until recreation. Never create an empty folder
+# in place of a missing store, even when the next VM will use local storage.
+check_installed_store() {
+  STORE_ATTACHED=false
+  if entry_has_workspace "$EXISTING_ENTRY" "$PERSIST_HOME" store; then
+    check_store_directory
+    if [[ -d "$PERSIST_HOME" ]] && entry_has_workspace "$EXISTING_ENTRY" "$PERSIST_HOME" store; then
+      STORE_ATTACHED=true
+      return
+    fi
+  elif [[ $? -eq 1 ]]; then
+    return 0
+  fi
+  echo "opencode-sbx: could not verify a separate writable storage folder for sandbox conversations at $PERSIST_HOME. Check the data directory and sbx ls --json." >&2
+  exit 1
+}
+
+if [[ "$PERSIST_SESSIONS" == true ]]; then
+  check_store_setup
+fi
+
+# sbx creates a single bind per host. Validate both the bind and its optional
+# guest link before --recreate can remove the old VM.
+mount_paths=()
+mount_sources=()
+mount_requests=()
+mount_links=()
+extra_binds=()
+requested_binds=()
+register_mount() {
+  local index link="${3:-0}" request="${4:-${2%:ro}}"
+  for ((index = 0; index < ${#mount_paths[@]}; index++)); do
+    if [[ ( "$link" == 1 && "${mount_paths[$index]}" == "$1/"* ) ||
+          ( "${mount_links[$index]}" == 1 && "$1" == "${mount_paths[$index]}/"* ) ]]; then
+      spec_error "one mount would hide another at $1 and ${mount_paths[$index]}. Choose separate sandbox paths."
+    fi
+    [[ "${mount_paths[$index]}" == "$1" ]] || continue
+    [[ "${mount_sources[$index]}" == "$2" && "${mount_requests[$index]}" == "$request" ]] ||
+      spec_error "conflicting mounts at $1. Use one host path and access mode."
+    return 0
+  done
+  mount_paths+=("$1")
+  mount_sources+=("$2")
+  mount_requests+=("$request")
+  mount_links+=("$link")
+}
+check_bind_path "$CANONICAL"
+for kit_host in "${protected_kits[@]+"${protected_kits[@]}"}"; do check_bind_path "$kit_host"; done
+if [[ ${#MOUNT_HOSTS[@]} -gt 0 ]]; then
+  guest_workdir="$(normalized_guest_path "$WORKDIR")"
+  guest_selected="$(normalized_guest_path "$selected_workdir")"
+  requested_paths=$'\n'
+  register_mount "$(normalized_guest_path "$CANONICAL")" "$CANONICAL"
+  if [[ "$PROTECT_FILES" == true && -d "$CANONICAL/$CONTROL_DIR" ]]; then
+    register_mount "$(normalized_guest_path "$CANONICAL/$CONTROL_DIR")" "$CANONICAL/$CONTROL_DIR:ro"
+  fi
+  for kit_host in "${protected_kits[@]+"${protected_kits[@]}"}"; do
+    register_mount "$(normalized_guest_path "$kit_host")" "$kit_host:ro"
+  done
+  for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
+    host="${MOUNT_HOSTS[$i]}"
+    [[ -n "$host" ]] || continue
+    if [[ ! -e "$host" ]]; then
+      echo "opencode-sbx: skipping mount $host: it does not exist on this machine." >&2
+      MOUNT_HOSTS[i]=""
+      continue
+    fi
+    check_bind_path "$host"
+    bind="$host"
+    if [[ "${MOUNT_READONLY[$i]}" == 1 ]]; then bind="$host:ro"; fi
+    guest="$(normalized_guest_path "$host")"
+    sandbox="$(normalized_guest_path "${MOUNT_SANDBOXES[$i]}")"
+    [[ -n "$sandbox" ]] || spec_error "an extra mount cannot replace the sandbox root"
+    before=${#mount_paths[@]}
+    register_mount "$guest" "$bind" 0 "${MOUNT_REQUESTS[$i]}"
+    if [[ ${#mount_paths[@]} -ne "$before" ]]; then extra_binds+=("$bind"); fi
+    # A protected kit or control folder can already supply a requested read-only bind.
+    # Verify it on reuse even if we did not have to append a second create argument.
+    if [[ "$bind" != "$CANONICAL" && "$requested_paths" != *$'\n'"$bind"$'\n'* ]]; then
+      requested_paths+="$bind"$'\n'
+      requested_binds+=("$bind")
+    fi
+    if [[ "$guest" == "$sandbox" ]]; then
+      MOUNT_SANDBOXES[i]=""
+    else
+      [[ "$guest_workdir/" != "$sandbox/"* && "$guest_selected/" != "$sandbox/"* ]] ||
+        spec_error "the mount at $sandbox would hide the working directory. Choose a different sandbox path."
+      register_mount "$sandbox" "$bind" 1 "${MOUNT_REQUESTS[$i]}"
+      MOUNT_SANDBOXES[i]="$sandbox"
+    fi
+  done
+fi
+
+verify_mount_sources() {
+  local i host kit
+  check_control_dir
+  if [[ ! "$CANONICAL" -ef . || ! -d "$WORKDIR" || ! "$selected_workdir" -ef "$WORKDIR" ]]; then
+    spec_error "the workspace or working directory changed during setup. Check $WORKDIR and retry."
+  fi
+  if [[ "${1:-}" == provision ]]; then
+    for i in "${!kit_sources[@]}"; do
+      kit="${KITS[$i]}"
+      if [[ "${kit_sources[$i]}" != "$(resolve_host_path "$kit")" ]]; then
+        spec_error "local kit $kit changed during setup. Review the kit path and retry."
+      fi
+      # Match SbxCli.localKitProblem before --recreate can discard VM-only data.
+      if [[ "$RECREATE" -eq 1 ]]; then
+        if [[ -d "$kit" && -r "$kit" ]]; then
+          [[ ( -f "$kit/spec.yaml" && -r "$kit/spec.yaml" ) || ( -f "$kit/spec.yml" && -r "$kit/spec.yml" ) ]] ||
+            spec_error "no readable spec.yaml or spec.yml in local kit $kit"
+        elif [[ ! -f "$kit" || ! -r "$kit" || "$kit" != *.[zZ][iI][pP] ]]; then
+          spec_error "cannot read local kit $kit. Choose a kit folder or a .zip file."
+        fi
+      fi
+    done
+  fi
+  for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
+    host="${MOUNT_HOSTS[$i]}"
+    [[ -n "$host" ]] || continue
+    if [[ ! -e "$host" || "$host" != "$(resolve_host_path "${MOUNT_REQUESTS[$i]}")" ]]; then
+      spec_error "the sandbox mount at $host changed. Review the host paths and retry."
+    fi
+  done
+  if [[ "$SHARE_CONFIG" == true && ( ! -d "$HOST_CONFIG_DIR" || "$CONFIG_BIND" != "$(fixed_workspace "$HOST_CONFIG_DIR")" ) ]]; then
+    spec_error "the shared OpenCode config mount changed. Review the host path and retry."
+  fi
+}
+
 if [[ "$RECREATE" -eq 1 ]]; then
-  # Inventory errors are not proof that the VM is absent. Only drop its legacy
-  # OpenCode copy after an owned VM was removed successfully, or verified absent.
-  if recreate_entry="$(sandbox_entry_for_name "$NAME")"; then
-    if ! entry_has_workspace "$recreate_entry" "$CANONICAL"; then
-      echo "opencode-sbx: refusing to recreate sandbox $NAME for another workspace." >&2
-      exit 1
-    fi
-    if ! "$SBX" rm --force "$NAME"; then
-      echo "opencode-sbx: could not remove sandbox $NAME." >&2
-      exit 1
-    fi
+  if EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")"; then
+    remove_sandbox
   elif [[ $? -ne 1 ]]; then
     exit 1
   fi
-  rm -rf -- "$LEGACY_GUEST_OPENCODE_HOME"
-fi
-if [[ "$PERSIST_SESSIONS" == "true" ]]; then
-  mkdir -p -- "$PERSIST_HOME"
 fi
 
 EXISTING_ENTRY=""
 if EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")"; then
+  if [[ "$RECREATE" -eq 1 ]]; then
+    echo "opencode-sbx: $NAME is still in use. Check sbx ls --json before retrying." >&2
+    exit 1
+  fi
   if ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL"; then
     echo "opencode-sbx: sandbox $NAME exists for another workspace; refusing to use it." >&2
     exit 1
@@ -1107,6 +1518,21 @@ fi
 
 CREATED=0
 if [[ -z "$EXISTING_ENTRY" ]]; then
+  verify_mount_sources provision
+  if [[ "$RECREATE" -eq 1 ]]; then
+    # The old installer used a guest-writable mount. Leave links and unrelated files alone.
+    legacy_bin="$LEGACY_GUEST_OPENCODE_HOME/bin"
+    if is_absolute "$PERSIST_ROOT" && [[ ! -L "$PERSIST_ROOT" && ! -L "$PERSIST_ROOT/sbx-opencode" &&
+         ! -L "$LEGACY_GUEST_OPENCODE_HOME" && ! -L "$legacy_bin" &&
+         -f "$legacy_bin/opencode" && ! -L "$legacy_bin/opencode" ]]; then
+      rm -f -- "$legacy_bin/opencode" && rmdir -- "$legacy_bin" "$LEGACY_GUEST_OPENCODE_HOME" 2>/dev/null || true
+    fi
+  fi
+  if [[ "$PERSIST_SESSIONS" == true ]]; then
+    check_store_directory
+    mkdir -p -- "$PERSIST_HOME"
+    check_store_directory
+  fi
   CREATED=1
   PUBLISH="${IN_VM_PORT}/tcp4"
   if [[ "$HOST_PORT" =~ ^[1-9][0-9]*$ ]] && [[ "$HOST_PORT" -le 65535 ]]; then
@@ -1114,7 +1540,9 @@ if [[ -z "$EXISTING_ENTRY" ]]; then
   fi
   create=( "$SBX" create --name "$NAME" --memory "$MEMORY" --cpus "$CPUS" --publish "$PUBLISH" )
   for kit in "${KITS[@]+"${KITS[@]}"}"; do
-    [[ -n "$kit" ]] && create+=( --kit "$kit" )
+    # sbx create decodes each --kit as CSV. Quote a single field, including literal quotes.
+    if [[ "$kit" == *,* || "$kit" == *\"* ]]; then kit="\"${kit//\"/\"\"}\""; fi
+    create+=( --kit "$kit" )
   done
   create+=( "$AGENT" "$CANONICAL" )
   if [[ "$PROTECT_FILES" == "true" ]]; then
@@ -1126,38 +1554,52 @@ if [[ -z "$EXISTING_ENTRY" ]]; then
     done
   fi
   if [[ "$PERSIST_SESSIONS" == "true" && -n "${PERSIST_HOME:-}" && -d "$PERSIST_HOME" && "$PERSIST_HOME" != "$CANONICAL" ]]; then
-    create+=( "$PERSIST_HOME" )
+    store_arg="$(fixed_workspace "$PERSIST_HOME")"
+    create+=( "$store_arg" )
   fi
-  seen_mounts=$'\n'
-  for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
-    host="${MOUNT_HOSTS[$i]}"
-    [[ -n "$host" ]] || continue
-    # First entry per host wins, like SbxCli.extraMountCreateArgs.
-    [[ "$seen_mounts" == *$'\n'"$host"$'\n'* ]] && continue
-    seen_mounts="$seen_mounts$host"$'\n'
-    if [[ "$host" != "$CANONICAL" && -e "$host" ]]; then
-      if [[ "${MOUNT_READONLY[$i]:-0}" == "1" ]]; then
-        create+=( "$host:ro" )
-      else
-        create+=( "$host" )
-      fi
-    else
-      echo "opencode-sbx: skipping mount $host: it does not exist on this machine." >&2
-    fi
+  for bind in "${extra_binds[@]+"${extra_binds[@]}"}"; do
+    create+=( "$bind" )
   done
-  # The shared config is mounted exactly at its host spelling (no symlink resolution), so
-  # XDG_CONFIG_HOME below names the same path inside the VM.
   if [[ "$SHARE_CONFIG" == "true" ]]; then
-    create+=( "$HOST_CONFIG_DIR:ro" )
+    create+=( "$CONFIG_BIND:ro" )
   fi
   "${create[@]}"
-fi
-if [[ "$SHARE_CONFIG" == true ]]; then
-  if [[ "$CREATED" -eq 1 ]]; then
-    EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")" || EXISTING_ENTRY=""
+  if ! EXISTING_ENTRY="$(sandbox_entry_for_name "$NAME")" ||
+     ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL"; then
+    echo "opencode-sbx: could not verify the new sandbox $NAME for this project. Check sbx ls --json." >&2
+    exit 1
   fi
-  if ! entry_has_workspace "$EXISTING_ENTRY" "$CANONICAL" ||
-     ! entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR:ro" config; then
+fi
+
+refresh_sandbox() {
+  local bind
+  refresh_sandbox_identity || return 1
+  verify_mount_sources
+  for bind in "${requested_binds[@]+"${requested_binds[@]}"}"; do
+    if [[ ! -e "${bind%:ro}" ]] || ! entry_has_workspace "$EXISTING_ENTRY" "$bind"; then
+      echo "opencode-sbx: could not verify mount $bind. Check the host path and access mode." >&2
+      return 1
+    fi
+  done
+  if [[ "$SHARE_CONFIG" == true ]]; then
+    entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR:ro" config || return 1
+  fi
+  if [[ "$STORE_ATTACHED" == true ]]; then
+    [[ -d "$PERSIST_HOME" ]] || return 1
+    check_store_directory
+    entry_has_workspace "$EXISTING_ENTRY" "$PERSIST_HOME" store || return 1
+  fi
+}
+
+verify_sandbox() {
+  if ! refresh_sandbox; then
+    echo "opencode-sbx: could not verify the sandbox identity and mounts. Check sbx ls --json and retry." >&2
+    exit 1
+  fi
+}
+
+if [[ "$SHARE_CONFIG" == true ]]; then
+  if ! entry_has_workspace "$EXISTING_ENTRY" "$HOST_CONFIG_DIR:ro" config; then
     echo "opencode-sbx: could not verify the read-only OpenCode config mount on $NAME. Check sbx ls --json before using --recreate (deletes VM-only data)." >&2
     exit 1
   fi
@@ -1166,36 +1608,44 @@ if [[ "$SHARE_CONFIG" == true ]]; then
   serve_env+=( -e XDG_CONFIG_HOME )
 fi
 
+LINK_STORE=false
+check_installed_store
+if [[ "$PERSIST_SESSIONS" == true ]]; then
+  if [[ "$STORE_ATTACHED" == true ]]; then
+    LINK_STORE=true
+  elif [[ "$CREATED" -eq 1 ]]; then
+    echo "opencode-sbx: could not verify a separate writable storage folder for sandbox conversations. Check sbx ls --json." >&2
+    exit 1
+  else
+    echo "opencode-sbx: this VM has no conversation storage mount. Reset deletes conversations stored only in the VM." >&2
+  fi
+elif [[ "$STORE_ATTACHED" == true ]]; then
+  # Disabling persistence applies at recreation. Protect the current link until then.
+  check_store_setup
+fi
+
 for ((i = 0; i < ${#MOUNT_HOSTS[@]}; i++)); do
   host="${MOUNT_HOSTS[$i]}"
   sandbox="${MOUNT_SANDBOXES[$i]}"
-  [[ -n "$sandbox" && "$host" != "$sandbox" && -e "$host" ]] || continue
-  if [[ "$CREATED" -eq 1 ]] || entry_has_workspace "$EXISTING_ENTRY" "$host" || entry_has_workspace "$EXISTING_ENTRY" "$host:ro"; then
-    link_mount "$host" "$sandbox"
-  fi
+  [[ -n "$host" && -n "$sandbox" ]] || continue
+  verify_sandbox
+  link_mount "$host" "$sandbox"
 done
 
-if [[ "$PERSIST_SESSIONS" == "true" && -n "${PERSIST_HOME:-}" && -d "$PERSIST_HOME" ]]; then
-  if [[ "$CREATED" -eq 1 ]] || workspace_has "$PERSIST_HOME"; then
-    link_mount "$PERSIST_HOME" "$PERSIST_GUEST" replace
-  fi
+if [[ "$LINK_STORE" == true ]]; then
+  verify_sandbox
+  link_mount "$PERSIST_HOME" "$PERSIST_GUEST" replace
 fi
 
 # Never send the serve credentials to another published service or a UDP port.
 port_mappings() {
   local ports
   ports="$("$SBX" ports "$NAME" --json 2>/dev/null)" || return 1
+  # A name can be reused while the port query is running.
+  refresh_sandbox || return 1
   sbx_json_rows "$ports" "$IN_VM_PORT" ports
 }
-same_web_sandbox() {
-  local current id
-  current="$(sandbox_entry_for_name "$NAME")" || return 1
-  entry_has_workspace "$current" "$CANONICAL" || return 1
-  id="$(sbx_json_rows "[$current]" "$NAME" id)" || return 1
-  [[ -n "$id" && "$id" == "$web_sandbox_id" ]]
-}
 previous_port=""
-web_sandbox_id=""
 publish_web_port() {
   local mappings
   if [[ "$CREATED" -eq 1 || -z "$HOST_PORT" ]]; then return 0; fi
@@ -1204,14 +1654,11 @@ publish_web_port() {
     return 1
   }
   if grep -q "^$HOST_PORT " <<< "$mappings"; then return 0; fi
-  if ! web_sandbox_id="$(sbx_json_rows "[$EXISTING_ENTRY]" "$NAME" id)" || ! same_web_sandbox; then
-    echo "opencode-sbx: could not verify the sandbox identity; keeping the current port mapping." >&2
-    return 1
-  fi
   if ! "$SBX" ports "$NAME" --publish "127.0.0.1:${HOST_PORT}:${IN_VM_PORT}/tcp4" >/dev/null; then
     echo "opencode-sbx: could not publish 127.0.0.1:${HOST_PORT}; keeping the current port mapping." >&2
     return 1
   fi
+  verify_sandbox
   # Multiple older mappings are ambiguous. Leave them and dual-stack bindings alone.
   if [[ "$mappings" =~ ^([0-9]+)' tcp4'$ ]]; then previous_port="${BASH_REMATCH[1]}"; fi
 }
@@ -1235,7 +1682,7 @@ healthy() {
 }
 
 print_url() {
-  local i port owner_pid="$$"
+  local i port confirmed owner_pid="$$"
   for ((i = 0; i < 90; i++)); do
     # The parent execs sbx below. Do not linger after a failed/closed serve.
     kill -0 "$owner_pid" 2>/dev/null || return 0
@@ -1245,7 +1692,10 @@ print_url() {
          healthy "http://127.0.0.1:${port}/api/info" ||
          healthy "http://127.0.0.1:${port}/api/status" ||
          healthy "http://127.0.0.1:${port}/api/health"; then
-        if [[ -n "$previous_port" ]] && kill -0 "$owner_pid" 2>/dev/null && same_web_sandbox; then
+        confirmed="$(port_mappings)" || break
+        grep -q "^$port " <<< "$confirmed" || continue
+        if [[ -n "$previous_port" ]] && kill -0 "$owner_pid" 2>/dev/null &&
+           grep -qxF "$previous_port tcp4" <<< "$confirmed"; then
           "$SBX" ports "$NAME" --unpublish "127.0.0.1:${previous_port}:${IN_VM_PORT}/tcp4" >/dev/null || true
         fi
         if [[ -n "$PASSWORD" ]]; then
@@ -1279,6 +1729,8 @@ if [[ "$CREATED" -eq 0 ]]; then
   fi
 fi
 
+# A version probe can boot a stopped VM. Verify it again before handing over the user's input.
+verify_sandbox
 opencode_cmd=()
 if [[ "$MODE" == web ]]; then
   opencode_cmd+=( serve --hostname 0.0.0.0 --port "$IN_VM_PORT" --print-logs )

@@ -12,7 +12,7 @@ import com.google.gson.Strictness
  */
 internal class SbxMcpNetworkAccess(
     private val runner: SbxCommandRunner,
-    private val ownsSandbox: (String) -> Boolean,
+    private val currentRecord: () -> SbxSandboxRecord?,
     private val warn: (String) -> Unit,
 ) {
     private data class Rule(
@@ -73,7 +73,7 @@ internal class SbxMcpNetworkAccess(
     fun release() {
         val rule = created ?: return
         try {
-            if (!ownsSandbox(rule.sandboxId)) ownershipLost()
+            checkRecord(rule.name, rule.sandboxId)
             // A removed VM might no longer have a readable policy at all.
             if (pendingCleanup != null) verifyIdentity(rule.sbx, rule.name, rule.sandboxId)
             val row = readRule(rule)
@@ -102,6 +102,9 @@ internal class SbxMcpNetworkAccess(
 
     private fun run(command: List<String>) = runner.run(command, emptyMap(), 15_000L)
 
+    private fun checkRecord(name: String, sandboxId: String): SbxSandboxRecord =
+        currentRecord()?.takeIf { it.sandboxId == sandboxId && it.name == name } ?: ownershipLost()
+
     private fun verifyIdentity(sbx: String, name: String, sandboxId: String) {
         val inventory = run(SbxCli.buildLsCommand(sbx))
         if (inventory.exitCode != 0) unverified()
@@ -113,8 +116,12 @@ internal class SbxMcpNetworkAccess(
                     if (SbxCli.parseLsJsonOrNull(inventory.stdout) == null) unverified()
                     ownershipLost()
                 }
-        if (entries.none { it.id == sandboxId && it.name == name } || !ownsSandbox(sandboxId))
-            ownershipLost()
+        val record = checkRecord(name, sandboxId)
+        val entry =
+            entries.singleOrNull { it.id == sandboxId && it.name == name } ?: ownershipLost()
+        // A partial inventory can omit the agent or mounts. Keep the receipt until Docker
+        // confirms the destination, but never transfer it to a different VM.
+        if (!record.canAddress(entry)) unverified()
     }
 
     private fun readRule(rule: Rule): JsonObject? {

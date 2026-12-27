@@ -636,10 +636,11 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                 chat.prepareDraft(project) { listOf("blocked") }
                 chat.setTargetProvider { draftTarget }
                 chat.prepareDraft(project) { listOf("first", "second") }
-                chat.prepareDraft(project) { listOf("next action") }
+                chat.prepareDraft(project) { listOf("next action", "interrupted sibling") }
+                chat.prepareDraft(project) { listOf("final action") }
                 PlatformTestUtil.waitWithEventsDispatching(
                     "Waiting for draft dispatch",
-                    { chat.queuedCount() == 3 },
+                    { chat.queuedCount() == 5 },
                     5,
                 )
                 val first = submitted.single()
@@ -649,6 +650,14 @@ class OpenCodeDirectPromptActionsTest : BasePlatformTestCase() {
                 assertEquals(listOf("first", "next action"), submitted.map { it.batch.text })
                 assertFalse(chat.canDeliver(first))
                 assertFalse(chat.handleDraftResult(first.attemptID, "interrupted"))
+                assertTrue(chat.canDeliver(submitted.last()))
+                val interrupted = submitted.last()
+                assertFalse(chat.handleDraftResult(interrupted.attemptID, "interrupted"))
+                assertEquals(
+                    listOf("first", "next action", "final action"),
+                    submitted.map { it.batch.text },
+                )
+                assertFalse(chat.handleDraftResult(interrupted.attemptID, "retry"))
                 assertTrue(chat.canDeliver(submitted.last()))
                 chat.setTargetProvider { null }
                 assertFalse(chat.canDeliver(submitted.last()))

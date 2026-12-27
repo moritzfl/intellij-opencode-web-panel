@@ -399,6 +399,16 @@ class OpenCodeChatInputService : Disposable {
                     delivery,
                     "Close the picker or dialog and focus the chat input, then try again.",
                 )
+            "interrupted" ->
+                cancel(
+                    delivery,
+                    "Adding context was interrupted. Check the draft and add any missing context again.",
+                )
+            "timeout" ->
+                cancel(
+                    delivery,
+                    "OpenCode did not confirm the insertion in time. Check the draft before trying again.",
+                )
             else ->
                 cancel(
                     delivery,

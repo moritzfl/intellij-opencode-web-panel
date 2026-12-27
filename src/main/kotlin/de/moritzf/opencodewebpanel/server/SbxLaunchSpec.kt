@@ -4,6 +4,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.vfs.newvfs.RefreshQueue
+import de.moritzf.opencodewebpanel.configuration.SbxSettingsValues
 import java.nio.charset.StandardCharsets
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -100,12 +101,8 @@ internal data class SbxLaunchSpec(
     /** 2.x only: Docker image tag or `sha256:` digest; null follows `latest`. */
     val openCodeImage: String? = null,
 ) {
-    /** Host spelling of OpenCode's cwd; the primary sbx workspace remains [canonicalDirectory]. */
-    fun hostWorkingDirectory(): String =
-        Path.of(canonicalDirectory)
-            .resolve(SbxCli.posixPath(workingDirectory))
-            .normalize()
-            .toString()
+    fun workingDirectoryPath(): Path =
+        Path.of(canonicalDirectory).resolve(SbxCli.posixPath(workingDirectory))
 
     fun toYaml(): String {
         val out = StringBuilder()
@@ -184,18 +181,11 @@ internal data class SbxLaunchSpec(
 
         fun parseYaml(text: String): SbxLaunchSpec? = parseYamlResult(text).spec
 
-        /** OpenCode's host-side cwd; backend identity and mounts still use the project root. */
-        fun hostOpenCodeDirectory(projectDirectory: String?): String? {
-            val root = projectDirectory ?: return null
-            return when (val inspection = inspect(root)) {
-                is SbxLaunchSpecInspection.Invalid -> null
-                is SbxLaunchSpecInspection.Valid ->
-                    if (inspection.spec.useSandbox) inspection.spec.hostWorkingDirectory() else root
-                SbxLaunchSpecInspection.Missing -> root
-            }
-        }
-
-        internal data class ParseResult(val spec: SbxLaunchSpec?, val error: String?)
+        internal data class ParseResult(
+            val spec: SbxLaunchSpec?,
+            val error: String?,
+            val explicitName: String? = null,
+        )
 
         /**
          * Strict reader for the small YAML subset this plugin writes. Anything outside that subset
@@ -211,9 +201,11 @@ internal data class SbxLaunchSpec(
             val mounts = ArrayList<LinkedHashMap<String, String>>()
             var section: String? = null
             var lineNumber = 0
-            for (raw in text.lineSequence()) {
+            for (raw in text.splitToSequence('\n')) {
                 lineNumber++
-                val line = stripYamlComment(raw.removeSuffix("\r")).trimEnd()
+                val source = raw.removeSuffix("\r")
+                if ('\r' in source) return invalid(lineNumber, "use LF or CRLF line endings")
+                val line = stripYamlComment(source).trimEnd()
                 if (line.isBlank()) continue
                 if ('\t' in line.takeWhile { it == ' ' || it == '\t' })
                     return invalid(lineNumber, "tabs are not allowed for indentation")
@@ -226,7 +218,10 @@ internal data class SbxLaunchSpec(
                     val key = keyValue.groupValues[1]
                     val value = keyValue.groupValues[2].trim()
                     if (!seenKeys.add(key)) return invalid(lineNumber, "duplicate key $key")
-                    section = key
+                    // A flow list is already complete. Never append a second, indented list.
+                    section =
+                        if (value.isNotEmpty() && (key == "kits" || key == "extraMounts")) null
+                        else key
                     when (key) {
                         "kits" ->
                             when {
@@ -245,17 +240,10 @@ internal data class SbxLaunchSpec(
                                 )
                             }
                         in LEGACY_LIST_KEYS -> Unit
-                        else -> {
-                            if (
-                                value == "|" ||
-                                    value == ">" ||
-                                    value.startsWith("{") ||
-                                    value.startsWith("[")
-                            ) {
-                                return invalid(lineNumber, "$key must be a plain value")
-                            }
-                            values[key] = unquote(value)
-                        }
+                        else ->
+                            values[key] =
+                                unquote(value)
+                                    ?: return invalid(lineNumber, "invalid value for $key")
                     }
                     continue
                 }
@@ -265,8 +253,11 @@ internal data class SbxLaunchSpec(
                         val item =
                             LIST_ITEM.matchEntire(content)
                                 ?: return invalid(lineNumber, "expected \"- kit\"")
-                        val ref = unquote(item.groupValues[1].trim())
-                        if (ref.isNotBlank()) kits += SbxCli.posixPath(ref)
+                        val ref =
+                            unquote(item.groupValues[1].trim())
+                                ?: return invalid(lineNumber, "invalid kit reference")
+                        if (!validKit(ref)) return invalid(lineNumber, "invalid kit reference")
+                        kits += SbxCli.posixPath(ref)
                     }
                     "extraMounts" -> {
                         val start = MOUNT_ITEM_START.matchEntire(content)
@@ -282,7 +273,9 @@ internal data class SbxLaunchSpec(
                         val current = mounts.last()
                         val key = entry.groupValues[1]
                         if (key in current) return invalid(lineNumber, "duplicate $key in mount")
-                        current[key] = unquote(entry.groupValues[2].trim())
+                        current[key] =
+                            unquote(entry.groupValues[2].trim())
+                                ?: return invalid(lineNumber, "invalid value for $key")
                     }
                     in LEGACY_LIST_KEYS -> Unit
                     else ->
@@ -321,10 +314,12 @@ internal data class SbxLaunchSpec(
                 )
             }
             val schema =
-                values["schemaVersion"]?.let { it.trim().toIntOrNull() ?: -1 } ?: SCHEMA_VERSION
+                values["schemaVersion"]?.let { SbxSettingsValues.positiveDecimal(it) ?: -1 }
+                    ?: SCHEMA_VERSION
             if (schema != SCHEMA_VERSION)
                 return ParseResult(null, "unsupported schemaVersion ${values["schemaVersion"]}")
-            val name = values["name"]?.trim()?.ifBlank { null } ?: SbxCli.sandboxName(directory)
+            val explicitName = values["name"]?.trim()?.ifBlank { null }
+            val name = explicitName ?: SbxCli.sandboxName(directory)
             // The name is joined into host paths (machine spec, persist store). Never trust it.
             if (!SbxCli.isValidSandboxName(name))
                 return ParseResult(null, "invalid sandbox name $name")
@@ -344,7 +339,7 @@ internal data class SbxLaunchSpec(
             val memory =
                 values["memory"]?.let {
                     SbxCli.parseMemory(it)
-                        ?: return ParseResult(null, "memory must look like 4g or 512m")
+                        ?: return ParseResult(null, "memory must be at least 512m, for example 4g")
                 } ?: SbxCli.DEFAULT_MEMORY
             val cpus =
                 values["cpus"]?.let {
@@ -366,7 +361,7 @@ internal data class SbxLaunchSpec(
                     ?.trim()
                     ?.ifBlank { null }
                     ?.let { raw ->
-                        raw.toIntOrNull()?.takeIf { it in 1..65535 }
+                        SbxSettingsValues.positiveDecimal(raw)?.takeIf { it <= 65535 }
                             ?: return ParseResult(null, "hostPort must be 1 to 65535")
                     }
             val extraMounts = ArrayList<SbxExtraMount>()
@@ -377,6 +372,7 @@ internal data class SbxLaunchSpec(
                 val suffixReadOnly =
                     rawHost.endsWith(":ro", ignoreCase = true) && rawHost.length > 3
                 val host = SbxCli.posixPath(if (suffixReadOnly) rawHost.dropLast(3) else rawHost)
+                if (host.isBlank()) return ParseResult(null, "every extraMounts entry needs a host")
                 val readOnly =
                     when (mount["readOnly"]?.trim()?.lowercase(Locale.ROOT)) {
                         null -> suffixReadOnly
@@ -394,7 +390,7 @@ internal data class SbxLaunchSpec(
                     name = name,
                     memory = memory,
                     cpus = cpus,
-                    kits = kits.filter { it.isNotBlank() },
+                    kits = kits.distinct(),
                     extraMounts = extraMounts,
                     shareHostOpencodeConfig = flags.getValue("shareHostOpencodeConfig"),
                     openCodeVersion = version,
@@ -407,6 +403,7 @@ internal data class SbxLaunchSpec(
                     openCodeImage = openCodeImage,
                 ),
                 null,
+                explicitName,
             )
         }
 
@@ -470,10 +467,12 @@ internal data class SbxLaunchSpec(
                 .map { line ->
                     val scalar = TOP_LEVEL_KEY.matchEntire(line)
                     if (scalar != null && scalar.groupValues[2].isNotBlank()) {
-                        "${scalar.groupValues[1]}: ${unquote(scalar.groupValues[2].trim())}"
+                        val value = scalar.groupValues[2].trim()
+                        "${scalar.groupValues[1]}: ${unquote(value) ?: value}"
                     } else {
                         val item = LIST_ITEM.matchEntire(line.trim())
-                        if (item != null) "- ${unquote(item.groupValues[1].trim())}"
+                        if (item != null)
+                            "- ${unquote(item.groupValues[1].trim()) ?: item.groupValues[1]}"
                         else line.trim()
                     }
                 }
@@ -600,26 +599,25 @@ internal data class SbxLaunchSpec(
                         "canonicalDirectory must resolve to the OpenCode project directory.",
                         stamp,
                     )
+                val resolved =
+                    spec.copy(
+                        canonicalDirectory = directory,
+                        name =
+                            parsed.explicitName?.takeIf { stored.isAbsolute }
+                                ?: SbxCli.sandboxName(directory),
+                    )
                 val workdir = runCatching {
-                    root.resolve(SbxCli.posixPath(spec.workingDirectory)).toRealPath()
+                    OpenCodeHostPaths.workingDirectory(root, resolved, emptyList())
                 }
                     .getOrNull()
-                if (workdir == null || !workdir.startsWith(root) || !Files.isDirectory(workdir)) {
+                if (workdir == null) {
                     return SbxLaunchSpecInspection.Invalid(
                         path,
-                        "workingDirectory must be a directory inside the workspace.",
+                        "workingDirectory must resolve to one directory inside the workspace.",
                         stamp,
                     )
                 }
-                SbxLaunchSpecInspection.Valid(
-                    spec.copy(
-                        canonicalDirectory = directory,
-                        name = if (stored.isAbsolute) spec.name else SbxCli.sandboxName(directory),
-                    ),
-                    path,
-                    workdir,
-                    stamp,
-                )
+                SbxLaunchSpecInspection.Valid(resolved, path, workdir, stamp)
             }
                 .getOrElse { error ->
                     SbxLaunchSpecInspection.Invalid(
@@ -779,16 +777,32 @@ internal data class SbxLaunchSpec(
 
         private val writeLock = Any()
 
-        private fun projectYaml(spec: SbxLaunchSpec, expected: SbxLaunchSpecInspection): String? {
-            val generated = spec.copy(canonicalDirectory = "./").toYaml()
-            require(generated.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
-            val parsed = parseYaml(generated) ?: return null
+        /** Preview and persistence must validate the same edit, including retained comments. */
+        internal fun projectYaml(spec: SbxLaunchSpec, expected: SbxLaunchSpecInspection): String? {
+            fun checkSize(yaml: String) {
+                require(yaml.toByteArray().size <= MAX_SPEC_BYTES) {
+                    "These changes would make $PROJECT_SPEC_NAME larger than 1 MiB. " +
+                        "Shorten the kit or mount lists, or trim comments in the file and reset this page."
+                }
+            }
+            // A relative spec always derives the VM name from its checkout. Converting a
+            // machine-specific name to that layout would silently switch conversation stores.
+            val generated =
+                if (spec.name == SbxCli.sandboxName(spec.canonicalDirectory))
+                    spec.copy(canonicalDirectory = "./").toYaml()
+                else spec.toYaml()
+            checkSize(generated)
+            val result = parseYamlResult(generated)
+            val parsed =
+                requireNotNull(result.spec) {
+                    "Check $PROJECT_SPEC_NAME: ${result.error ?: "Incomplete sandbox settings."}"
+                }
             if (expected !is SbxLaunchSpecInspection.Valid) return generated
             val previous = readSpec(expected.path) ?: return null
             if (revision(previous) != expected.revision) return null
             val merged = mergeYaml(previous, generated)
             // Refuse the edit instead of dropping comments and unknown keys to make it fit.
-            require(merged.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
+            checkSize(merged)
             return if (parseYaml(merged) == parsed) merged else generated
         }
 
@@ -796,7 +810,8 @@ internal data class SbxLaunchSpec(
             val app = ApplicationManager.getApplication() ?: return
             if (app.isDisposed || app.isUnitTestMode) return
             runCatching {
-                val machinePath = specPath(spec.name)
+                // Before reading YAML, the standalone launcher only knows the checkout directory.
+                val machinePath = specPath(SbxCli.sandboxName(spec.canonicalDirectory))
                 Files.createDirectories(machinePath.parent)
                 val yaml = spec.toYaml()
                 require(yaml.toByteArray().size <= MAX_SPEC_BYTES) { SPEC_SIZE_ERROR }
@@ -899,96 +914,90 @@ internal data class SbxLaunchSpec(
             return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
         }
 
-        fun unquote(value: String): String {
+        /** Index just after the closing quote. Only the quoting style of this scalar applies. */
+        private fun quotedEnd(value: String, start: Int): Int? {
+            val quote = value[start]
+            var i = start + 1
+            while (i < value.length) {
+                val char = value[i++]
+                when {
+                    quote == '"' && char == '\\' -> i++
+                    char != quote -> Unit
+                    quote == '\'' && value.getOrNull(i) == '\'' -> i++
+                    else -> return i
+                }
+            }
+            return null
+        }
+
+        fun unquote(value: String): String? {
             val trimmed = value.trim()
-            if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+            val first = trimmed.firstOrNull() ?: return ""
+            if (first != '"' && first != '\'') {
+                return trimmed.takeUnless { first == '[' || first == '{' || it == "|" || it == ">" }
+            }
+            if (quotedEnd(trimmed, 0) != trimmed.length) return null
+            if (first == '"') {
                 return trimmed
                     .substring(1, trimmed.length - 1)
                     .replace("\\\"", "\"")
                     .replace("\\\\", "\\")
             }
-            if (trimmed.length >= 2 && trimmed.startsWith('\'') && trimmed.endsWith('\'')) {
-                return trimmed.substring(1, trimmed.length - 1).replace("''", "'")
-            }
-            return trimmed
+            return trimmed.substring(1, trimmed.length - 1).replace("''", "'")
         }
 
+        private val VALUE_PREFIX = Regex("""^[ \t]*(?:-[ \t]+)?(?:[A-Za-z][A-Za-z0-9_]*:[ \t]+)?""")
+
         private fun stripYamlComment(line: String): String {
-            var quote: Char? = null
-            var escaped = false
-            var index = 0
+            if ('#' !in line) return line
+            var index = VALUE_PREFIX.find(line)!!.value.length
+            val flow = line.getOrNull(index) == '['
+            if (flow) index++
+            var start = true
             while (index < line.length) {
                 val char = line[index]
-                if (escaped) {
-                    escaped = false
-                } else if (quote == '"' && char == '\\') {
-                    escaped = true
-                } else if (
-                    quote == '\'' &&
-                        char == '\'' &&
-                        index + 1 < line.length &&
-                        line[index + 1] == '\''
-                ) {
-                    index++
-                } else if (quote != null) {
-                    if (char == quote) quote = null
-                } else if (
-                    (char == '\'' || char == '"') &&
-                        (index == 0 || line[index - 1].isWhitespace() || line[index - 1] == ':')
-                ) {
-                    quote = char
-                } else if (char == '#' && (index == 0 || line[index - 1].isWhitespace())) {
+                if (start && (char == '\'' || char == '"')) {
+                    index = quotedEnd(line, index) ?: return line
+                    start = false
+                    continue
+                }
+                if (char == '#' && (index == 0 || line[index - 1].isWhitespace())) {
                     return line.take(index)
                 }
+                if (!char.isWhitespace()) start = flow && char == ','
                 index++
             }
             return line
         }
 
+        // The line-based kit list trims entries and skips comments. `kit add` also parses
+        // option-like arguments as flags. Local paths starting with '-' must use './'.
+        private fun validKit(ref: String): Boolean =
+            ref.isNotEmpty() && ref == ref.trim() && !ref.startsWith('#') && !ref.startsWith('-')
+
         private fun parseFlowSequence(value: String): List<String>? {
-            val trimmed = value.trim()
-            if (trimmed == "[]") return emptyList()
-            if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return null
-            val inner = trimmed.substring(1, trimmed.length - 1)
+            if (!value.startsWith("[") || !value.endsWith("]")) return null
             val items = ArrayList<String>()
-            val current = StringBuilder()
-            var quote: Char? = null
-            var escaped = false
-            var index = 0
-            while (index < inner.length) {
-                val char = inner[index]
-                if (escaped) {
-                    current.append(char)
-                    escaped = false
-                } else if (quote == '"' && char == '\\') {
-                    current.append(char)
-                    escaped = true
-                } else if (
-                    quote == '\'' &&
-                        char == '\'' &&
-                        index + 1 < inner.length &&
-                        inner[index + 1] == '\''
-                ) {
-                    current.append("''")
-                    index++
-                } else if (quote != null) {
-                    current.append(char)
-                    if (char == quote) quote = null
-                } else if (char == '\'' || char == '"') {
-                    quote = char
-                    current.append(char)
-                } else if (char == ',') {
-                    val item = unquote(current.toString().trim())
-                    if (item.isNotBlank()) items += item
-                    current.clear()
+            val end = value.lastIndex
+            var i = 1
+            while (i < end) {
+                while (i < end && value[i].isWhitespace()) i++
+                if (i == end) break
+                val start = i
+                if (value[i] == '"' || value[i] == '\'') {
+                    i = quotedEnd(value, i) ?: return null
                 } else {
-                    current.append(char)
+                    while (i < end && value[i] != ',') {
+                        if (value[i] == '[' || value[i] == ']') return null
+                        i++
+                    }
                 }
-                index++
+                val item = unquote(value.substring(start, i)) ?: return null
+                if (!validKit(item)) return null
+                items += item
+                while (i < end && value[i].isWhitespace()) i++
+                if (i < end && value[i++] != ',') return null
             }
-            if (quote != null) return null
-            val last = unquote(current.toString().trim())
-            if (last.isNotBlank()) items += last
             return items
         }
 

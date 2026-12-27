@@ -668,7 +668,27 @@ class OpenCodeSessionApiTest {
         try {
             for (protocol in listOf(OpenCodeWireProtocol.V1_18, OpenCodeWireProtocol.V2_CLI)) {
                 for (invalid in
-                    listOf("<html>SPA</html>", "{}", "{\"data\":null}", "[null]", "[{}]")) {
+                    listOf(
+                        "<html>SPA</html>",
+                        "{}",
+                        "{\"data\":null}",
+                        "[null]",
+                        "[{}]",
+                        """[{"info":{"role":"user","id":"msg_valid","sessionID":"ses_wrong"}}]""",
+                        """{"data":[{"type":"user","id":"msg_valid","sessionID":"ses_wrong"}]}""",
+                        """[{"info":{"role":"user","id":"msg_valid"}}]""",
+                        """{"data":[{"type":"user","time":{"created":1}}]}""",
+                        """[{"info":{"role":"user","id":"msg_valid","sessionID":"ses_test","time":{"created":1}},"parts":{}}]""",
+                        """{"data":[{"type":"user","id":"msg_valid","time":{"created":1},"text":null}]}""",
+                        """{"data":[{"type":"assistant","id":"msg_valid","time":{"created":1},"content":{}}]}""",
+                        """{"data":[{"type":"assistant","id":"msg_valid","time":{"created":1},"content":[null]}]}""",
+                        """{"data":[{"type":"assistant","id":"msg_valid","time":{"created":1},"content":[{}]}]}""",
+                        """[{"info":{"role":"user","id":"msg_valid","sessionID":"ses_test","time":{"created":1}},"parts":[{"type":"text","sessionID":"ses_wrong"}]}]""",
+                        """[{"info":{"role":"user","id":"msg_valid","sessionID":"ses_test","time":{"created":1}},"parts":[{"type":"text","messageID":"msg_wrong"}]}]""",
+                        """{data:[{"type":"user","id":"msg_valid","time":{"created":1},"text":"Hello"}]}""",
+                        """[{"info":{"role":"user"}},{"info":{"role":"assistant"}}]""",
+                        """{"data":[{"type":"user"},{"type":"assistant"}]}""",
+                    )) {
                     body.set(invalid)
                     requests.set(0)
                     assertEquals(
@@ -676,7 +696,7 @@ class OpenCodeSessionApiTest {
                         OpenCodeProtocolResult.Failure(
                             OpenCodeProtocolResult.Failure.Kind.INVALID_BODY,
                         ),
-                        OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                        OpenCodeServerProtocol.fetchLastMessageResult(
                             "http://127.0.0.1:${server.address.port}",
                             "Basic test",
                             "/workspace",
@@ -691,16 +711,16 @@ class OpenCodeSessionApiTest {
                     )
                 }
             }
-            for ((protocol, empty, count) in
+            for ((protocol, empty) in
                 listOf(
-                    Triple(OpenCodeWireProtocol.V1_18, "[]", 2),
-                    Triple(OpenCodeWireProtocol.V2_CLI, "{\"data\":[]}", 1),
+                    OpenCodeWireProtocol.V1_18 to "[]",
+                    OpenCodeWireProtocol.V2_CLI to "{\"data\":[]}",
                 )) {
                 body.set(empty)
                 requests.set(0)
                 assertEquals(
                     OpenCodeProtocolResult.Success(null),
-                    OpenCodeServerProtocol.fetchLastMessageJsonResult(
+                    OpenCodeServerProtocol.fetchLastMessageResult(
                         "http://127.0.0.1:${server.address.port}",
                         "Basic test",
                         "/workspace",
@@ -708,7 +728,7 @@ class OpenCodeSessionApiTest {
                         wireProtocol = protocol,
                     ),
                 )
-                assertEquals(count, requests.get())
+                assertEquals(1, requests.get())
             }
         } finally {
             server.stop(0)

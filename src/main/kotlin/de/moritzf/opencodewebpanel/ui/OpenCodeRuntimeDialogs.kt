@@ -9,6 +9,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.SANDBOX_RECREATION_WARNING
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
+import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
 import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
@@ -153,7 +154,7 @@ internal fun chooseOpenCodeSandboxUpdate(
     dockerImage: String?,
 ): SbxSandboxAction? {
     val pinnedImage = target.spec.openCodeImage?.let(SbxCli::openCodeImageLabel)
-    val retention = sandboxSessionRetentionSummary(target.record)
+    val retention = sandboxSessionRetentionSummary(target.record, target.spec)
     val buttons = openCodeSandboxUpdateButtons(dockerImage, pinnedImage, Messages.getCancelButton())
     // Messages.showDialog rather than MessageDialogBuilder.Message, which is experimental API.
     val chosen =
@@ -230,7 +231,7 @@ internal fun confirmOpenCodeSandboxReset(
     reasons: List<String> = emptyList(),
 ): SbxSandboxAction? {
     val title = if (reasons.isEmpty()) RESET_SANDBOX else "Recreate Sandbox"
-    val retention = sandboxSessionRetentionSummary(target.record)
+    val retention = sandboxSessionRetentionSummary(target.record, target.spec)
     val differences =
         if (reasons.isEmpty()) ""
         else
@@ -257,13 +258,30 @@ internal fun sandboxSessionRetentionSummary(canonicalDirectory: String): String 
         SbxSandboxRecordStore.getInstance().recordFor(canonicalDirectory),
     )
 
-internal fun sandboxSessionRetentionSummary(record: SbxSandboxRecord?): String {
+internal fun sandboxSessionRetentionSummary(
+    record: SbxSandboxRecord?,
+    replacement: SbxLaunchSpec? = null,
+): String {
     if (record == null) return "There is no plugin-owned sandbox yet."
     val persistHost = SbxCli.sandboxPersistDataHome(record.name)
-    return when (SbxCli.recordHasPersistMount(record, persistHost)) {
-        true -> "Sandbox conversations and sign-ins saved on this computer are kept."
-        false -> "This VM's conversations and sign-ins will be deleted."
-        null ->
-            "Conversation storage is unknown. Conversations stored only in the VM will be deleted."
-    }
+    val renaming = replacement != null && replacement.name != record.name
+    val retention =
+        when (SbxCli.recordHasPersistMount(record, persistHost)) {
+            true ->
+                when {
+                    replacement == null ->
+                        "Conversations and sign-ins saved on this computer are kept. Reset deletes any stored only in the VM."
+                    !replacement.persistSandboxSessions ->
+                        "Conversations and sign-ins stay in $persistHost. New conversations and sign-ins are stored only in the new VM."
+                    renaming ->
+                        "Conversations and sign-ins stay in $persistHost. The new VM uses a different folder: ${SbxCli.sandboxPersistDataHome(replacement.name)}."
+                    else ->
+                        "The new VM reuses conversations and sign-ins saved on this computer. Reset deletes any stored only in the VM."
+                }
+            false -> "This VM's conversations and sign-ins will be deleted."
+            null ->
+                "Conversation storage is unknown. Conversations stored only in the VM will be deleted."
+        }
+    return if (renaming) "Reset replaces “${record.name}” with “${replacement.name}”. $retention"
+    else retention
 }

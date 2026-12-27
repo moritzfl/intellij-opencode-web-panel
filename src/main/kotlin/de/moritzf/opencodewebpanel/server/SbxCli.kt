@@ -6,8 +6,8 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.Strictness
-import com.intellij.openapi.util.io.FileUtil
 import de.moritzf.opencodewebpanel.configuration.SbxSettingsValues
+import de.moritzf.opencodewebpanel.configuration.portablePathSeparators
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -44,7 +44,13 @@ internal data class SbxSandboxListEntry(
     val workspaces: List<String>,
     /** A partial list is useful in diagnostics but cannot confirm the destination of a probe. */
     val portsComplete: Boolean = true,
-)
+) {
+    /** A nested kit or second project may also be mounted. Require one writable project bind. */
+    fun canRunOpenCode(workspace: String): Boolean =
+        agent == SbxCli.AGENT &&
+            SbxCli.isValidSandboxName(name) &&
+            SbxCli.hasExactWorkspace(workspaces, workspace, readOnly = false)
+}
 
 internal data class SbxSandboxRecord(
     val sandboxId: String,
@@ -58,10 +64,16 @@ internal data class SbxSandboxRecord(
     val adopted: Boolean = false,
     /** The `sbx create` agent argument ([SbxCli.agentFor]); blank for records of older releases. */
     val openCodeImage: String = "",
+    /** A create argument alone cannot establish that the guest uses this store. */
+    val sessionStoreLinked: Boolean = false,
 ) {
     fun matches(entry: SbxSandboxListEntry): Boolean {
         return sandboxId == entry.id
     }
+
+    /** ID establishes ownership. A command addressed by name also needs a verified destination. */
+    fun canAddress(entry: SbxSandboxListEntry) =
+        matches(entry) && entry.name == name && entry.canRunOpenCode(workspace)
 
     /** A stopped VM has no live version. Only a recorded create argument identifies its kit. */
     val kitVersion: SbxOpenCodeVersion?
@@ -127,8 +139,9 @@ internal object SbxCli {
         if (!IMAGE_TAG.matches(image) && !IMAGE_DIGEST.matches(image)) {
             return "openCodeImage must be a Docker tag such as 2.2.7 or a sha256: digest"
         }
-        val major = RELEASE_IMAGE_TAG.matchEntire(image)?.groupValues?.get(1)?.toIntOrNull()
-        if (major != null && major != 2) return "openCodeImage $image is not an OpenCode 2 image"
+        val major = RELEASE_IMAGE_TAG.matchEntire(image)?.groupValues?.get(1)
+        if (major != null && major.toIntOrNull() != 2)
+            return "openCodeImage $image is not an OpenCode 2 image"
         return null
     }
 
@@ -280,10 +293,18 @@ internal object SbxCli {
      */
     fun isValidSandboxName(name: String): Boolean {
         if (name.equals("default", ignoreCase = true)) return false
-        if (name.length < 2) return false
-        if (!name[0].isAsciiLetterOrDigit()) return false
-        return name.all { it.isAsciiLetterOrDigit() || it == '.' || it == '-' }
+        if (name.length !in 2..63) return false
+        if (java.io.File.separatorChar == '\\' && WINDOWS_DEVICE.matches(name.substringBefore('.')))
+            return false
+        return name.split('.').all { label ->
+            label.isNotEmpty() &&
+                label.first().isAsciiLetterOrDigit() &&
+                label.last().isAsciiLetterOrDigit() &&
+                label.all { it.isAsciiLetterOrDigit() || it == '-' }
+        }
     }
+
+    private val WINDOWS_DEVICE = Regex("con|prn|aux|nul|com[1-9]|lpt[1-9]", RegexOption.IGNORE_CASE)
 
     private fun Char.isAsciiLetterOrDigit(): Boolean =
         this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
@@ -318,7 +339,15 @@ internal object SbxCli {
                 "--publish",
                 publishSpec(hostPort, inVmPort),
             )
-        kits.filter { it.isNotBlank() }.forEach { ref -> command += listOf("--kit", ref) }
+        kits
+            .filter { it.isNotBlank() }
+            .forEach { ref ->
+                // sbx create parses each --kit as CSV. Keep one field per reviewed reference.
+                // The positional reference in `kit add` stays literal.
+                val field =
+                    if (',' in ref || '"' in ref) "\"${ref.replace("\"", "\"\"")}\"" else ref
+                command += listOf("--kit", field)
+            }
         command += listOf(agent, workspace)
         command += extraWorkspaces.filter { it.isNotBlank() && it != workspace }
         return command
@@ -335,9 +364,7 @@ internal object SbxCli {
             .distinct()
     }
 
-    fun posixPath(path: String): String {
-        return FileUtil.toSystemIndependentName(path)
-    }
+    fun posixPath(path: String): String = portablePathSeparators(path)
 
     /**
      * In-guest spelling of a host bind. sbx mounts workspaces at the host path; Windows drives
@@ -384,13 +411,8 @@ internal object SbxCli {
         return maps.entries.map { it.key to it.value }.sortedByDescending { it.first.length }
     }
 
-    fun workspaceHostPath(arg: String): String {
-        val posix = posixPath(arg)
-        return if (posix.endsWith(":ro", ignoreCase = true)) posix.dropLast(3) else posix
-    }
-
-    private fun workspaceIsReadOnly(arg: String): Boolean =
-        posixPath(arg).endsWith(":ro", ignoreCase = true)
+    fun workspaceHostPath(arg: String): String =
+        requireNotNull(SbxWorkspaceBind.parse(arg)) { "Invalid sandbox workspace: $arg" }.source
 
     /**
      * Differences between the running VM and the spec that only a new VM can apply. Start never
@@ -425,10 +447,7 @@ internal object SbxCli {
             openCodeVersion == SbxOpenCodeVersion.V2 &&
                 legacyGuestOpenCodePath != null &&
                 listedWorkspaces.any {
-                    OpenCodeServerProtocol.isSameFilesystemPath(
-                        workspaceHostPath(it),
-                        legacyGuestOpenCodePath,
-                    )
+                    sameMountHost(workspaceHostPath(it), legacyGuestOpenCodePath)
                 }
         if (legacyGuestOpenCode) {
             reasons +=
@@ -447,17 +466,20 @@ internal object SbxCli {
                 if (shareHostConfig) "host OpenCode config sharing was turned on"
                 else "host OpenCode config sharing was turned off"
         }
-        fun listed(host: String) = listedWorkspaces.firstOrNull {
-            OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(it), host)
-        }
         for (mount in extraMountsForCreate(desiredMounts, workspace)) {
             if (sharedConfigPath != null && mount.hostPath == posixPath(sharedConfigPath)) continue
-            val attached = listed(mount.hostPath)
+            val host =
+                SbxWorkspaceBind.forPath(mount.hostPath, mount.readOnly, keepGuestPath = false)
+                    .source
+            val attached = exactWorkspace(listedWorkspaces, host)
             if (attached == null) {
-                reasons += "new mount ${mount.hostPath}"
+                reasons +=
+                    if (listedWorkspaces.any { sameMountHost(workspaceHostPath(it), host) })
+                        "mount $host needs one unambiguous bind at that path"
+                    else "new mount $host"
                 continue
             }
-            if (workspaceIsReadOnly(attached) != mount.readOnly) {
+            if (attached.readOnly != mount.readOnly) {
                 reasons +=
                     if (mount.readOnly) "mount ${mount.hostPath} should be read-only"
                     else "mount ${mount.hostPath} should be writable"
@@ -468,9 +490,10 @@ internal object SbxCli {
                 workspace +
                 listOfNotNull(legacyGuestOpenCodePath)
         for (attached in listedWorkspaces) {
-            if (workspaceIsReadOnly(attached)) continue
-            val host = workspaceHostPath(attached)
-            if (known.none { OpenCodeServerProtocol.isSameFilesystemPath(it, host) }) {
+            val bind = SbxWorkspaceBind.parse(attached) ?: return listOf("invalid sandbox mount")
+            if (bind.readOnly) continue
+            val host = bind.source
+            if (known.none { sameMountHost(it, host) }) {
                 reasons += "mount $host was removed but is still writable in the VM"
             }
         }
@@ -537,16 +560,19 @@ internal object SbxCli {
         return extraMountsForCreate(mounts, primaryWorkspace).map { it.hostPath }
     }
 
-    fun extraMountCreateArgs(mounts: List<SbxExtraMount>, primaryWorkspace: String): List<String> {
-        return extraMountsForCreate(mounts, primaryWorkspace).map { mount ->
-            if (mount.readOnly) readOnlyWorkspaceArg(mount.hostPath) else mount.hostPath
+    fun extraMountCreateArgs(
+        mounts: List<SbxExtraMount>,
+        primaryWorkspace: String,
+        fixedGuestPaths: Set<String> = emptySet(),
+    ): List<String> =
+        extraMountsForCreate(mounts, primaryWorkspace).map { mount ->
+            SbxWorkspaceBind.forPath(
+                    mount.hostPath,
+                    mount.readOnly,
+                    mount.hostPath in fixedGuestPaths,
+                )
+                .argument
         }
-    }
-
-    fun readOnlyWorkspaceArg(hostPath: String): String {
-        val host = posixPath(hostPath)
-        return if (host.endsWith(":ro", ignoreCase = true)) host else "$host:ro"
-    }
 
     fun isLocalKitRef(ref: String): Boolean {
         val trimmed = posixPath(ref)
@@ -647,8 +673,9 @@ internal object SbxCli {
             val ignoreCase = root.length >= 2 && root[1] == ':'
             if (child.equals(root, ignoreCase)) return ""
             val prefix = if (root.endsWith("/")) root else "$root/"
-            return if (child.startsWith(prefix, ignoreCase)) child.substring(prefix.length)
-            else null
+            // A relative YAML path interprets backslashes as Windows separators.
+            if (!child.startsWith(prefix, ignoreCase)) return null
+            return child.substring(prefix.length).takeUnless { '\\' in it }
         }
         val raw = clean(path)
         if (raw.isEmpty()) return raw
@@ -674,10 +701,13 @@ internal object SbxCli {
         val mounts = ArrayList<SbxExtraMount>()
         val seen = HashSet<String>()
         fun add(path: Path) {
-            val host = posixPath(path.toString())
-            if (host.isBlank() || OpenCodeServerProtocol.isSameFilesystemPath(host, root)) return
-            if (!seen.add(host)) return
             if (!isDirectory(path)) return
+            // Docker protects the directory behind a kit alias. A link inside the control
+            // folder can point outside it; several local references can share one target.
+            val resolved = if (Files.exists(path)) path.toRealPath() else path
+            if (path != control && resolved.startsWith(control)) return
+            val host = posixPath(resolved.toString())
+            if (host.isBlank() || sameMountHost(host, root) || !seen.add(host)) return
             mounts += SbxExtraMount(host, host, readOnly = true)
         }
         add(control)
@@ -685,19 +715,9 @@ internal object SbxCli {
             .filter { isLocalKitRef(it) }
             .forEach { ref ->
                 val expanded = expandUserHome(ref, hostHome)
-                val path = Path.of(root).resolve(expanded).normalize()
-                if (isUnder(control, path)) return@forEach
-                add(path)
+                add(Path.of(root).resolve(expanded).normalize())
             }
         return mounts
-    }
-
-    private fun isUnder(parent: Path, child: Path): Boolean {
-        val root = posixPath(parent.toString())
-        val path = posixPath(child.toString())
-        if (OpenCodeServerProtocol.isSameFilesystemPath(root, path)) return true
-        val prefix = if (root.endsWith("/")) root else "$root/"
-        return path.startsWith(prefix)
     }
 
     fun persistDataDir(
@@ -729,19 +749,12 @@ internal object SbxCli {
 
     fun persistSandboxGuestPath(): String = posixPath("$SANDBOX_HOME/.local/share/opencode")
 
-    fun persistSandboxMount(
-        sandboxName: String,
-        createDirectories: (Path) -> Unit = { Files.createDirectories(it) },
-    ): SbxExtraMount {
-        val path = Path.of(sandboxPersistDataHome(sandboxName))
-        createDirectories(path)
-        val host = posixPath(path.toString())
-        return SbxExtraMount(host, persistSandboxGuestPath())
-    }
+    fun persistSandboxMount(sandboxName: String): SbxExtraMount =
+        SbxExtraMount(sandboxPersistDataHome(sandboxName), persistSandboxGuestPath())
 
     /**
      * Host copy of the OpenCode 2 binary that older releases installed into the sandbox. Docker's
-     * kit replaced it; a VM still mounting it must be recreated, and removing the VM drops it.
+     * kit replaced it; a VM still mounting it must be recreated.
      */
     fun legacyGuestOpenCodeDataHome(
         sandboxName: String,
@@ -757,7 +770,19 @@ internal object SbxCli {
 
     fun deleteLegacyGuestOpenCode(sandboxName: String, dataRoot: Path = persistDataDir()) {
         val path = Path.of(legacyGuestOpenCodeDataHome(sandboxName, dataRoot))
-        if (Files.exists(path)) path.toFile().deleteRecursively()
+        val bin = path.resolve("bin")
+        val executable = bin.resolve("opencode")
+        // The guest could write arbitrary files and links here. Only remove the known binary.
+        if (
+            !dataRoot.isAbsolute ||
+                listOf(dataRoot, path.parent, path, bin).any {
+                    !Files.isDirectory(it, NOFOLLOW_LINKS)
+                } ||
+                !Files.isRegularFile(executable, NOFOLLOW_LINKS)
+        )
+            return
+        // Cleanup is best effort. File.delete only removes empty directories.
+        if (executable.toFile().delete() && bin.toFile().delete()) path.toFile().delete()
     }
 
     fun createSnapshot(
@@ -850,11 +875,7 @@ internal object SbxCli {
         val selected = ArrayList<SbxExtraMount>()
         for (mount in mounts) {
             val host = posixPath(mount.hostPath)
-            if (
-                host.isBlank() ||
-                    OpenCodeServerProtocol.isSameFilesystemPath(host, primaryWorkspace)
-            )
-                continue
+            if (host.isBlank() || sameMountHost(host, primaryWorkspace)) continue
             if (!seen.add(host)) continue
             selected += mount.copy(hostPath = host)
         }
@@ -879,8 +900,9 @@ internal object SbxCli {
                 host
             } else {
                 val expanded = posixPath(expandUserHome(mount.sandboxPath, SANDBOX_HOME))
-                if (isAbsolutePosixPath(expanded)) expanded
-                else "$SANDBOX_HOME/${expanded.removePrefix("./")}"
+                normalizedGuestPath(
+                    if (isAbsolutePosixPath(expanded)) expanded else "$SANDBOX_HOME/$expanded",
+                )
             }
         SbxExtraMount(host, sandbox, mount.readOnly)
     }
@@ -888,44 +910,30 @@ internal object SbxCli {
     fun needsSandboxLink(mount: SbxExtraMount): Boolean {
         return mount.sandboxPath.isNotBlank() &&
             mount.hostPath != mount.sandboxPath &&
-            !OpenCodeServerProtocol.isSameFilesystemPath(mount.hostPath, mount.sandboxPath)
+            normalizedGuestPath(mount.hostPath) != normalizedGuestPath(mount.sandboxPath)
     }
 
-    /** Same guest scripts as `link_mount` in `opencode-sbx.sh`. */
-    fun extraMountLinkScript(replaceExistingDirectory: Boolean): String {
-        return if (replaceExistingDirectory) {
-            // Persist store: host data wins; guest data is only copied into an empty store.
-            $$"""
-            mkdir -p -- "$(dirname -- "$2")"
-            if [ -d "$2" ] && [ ! -L "$2" ]; then
-              mkdir -p -- "$1"
-              if [ -z "$(ls -A -- "$1" 2>/dev/null)" ]; then
-                cp -a -- "$2"/. "$1"/ || exit 1
-              fi
-              rm -rf -- "$2"
-            fi
-            ln -sfn -- "$1" "$2"
-            """
-                .trimIndent()
-        } else {
-            // `ln -sfn` onto a real directory would create the link inside it.
-            $$"""
-            mkdir -p -- "$(dirname -- "$2")" || exit 1
-            if [ -d "$2" ] && [ ! -L "$2" ]; then
-              echo "opencode-link: $2 already exists as a directory in the sandbox" >&2
-              exit 1
-            fi
-            ln -sfn -- "$1" "$2"
-            """
-                .trimIndent()
+    /** Use the standalone launcher's literal here-documents, never a project copy. */
+    private val guestLinks by lazy {
+        val source =
+            checkNotNull(SbxCli::class.java.getResourceAsStream("opencode-sbx.sh"))
+                .bufferedReader()
+                .use { it.readText().replace("\r\n", "\n") }
+        fun block(marker: String): String {
+            val script =
+                source.substringAfter("<<'$marker'\n", "").substringBefore("\n$marker\n", "")
+            check(script.isNotBlank()) { "Missing guest script: $marker" }
+            return script
         }
+        mapOf(false to block("OCWP_EXTRA_LINK"), true to block("OCWP_SESSION_LINK"))
     }
 
-    fun workspaceContains(workspaces: List<String>, path: String): Boolean {
-        return workspaces.any { OpenCodeServerProtocol.isSameFilesystemPath(it, path) }
-    }
+    fun extraMountLinkScript(replaceExistingDirectory: Boolean): String =
+        guestLinks.getValue(replaceExistingDirectory)
 
     const val SHARED_CONFIG_REQUIRED = "host OpenCode config needs a separate read-only mount"
+    const val SESSION_STORE_REQUIRED =
+        "sandbox conversations need a separate writable storage folder"
 
     // Optional mounts can be missing on this machine. Resolve the existing prefix each time;
     // a dangling or unreadable link cannot establish that the grant is project-local.
@@ -937,42 +945,131 @@ internal object SbxCli {
         return prefix.toRealPath().resolve(prefix.relativize(path))
     }
 
-    /** Compare guest path segments, including the /c/... spelling of a Windows bind. */
-    fun mountsOverlap(first: String, second: String): Boolean {
-        fun guest(path: String) = Path.of(guestBindPath(path.replace('\\', '/'))).normalize()
-        val left = guest(first)
-        val right = guest(second)
-        return left.startsWith(right) || right.startsWith(left)
+    /** Linux resolves the link inside the VM. Host symlinks and path separators do not apply. */
+    internal fun normalizedGuestPath(path: String): String {
+        val segments = ArrayList<String>()
+        for (segment in guestBindPath(path).split('/')) {
+            when (segment) {
+                "",
+                "." -> Unit
+                ".." -> segments.removeLastOrNull()
+                else -> segments.add(segment)
+            }
+        }
+        return segments.joinToString("/", prefix = "/")
     }
 
-    /** Require the exact guest path. Neither an alias nor a second overlapping bind is proof. */
-    fun hasReadOnlyWorkspace(workspaces: List<String>, path: String): Boolean = runCatching {
-        val resolved = resolvedMountPath(Path.of(path)).toString()
-        val only = workspaces.singleOrNull {
-            val host = workspaceHostPath(it)
+    /** Also guard case aliases of a Windows host config bind, including its `/c/...` spelling. */
+    fun mountsOverlap(first: String, second: String): Boolean {
+        fun windows(path: String) =
+            path.getOrNull(1) == ':' || path.startsWith("//") || path.startsWith("\\\\")
+        val ignoreCase = windows(first) || windows(second)
+        val left = normalizedGuestPath(first).trimEnd('/') + "/"
+        val right = normalizedGuestPath(second).trimEnd('/') + "/"
+        return left == "/" ||
+            right == "/" ||
+            left.startsWith(right, ignoreCase) ||
+            right.startsWith(left, ignoreCase)
+    }
+
+    fun hasReadOnlyWorkspace(workspaces: List<String>, path: String): Boolean =
+        hasSeparateWorkspace(workspaces, path, readOnly = true)
+
+    /** Provisioning must not reuse a routing decision from before a symlink was retargeted. */
+    internal fun sameMountHost(first: String, second: String): Boolean {
+        val left = posixPath(first).trimEnd('/')
+        val right = posixPath(second).trimEnd('/')
+        if (left == right) return true
+        if ((left.getOrNull(1) == ':' || left.startsWith("//")) && left.equals(right, true))
+            return true
+        return runCatching { Files.isSameFile(Path.of(first), Path.of(second)) }.getOrDefault(false)
+    }
+
+    fun hasExactWorkspace(workspaces: List<String>, path: String, readOnly: Boolean): Boolean =
+        exactWorkspace(workspaces, path)?.readOnly == readOnly
+
+    /**
+     * Match both ends. A second source can cover the guest path even with an unrelated host path.
+     */
+    private fun exactWorkspace(workspaces: List<String>, path: String): SbxWorkspaceBind? {
+        val expected = guestBindPath(path)
+        if (!isAbsolutePosixPath(expected)) return null
+        val key = normalizedGuestPath(expected)
+        var exact: SbxWorkspaceBind? = null
+        for (arg in workspaces) {
+            val bind = SbxWorkspaceBind.parse(arg) ?: return null
+            // A nested identity bind (e.g. a protected kit) still exposes the same files.
+            // A mapped subtree can silently substitute the working tree or its commands.
+            if (bind.guest != guestBindPath(bind.source) && mountsOverlap(path, bind.guest))
+                return null
+            if (normalizedGuestPath(bind.guest) != key && !sameMountHost(bind.source, path))
+                continue
             if (
-                !isAbsolutePosixPath(guestBindPath(host)) || host.endsWith(":rw", ignoreCase = true)
+                exact != null ||
+                    bind.source.trimEnd('/') != posixPath(path).trimEnd('/') ||
+                    bind.guest.trimEnd('/') != expected.trimEnd('/')
+            )
+                return null
+            exact = bind
+        }
+        return exact
+    }
+
+    fun persistMountIsAttached(workspaces: List<String>, persistMount: SbxExtraMount): Boolean =
+        !persistMount.readOnly &&
+            hasSeparateWorkspace(workspaces, persistMount.hostPath, readOnly = false)
+
+    /** Require the exact guest path. Neither an alias nor a second overlapping bind is proof. */
+    private fun hasSeparateWorkspace(
+        workspaces: List<String>,
+        path: String,
+        readOnly: Boolean,
+    ): Boolean = runCatching {
+        val expected = SbxWorkspaceBind.forPath(path, readOnly, keepGuestPath = true)
+        var found = false
+        for (arg in workspaces) {
+            val bind = SbxWorkspaceBind.parse(arg) ?: return false
+            if (!readOnly && mountsOverlap(persistSandboxGuestPath(), bind.guest)) return false
+            if (bind == expected) {
+                if (found) return false
+                found = true
+            } else if (
+                mountsOverlap(path, bind.guest) ||
+                    mountsOverlap(path, bind.source) ||
+                    mountsOverlap(
+                        expected.source,
+                        resolvedMountPath(Path.of(bind.source)).toString(),
+                    )
             )
                 return false
-            mountsOverlap(path, host) ||
-                mountsOverlap(resolved, resolvedMountPath(Path.of(host)).toString())
         }
-        only != null && posixPath(only) == "${posixPath(path)}:ro"
+        found
     }
         .getOrDefault(false)
 
-    fun persistMountIsAttached(workspaces: List<String>, persistMount: SbxExtraMount): Boolean {
-        return workspaceContains(workspaces, persistMount.hostPath)
-    }
-
-    /** Adopted and older VMs have no reliable snapshot of their conversation storage. */
-    fun recordHasPersistMount(record: SbxSandboxRecord, persistHostPath: String): Boolean? {
+    /** Snapshot only: Settings and Reset can ask on the EDT. Never resolve host paths here. */
+    fun requestedPersistMount(record: SbxSandboxRecord, persistHostPath: String): Boolean? {
         if (record.adopted) return null
         val stored = parseCreateSnapshot(record.createSnapshot) ?: return null
-        return stored.extraCreateArgs.any { arg ->
-            OpenCodeServerProtocol.isSameFilesystemPath(workspaceHostPath(arg), persistHostPath)
-        }
+        val attached =
+            stored.extraCreateArgs
+                .map { SbxWorkspaceBind.parse(it) ?: return null }
+                .singleOrNull {
+                    mountsOverlap(it.source, persistHostPath) ||
+                        mountsOverlap(it.guest, persistHostPath)
+                }
+        return attached != null &&
+            !attached.readOnly &&
+            attached.guest == guestBindPath(persistHostPath) &&
+            (attached.source == posixPath(persistHostPath) ||
+                attached.source.endsWith("/sbx/${record.name}"))
     }
+
+    /**
+     * Old records only tell us what was requested. Do not promise retention before verification.
+     */
+    fun recordHasPersistMount(record: SbxSandboxRecord, persistHostPath: String): Boolean? =
+        requestedPersistMount(record, persistHostPath)?.takeIf { it == record.sessionStoreLinked }
 
     fun buildLinkExtraMountCommand(
         executable: String = DEFAULT_EXECUTABLE,
@@ -980,6 +1077,11 @@ internal object SbxCli {
         mount: SbxExtraMount,
         replaceExistingDirectory: Boolean = false,
     ): List<String> {
+        if (replaceExistingDirectory) {
+            require(mount == persistSandboxMount(name)) {
+                "Only the managed OpenCode session store can replace a sandbox directory"
+            }
+        }
         return listOf(executable, "exec", "-w", "/", name) +
             guestScriptCommand(
                 extraMountLinkScript(replaceExistingDirectory),
@@ -1460,7 +1562,8 @@ internal object SbxCli {
             entry.name == name ||
                 !ownedElsewhere(entry) &&
                     entry.workspaces.any {
-                        OpenCodeServerProtocol.isSameFilesystemPath(it, workspace)
+                        val bind = SbxWorkspaceBind.parse(it) ?: return@any false
+                        !bind.readOnly && sameMountHost(bind.source, workspace)
                     }
         }
     }
@@ -1516,9 +1619,13 @@ internal object SbxCli {
             lower.contains("no kvm")
     }
 
+    private val SANDBOX_ID = Regex("[a-zA-Z0-9_-]+")
+
+    fun isValidSandboxId(id: String): Boolean = SANDBOX_ID.matches(id)
+
     private fun parseSandboxListEntry(obj: JsonObject): SbxSandboxListEntry? {
         val name = obj.stringMember("name")?.takeIf { it.isNotBlank() } ?: return null
-        val id = obj.stringMember("id")?.takeIf { it.isNotBlank() } ?: return null
+        val id = obj.stringMember("id")?.takeIf(::isValidSandboxId) ?: return null
         val agent = obj.stringMember("agent").orEmpty()
         val status = obj.stringMember("status").orEmpty()
         val rows = obj.get("ports")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -1531,7 +1638,7 @@ internal object SbxCli {
                     value.asJsonArray.map { element ->
                         if (!element.isJsonPrimitive || !element.asJsonPrimitive.isString)
                             return null
-                        element.asString.takeIf { it.isNotBlank() && '\u0000' !in it }
+                        element.asString.takeIf { SbxWorkspaceBind.parse(it) != null }
                             ?: return null
                     }
                 }

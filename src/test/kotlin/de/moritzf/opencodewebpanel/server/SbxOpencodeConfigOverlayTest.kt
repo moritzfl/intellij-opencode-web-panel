@@ -236,6 +236,34 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
+    fun sharedOverlayReadsTheMountedSourceAndRebasesFilesAtTheGuestPath() {
+        val mounted = temp.newFolder("actual").toPath().toRealPath()
+        val configured = temp.newFolder("xdg", "opencode").toPath().toRealPath()
+        Files.writeString(
+            mounted.resolve("opencode.json"),
+            """{"mcp":{"local":{"type":"remote","url":"http://localhost:9001/mcp","headers":{"X-Test":"{file:header.txt}"}}}}""",
+        )
+        Files.writeString(
+            configured.resolve("opencode.json"),
+            """{"mcp":{"changed":{"type":"remote","url":"http://localhost:9002/mcp"}}}""",
+        )
+        val env =
+            SbxOpencodeConfigOverlay.environment(
+                configured,
+                null,
+                null,
+                SbxOpenCodeVersion.V2,
+                mountedSource = mounted,
+            )
+        val guest = SbxCli.guestBindPath(configured.toString())
+        assertEquals(guest.substringBeforeLast('/'), env["XDG_CONFIG_HOME"])
+        val overlay = env.getValue(SbxCli.CONFIG_OVERLAY_ENV)
+        assertTrue(overlay.contains("host.docker.internal:9001/mcp"))
+        assertTrue(overlay.contains("{file:$guest/header.txt}"))
+        assertFalse(overlay.contains("9002"))
+    }
+
+    @Test
     fun sharedOverlayNeverFollowsConfigFilesOutsideTheMount() {
         val config = temp.newFolder("opencode").toPath()
         val outside =
@@ -333,7 +361,7 @@ class SbxOpencodeConfigOverlayTest {
                 null,
                 null,
                 SbxOpenCodeVersion.V2,
-                warnings::add,
+                warn = warnings::add,
             )
         assertNull(env[SbxCli.CONFIG_OVERLAY_ENV])
         assertTrue(warnings.single().contains("MCP"))
@@ -372,7 +400,7 @@ class SbxOpencodeConfigOverlayTest {
                     stream,
                     stream.port,
                     version,
-                    warnings::add,
+                    warn = warnings::add,
                 )
             assertTrue(warnings.single().contains("MCP"))
             assertEquals(SbxCli.guestBindPath(root.parent.toString()), env["XDG_CONFIG_HOME"])
@@ -398,7 +426,7 @@ class SbxOpencodeConfigOverlayTest {
                         endpoint,
                         stream.port,
                         SbxOpenCodeVersion.V2,
-                        warnings::add,
+                        warn = warnings::add,
                     )
                 val content = env[SbxCli.CONFIG_OVERLAY_ENV]
                 assertTrue(content == null || content.toByteArray().size < 128 * 1024)

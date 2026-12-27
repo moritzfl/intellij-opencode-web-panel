@@ -39,7 +39,12 @@ const server = createServer(async (request, response) => {
   };
   const latestUser = [...messages].reverse().find((message) => message.role === "user");
   const latestContent = JSON.stringify(latestUser?.content ?? "");
-  const content = analysis
+  const recovering = latestContent.includes("Continue") && messages.some((message) =>
+    message.role === "user" && JSON.stringify(message.content).includes("Hold recovery fixture"),
+  );
+  const content = recovering
+    ? "Recovered fixture reply"
+    : analysis
     ? evidence ? (repository ? `${report}\n\nRepository: ${repository}` : report) : `Diagnostic search permissions wrong: ${tools.join(",")}`
     : latestContent.includes("Explain this JVM stack trace")
       ? "Stack trace explained: Main.kt:42"
@@ -52,7 +57,9 @@ const server = createServer(async (request, response) => {
             : latestContent.includes("JSON COMMAND FIXTURE")
               ? "Config command completed"
               : latestContent.includes("Render navigation fixture")
-                ? fixture
+                ? (latestContent.includes("with mounted docs")
+                    ? `${fixture}\n\n[Mounted file](/home/agent/ocwp-docs/Mounted.txt)`
+                    : fixture)
                 : "Navigation fixture";
   const message = search
     ? { role: "assistant", content: null, tool_calls: [call] }
@@ -73,6 +80,11 @@ const server = createServer(async (request, response) => {
   response.writeHead(200, { "content-type": "text/event-stream" });
   const chunk = (choices, extra = {}) =>
     `data: ${JSON.stringify({ ...common, object: "chat.completion.chunk", choices, ...extra })}\n\n`;
+  if (!recovering && latestContent.includes("Hold recovery fixture")) {
+    response.write(chunk([{ index: 0, delta: { role: "assistant", content: "Partial fixture reply" }, finish_reason: null }]));
+    console.log("holding recovery request");
+    return; // Stay in flight until the test stops this turn or closes its isolated server.
+  }
   const delta = search ? { role: "assistant", tool_calls: [{ index: 0, ...call }] } : message;
   response.write(chunk([{ index: 0, delta, finish_reason: null }]));
   response.write(chunk([{ index: 0, delta: {}, finish_reason: finish }]));

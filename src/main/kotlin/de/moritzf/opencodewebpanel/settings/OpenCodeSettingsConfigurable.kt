@@ -212,7 +212,7 @@ internal constructor(
     private val warnForeignSessionCheckBox =
         JBCheckBox("Warn about conversations from another workspace")
     private val autoContinueInterruptedSessionsCheckBox =
-        JBCheckBox("Continue interrupted conversations after a restart")
+        JBCheckBox("Resume interrupted conversations automatically")
     private val waitForIntellijMcpServerCheckBox =
         JBCheckBox("Wait for the IntelliJ MCP server before starting OpenCode")
     private val uiZoomSpinner =
@@ -771,7 +771,9 @@ internal constructor(
                 row {
                     cell(autoContinueInterruptedSessionsCheckBox)
                         .comment(
-                            "Applies to Dedicated Server and Docker Sandbox only.",
+                            "After a restart or wake, send “Continue” to recent interrupted chats in each trusted project. " +
+                                "This can run tools on a Dedicated Server or in a Docker Sandbox.",
+                            MAX_LINE_LENGTH_WORD_WRAP,
                         )
                 }
                 row {

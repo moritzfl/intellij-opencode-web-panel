@@ -7,6 +7,9 @@ internal data class OpenCodeSessionInfo(
     val directory: String? = null,
     /** CLI 2.x project ID; absent on 1.x and on sessions outside a project. */
     val projectID: String? = null,
+    val archived: Boolean = false,
+    val hasRevert: Boolean = false,
+    val interruptedByUser: Boolean = false,
 )
 
 /** One file's diff returned by `GET /session/{id}/diff`; [patch] is a unified diff string. */

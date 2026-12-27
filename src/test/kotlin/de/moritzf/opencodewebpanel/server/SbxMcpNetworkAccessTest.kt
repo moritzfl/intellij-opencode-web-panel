@@ -12,7 +12,8 @@ class SbxMcpNetworkAccessTest {
     private val name = "agent-test"
     private val receipt = "Added rule $id to policy local (scope: sandbox:$name): $target [tcp]"
     private val row = mcpPolicyRow(name, id, target)
-    private val inventory = """{"name":"$name","id":"vm-id"}"""
+    private val inventory =
+        """{"name":"$name","id":"vm-id","agent":"opencode","workspaces":["/workspace"]}"""
     private var current = "vm-id"
     private var listed = SbxCommandResult(0, "[$inventory]")
     private var rules = SbxCommandResult(0, """{"rules":[$row]}""")
@@ -41,7 +42,7 @@ class SbxMcpNetworkAccessTest {
                     else -> error("Unexpected command $command")
                 }
             },
-            { current == it },
+            { SbxSandboxRecord(current, name, SbxCli.AGENT, "/workspace") },
             { warnings += it },
         )
 
@@ -217,6 +218,28 @@ class SbxMcpNetworkAccessTest {
         assertNull(access.pendingCleanup)
         assertEquals(1, removals.size)
         assertEquals(1, warnings.size)
+    }
+
+    @Test
+    fun incompleteMountEvidenceKeepsTheReceiptUntilTheDestinationIsVerified() {
+        grant()
+        val original = listed
+        for (invalid in
+            listOf(
+                """{"name":"$name","id":"vm-id"}""",
+                inventory.replace("opencode", "other"),
+                inventory.replace("/workspace", "/elsewhere"),
+                inventory.replace("/workspace", "/workspace:ro"),
+            )) {
+            listed = SbxCommandResult(0, "[$invalid]")
+            access.release()
+            assertEquals(warnings.single(), access.pendingCleanup)
+            assertTrue(removals.isEmpty())
+        }
+        listed = original
+        access.release()
+        assertNull(access.pendingCleanup)
+        assertEquals(1, removals.size)
     }
 
     @Test

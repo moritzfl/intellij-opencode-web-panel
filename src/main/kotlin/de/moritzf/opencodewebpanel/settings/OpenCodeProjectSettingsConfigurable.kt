@@ -894,7 +894,7 @@ private constructor(
         if (sbxRuntimeRadioButton.isSelected) {
             if (SbxCli.parseMemory(sbxMemoryField.text) == null) {
                 resourcesGroup?.expanded = true // the field may sit in the collapsed section
-                throw ConfigurationException("Sandbox memory must be a value like 4g or 512m.")
+                throw ConfigurationException("Set sandbox memory to at least 512m, for example 4g.")
             }
             if (
                 sbxOpenCodeV2RadioButton.isSelected &&

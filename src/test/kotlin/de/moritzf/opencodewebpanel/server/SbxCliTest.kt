@@ -1,6 +1,8 @@
 package de.moritzf.opencodewebpanel.server
 
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -252,6 +254,30 @@ class SbxCliTest {
     }
 
     @Test
+    fun createPassesEachReviewedKitAsOneCsvFieldWhileAddTakesALiteralArgument() {
+        val name = "ide-ocwp-abc"
+        val kits = listOf("./one,two", "./kit \"quoted\"", "git+https://example.org/kits#dir=a,b")
+        val create = SbxCli.buildCreateCommand(name = name, workspace = "/tmp/project", kits = kits)
+        assertEquals(
+            listOf(
+                "--kit",
+                "\"./one,two\"",
+                "--kit",
+                "\"./kit \"\"quoted\"\"\"",
+                "--kit",
+                "\"git+https://example.org/kits#dir=a,b\"",
+            ),
+            create.dropWhile { it != "--kit" }.dropLast(2),
+        )
+        for (ref in kits) {
+            assertEquals(
+                listOf("sbx", "kit", "add", name, ref),
+                SbxCli.buildAddKitCommand(name = name, ref = ref),
+            )
+        }
+    }
+
+    @Test
     fun extraMountCreateArgsAppendReadOnlySuffix() {
         val mounts =
             listOf(
@@ -271,19 +297,97 @@ class SbxCliTest {
             listOf("/Users/me/docs", "/Users/me/.config/opencode:ro"),
             SbxCli.extraMountCreateArgs(mounts, "/tmp/project"),
         )
-        assertEquals(
-            "/Users/me/.config/opencode:ro",
-            SbxCli.readOnlyWorkspaceArg("/Users/me/.config/opencode"),
-        )
-        assertEquals(
-            "/Users/me/.config/opencode:ro",
-            SbxCli.readOnlyWorkspaceArg("/Users/me/.config/opencode:ro"),
-        )
-        assertEquals("C:/Users/me/docs:ro", SbxCli.readOnlyWorkspaceArg("C:/Users/me/docs"))
+        for (arg in listOf("/Users/me/.config/opencode:ro", "C:/Users/me/docs:ro")) {
+            assertEquals(arg, SbxWorkspaceBind.parse(arg)?.argument)
+        }
         assertEquals("C:/Users/me/docs", SbxCli.workspaceHostPath("C:/Users/me/docs:ro"))
         assertEquals("/c/Users/me/docs", SbxCli.guestBindPath("C:/Users/me/docs"))
         assertEquals("/c/Users/me/docs", SbxCli.guestBindPath("C:\\Users\\me\\docs"))
         assertEquals("/Users/me/docs", SbxCli.guestBindPath("/Users/me/docs"))
+    }
+
+    @Test
+    fun linuxBindsAndGuestLinksKeepLiteralBackslashesAndNeverResolveThroughTheHost() {
+        val literal = "/work/a\\b"
+        val other = "/work/a/b"
+        assertEquals(literal, SbxCli.guestBindPath(literal))
+        assertEquals(literal, SbxCli.workspaceHostPath("$literal:ro"))
+        assertEquals(literal, SbxCli.parseLineList(literal).single())
+        assertEquals(literal, SbxCli.portableHostPath(literal, "/work", ""))
+        assertEquals("/work/a\\b/child", SbxCli.guestBindPath("$literal/child"))
+        assertEquals("//server/share/path", SbxCli.posixPath("\\\\server\\share\\path"))
+        assertFalse(SbxCli.mountsOverlap(literal, other))
+        assertTrue(SbxCli.mountsOverlap(literal, "$literal/../a\\b/child"))
+        assertTrue(SbxCli.mountsOverlap("C:\\Users\\Me\\config", "/c/Users/Me/config/commands"))
+        assertTrue(SbxCli.mountsOverlap("C:\\Users\\Me\\config", "c:/users/me/config/sub"))
+        assertTrue(SbxCli.needsSandboxLink(SbxExtraMount(other, literal)))
+        assertFalse(SbxCli.needsSandboxLink(SbxExtraMount("C:/docs", "/c/docs/")))
+        assertFalse(SbxCli.needsSandboxLink(SbxExtraMount(literal, "$literal/./")))
+        if (java.io.File.separatorChar != '/') return
+        assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$other:ro"), literal))
+        assertTrue(SbxCli.hasReadOnlyWorkspace(listOf("$literal:ro", other), literal))
+        val dir = java.nio.file.Files.createTempDirectory("guest-mount").toRealPath()
+        try {
+            val host = java.nio.file.Files.createDirectory(dir.resolve("host"))
+            val alias = java.nio.file.Files.createSymbolicLink(dir.resolve("alias"), host)
+            assertTrue(SbxCli.needsSandboxLink(SbxExtraMount(host.toString(), alias.toString())))
+            fun attached(vararg args: String) =
+                SbxCli.hasExactWorkspace(args.toList(), host.toString(), readOnly = true)
+            assertTrue(attached("$host:ro"))
+            assertFalse(attached(host.toString()))
+            assertFalse(attached("$alias:ro"))
+            assertFalse(attached("$host:ro", alias.toString()))
+            assertFalse(attached("$host:ro", "$host:ro"))
+            val persist = SbxExtraMount(host.toString(), SbxCli.persistSandboxGuestPath())
+            assertFalse(SbxCli.persistMountIsAttached(listOf(alias.toString()), persist))
+            for (other in
+                listOf(
+                    alias.toString(),
+                    "$alias/child",
+                    "$host:ro",
+                    "$host:rw",
+                    "$host/.",
+                    "$host/child",
+                    host.parent.toString(),
+                    persist.sandboxPath,
+                    "/home/agent/.local",
+                )) {
+                assertFalse(
+                    other,
+                    SbxCli.persistMountIsAttached(listOf(host.toString(), other), persist),
+                )
+            }
+            assertTrue(
+                SbxCli.persistMountIsAttached(listOf(host.toString(), "$host-other"), persist),
+            )
+            assertFalse(
+                SbxCli.persistMountIsAttached(
+                    listOf(host.toString()),
+                    persist.copy(readOnly = true),
+                ),
+            )
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun onlyTheManagedSessionDirectoryCanUseTheReplacementScript() {
+        val mount = SbxCli.persistSandboxMount("ide-ocwp-abc")
+        for (invalid in
+            listOf(
+                mount.copy(sandboxPath = "/home/agent/docs"),
+                mount.copy(hostPath = "/other"),
+                mount.copy(readOnly = true),
+            )) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SbxCli.buildLinkExtraMountCommand(
+                    name = "ide-ocwp-abc",
+                    mount = invalid,
+                    replaceExistingDirectory = true,
+                )
+            }
+        }
     }
 
     @Test
@@ -309,6 +413,76 @@ class SbxCliTest {
         assertTrue(SbxCli.hasReadOnlyWorkspace(listOf("$root:ro", "$root-backup"), root))
         assertFalse(SbxCli.hasReadOnlyWorkspace(listOf("$root/sub:ro"), root))
         assertFalse(SbxCli.hasReadOnlyWorkspace(emptyList(), root))
+    }
+
+    @Test
+    fun mappedWorkspacesCannotHideOrDuplicateTheProjectConfigOrStore() {
+        val project = "/work/project"
+        val config = "/home/user/.config/opencode"
+        val store = SbxExtraMount("/data/sbx/example", SbxCli.persistSandboxGuestPath())
+        val binds = listOf(project, "$config:ro", store.hostPath)
+        fun workspace(extra: String) = SbxCli.hasExactWorkspace(binds + extra, project, false)
+        fun shared(extra: String) = SbxCli.hasReadOnlyWorkspace(binds + extra, config)
+        fun attached(extra: String) = SbxCli.persistMountIsAttached(binds + extra, store)
+        assertFalse(workspace("/another:$project:ro"))
+        assertFalse(workspace("$project:/another"))
+        assertFalse(workspace("/another:$project/.opencode:ro"))
+        assertFalse(workspace("/another:/work:ro"))
+        assertTrue(workspace("$project/opencode-sbx:ro"))
+        assertFalse(shared("/another:$config/commands:ro"))
+        assertFalse(shared("$config/commands:/other"))
+        assertFalse(shared("/another:/unrelated:rw"))
+        assertFalse(attached("/another:${store.hostPath}"))
+        assertFalse(attached("${store.hostPath}:/another"))
+        assertFalse(attached("/another:${store.sandboxPath}/child"))
+        assertTrue(workspace("/another:/other:ro"))
+        assertTrue(shared("/another:/other:ro"))
+        assertTrue(attached("/another:/other:ro"))
+        assertEquals("C:/cfg", SbxCli.workspaceHostPath("C:/cfg:/c/Users/me/opencode:ro"))
+    }
+
+    @Test
+    fun inventoryRejectsAmbiguousPathsAndKeepsDriveAndUncSources() {
+        for (invalid in
+            listOf(
+                "/project:/guest/../project",
+                "/project/./src:/guest",
+                "/project:/guest//sub",
+                "/project:/guest:rw",
+                "/project:/guest:ro:ro",
+                "/project:relative",
+                "/project\n:/guest",
+            )) assertNull(invalid, SbxWorkspaceBind.parse(invalid))
+        for (source in listOf("C:/Users/me", "//files/shared", "/project/a\\b")) {
+            val bind = SbxWorkspaceBind(source, "/home/agent/path", true)
+            assertEquals(bind, SbxWorkspaceBind.parse(bind.argument))
+        }
+    }
+
+    @Test
+    fun aSharedAliasMustNameTheMountedSourceAndGuestPath() {
+        val dir = Files.createTempDirectory("config-mount").toRealPath()
+        try {
+            val first = Files.createDirectory(dir.resolve("first"))
+            val second = Files.createDirectory(dir.resolve("second"))
+            val alias = dir.resolve("opencode")
+            org.junit.Assume.assumeTrue(
+                runCatching { Files.createSymbolicLink(alias, first) }.isSuccess,
+            )
+            val target = SbxCli.guestBindPath(alias.toString())
+            val mounted = "${SbxCli.posixPath(first.toString())}:$target:ro"
+            fun verifies(vararg paths: String) =
+                SbxCli.hasReadOnlyWorkspace(paths.toList(), alias.toString())
+            assertTrue(verifies(mounted))
+            assertFalse(verifies("$alias:ro"))
+            assertFalse(verifies("$first:ro"))
+            assertFalse(verifies(mounted, "$first/commands:/other:ro"))
+            Files.delete(alias)
+            Files.createSymbolicLink(alias, second)
+            assertFalse(verifies(mounted))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -520,7 +694,7 @@ class SbxCliTest {
             "C:/Users/me/AppData/Local/opencode-web-panel",
             SbxCli.posixPath(win.toString()),
         )
-        val mount = SbxCli.persistSandboxMount("ide-ocwp-abc") {}
+        val mount = SbxCli.persistSandboxMount("ide-ocwp-abc")
         assertEquals("/home/agent/.local/share/opencode", mount.sandboxPath)
         assertTrue(SbxCli.needsSandboxLink(mount))
         val replace =
@@ -531,7 +705,8 @@ class SbxCliTest {
             )
         val replaceScript = decodedGuestScript(replace)!!
         assertTrue(replaceScript.contains("cp -a"))
-        assertTrue(replaceScript.contains("rm -rf"))
+        assertFalse(replaceScript.contains("rm -rf"))
+        assertTrue(replaceScript.contains("mountpoint -q"))
         assertTrue(
             replaceScript.startsWith(
                 "set -- '${SbxCli.guestBindPath(mount.hostPath)}' '${mount.sandboxPath}'\n",
@@ -578,6 +753,37 @@ class SbxCliTest {
         java.nio.file.Files.writeString(legacy.resolve("bin/opencode"), "x")
         SbxCli.deleteLegacyGuestOpenCode("ide-ocwp-abc", data)
         assertFalse(java.nio.file.Files.exists(legacy))
+    }
+
+    @Test
+    fun legacyCleanupRemovesOnlyTheInstalledBinaryAndNeverFollowsLinks() {
+        if (java.io.File.separatorChar != '/') return
+        val root = Files.createTempDirectory("legacy-cleanup").toRealPath()
+        val name = "ide-ocwp-test"
+        try {
+            val data = Files.createDirectory(root.resolve("data"))
+            val legacy = Path.of(SbxCli.legacyGuestOpenCodeDataHome(name, data))
+            val bin = Files.createDirectories(legacy.resolve("bin"))
+            val binary = Files.writeString(bin.resolve("opencode"), "guest")
+            val other = Files.writeString(bin.resolve("keep"), "other")
+            SbxCli.deleteLegacyGuestOpenCode(name, data)
+            assertTrue(Files.notExists(binary))
+            assertEquals("other", Files.readString(other))
+            Files.writeString(binary, "unrelated")
+            for (component in listOf(bin, legacy, legacy.parent, data)) {
+                val target = Files.move(component, root.resolve("other"))
+                Files.createSymbolicLink(component, target)
+                try {
+                    SbxCli.deleteLegacyGuestOpenCode(name, data)
+                    assertEquals(component.toString(), "unrelated", Files.readString(binary))
+                } finally {
+                    Files.deleteIfExists(component)
+                    Files.move(target, component)
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -1326,6 +1532,15 @@ class SbxCliTest {
         assertEquals("0.50.1", SbxCli.unsupportedSbxVersion("0.50.1"))
         assertNull("Unreadable output is not an old CLI", SbxCli.unsupportedSbxVersion(""))
         assertNull(SbxCli.unsupportedSbxVersion("error: daemon unavailable"))
+    }
+
+    @Test
+    fun invalidVmIdsCannotAuthorizeNamedCommands() {
+        for (id in listOf("one two", "one\\u0000two", "one/two", " one")) {
+            val json =
+                """[{"id":"$id","name":"fixture","agent":"opencode","workspaces":["/workspace"]}]"""
+            assertNull(id, SbxCli.parseLsJsonOrNull(json, requireUniqueIdentities = true))
+        }
     }
 
     @Test

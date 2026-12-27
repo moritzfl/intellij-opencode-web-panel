@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.features
 
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
+import de.moritzf.opencodewebpanel.server.OpenCodeBrowserAuth
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
@@ -8,6 +9,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
 import de.moritzf.opencodewebpanel.server.OpenCodeToolPartChange
 import de.moritzf.opencodewebpanel.server.OpenCodeToolSelection
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
+import de.moritzf.opencodewebpanel.server.SbxCli
 import java.util.concurrent.atomic.AtomicLong
 
 /** A newer editor, directory or diff request supersedes any pending navigation from this panel. */
@@ -17,19 +19,29 @@ internal class OpenCodeNavigationRequests(
     private val browserRevision: () -> Long,
     private val disposed: () -> Boolean,
     private val resolveSession: (OpenCodeServerConnection, String) -> OpenCodeSessionInfo?,
-    private val parkedOrigin: () -> String? = { null },
+    private val parkedAuth: () -> OpenCodeBrowserAuth? = { null },
 ) {
     private val generation = AtomicLong()
 
     inner class Request(
         val connection: OpenCodeServerConnection?,
         route: OpenCodeServerProtocol.NavigationRoute,
+        parked: OpenCodeBrowserAuth?,
         val isCurrent: () -> Boolean,
     ) {
         val sessionID = route.sessionID
         val routeDirectory = route.directory
         val sessionScoped
             get() = sessionID != null
+
+        private val mounts = connection?.sandboxMounts ?: parked?.sandboxPaths?.mounts
+        val sandboxDirectory =
+            if (mounts == null) null
+            else connection?.ownedHostDirectory ?: parked?.sandboxPaths?.hostDirectory
+
+        // Identity binds establish workspace ownership, but are not path rewrites or search roots.
+        val guestToHostPrefixes: List<Pair<String, String>>
+            get() = mounts.orEmpty().filterNot { (guest, host) -> guest == host }
 
         /**
          * Run on a worker. Server tabs across both Solid generations omit the directory. Read the
@@ -39,6 +51,8 @@ internal class OpenCodeNavigationRequests(
         fun resolveBases(vararg fallback: String?): List<String>? {
             if (!isCurrent()) return null
             if (sessionID == null) {
+                if (sandboxDirectory != null)
+                    return listOf(routeDirectory ?: SbxCli.guestBindPath(sandboxDirectory))
                 return listOfNotNull(routeDirectory, *fallback)
                     .filter { it.isNotBlank() }
                     .distinct()
@@ -87,7 +101,8 @@ internal class OpenCodeNavigationRequests(
         val url = currentUrl() ?: return null
         val connection = currentConnection()
         // An owned server can leave its document parked during Stop. Shared Disconnect unloads it.
-        val origin = connection?.browserUrl ?: parkedOrigin() ?: return null
+        val parked = if (connection == null) parkedAuth() else null
+        val origin = connection?.browserUrl ?: parked?.url ?: return null
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(origin, url)) return null
         val id = generation.incrementAndGet()
         val route = OpenCodeServerProtocol.navigationRoute(url) ?: return null
@@ -98,16 +113,18 @@ internal class OpenCodeNavigationRequests(
                 (connection == null || connection.wireProtocol == OpenCodeWireProtocol.UNKNOWN)
         )
             return null
-        return Request(connection, route) {
+        return Request(connection, route, parked) {
             !disposed() &&
                 generation.get() == id &&
                 browserRevision() == revision &&
                 currentUrl() == url &&
-                (if (connection == null) currentConnection() == null && parkedOrigin() == origin
+                (if (connection == null) currentConnection() == null && parkedAuth() === parked
                 else
                     currentConnection()?.let {
                         connection.sameProcess(it) &&
                             it.browserUrl == origin &&
+                            it.sandboxMounts == connection.sandboxMounts &&
+                            it.ownedHostDirectory == connection.ownedHostDirectory &&
                             it.wireProtocol == connection.wireProtocol
                     } == true)
         }

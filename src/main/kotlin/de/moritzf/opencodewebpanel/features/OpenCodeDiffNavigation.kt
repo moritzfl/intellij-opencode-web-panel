@@ -12,7 +12,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
@@ -50,18 +49,13 @@ internal class OpenCodeDiffNavigation(
         if (target.vcsMode == null && sessionID == null) return
         ApplicationManager.getApplication().executeOnPooledThread {
             val directory =
-                request.resolveBases(serverDirectory())?.firstOrNull()
+                request.resolveBases(request.sandboxDirectory ?: serverDirectory())?.firstOrNull()
                     ?: return@executeOnPooledThread
             // The browser used this exact Location to read the session's persisted Review mode.
             // A move between that read and the IDE callback invalidates the whole target.
             if (!target.matchesLocation(sessionID, directory)) return@executeOnPooledThread
             // All sources in one diff chain must use the same snapshot of the sandbox mounts.
-            val prefixes =
-                OpenCodeHostPaths.guestToHostPrefixes(
-                    serverManager.backendId,
-                    OpenCodeProjectSettingsState.getInstance(project)
-                        .effectiveProjectDirectory(project.basePath),
-                )
+            val prefixes = request.guestToHostPrefixes
             val loaded = loadDiffs(request, directory, target)
             if (loaded.diffs == null) {
                 val fallback =

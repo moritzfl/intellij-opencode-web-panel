@@ -24,7 +24,6 @@ class OpenCodeForeignSessionWarningTest {
     private val loaded = mutableListOf<String>()
     private val warnings = mutableListOf<String>()
     private var clears = 0
-    private var prefixes: List<Pair<String, String>>? = null
     private var server =
         OpenCodeServerConnection(
             "http://localhost:1234",
@@ -58,7 +57,6 @@ class OpenCodeForeignSessionWarningTest {
                     else -> OpenCodeSessionAccess.PROMPT
                 }
             },
-            sandboxMounts = prefixes?.let { { it } },
             executeAsync = executeAsync,
             deliver = deliver,
             retry = { _, task -> retries.add(task) },
@@ -159,7 +157,7 @@ class OpenCodeForeignSessionWarningTest {
             org.junit.Assume.assumeNoException(error)
         }
         val guestPath = SbxCli.guestBindPath(repo.toString())
-        prefixes = SbxCli.guestToHostPathMappings(repo.toString(), includeIdentity = true)
+        val prefixes = SbxCli.guestToHostPathMappings(repo.toString(), includeIdentity = true)
         assertTrue(
             OpenCodeForeignSessionPolicy.isForeign(alias.toString(), repo.toString(), prefixes),
         )
@@ -169,6 +167,8 @@ class OpenCodeForeignSessionWarningTest {
                 wireProtocol = OpenCodeWireProtocol.V2_CLI,
                 projectID = "project",
                 locationDirectory = guestPath,
+                ownedHostDirectory = repo.toString(),
+                sandboxMounts = prefixes,
             )
         val session = info("ses_alias", alias.toString(), "Elsewhere").copy(projectID = "project")
         sessions[session.id] = session
@@ -228,11 +228,20 @@ class OpenCodeForeignSessionWarningTest {
         Files.writeString(linked.resolve(".git"), "gitdir: ../.git/worktrees/linked-worktree\n")
         val guestRoot = SbxCli.guestBindPath(root.toString())
         val outlines = mutableListOf<String?>()
-        prefixes = SbxCli.guestToHostPathMappings(root.toString(), includeIdentity = true)
+        server =
+            server.copy(
+                ownedHostDirectory = workdir.toString(),
+                sandboxMounts =
+                    SbxCli.guestToHostPathMappings(root.toString(), includeIdentity = true),
+            )
         sessions["ses_here"] = info("ses_here", "$guestRoot/app", "Here")
         sessions["ses_root"] = info("ses_root", guestRoot, "Root")
         sessions["ses_linked"] = info("ses_linked", "$guestRoot/linked-worktree", "Linked")
-        val local = tracker(workspaceDirectory = { workdir.toString() }, onOutline = outlines::add)
+        val local =
+            tracker(
+                workspaceDirectory = { error("Do not read pending YAML") },
+                onOutline = outlines::add,
+            )
 
         local.onDisplayedSessionChanged("ses_here")
         local.onDisplayedSessionChanged("ses_root")
@@ -253,6 +262,27 @@ class OpenCodeForeignSessionWarningTest {
                 listOf(guestRoot to root.toString()),
             ),
         )
+    }
+
+    @Test
+    fun workspaceWarningsUseTheMountsOfEachLaunchAcrossPortChanges() {
+        val id = "ses_mapped"
+        val guest = "/home/agent/docs"
+        sessions[id] = info(id, guest, "Docs")
+        val local = tracker(workspaceDirectory = { error("Do not read pending YAML") })
+        server =
+            server.copy(ownedHostDirectory = workspace, sandboxMounts = listOf(guest to workspace))
+        local.onDisplayedSessionChanged(id)
+        assertTrue(warnings.isEmpty())
+        val url = "http://localhost:9321"
+        val remapped = server.copy(url = url, browserUrl = url)
+        val replaced = remapped.copy(sandboxMounts = listOf(guest to "/other"))
+        server = remapped
+        local.recheck()
+        assertTrue(warnings.isEmpty())
+        server = replaced.copy(generation = 2)
+        local.recheck()
+        assertEquals(1, warnings.size)
     }
 
     @Test
@@ -421,6 +451,12 @@ class OpenCodeForeignSessionWarningTest {
             assertEquals(null, active.sessionForPortChange(next, page))
             ui.removeFirst().run()
             assertEquals(id, active.sessionForPortChange(next, page))
+            assertNull(
+                active.sessionForPortChange(
+                    next.copy(sandboxMounts = listOf(workspace to "/other")),
+                    page,
+                ),
+            )
             assertFalse(active.acceptsPrompt(next, id))
             assertEquals(null, active.sessionForPortChange(next, "$page#settings"))
             assertEquals(null, active.sessionForPortChange(next, page.replace(id, "ses_other")))

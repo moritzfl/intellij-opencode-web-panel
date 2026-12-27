@@ -100,6 +100,16 @@ internal class OpenCodeCommandTestServer(val directory: Path) : AutoCloseable {
             addProperty("path", path.toString())
         }
 
+    fun withConfigMount(path: Path = global) =
+        connection.copy(
+            sandboxSharedConfig = path.toString(),
+            sandboxMounts =
+                listOf(
+                    SbxCli.guestBindPath(path.toString()) to
+                        SbxCli.posixPath(path.toRealPath().toString()),
+                ),
+        )
+
     fun document(path: Path?, name: String, text: String) =
         JsonObject().apply {
             addProperty("type", "document")

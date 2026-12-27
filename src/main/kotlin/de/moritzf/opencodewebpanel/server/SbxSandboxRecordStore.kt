@@ -33,11 +33,8 @@ internal class SbxSandboxRecordStore : PersistentStateComponent<SbxSandboxRecord
         synchronized(lock) {
             records = HashMap()
             state.records.forEach { (key, value) ->
-                if (key.isBlank()) return@forEach
-                val bean =
-                    value.takeIf { it.sandboxId.isNotBlank() && it.name.isNotBlank() }
-                        ?: return@forEach
-                records[key] = bean.copy()
+                if (key.isBlank() || !value.hasValidIdentity()) return@forEach
+                records[key] = value.copy()
             }
             acknowledgedExposure =
                 HashMap(
@@ -126,6 +123,7 @@ internal class SbxSandboxRecordBean {
     var createSnapshot: String = ""
     var adopted: Boolean = false
     var openCodeImage: String = ""
+    var sessionStoreLinked: Boolean = false
 
     fun copy(): SbxSandboxRecordBean {
         return SbxSandboxRecordBean().also {
@@ -139,11 +137,17 @@ internal class SbxSandboxRecordBean {
             it.createSnapshot = createSnapshot
             it.adopted = adopted
             it.openCodeImage = openCodeImage
+            it.sessionStoreLinked = sessionStoreLinked
         }
     }
 
+    internal fun hasValidIdentity() =
+        SbxCli.isValidSandboxId(sandboxId) &&
+            SbxCli.isValidSandboxName(name) &&
+            workspace.isNotBlank()
+
     fun toRecord(): SbxSandboxRecord? {
-        if (sandboxId.isBlank() || name.isBlank() || workspace.isBlank()) return null
+        if (!hasValidIdentity()) return null
         return SbxSandboxRecord(
             sandboxId = sandboxId,
             name = name,
@@ -155,6 +159,7 @@ internal class SbxSandboxRecordBean {
             createSnapshot = createSnapshot,
             adopted = adopted,
             openCodeImage = openCodeImage,
+            sessionStoreLinked = sessionStoreLinked,
         )
     }
 
@@ -171,6 +176,7 @@ internal class SbxSandboxRecordBean {
                 it.createSnapshot = record.createSnapshot
                 it.adopted = record.adopted
                 it.openCodeImage = record.openCodeImage
+                it.sessionStoreLinked = record.sessionStoreLinked
             }
         }
     }

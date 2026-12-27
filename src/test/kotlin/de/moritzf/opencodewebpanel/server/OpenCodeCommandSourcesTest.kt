@@ -149,7 +149,11 @@ class OpenCodeCommandSourcesTest {
             }
         val isolated = OpenCodeCommandSources("sbx:test", connection, directory, directory.parent)
         assertEquals(setOf("nested", "project"), isolated.discover()!!.keys)
-        val shared = isolated.copy(globalConfig = OpenCodeCommandConfig(global))
+        val shared =
+            isolated.copy(
+                connection = withConfigMount(),
+                globalConfig = OpenCodeCommandConfig(global),
+            )
         val command = checkNotNull(shared.read("review"))
         assertEquals("Shared", command.source)
         assertEquals(command, shared.rereadMarkdown("review", command.origin))
@@ -168,6 +172,49 @@ class OpenCodeCommandSourcesTest {
             }
         assertNull(shared.read("review"))
         assertNull(isolated.read("review"))
+    }
+
+    @Test
+    fun sandboxAcceptsOnlyTheVerifiedGuestConfigAndItsOriginalHostSource() = fixture {
+        val xdg = directory.resolve("xdg")
+        val configLink = xdg.resolve("opencode")
+        val file = global.write("commands/review.md", "Shared")
+        val other = directory.resolve("replacement/opencode")
+        other.write("commands/review.md", "Not mounted")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(xdg, global.parent) }.isSuccess,
+        )
+        val mounted = withConfigMount(configLink)
+        fun sources() =
+            OpenCodeCommandSources(
+                "sbx:test",
+                mounted,
+                directory,
+                directory.parent,
+                OpenCodeCommandConfig(configLink),
+                OpenCodeHostPaths.shadowedRoots(checkNotNull(mounted.sandboxMounts)),
+            )
+        val shared = sources()
+        config = JsonArray().apply { add(folder(global)) }
+        assertNull(shared.read("review"))
+        config = JsonArray().apply { add(folder(configLink)) }
+        assertEquals(file, shared.read("review")?.sourcePath)
+        assertNull(
+            shared.copy(connection = mounted.copy(sandboxMounts = emptyList())).read("review"),
+        )
+        config =
+            JsonArray().apply {
+                add(document(configLink.resolve("opencode.json"), "review", "Shared JSON"))
+            }
+        assertEquals(global.resolve("opencode.json"), shared.read("review")?.sourcePath)
+        val prepared = checkNotNull(shared.prepareRegistered("review", null))
+        Files.delete(xdg)
+        Files.createSymbolicLink(xdg, other.parent)
+        assertNull(prepared())
+        assertNull(sources().read("review"))
+        Files.delete(xdg)
+        configLink.write("commands/review.md", "Local replacement")
+        assertNull(sources().read("review"))
     }
 
     @Test

@@ -79,6 +79,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxExposure
+import de.moritzf.opencodewebpanel.server.SbxExtraMount
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.SbxOpenCodeVersion
@@ -87,6 +88,7 @@ import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
+import de.moritzf.opencodewebpanel.server.SharedOpenCodeServerManager
 import de.moritzf.opencodewebpanel.server.objectMember
 import de.moritzf.opencodewebpanel.server.stringMember
 import de.moritzf.opencodewebpanel.settings.OpenCodeCommandReviewDialog
@@ -178,6 +180,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
     @Test
     fun explainsSelectionInVerifiedPanelSession() {
         smoke(sandbox = false, withExplainSelection = true)
+    }
+
+    @Test
+    fun resumesOnlyTheCrashedTurnInThePanelHistory() {
+        smoke(sandbox = false, withRecovery = true)
     }
 
     @Test
@@ -287,7 +294,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val config = SbxOpencodeConfigOverlay.hostConfigDir()
         check(home.fileName.toString().startsWith("sbx-xdg-") && config == home.resolve("opencode"))
         // Never populate or mount an existing OpenCode directory.
-        Files.createDirectory(config)
+        Files.createSymbolicLink(config, Files.createDirectory(home.resolve("mounted config")))
         smoke(sandbox = true, withApprovedCommand = true, sharedFixtureConfig = config)
     }
 
@@ -317,6 +324,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         intellijMcp: Boolean = false,
         withExplainSelection: Boolean = false,
         withDraft: Boolean = false,
+        withRecovery: Boolean = false,
         withExplainStackTrace: Boolean = false,
         inlineTrace: Boolean = false,
         withApprovedCommand: Boolean = false,
@@ -414,6 +422,19 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
         val guestPort = 41237
         val name = SbxCli.sandboxName(root.toString())
+        val docs =
+            if (sandbox && withDraft) {
+                val host = temp.newFolder("mounted docs").toPath().toRealPath()
+                Files.writeString(host.resolve("Mounted.txt"), "Mounted reference\n")
+                Files.createSymbolicLink(root.resolve("linked docs"), host)
+                // A basename search would find the wrong file.
+                Files.writeString(workspace.resolve("Mounted.txt"), "Workspace file\n")
+                SbxExtraMount(
+                    SbxCli.posixPath(host.toString()),
+                    "/home/agent/ocwp-docs",
+                    readOnly = true,
+                )
+            } else null
         var ideTarget: String? = null
         val node = System.getenv("OPENCODE_NAVIGATION_SBX_NODE")
         val guestNode =
@@ -423,6 +444,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 "./fixture-node"
             } else "node"
         if (sbx != null) {
+            if (withDraft) {
+                val home = Path.of(checkNotNull(System.getProperty("openCode.sbxFixtureHome")))
+                check(SbxCli.persistDataDir() == home.resolve("panel-data"))
+                check(Files.notExists(Path.of(SbxCli.sandboxPersistDataHome(name))))
+            }
             assertTrue(
                 "fixture sandbox name must be new",
                 sandboxInventory(sbx, root).none { it.name == name },
@@ -435,10 +461,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             openCodeVersion = SbxOpenCodeVersion.V2,
                             openCodeImage = sandboxImage,
                             workingDirectory = "./app",
+                            extraMounts = listOfNotNull(docs?.copy(hostPath = "./linked docs")),
                             enableIntellijMcp = intellijMcp,
                             shareHostOpencodeConfig = sharedFixtureConfig != null,
                             protectSandboxFiles = false,
-                            persistSandboxSessions = false,
+                            persistSandboxSessions = withDraft,
                         ),
                 ),
             )
@@ -719,7 +746,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 check(sandbox && withApprovedCommand)
                 addGlobalCommands(sharedFixtureConfig)
             }
-            if (sharedFixtureConfig != null || intellijMcp) {
+            if (sharedFixtureConfig != null || intellijMcp || docs != null) {
                 val spec = checkNotNull(SbxLaunchSpec.load(root.toString()))
                 val exposure = SbxExposure.of(spec, root.toString())
                 if (intellijMcp) {
@@ -731,8 +758,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertTrue(exposure.items.single().startsWith("IntelliJ MCP:"))
                     assertTrue(exposure.items.single().contains("localhost:${endpoint.port} "))
                     ideTarget = "localhost:${endpoint.port}"
+                } else if (docs != null) {
+                    assertEquals(
+                        listOf("Host path mounted read-only: ${docs.hostPath}"),
+                        exposure.items,
+                    )
                 } else {
-                    val path = SbxCli.posixPath(checkNotNull(sharedFixtureConfig).toString())
+                    val path =
+                        SbxCli.posixPath(checkNotNull(sharedFixtureConfig).toRealPath().toString())
                     assertEquals(
                         listOf("Host OpenCode config shared read-only: $path"),
                         exposure.items,
@@ -1065,7 +1098,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 val originalId = createSession("Original conversation", serverWorkspace)
                 val text =
-                    if (liveModel == null) "Render navigation fixture"
+                    if (docs != null) "Render navigation fixture with mounted docs"
+                    else if (liveModel == null) "Render navigation fixture"
                     else
                         "Reply with the following Markdown, exactly as written, without fences or commentary:\n\n" +
                             "[Existing file]($existingFile) · [Logging off](src/DisabledMiss.kt) · " +
@@ -1097,22 +1131,24 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     )
                 }
                 if (delayRuneEvents) holdRuneEvents(browser)
-                fun openSession(id: String) = app.invokeAndWait {
-                    OpenCodeWebToolWindowContent::class
-                        .java
-                        .getDeclaredMethod(
-                            "loadProjectPageAt",
-                            OpenCodeServerConnection::class.java,
-                            String::class.java,
-                        )
-                        .apply { isAccessible = true }
-                        .invoke(content, connection, id)
-                }
+                fun openSession(id: String, server: OpenCodeServerConnection = connection) =
+                    app.invokeAndWait {
+                        OpenCodeWebToolWindowContent::class
+                            .java
+                            .getDeclaredMethod(
+                                "loadProjectPageAt",
+                                OpenCodeServerConnection::class.java,
+                                String::class.java,
+                            )
+                            .apply { isAccessible = true }
+                            .invoke(content, server, id)
+                    }
                 openSession(originalId)
                 val conversationAction =
                     withExplainSelection ||
                         withExplainStackTrace ||
                         withApprovedCommand ||
+                        withRecovery ||
                         withDraft
                 val documentReady =
                     when {
@@ -1291,6 +1327,38 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                 }
                 val messagePath = "$base/$originalId/message" + if (v2) "" else query
+                if (withRecovery) {
+                    check(
+                        !sandbox &&
+                            !sharedService &&
+                            liveModel == null &&
+                            backend is SharedOpenCodeServerManager,
+                    )
+                    assertFalse(settings.autoContinueInterruptedSessions)
+                    settings.autoContinueInterruptedSessions = true
+                    val stopped = createSession("Stopped by user", serverWorkspace)
+                    val restored =
+                        recoverFixtureTurn(
+                            backend,
+                            connection,
+                            base,
+                            query,
+                            stopped,
+                            originalId,
+                            modelLog,
+                        )
+                    // Reopen the exact conversation after the health restart. A second page load
+                    // must not send another prompt, and the reply must be in the web client's
+                    // store.
+                    openSession(originalId, restored)
+                    awaitRendered("Recovery", "Recovered fixture reply")
+                    await("recovered conversation verified") { currentTarget() == originalId }
+                    val messages = api(restored, messagePath)
+                    assertEquals(1, userPrompts(messages).count { it == "Continue" })
+                    val other = api(restored, "$base/$stopped/message" + if (v2) "" else query)
+                    assertEquals(listOf("Hold recovery fixture"), userPrompts(other))
+                    return
+                }
                 if (withDraft) {
                     fun messageCount(): Int {
                         val messages = api(connection, messagePath)
@@ -1372,6 +1440,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(before, messageCount())
                     if (sbx != null) {
                         val sandboxBackend = backend as SbxOpenCodeServerBackend
+                        val mounted = checkNotNull(docs)
+                        checkMountedFile(project, browser, sbx, name, root, mounted)
                         val oldTarget = checkNotNull(captureTarget())
                         val oldRevision = lifecycle.documentRevision
                         val oldLog = checkNotNull(backend.getCurrentServerLogFile())
@@ -1393,6 +1463,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         assertEquals(oldLog, backend.getCurrentServerLogFile())
                         assertTrue(oldTarget != captureTarget())
                         assertEquals(url, backend.getBrowserAuth()?.url)
+                        checkMountedFile(project, browser, sbx, name, root, mounted)
                         assertEquals(
                             before,
                             api(remapped, messagePath).asJsonObject.getAsJsonArray("data").size(),
@@ -1413,6 +1484,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         val reviewed = checkNotNull(sandboxBackend.managementTarget(project))
                         assertEquals(root.toString(), reviewed.destination.directory)
                         assertEquals(name, reviewed.record.name)
+                        assertEquals(true, sandboxBackend.diagnostics().persistActive)
                         val fixture = sandboxInventory(sbx, root).single { it.name == name }
                         check(reviewed.record.matches(fixture) && !reviewed.record.adopted)
                         val revision = lifecycle.documentRevision
@@ -1449,6 +1521,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         assertFalse(reviewed.record.matches(replacement))
                         val owner = SbxSandboxRecordStore.getInstance().recordFor(root.toString())
                         assertTrue(owner?.matches(replacement) == true)
+                        assertEquals(true, sandboxBackend.diagnostics().persistActive)
+                        val restored = api(restarted, messagePath)
+                        assertEquals(before, restored.asJsonObject.getAsJsonArray("data").size())
+                        assertEquals(listOf(text), userPrompts(restored))
+                        assertTrue(restored.toString().contains("MissingFile.kt"))
+                        println("Sandbox conversation and reply survived VM replacement")
                         await("interactive panel after sandbox reset") {
                             lifecycle.documentRevision > revision &&
                                 lifecycle.loadSucceeded &&
@@ -1462,6 +1540,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         }
                         assertEquals(restarted.generation, backend.getServerGeneration())
                         assertNull(currentTarget())
+                        openSession(originalId, restarted)
+                        await("restored original conversation after VM replacement") {
+                            currentTarget() == originalId && js(browser, documentReady) == "true"
+                        }
+                        checkMountedFile(project, browser, sbx, name, root, mounted)
+                        println(
+                            "Read-only guest link opened the mounted IDE file after port change and VM replacement",
+                        )
                     }
                     return
                 }
@@ -1509,6 +1595,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             connection.sandboxSharedConfig,
                         )
                         assertEquals(sharedFixtureConfig, sources.globalConfig?.path)
+                        if (sharedFixtureConfig != null) {
+                            val actual = sharedFixtureConfig.toRealPath()
+                            assertEquals(actual, sources.globalConfig?.resolved)
+                            val guest = SbxCli.guestBindPath(sharedFixtureConfig.toString())
+                            val bind = "${SbxCli.posixPath(actual.toString())}:$guest:ro"
+                            assertTrue(
+                                bind in
+                                    sandboxInventory(checkNotNull(sbx), root)
+                                        .single { it.name == name }
+                                        .workspaces,
+                            )
+                        }
                     }
                     val source =
                         checkNotNull(
@@ -2318,6 +2416,60 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
     }
 
+    private fun checkMountedFile(
+        project: Project,
+        browser: JBCefBrowser,
+        sbx: String,
+        name: String,
+        root: Path,
+        mount: SbxExtraMount,
+    ) {
+        val inventory = sandboxInventory(sbx, root).single { it.name == name }
+        assertTrue("${mount.hostPath}:ro" in inventory.workspaces)
+        assertFalse(inventory.workspaces.any { it.contains("linked docs") })
+        val probe =
+            SbxProcessRunner.run(
+                listOf(sbx, "exec", name) +
+                    SbxCli.guestScriptCommand(
+                        """
+                        set -eu
+                        test -L "${'$'}1"
+                        test "${'$'}(cat "${'$'}1/Mounted.txt")" = 'Mounted reference'
+                        ! touch "${'$'}1/write-probe" 2>/dev/null
+                        """
+                            .trimIndent(),
+                        listOf(mount.sandboxPath),
+                    ),
+                emptyMap(),
+                30_000,
+                root,
+            )
+        assertEquals(probe.output, 0, probe.exitCode)
+        VfsRootAccess.allowRootAccess(disposable.disposable, mount.hostPath)
+        val file =
+            checkNotNull(
+                LocalFileSystem.getInstance()
+                    .refreshAndFindFileByNioFile(Path.of(mount.hostPath, "Mounted.txt")),
+            )
+        val app = ApplicationManager.getApplication()
+        val editors = FileEditorManager.getInstance(project)
+        app.invokeAndWait { assertFalse(editors.isFileOpen(file)) }
+        OpenCodeJcefTestHelper.clickElement(
+            browser,
+            """document.querySelector('[data-rune-a11y] a[aria-description="${mount.sandboxPath}/Mounted.txt"], [data-component=markdown] a[href="${mount.sandboxPath}/Mounted.txt"]')""",
+        )
+        OpenCodeJcefTestHelper.awaitCondition("mounted file selected in the IDE", 20) {
+            var selected = false
+            app.invokeAndWait {
+                selected =
+                    file in editors.selectedFiles &&
+                        editors.selectedTextEditor?.document?.text == "Mounted reference\n"
+            }
+            selected
+        }
+        app.invokeAndWait { editors.closeFile(file) }
+    }
+
     private fun applySandboxPort(project: Project, port: Int?) {
         ApplicationManager.getApplication().invokeAndWait {
             val settings = OpenCodeProjectSettingsConfigurable(project)
@@ -2461,6 +2613,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val other = source("src/Other.kt")
         val spaced = source("src/100%20 #.kt")
         val chat = OpenCodeChatInputService.getInstance(project)
+        var invokedAt = 0L
         ApplicationManager.getApplication().invokeAndWait {
             val manager = FileEditorManager.getInstance(project)
             manager.openFile(main, true)
@@ -2487,6 +2640,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 )
             }
             editor.selectionModel.setSelection(0, "fun main() = Unit".length)
+            invokedAt = System.currentTimeMillis()
             add("AddSelectionToChat", ActionPlaces.EDITOR_POPUP, main)
             // Project View owns its selection regardless of which editor is still active.
             add("AddFileToChat", ActionPlaces.PROJECT_VIEW_POPUP, other, spaced)
@@ -2503,6 +2657,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 const paths = solid && [...solid.querySelectorAll('[data-mention="file"], [data-type="file"]')]
                   .map(el => el.dataset.path);
                 return {length: text.length, snippet, file, second, result: window.__ocwpLastDraft?.result,
+                  activityAfterActionMs: window.__ocwpDraftActivity?.last - $invokedAt,
+                  documentAfterActionMs: performance.timeOrigin - $invokedAt,
                   attached: window.__ocwpLastDraft?.result === 'accepted' && (!paths ||
                     JSON.stringify(paths) === JSON.stringify(['src/Other.kt', 'src/100%20 #.kt'])),
                   focused: document.activeElement === (rune || solid),
@@ -2759,7 +2915,60 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
             .toString()
 
-    private fun directPromptText(messages: JsonElement, instruction: String): String {
+    private fun recoverFixtureTurn(
+        backend: SharedOpenCodeServerManager,
+        connection: OpenCodeServerConnection,
+        base: String,
+        query: String,
+        stopped: String,
+        interrupted: String,
+        modelLog: Path,
+    ): OpenCodeServerConnection {
+        val cli = connection.wireProtocol == OpenCodeWireProtocol.V2_CLI
+        val prompt =
+            JsonParser.parseString(
+                    if (cli) """{"text":"Hold recovery fixture"}"""
+                    else """{"parts":[{"type":"text","text":"Hold recovery fixture"}]}""",
+                )
+                .asJsonObject
+        fun history(server: OpenCodeServerConnection, id: String) =
+            api(server, "$base/$id/message" + if (cli) "" else query).toString()
+        fun start(id: String, request: Int) {
+            api(connection, "$base/$id/" + if (cli) "prompt" else "prompt_async$query", prompt)
+            // Some releases persist only the user prompt until streaming finishes. Observe
+            // the held provider response directly before interrupting the owning process.
+            await("streaming fixture reply $request") {
+                Files.readAllLines(modelLog).count { it == "holding recovery request" } ==
+                    request && history(connection, id).contains("Hold recovery fixture")
+            }
+        }
+        start(stopped, 1)
+        api(connection, "$base/$stopped/" + if (cli) "interrupt" else "abort$query", JsonObject())
+        await("explicit stop persisted") {
+            history(connection, stopped)
+                .contains(if (cli) "\"interrupted\"" else "MessageAbortedError")
+        }
+        start(interrupted, 2)
+        val process = checkNotNull(backend.getServerProcess())
+        check(connection == backend.getConnection() && process.isAlive)
+        process.destroyForcibly()
+        OpenCodeJcefTestHelper.awaitCondition("dedicated server health restart", 60) {
+            (backend.getConnection()?.generation ?: 0L) > connection.generation
+        }
+        val restored = checkNotNull(backend.getConnection())
+        OpenCodeJcefTestHelper.awaitCondition(
+            "automatic continuation reached the panel history",
+            30,
+        ) {
+            history(restored, interrupted).contains("Recovered fixture reply")
+        }
+        return restored
+    }
+
+    private fun directPromptText(messages: JsonElement, instruction: String): String =
+        userPrompts(messages).firstOrNull { it.contains(instruction) }.orEmpty()
+
+    private fun userPrompts(messages: JsonElement): List<String> {
         val entries =
             if (messages.isJsonArray) {
                 messages.asJsonArray
@@ -2769,15 +2978,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             }
         return entries
             .map { it.asJsonObject }
-            .firstOrNull { message ->
+            .filter { message ->
                 val info = message.get("info")?.takeIf { it.isJsonObject }?.asJsonObject
-                val user =
-                    message.get("type")?.takeIf { it.isJsonPrimitive }?.asString == "user" ||
-                        info?.get("role")?.takeIf { it.isJsonPrimitive }?.asString == "user"
-                user && messageText(message).contains(instruction)
+                message.get("type")?.takeIf { it.isJsonPrimitive }?.asString == "user" ||
+                    info?.get("role")?.takeIf { it.isJsonPrimitive }?.asString == "user"
             }
-            ?.let(::messageText)
-            .orEmpty()
+            .map(::messageText)
     }
 
     private fun messageText(message: JsonObject): String {

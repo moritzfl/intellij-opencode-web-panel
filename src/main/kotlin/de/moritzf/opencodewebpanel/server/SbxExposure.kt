@@ -5,9 +5,11 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitOption
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.TreeMap
 
 /**
  * What a project spec lets its sandbox reach beyond the project tree. A committed
@@ -46,6 +48,7 @@ internal data class SbxExposure(
             workspace: String,
             hostHome: String = System.getProperty("user.home").orEmpty(),
             hostConfigDir: Path = SbxOpencodeConfigOverlay.hostConfigDir(),
+            activeStore: SbxExtraMount? = null,
             mcpStatus: () -> IntellijMcpServerStartupStatus =
                 IntellijMcpServerStartup::currentStatus,
         ): SbxExposure {
@@ -70,9 +73,22 @@ internal data class SbxExposure(
                 )
             }
             val root by lazy { Path.of(workspace).toRealPath() }
+            SbxWorkspaceBind.checkPath(workspace)
+            // A legacy spec may live outside the launcher directory until the next start.
+            val control = SbxLaunchSpec.projectControlDir(workspace)
+            require(
+                Files.notExists(control, NOFOLLOW_LINKS) ||
+                    Files.isDirectory(control, NOFOLLOW_LINKS),
+            ) {
+                "The sandbox launcher needs a project folder without symbolic links at $control."
+            }
             val shared =
                 if (spec.shareHostOpencodeConfig) SbxCli.resolvedMountPath(hostConfigDir) else null
-            fun requireSeparate(path: String) {
+            if (shared != null) {
+                SbxWorkspaceBind.checkPath(hostConfigDir.toString())
+                SbxWorkspaceBind.checkPath(shared.toString())
+            }
+            fun separateFromConfig(path: String) {
                 if (shared == null) return
                 require(
                     !SbxCli.mountsOverlap(shared.toString(), path) &&
@@ -81,24 +97,46 @@ internal data class SbxExposure(
                     "$path overlaps the shared OpenCode config. Change the mount or turn off sharing."
                 }
             }
+            val requested = SbxSessionStore.requested(spec)
+            // A hand-written name can select a folder containing another project's sign-ins.
+            val storePaths = mutableSetOf<String>()
+            for (mount in listOfNotNull(requested, activeStore).distinct()) {
+                val store = SbxSessionStore.checkDirectory(mount, mustExist = mount == activeStore)
+                val resolved = SbxCli.resolvedMountPath(store).toString()
+                SbxWorkspaceBind.checkPath(resolved)
+                SbxWorkspaceBind.checkPath(mount.hostPath)
+                if (mount == requested && spec.name != SbxCli.sandboxName(workspace)) {
+                    add(
+                        "Sandbox conversations and sign-ins (read-write): ${SbxCli.posixPath(resolved)}",
+                    )
+                }
+                storePaths += store.toString()
+                storePaths += resolved
+                storePaths += mount.sandboxPath
+            }
+            storePaths.forEach(::separateFromConfig)
+            fun requireSeparate(path: String) {
+                separateFromConfig(path)
+                require(storePaths.none { SbxCli.mountsOverlap(it, path) }) {
+                    "$path overlaps the sandbox conversation storage. Choose a different mount."
+                }
+            }
             fun checkHost(path: String): Path {
                 requireSeparate(path)
                 val resolved = SbxCli.resolvedMountPath(Path.of(path))
                 if (resolved.toString() != path) requireSeparate(resolved.toString())
                 return resolved
             }
-            // Validate before Apply or Reset can remove the old VM. Check guest links as well
-            // as real host paths; both can cover the shared directory or one of its files.
-            if (shared != null) {
-                requireSeparate(root.toString())
-                if (spec.persistSandboxSessions) {
-                    checkHost(SbxCli.sandboxPersistDataHome(spec.name))
-                    requireSeparate(SbxCli.persistSandboxGuestPath())
-                }
-                if (spec.protectSandboxFiles) {
-                    SbxCli.sandboxProtectMounts(workspace, spec.kits, hostHome).forEach {
-                        checkHost(it.hostPath)
-                    }
+            // Validate the replacement before Apply or Reset can remove the old VM.
+            val layout = MountLayout()
+            layout.add(SbxExtraMount(workspace, workspace), checkHost(workspace))
+            if (spec.protectSandboxFiles) {
+                SbxCli.sandboxProtectMounts(workspace, spec.kits, hostHome).forEach {
+                    val host = checkHost(it.hostPath)
+                    layout.add(it, host)
+                    // A kit alias can move to another folder with the same contents.
+                    if (!host.startsWith(root))
+                        add("Kit folder mounted read-only: ${SbxCli.posixPath(host.toString())}")
                 }
             }
             SbxCli.resolveExtraMounts(spec.extraMounts, workspace, hostHome).forEach { mount ->
@@ -111,6 +149,7 @@ internal data class SbxExposure(
                     return@forEach
                 val host = checkHost(mount.hostPath)
                 if (mount.hostPath != mount.sandboxPath) requireSeparate(mount.sandboxPath)
+                if (Files.exists(host)) layout.add(mount, host)
                 if (host.startsWith(root)) return@forEach
                 val path = SbxCli.posixPath(host.toString())
                 add(
@@ -118,11 +157,15 @@ internal data class SbxExposure(
                     else "Host path mounted read-write: $path",
                 )
             }
+            layout.checkLinks(spec)
             if (shared != null)
                 add("Host OpenCode config shared read-only: ${SbxCli.posixPath(shared.toString())}")
             spec.kits.forEach { ref ->
                 // Kit YAML can grant network access and run setup in the VM. A local kit's
                 // content is part of the grant, so editing it asks again before it is applied.
+                SbxCli.localKitProblem(ref, workspace, hostHome)?.let { problem ->
+                    throw IllegalArgumentException("Kit $ref: $problem")
+                }
                 add("Kit: $ref", localKitDigest(ref, workspace, hostHome))
             }
             val hex = digest.digest().joinToString("") { "%02x".format(it) }
@@ -133,6 +176,53 @@ internal data class SbxExposure(
                 includesMcp = port != null,
                 sharesConfig = shared != null,
             )
+        }
+
+        /** One Docker bind per host. Several guest links may share the same bind and mode. */
+        private class MountLayout {
+            private val hosts = HashMap<Path, String>()
+            private val guests = TreeMap<String, Pair<String, Boolean>>()
+            private val links = HashSet<String>()
+
+            fun add(mount: SbxExtraMount, resolved: Path) {
+                val host = SbxCli.posixPath(mount.hostPath)
+                val previous = hosts.putIfAbsent(resolved, host)
+                require(previous == null || previous == host) {
+                    "Conflicting mounts at $previous and $host. Use one path for the same host folder."
+                }
+                val physical = SbxCli.posixPath(resolved.toString())
+                SbxWorkspaceBind.checkPath(physical)
+                val bind = SbxCli.normalizedGuestPath(physical)
+                val link = SbxCli.normalizedGuestPath(mount.atSource(physical).sandboxPath)
+                val source = host to mount.readOnly
+                for (key in listOf(bind, link)) {
+                    val existing = guests.putIfAbsent(key, source)
+                    require(existing == null || existing == source) {
+                        "Conflicting mounts at $key. Use one host path and access mode."
+                    }
+                }
+                if (bind != link) links.add(link)
+            }
+
+            fun checkLinks(spec: SbxLaunchSpec) {
+                if (links.isEmpty()) return
+                val selected = spec.workingDirectoryPath().normalize()
+                val directories =
+                    listOf(selected, SbxCli.resolvedMountPath(selected)).map {
+                        SbxCli.normalizedGuestPath(it.toString())
+                    }
+                for (link in links) {
+                    val prefix = "$link/"
+                    // The first sorted key at or after the prefix catches any descendant.
+                    require(
+                        link != "/" &&
+                            guests.ceilingKey(prefix)?.startsWith(prefix) != true &&
+                            directories.none { it == link || it.startsWith(prefix) },
+                    ) {
+                        "The mount at $link would hide another mount or the working directory. Choose a different sandbox path."
+                    }
+                }
+            }
         }
 
         internal fun localKitDigest(

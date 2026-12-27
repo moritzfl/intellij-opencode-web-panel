@@ -28,7 +28,6 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 
 internal class SbxCommandFailure(
     val stage: String,
@@ -175,9 +174,6 @@ internal class SbxOpenCodeServerBackend(
     private var browserAuth: OpenCodeBrowserAuth? = null
     private var serverVersion: String? = null
     private var location: OpenCodeServerProtocol.ServerLocation? = null
-    private var sharedConfigDirectory: String? = null
-    private var shadowedRoots: List<Path> = emptyList()
-    private var serveDirectory: String? = null
     private val warnings = OpenCodeBackendWarnings()
     private var wireProtocol = OpenCodeWireProtocol.UNKNOWN
     private var serverGeneration = 0L
@@ -206,7 +202,7 @@ internal class SbxOpenCodeServerBackend(
     private val mcpNetwork =
         SbxMcpNetworkAccess(
             commandRunner,
-            { id -> recordStore().recordFor(canonicalDirectory)?.sandboxId == id },
+            { recordStore().recordFor(canonicalDirectory) },
         ) { message ->
             serverLogBuffer.append(message)
             thisLogger().warn(message)
@@ -287,12 +283,7 @@ internal class SbxOpenCodeServerBackend(
         return SbxSandboxConflict(
             entry.name,
             entry.id,
-            canAdopt =
-                available &&
-                    entry.agent == SbxCli.AGENT &&
-                    entry.workspaces.any {
-                        OpenCodeServerProtocol.isSameFilesystemPath(it, canonicalDirectory)
-                    },
+            canAdopt = available && entry.canRunOpenCode(canonicalDirectory),
             canReplace = available,
             previousRecord = record,
         )
@@ -327,6 +318,15 @@ internal class SbxOpenCodeServerBackend(
                 val spec = sandboxSpecForChange(project)
                 val record = conflict.previousRecord
                 checkOwnership(record)
+                // Checking local kits can take longer than the lifetime of the confirmed VM.
+                val access =
+                    if (resolution == SbxConflictResolution.DELETE_AND_REPLACE) {
+                        val previous = record?.let {
+                            checkSandboxInputs { SbxSessionStore.installed(it) }
+                        }
+                        approvedExposure(startId, spec, project, previous)
+                            ?: return@enqueueStart false
+                    } else null
                 val executable = sbxExecutable()
                 val listed =
                     parseSandboxList(
@@ -340,7 +340,7 @@ internal class SbxOpenCodeServerBackend(
                 val entry =
                     SbxCli.conflictingSandbox(
                         listed,
-                        SbxCli.sandboxName(canonicalDirectory),
+                        spec.name,
                         canonicalDirectory,
                         ::ownedByAnotherDirectory,
                     )
@@ -352,7 +352,7 @@ internal class SbxOpenCodeServerBackend(
                     fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
                     return@enqueueStart false
                 }
-                if (!isCurrentStart(startId)) return@enqueueStart false
+                if (!stillApproved(startId, project, access)) return@enqueueStart false
                 sandboxSpecForChange(project, spec)
                 when (resolution) {
                     SbxConflictResolution.ADOPT ->
@@ -367,9 +367,8 @@ internal class SbxOpenCodeServerBackend(
                             ),
                         )
                     SbxConflictResolution.DELETE_AND_REPLACE -> {
-                        if (!gateSandboxProvisioning(startId, spec, project))
+                        if (!verifyReplacement(startId, project, spec, record, entry))
                             return@enqueueStart false
-                        checkOwnership(record)
                         if (recordStore().directoryForSandboxId(entry.id) != null)
                             ownershipChanged()
                         requiredCommand(
@@ -442,7 +441,10 @@ internal class SbxOpenCodeServerBackend(
                 buildString {
                     append("This sandbox differs from opencode-sbx.yaml:\n")
                     append(reasons.joinToString("\n") { "• $it" })
-                    if (SbxCli.SHARED_CONFIG_REQUIRED in reasons) {
+                    if (
+                        SbxCli.SHARED_CONFIG_REQUIRED in reasons ||
+                            SbxCli.SESSION_STORE_REQUIRED in reasons
+                    ) {
                         append(
                             "\nCheck the mounts in This Project and sbx ls --json before recreating.",
                         )
@@ -486,13 +488,14 @@ internal class SbxOpenCodeServerBackend(
     fun diagnostics(): SbxDiagnosticsSnapshot {
         val conflict = synchronized(lock) { unverifiedSandboxName }
         val record = recordStore().recordFor(canonicalDirectory)
+        val spec = SbxLaunchSpec.load(canonicalDirectory)
         return SbxDiagnosticsSnapshot.from(
-            specName = conflict ?: SbxCli.sandboxName(canonicalDirectory),
+            specName = conflict ?: spec?.name ?: SbxCli.sandboxName(canonicalDirectory),
             record = record,
             foreign = conflict != null,
             serverUrl = getServerUrl(),
             version = getServerVersion(),
-            persistEnabled = SbxLaunchSpec.load(canonicalDirectory)?.persistSandboxSessions ?: true,
+            persistEnabled = spec?.persistSandboxSessions ?: true,
         )
     }
 
@@ -591,6 +594,7 @@ internal class SbxOpenCodeServerBackend(
     private fun serveConnection(): OpenCodeServerConnection? {
         val id = serveSandboxId ?: return null
         if (id != recordStore().recordFor(canonicalDirectory)?.sandboxId) return null
+        val paths = browserAuth?.takeIf { it.sandboxId == id }?.sandboxPaths ?: return null
         return OpenCodeServerConnection(
             serverUrl ?: return null,
             serverPassword ?: return null,
@@ -601,9 +605,10 @@ internal class SbxOpenCodeServerBackend(
             location?.directory,
             location?.projectID,
             location?.projectRoot,
-            sandboxSharedConfig = sharedConfigDirectory,
-            sandboxShadowedRoots = shadowedRoots,
-            ownedHostDirectory = serveDirectory,
+            sandboxSharedConfig = paths.sharedConfig?.toString(),
+            sandboxShadowedRoots = paths.shadowedRoots,
+            ownedHostDirectory = paths.hostDirectory,
+            sandboxMounts = paths.mounts,
         )
     }
 
@@ -638,7 +643,9 @@ internal class SbxOpenCodeServerBackend(
         val desired =
             SbxCli.createSnapshot(memory, cpus, protectSandboxFiles, extraCreateArgs) +
                 "\n" +
-                SbxCli.agentFor(spec.openCodeVersion, spec.openCodeImage)
+                SbxCli.agentFor(spec.openCodeVersion, spec.openCodeImage) +
+                "\n" +
+                spec.name
         val reasons =
             SbxCli.staleCreateReasons(
                 record,
@@ -650,6 +657,7 @@ internal class SbxOpenCodeServerBackend(
                 persistSandboxSessions,
             ) +
                 listOfNotNull(
+                    "sandbox name".takeIf { !record.adopted && record.name != spec.name },
                     SbxCli.staleOpenCodeImageReason(
                         record,
                         spec.openCodeVersion,
@@ -1090,16 +1098,16 @@ internal class SbxOpenCodeServerBackend(
                     null -> return fail(startId, SbxFailureKind.POLICY_CHECK_FAILED)
                 }
             }
-            var name = SbxCli.sandboxName(canonicalDirectory)
+            val spec = sandboxSpecForChange(project, change?.target?.spec)
             var record = recordStore().recordFor(canonicalDirectory)
             if (change != null && record != change.recordAfterChange) ownershipChanged()
             val listed = parseSandboxList(ls)
-            val owned = record?.let { SbxCli.findOwnedSandbox(listed, it) }
+            val owned = record?.let { verifiedOwnedSandbox(listed, it) }
             if (change?.action == SbxSandboxAction.UPGRADE && owned == null) {
                 fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
                 return
             }
-            if (owned != null) name = owned.name
+            val name = owned?.name ?: spec.name
             val conflicting =
                 SbxCli.conflictingSandbox(
                     listed,
@@ -1115,7 +1123,6 @@ internal class SbxOpenCodeServerBackend(
                 if (startId != startSequence) return
                 unverifiedSandboxName = null
             }
-            val spec = sandboxSpecForChange(project, change?.target?.spec)
             val shareHostConfig = spec.shareHostOpencodeConfig
             val sharedConfigMount =
                 if (shareHostConfig) SbxOpencodeConfigOverlay.hostConfigShareMount(hostConfigDir)
@@ -1126,7 +1133,7 @@ internal class SbxOpenCodeServerBackend(
                     startId,
                 )
             }
-            val extraMounts =
+            val requestedMounts =
                 existingExtraMounts(
                     SbxOpencodeConfigOverlay.withHostConfigShare(
                         checkSandboxInputs {
@@ -1137,21 +1144,41 @@ internal class SbxOpenCodeServerBackend(
                 )
             val protectMounts =
                 if (spec.protectSandboxFiles) {
-                    SbxCli.sandboxProtectMounts(canonicalDirectory, spec.kits)
+                    checkSandboxInputs {
+                        SbxCli.sandboxProtectMounts(canonicalDirectory, spec.kits)
+                    }
                 } else {
                     emptyList()
                 }
-            val persistMounts =
-                if (spec.persistSandboxSessions) {
-                    listOf(SbxCli.persistSandboxMount(name))
-                } else {
-                    emptyList()
+            val requestedStore = SbxSessionStore.requested(spec)
+            val installed = record?.let { current ->
+                checkSandboxInputs {
+                    SbxSessionStore.installed(current, owned?.workspaces.orEmpty())
                 }
-            val extraCreateArgs =
+            }
+            if (owned == null && installed != null && installed != requestedStore) {
+                synchronized(lock) {
+                    pendingRecreateReasons =
+                        listOf(
+                            "The previous VM is missing. Reset Sandbox will start without its conversation folder: ${installed.hostPath}",
+                        )
+                }
+                fail(startId, SbxFailureKind.RECREATE_REQUIRED)
+                return
+            }
+            if (installed != null) {
+                checkSandboxInputs { SbxSessionStore.checkDirectory(installed, mustExist = true) }
+            }
+            fun createBinds() =
                 SbxCli.extraMountCreateArgs(
-                    protectMounts + persistMounts + extraMounts,
+                    protectMounts + listOfNotNull(requestedStore) + requestedMounts,
                     canonicalDirectory,
+                    setOfNotNull(
+                        sharedConfigMount?.hostPath?.let(SbxCli::posixPath),
+                        requestedStore?.hostPath,
+                    ),
                 )
+            val extraCreateArgs = checkSandboxInputs { createBinds() }
             val kitRefs = SbxCli.parseKitRefs(spec.kits.joinToString("\n"))
             val kitsText = SbxCli.normalizeLineList(spec.kits.joinToString("\n"))
             val memory = spec.memory
@@ -1161,12 +1188,7 @@ internal class SbxOpenCodeServerBackend(
             val desiredKits = SbxCli.parseLineList(kitsText)
             if (owned != null) {
                 // Plugin-owned stores count as known even when their option is off now.
-                val pluginMounts =
-                    protectMounts +
-                        SbxExtraMount(
-                            SbxCli.sandboxPersistDataHome(name),
-                            SbxCli.persistSandboxGuestPath(),
-                        )
+                val pluginMounts = protectMounts + listOfNotNull(installed)
                 val reasons =
                     SbxCli.recreateReasons(
                         record,
@@ -1174,7 +1196,7 @@ internal class SbxOpenCodeServerBackend(
                         canonicalDirectory,
                         kitsText,
                         shareHostConfig,
-                        extraMounts,
+                        requestedMounts,
                         pluginMounts,
                         sharedConfigMount?.hostPath,
                         SbxCli.legacyGuestOpenCodeDataHome(name),
@@ -1187,8 +1209,17 @@ internal class SbxOpenCodeServerBackend(
                 }
                 record =
                     try {
-                        appendUniqueKits(sbx, name, record, desiredKits) {
-                            if (!gateSandboxProvisioning(startId, spec, project)) return
+                        appendUniqueKits(sbx, record, desiredKits) { current ->
+                            val access =
+                                approvedExposure(startId, spec, project, installed) ?: return
+                            val before =
+                                currentSandbox(sbx, current, "Verify sandbox before adding kit")
+                            checkSandboxInputs {
+                                SbxSessionStore.verify(current, before.workspaces, installed)
+                            }
+                            if (!stillApproved(startId, project, access)) return
+                            // The inventory read may have outlived local kit or mount edits.
+                            approvedExposure(startId, spec, project, installed) ?: return
                         }
                     } catch (e: SbxKitNeedsRecreate) {
                         synchronized(lock) { pendingRecreateReasons = listOfNotNull(e.message) }
@@ -1199,8 +1230,21 @@ internal class SbxOpenCodeServerBackend(
             val createAgent = SbxCli.agentFor(spec.openCodeVersion, spec.openCodeImage)
             var createdNow = false
             if (record == null || owned == null) {
-                if (!gateSandboxProvisioning(startId, spec, project)) return
+                approvedExposure(startId, spec, project, installed) ?: return
                 checkOwnership(record)
+                requestedStore?.let { mount ->
+                    checkSandboxInputs {
+                        val previous =
+                            installed
+                                ?: change?.target?.record?.let { SbxSessionStore.installed(it) }
+                        SbxSessionStore.prepare(mount, existing = mount == previous)
+                    }
+                }
+                checkSandboxInputs {
+                    require(createBinds() == extraCreateArgs) {
+                        "A sandbox mount changed during setup. Review the host paths and retry."
+                    }
+                }
                 noteStartupStage("Creating sandbox…")
                 indicator?.text = "Creating sandbox…"
                 requiredCommand(
@@ -1233,14 +1277,8 @@ internal class SbxOpenCodeServerBackend(
                     )
                 val createdEntry = afterCreate.singleOrNull {
                     it.name == name &&
-                        it.agent == SbxCli.AGENT &&
-                        !ownedByAnotherDirectory(it) &&
-                        it.workspaces.any { workspace ->
-                            OpenCodeServerProtocol.isSameFilesystemPath(
-                                workspace,
-                                canonicalDirectory,
-                            )
-                        }
+                        it.canRunOpenCode(canonicalDirectory) &&
+                        !ownedByAnotherDirectory(it)
                 }
                 if (createdEntry == null) {
                     // A name alone is not evidence that the VM is ours. Retry can discover
@@ -1284,49 +1322,83 @@ internal class SbxOpenCodeServerBackend(
             }
             if (!isCurrentStart(startId)) return
             val sharedRoot = sharedConfigMount?.let { Path.of(it.hostPath) }
-            fun verifyShare(workspaces: List<String>): Boolean {
-                if (sharedRoot == null) return true
-                if (
-                    sharedConfigMount !in extraMounts ||
-                        !Files.isDirectory(sharedRoot) ||
-                        !SbxCli.hasReadOnlyWorkspace(workspaces, sharedRoot.toString())
-                ) {
-                    synchronized(lock) {
-                        pendingRecreateReasons = listOf(SbxCli.SHARED_CONFIG_REQUIRED)
+            val store = if (createdNow) requestedStore else installed
+            // Adopted VMs have their own provisioning. Never create a dangling guest link
+            // or translate it to a host directory that the VM does not actually mount.
+            val extraMounts =
+                if (!record.adopted) requestedMounts
+                else
+                    requestedMounts.filter {
+                        val attached =
+                            it == sharedConfigMount ||
+                                SbxCli.hasExactWorkspace(
+                                    listedWorkspaces,
+                                    SbxWorkspaceBind.forPath(
+                                            it.hostPath,
+                                            it.readOnly,
+                                            keepGuestPath = false,
+                                        )
+                                        .source,
+                                    it.readOnly,
+                                )
+                        if (!attached)
+                            serverLogBuffer.append(
+                                "Skipping ${it.hostPath}: the adopted sandbox has no matching mount.",
+                                startId,
+                            )
+                        attached
                     }
+            val paths = checkSandboxInputs {
+                SbxMountedPaths(spec, record, extraMounts, sharedRoot, store)
+            }
+            val linkStore = paths.linkStore
+            fun verifyMounts(workspaces: List<String>): Boolean {
+                val problems = checkSandboxInputs { paths.problems(record, workspaces) }
+                if (SbxCli.SESSION_STORE_REQUIRED in problems) clearStoreVerification(record)
+                if (problems.isNotEmpty()) {
+                    synchronized(lock) { pendingRecreateReasons = problems }
                     fail(startId, SbxFailureKind.RECREATE_REQUIRED)
                     return false
                 }
-                if (!gateSandboxProvisioning(startId, spec, project)) return false
-                checkOwnership(record)
                 return true
             }
+            // Read the inventory after expensive preparation, immediately before each named
+            // command. Even a VM without shared mounts receives the serve password.
+            fun verifyGuest(stage: String, access: SbxExposure? = null): Boolean {
+                if (!isCurrentStart(startId)) return false
+                val current = currentSandbox(sbx, record, stage)
+                if (!verifyMounts(current.workspaces)) return false
+                sandboxSpecForChange(project, spec, paths.hostDirectory)
+                checkOwnership(record)
+                return stillApproved(startId, project, access)
+            }
             // Includes adopted VMs, and the actual inventory after a successful create.
-            if (!verifyShare(listedWorkspaces)) return
+            if (!verifyMounts(listedWorkspaces)) return
+            val sharedMounts = extraMounts.isNotEmpty() || store != null
+            if (sharedMounts) approvedExposure(startId, spec, project, store) ?: return
             if (spec.enableIntellijMcp && !waitForIntellijMcpServerIfNeeded(startId)) {
                 failStartIfCurrent(startId)
                 return
             }
             sandboxSpecForChange(project, spec)
             checkOwnership(record)
-            for (mount in extraMounts + persistMounts) {
+            for (mount in paths.mountedExtras + listOfNotNull(linkStore)) {
                 if (!SbxCli.needsSandboxLink(mount)) continue
-                val replace = persistMounts.any {
-                    OpenCodeServerProtocol.isSameFilesystemPath(it.hostPath, mount.hostPath)
-                }
-                if (replace && !SbxCli.persistMountIsAttached(listedWorkspaces, mount)) continue
                 if (!isCurrentStart(startId)) return
-                sandboxSpecForChange(project, spec)
-                checkOwnership(record)
+                // An earlier guest setup step can outlive the VM. Never replace a directory
+                // based on create arguments or an inventory read before those steps.
+                val access = approvedExposure(startId, spec, project, store) ?: return
+                if (!verifyGuest("Verify sandbox before linking mounts", access)) return
                 requiredCommand(
                     "Link extra mount",
                     SbxCli.buildLinkExtraMountCommand(
                         sbx,
                         name,
                         mount,
-                        replaceExistingDirectory = replace,
+                        replaceExistingDirectory = mount === linkStore,
                     ),
                     30_000L,
+                    onFailure = { if (mount === linkStore) clearStoreVerification(record) },
                 )
             }
             val mcpStatus =
@@ -1360,28 +1432,21 @@ internal class SbxOpenCodeServerBackend(
                         fromSbx = false,
                     )
             }
-            fun approvedMcp(): Boolean {
-                if (!gateSandboxProvisioning(startId, spec, project) { checkNotNull(mcpStatus) })
-                    return false
+            fun approvedMcp(): SbxExposure? {
+                val access =
+                    approvedExposure(startId, spec, project, store) { checkNotNull(mcpStatus) }
+                        ?: return null
                 checkOwnership(record)
                 verifyListener(mcpEndpoint)
                 ProgressManager.checkCanceled()
-                return isCurrentStart(startId)
+                return access.takeIf { isCurrentStart(startId) }
             }
             if (mcpEndpoint != null) {
                 // sbx policy addresses a local VM by name. Check its ID again after waiting for
                 // the IDE and before granting access, including for previously adopted VMs.
-                if (!isCurrentStart(startId)) return
-                val inventory =
-                    parseSandboxList(
-                        requiredCommand(
-                            "Verify sandbox for IntelliJ MCP",
-                            SbxCli.buildLsCommand(sbx),
-                            15_000L,
-                        ),
-                    )
-                if (SbxCli.findOwnedSandbox(inventory, record)?.name != name) ownershipChanged()
-                if (!approvedMcp()) return
+                val access = approvedMcp() ?: return
+                if (!verifyGuest("Verify sandbox for IntelliJ MCP", access)) return
+                verifyListener(mcpEndpoint)
                 mcpNetwork.allow(sbx, name, record.sandboxId, mcpEndpoint.port) { command ->
                     // Finish the bounded write so Stop can recover the ID even during cancellation.
                     ProgressManager.getInstance().computeInNonCancelableSection<
@@ -1391,48 +1456,15 @@ internal class SbxOpenCodeServerBackend(
                         runStartupCommand("Allow IntelliJ MCP connection", command, 15_000L)
                     }
                 }
-                if (!approvedMcp()) return
-            }
-            val hidden =
-                OpenCodeHostPaths.shadowedRoots(
-                    SbxCli.guestToHostPathMappings(canonicalDirectory, extraMounts),
-                )
-            val hostDirectory = checkSandboxInputs {
-                requireNotNull(
-                        OpenCodeHostPaths.workingDirectory(
-                            Path.of(canonicalDirectory),
-                            spec,
-                            hidden,
-                        ),
-                    ) {
-                        "The working directory must be inside the workspace and visible in the sandbox."
-                    }
-                    .toString()
+                approvedMcp() ?: return
             }
             val password = OpenCodePasswordStore.getInstance().ensurePasswordBlocking()
             if (!isCurrentStart(startId)) return
             // A serve from an earlier IDE session, superseded start, or host-side timeout can
             // outlive its `sbx exec` client. It would hold 4096 or answer health with stale env.
-            sandboxSpecForChange(project, spec)
-            checkOwnership(record)
+            if (!verifyGuest("Verify sandbox before guest cleanup")) return
             killLeftoverGuestServe(sbx, name)
             if (!isCurrentStart(startId)) return
-            if (sharedRoot != null || mcpEndpoint != null) {
-                // Password retrieval and guest cleanup can take time. Check the VM before
-                // passing it any shared settings or the approved IDE endpoint.
-                val inventory =
-                    parseSandboxList(
-                        requiredCommand(
-                            "Verify sandbox before launch",
-                            SbxCli.buildLsCommand(sbx),
-                            15_000L,
-                        ),
-                    )
-                val current =
-                    SbxCli.findOwnedSandbox(inventory, record)?.takeIf { it.name == name }
-                        ?: ownershipChanged()
-                if (!verifyShare(current.workspaces)) return
-            }
             val listener =
                 mcpEndpoint ?: if (sharedRoot != null) intellijMcpStatus().endpoint else null
             val extraEnv =
@@ -1441,6 +1473,7 @@ internal class SbxOpenCodeServerBackend(
                     mcpEndpoint,
                     listener?.port,
                     spec.openCodeVersion,
+                    mountedSource = paths.sharedConfigSource,
                 ) { message ->
                     serverLogBuffer.append(message, startId)
                     startupProgress.output(startId, message)
@@ -1450,7 +1483,7 @@ internal class SbxOpenCodeServerBackend(
                         SbxCli.buildExecServeCommand(
                             sbx,
                             name,
-                            hostDirectory,
+                            paths.hostDirectory,
                             extraEnvKeys = extraEnv.keys.toList(),
                         ),
                     )
@@ -1459,14 +1492,16 @@ internal class SbxOpenCodeServerBackend(
             OpenCodeProcessLaunch.setServePassword(processBuilder.environment(), password)
             extraEnv.forEach { (key, value) -> processBuilder.environment()[key] = value }
             processBuilder.directory(java.io.File(canonicalDirectory))
-            if (mcpEndpoint != null) {
-                if (!approvedMcp()) return
-            } else {
-                sandboxSpecForChange(project, spec)
-                checkOwnership(record)
-                // An alias in the shared config must not forward a newly opened IDE port.
-                if (SbxCli.CONFIG_OVERLAY_ENV in extraEnv) verifyListener(listener)
-            }
+            val launchAccess =
+                when {
+                    mcpEndpoint != null -> approvedMcp() ?: return
+                    sharedMounts -> approvedExposure(startId, spec, project, store) ?: return
+                    else -> null
+                }
+            if (!verifyGuest("Verify sandbox before launch", launchAccess)) return
+            // An alias in the shared config must not forward a newly opened IDE port.
+            if (mcpEndpoint != null || SbxCli.CONFIG_OVERLAY_ENV in extraEnv)
+                verifyListener(listener)
             if (!isCurrentStart(startId)) return
             val process = startProcess(processBuilder)
             if (!setStartedProcess(startId, process, password, record.sandboxId)) {
@@ -1511,7 +1546,7 @@ internal class SbxOpenCodeServerBackend(
             var healthyUrl: String? = null
             var extraPublishes = 0
             var publishFailures = 0
-            val publishing = SbxServePorts(commandRunner, sbx, name, record.sandboxId)
+            val publishing = SbxServePorts(commandRunner, sbx, record)
             while (isCurrentStart(startId) && System.currentTimeMillis() < deadline) {
                 checkSbxServeAlive(process) {
                     outputReader.join(1_000L)
@@ -1614,7 +1649,10 @@ internal class SbxOpenCodeServerBackend(
             if (!isCurrentStart(startId)) return
             indicator?.checkCanceled()
             // Loading a Location can take seconds. Never hand a now-unmapped port to the browser.
-            val verifiedPorts = publishing.read().orEmpty()
+            val verifiedPorts =
+                publishing
+                    .read { vm -> checkSandboxInputs { paths.verify(record, vm.workspaces) } }
+                    .orEmpty()
             val healthyPort =
                 verifiedPorts.singleOrNull {
                     OpenCodeServerProtocol.publishedSandboxUrl(it.hostPort) == healthyUrl
@@ -1625,7 +1663,7 @@ internal class SbxOpenCodeServerBackend(
                         "The sandbox port changed during startup. Check the sandbox ports and try again.",
                         fromSbx = false,
                     )
-            sandboxSpecForChange(project, spec)
+            sandboxSpecForChange(project, spec, paths.hostDirectory)
             indicator?.checkCanceled()
             checkSbxServeAlive(process) { serveOutput.toString() }
             // Each version is a different Docker kit; switching an existing VM needs a new one.
@@ -1643,19 +1681,26 @@ internal class SbxOpenCodeServerBackend(
                 else
                     getBrowserAuth()?.url
                         ?: record.hostPort?.let(OpenCodeServerProtocol::publishedSandboxUrl)
-            val updated = record.copy(hostPort = desiredHostPort)
+            val updated =
+                record.copy(
+                    hostPort = desiredHostPort,
+                    sessionStoreLinked = linkStore != null,
+                )
             synchronized(lock) {
                 if (startId != startSequence) return
                 checkOwnership(record)
                 if (updated != record) updateOwnership(record, updated)
                 serverUrl = healthyUrl
-                sharedConfigDirectory = sharedRoot?.toString()
-                shadowedRoots = hidden
-                serveDirectory = hostDirectory
                 serverVersion = resolved.version
                 wireProtocol = resolved.wireProtocol
                 location = resolved.location
-                browserAuth = OpenCodeBrowserAuth(healthyUrl, password, record.sandboxId)
+                browserAuth =
+                    OpenCodeBrowserAuth(
+                        healthyUrl,
+                        password,
+                        record.sandboxId,
+                        paths,
+                    )
                 finishStart(startId, success = true)
             }
             publishing
@@ -1734,43 +1779,42 @@ internal class SbxOpenCodeServerBackend(
             )
         }
 
-    private fun unacknowledgedExposure(
+    private fun sandboxExposure(
         spec: SbxLaunchSpec,
+        activeStore: SbxExtraMount? = null,
         mcpStatus: () -> IntellijMcpServerStartupStatus = intellijMcpStatus,
-    ): SbxExposure? {
-        val exposure = checkSandboxInputs {
-            SbxExposure.of(
-                spec,
-                canonicalDirectory,
-                hostConfigDir = hostConfigDir,
-                mcpStatus = mcpStatus,
-            )
-        }
-        return exposure.takeUnless {
-            recordStore().isExposureAcknowledged(canonicalDirectory, it.fingerprint)
-        }
+    ): SbxExposure = checkSandboxInputs {
+        SbxExposure.of(
+            spec,
+            canonicalDirectory,
+            hostConfigDir = hostConfigDir,
+            activeStore = activeStore,
+            mcpStatus = mcpStatus,
+        )
     }
 
     /** Recheck trust and kit contents on the worker, including between slow kit installations. */
-    private fun gateSandboxProvisioning(
+    private fun approvedExposure(
         startId: Long,
         spec: SbxLaunchSpec,
         project: Project?,
+        activeStore: SbxExtraMount? = null,
         mcpStatus: () -> IntellijMcpServerStartupStatus = intellijMcpStatus,
-    ): Boolean {
-        if (!isCurrentStart(startId)) return false
-        if (!trustCheck(project, canonicalDirectory)) {
-            fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
-            return false
-        }
-        val exposure = unacknowledgedExposure(spec, mcpStatus)
+    ): SbxExposure? {
+        if (!stillApproved(startId, project, null)) return null
+        val exposure = sandboxExposure(spec, activeStore, mcpStatus)
         sandboxSpecForChange(project, spec)
+        return exposure.takeIf { stillApproved(startId, project, it) }
+    }
+
+    /** A slow VM inventory read can outlive project trust or the reviewed access grant. */
+    private fun stillApproved(startId: Long, project: Project?, exposure: SbxExposure?): Boolean {
         if (!isCurrentStart(startId)) return false
         if (!trustCheck(project, canonicalDirectory)) {
             fail(startId, SbxFailureKind.UNTRUSTED_PROJECT)
             return false
         }
-        if (exposure != null) {
+        if (exposure != null && !isAcknowledged(exposure)) {
             synchronized(lock) {
                 if (startId != startSequence) return false
                 pendingExposure = exposure
@@ -1778,27 +1822,29 @@ internal class SbxOpenCodeServerBackend(
             fail(startId, SbxFailureKind.EXPOSURE_UNCONFIRMED)
             return false
         }
-        return true
+        return isCurrentStart(startId)
     }
+
+    private fun isAcknowledged(exposure: SbxExposure) =
+        recordStore().isExposureAcknowledged(canonicalDirectory, exposure.fingerprint)
 
     private inline fun appendUniqueKits(
         sbx: String,
-        name: String,
         record: SbxSandboxRecord,
         desiredKits: List<String>,
-        beforeAdd: () -> Unit,
+        beforeAdd: (SbxSandboxRecord) -> Unit,
     ): SbxSandboxRecord {
         if (!appendsKits(record, desiredKits)) return record
         val previousKits = SbxCli.parseLineList(record.kits)
         var current = record
         for (index in previousKits.size until desiredKits.size) {
-            beforeAdd()
+            beforeAdd(current)
             checkOwnership(current)
             val ref = SbxCli.parseKitRefs(desiredKits[index]).single()
             val added =
                 runStartupCommand(
                     "Add sandbox kit",
-                    SbxCli.buildAddKitCommand(sbx, name, ref),
+                    SbxCli.buildAddKitCommand(sbx, current.name, ref),
                     FIRST_START_TIMEOUT_MILLIS,
                     Path.of(canonicalDirectory),
                 )
@@ -1811,21 +1857,7 @@ internal class SbxOpenCodeServerBackend(
             val updated = current.copy(kits = desiredKits.take(index + 1).joinToString("\n"))
             updateOwnership(current, updated)
             current = updated
-            val refreshed =
-                parseSandboxList(
-                    requiredCommand(
-                        "Verify sandbox after kit addition",
-                        SbxCli.buildLsCommand(sbx),
-                        30_000L,
-                    ),
-                )
-            if (SbxCli.findOwnedSandbox(refreshed, current) == null) {
-                throw SbxCommandFailure(
-                    "Add sandbox kit",
-                    -1,
-                    "Sandbox identity changed; refusing to adopt it automatically.",
-                )
-            }
+            currentSandbox(sbx, current, "Verify sandbox after kit addition")
         }
         return current
     }
@@ -1853,19 +1885,36 @@ internal class SbxOpenCodeServerBackend(
                 requiredCommand("List sandbox for live apply", SbxCli.buildLsCommand(sbx), 30_000L),
             )
         checkOwnership(record)
-        val owned = SbxCli.findOwnedSandbox(listed, record) ?: ownershipChanged()
+        val owned = verifiedOwnedSandbox(listed, record) ?: ownershipChanged()
         if (!stillCurrent()) return null
         val desiredKits =
             SbxCli.parseLineList(SbxCli.normalizeLineList(spec.kits.joinToString("\n")))
         record =
             try {
-                appendUniqueKits(sbx, owned.name, record, desiredKits) {
+                appendUniqueKits(sbx, record, desiredKits) { current ->
                     if (!stillCurrent()) return null
                     if (!trustCheck(project, canonicalDirectory))
                         return "Trust this project before installing sandbox kits."
-                    if (unacknowledgedExposure(spec) != null)
+                    val installed = checkSandboxInputs {
+                        SbxSessionStore.installed(current, owned.workspaces)
+                    }
+                    val access = sandboxExposure(spec, installed)
+                    if (!isAcknowledged(access))
                         return "Sandbox access changed. Review Mounts and Kits in This Project, then restart OpenCode."
+                    val before = currentSandbox(sbx, current, "Verify sandbox before adding kit")
+                    checkSandboxInputs {
+                        SbxSessionStore.verify(current, before.workspaces, installed)
+                    }
+                    if (!stillCurrent()) return null
+                    if (!trustCheck(project, canonicalDirectory))
+                        return "Trust this project before installing sandbox kits."
+                    val latest = sandboxExposure(spec, installed)
                     checkTarget(project, target)
+                    if (!stillCurrent()) return null
+                    if (!trustCheck(project, canonicalDirectory))
+                        return "Trust this project before installing sandbox kits."
+                    if (latest != access || !isAcknowledged(latest))
+                        return "Sandbox access changed. Review Mounts and Kits in This Project, then restart OpenCode."
                 }
             } catch (e: SbxKitNeedsRecreate) {
                 return "The ${e.message}. The sandbox keeps running without it; " +
@@ -1886,6 +1935,8 @@ internal class SbxOpenCodeServerBackend(
     ): String? {
         val record = target.record
         val active = getConnection()
+        val paths =
+            if (active == null) null else getBrowserAuth()?.sandboxPaths ?: ownershipChanged()
         val desired = target.spec.hostPort
         val updated = record.copy(hostPort = desired)
         // Caller holds lock. Stop supersedes Apply; a crashed process needs a recovery hint.
@@ -1916,7 +1967,7 @@ internal class SbxOpenCodeServerBackend(
             }
             return null
         }
-        val publishing = SbxServePorts(commandRunner, sbx, owned.name, record.sandboxId)
+        val publishing = SbxServePorts(commandRunner, sbx, record)
         val ports =
             publishing.read()
                 ?: return "The sandbox stopped. The saved port will apply at the next start."
@@ -1940,7 +1991,12 @@ internal class SbxOpenCodeServerBackend(
                 if (!current()) return null
                 if (healthy == null)
                     return "OpenCode did not answer on port $desired. The panel kept ${active.url}. Choose another port in This Project."
-                val verified = publishing.read().orEmpty()
+                val verified =
+                    publishing
+                        .read { vm ->
+                            checkSandboxInputs { checkNotNull(paths).verify(record, vm.workspaces) }
+                        }
+                        .orEmpty()
                 if (!current()) return null
                 if (verified.none { it.hostPort == desired })
                     return "Port $desired is no longer published. Check the sandbox ports."
@@ -1952,7 +2008,13 @@ internal class SbxOpenCodeServerBackend(
                 if (active == null) return null
                 val url = OpenCodeServerProtocol.publishedSandboxUrl(desired)
                 serverUrl = url
-                browserAuth = OpenCodeBrowserAuth(url, active.password, record.sandboxId)
+                browserAuth =
+                    OpenCodeBrowserAuth(
+                        url,
+                        active.password,
+                        record.sandboxId,
+                        paths,
+                    )
                 publishLifecycleState(OpenCodeServerLifecycleState.RUNNING)
             }
             return null
@@ -2131,6 +2193,7 @@ internal class SbxOpenCodeServerBackend(
     private fun sandboxSpecForChange(
         project: Project?,
         expected: SbxLaunchSpec? = null,
+        workingDirectory: String? = null,
     ): SbxLaunchSpec {
         // Only automatic health recovery has no originating project.
         val directory = if (project == null) canonicalDirectory else projectDirectory(project)
@@ -2146,6 +2209,9 @@ internal class SbxOpenCodeServerBackend(
                 spec?.useSandbox != true ->
                     "Docker Sandbox is no longer selected for this directory."
                 expected != null && spec != expected -> "The project sandbox settings changed."
+                workingDirectory != null &&
+                    (inspection as? SbxLaunchSpecInspection.Valid)?.workingDirectory?.toString() !=
+                        workingDirectory -> "The sandbox working directory changed."
                 else -> return spec
             }
         throw SbxCommandFailure(
@@ -2168,9 +2234,54 @@ internal class SbxOpenCodeServerBackend(
         if (recordStore().recordFor(canonicalDirectory) != expected) ownershipChanged()
     }
 
+    /** An inconsistent row is never evidence that the old VM is gone and can be recreated. */
+    private fun verifiedOwnedSandbox(
+        inventory: List<SbxSandboxListEntry>,
+        record: SbxSandboxRecord,
+    ): SbxSandboxListEntry? {
+        val entry = SbxCli.findOwnedSandbox(inventory, record) ?: return null
+        if (
+            !record.canAddress(entry) || !SbxCli.sameMountHost(record.workspace, canonicalDirectory)
+        )
+            ownershipChanged()
+        return entry
+    }
+
+    private fun currentSandbox(
+        sbx: String,
+        record: SbxSandboxRecord,
+        stage: String,
+    ): SbxSandboxListEntry {
+        val inventory =
+            parseSandboxList(requiredCommand(stage, SbxCli.buildLsCommand(sbx), 15_000L))
+        checkOwnership(record)
+        return verifiedOwnedSandbox(inventory, record) ?: ownershipChanged()
+    }
+
     private fun updateOwnership(expected: SbxSandboxRecord?, replacement: SbxSandboxRecord?) {
         if (!recordStore().replaceIfCurrent(canonicalDirectory, expected, replacement))
             ownershipChanged()
+    }
+
+    private fun clearStoreVerification(record: SbxSandboxRecord) {
+        if (record.sessionStoreLinked)
+            updateOwnership(record, record.copy(sessionStoreLinked = false))
+    }
+
+    /**
+     * Re-resolve the spec's host paths and kits after the CLI has identified the installed store.
+     */
+    private fun verifyReplacement(
+        startId: Long,
+        project: Project,
+        spec: SbxLaunchSpec,
+        record: SbxSandboxRecord?,
+        vm: SbxSandboxListEntry?,
+    ): Boolean {
+        val installed = checkSandboxInputs { SbxSessionStore.checkReplacement(spec, record, vm) }
+        approvedExposure(startId, spec, project, installed) ?: return false
+        checkOwnership(record)
+        return isCurrentStart(startId)
     }
 
     /** Check the replacement first. Keep the ownership record until removal succeeds. */
@@ -2183,6 +2294,8 @@ internal class SbxOpenCodeServerBackend(
         val record = target.record
         checkTarget(project, target)
         checkOwnership(record)
+        val previous = checkSandboxInputs { SbxSessionStore.installed(record) }
+        val access = approvedExposure(startId, spec, project, previous) ?: return false
         val executable = sbxExecutable()
         val listed =
             parseSandboxList(
@@ -2192,25 +2305,48 @@ internal class SbxOpenCodeServerBackend(
                     30_000L,
                 ),
             )
-        if (!gateSandboxProvisioning(startId, spec, project)) return false
+        sandboxSpecForChange(project, spec)
         checkTarget(project, target)
         checkOwnership(record)
-        if (!isCurrentStart(startId)) return false
-        val owned = SbxCli.findOwnedSandbox(listed, record)
+        if (!stillApproved(startId, project, access)) return false
+        val owned = verifiedOwnedSandbox(listed, record)
+        val conflict =
+            SbxCli.conflictingSandbox(
+                listed.filterNot(record::matches),
+                spec.name,
+                canonicalDirectory,
+                ::ownedByAnotherDirectory,
+            )
+        if (conflict != null && owned != null) {
+            throw SbxCommandFailure(
+                "Check replacement sandbox",
+                -1,
+                "Sandbox “${conflict.name}” already uses the new name or workspace. The current VM was kept.",
+                fromSbx = false,
+            )
+        }
+        if (
+            owned != null &&
+                record.sessionStoreLinked &&
+                (previous == null || !SbxCli.persistMountIsAttached(owned.workspaces, previous))
+        ) {
+            clearStoreVerification(record)
+            throw SbxCommandFailure(
+                "Verify sandbox conversation storage",
+                -1,
+                "Storage changed since the last start. Check your conversations before confirming Reset Sandbox again. The VM was kept.",
+                fromSbx = false,
+            )
+        }
+        if (!verifyReplacement(startId, project, spec, record, owned)) return false
+        checkTarget(project, target)
         if (owned != null) {
             requiredCommand(
                 "Remove sandbox",
                 SbxCli.buildRmForceCommand(executable, owned.name),
                 60_000L,
             )
-        } else if (
-            SbxCli.conflictingSandbox(
-                listed,
-                record.name,
-                canonicalDirectory,
-                ::ownedByAnotherDirectory,
-            ) != null
-        ) {
+        } else if (conflict != null || listed.any { it.name == record.name }) {
             fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
             return false
         }
@@ -2221,7 +2357,7 @@ internal class SbxOpenCodeServerBackend(
 
     private fun ownedByAnotherDirectory(entry: SbxSandboxListEntry): Boolean {
         val owner = recordStore().directoryForSandboxId(entry.id) ?: return false
-        return !OpenCodeServerProtocol.isSameFilesystemPath(owner, canonicalDirectory)
+        return !SbxCli.sameMountHost(owner, canonicalDirectory)
     }
 
     private fun dumpDiagnose(output: String) {
@@ -2292,18 +2428,19 @@ internal class SbxOpenCodeServerBackend(
         synchronized(lock) {
             if (checkScheduledFuture != null) return
             checkScheduledFuture =
-                scheduler.scheduleAtFixedRate(
-                    {
-                        try {
-                            checkServerHealth()
-                        } catch (e: Exception) {
-                            thisLogger().error("Error during sandbox periodic check: ${e.message}")
-                        }
-                    },
-                    OpenCodeServerProtocol.CHECK_INTERVAL_SECONDS,
-                    OpenCodeServerProtocol.CHECK_INTERVAL_SECONDS,
-                    TimeUnit.SECONDS,
-                )
+                OpenCodeHealthCheck(
+                        backendId,
+                        serverGeneration,
+                        ::getConnection,
+                        reconnect = { target ->
+                            synchronized(lock) {
+                                if (target.sameProcess(getConnection()))
+                                    globalEventStream.reconnectNow()
+                            }
+                        },
+                        health = { checkServerHealth(it) },
+                    )
+                    .schedule(scheduler)
         }
     }
 
@@ -2381,9 +2518,6 @@ internal class SbxOpenCodeServerBackend(
             serverPassword = null
             serverVersion = null
             location = null
-            sharedConfigDirectory = null
-            shadowedRoots = emptyList()
-            serveDirectory = null
             wireProtocol = OpenCodeWireProtocol.UNKNOWN
         }
         var ok = true
@@ -2409,7 +2543,7 @@ internal class SbxOpenCodeServerBackend(
                     30_000L,
                 )
             val owned =
-                SbxCli.findOwnedSandbox(parseSandboxList(listed), record)?.takeIf {
+                verifiedOwnedSandbox(parseSandboxList(listed), record)?.takeIf {
                     it.status == "running"
                 }
             if (owned == null) return true
@@ -2432,6 +2566,13 @@ internal class SbxOpenCodeServerBackend(
             if (stopVm) {
                 try {
                     checkOwnership(record)
+                    // pkill may have taken seconds. The replacement is not ours to stop.
+                    if (
+                        process != null &&
+                            currentSandbox(executable, record, "Verify sandbox before stop")
+                                .status != "running"
+                    )
+                        return ok
                     requiredCommand(
                         "Stop sandbox",
                         SbxCli.buildStopCommand(executable, owned.name),
@@ -2555,11 +2696,15 @@ internal class SbxOpenCodeServerBackend(
             )
         checkTarget(project, target)
         checkOwnership(target.record)
-        if (!isCurrentStart(startId)) return false
-        val owned = SbxCli.findOwnedSandbox(listed, target.record)
+        if (!stillApproved(startId, project, null)) return false
+        val owned = verifiedOwnedSandbox(listed, target.record)
         if (owned == null) {
             fail(startId, SbxFailureKind.FOREIGN_SANDBOX)
             return false
+        }
+        checkSandboxInputs {
+            val store = SbxSessionStore.installed(target.record, owned.workspaces)
+            SbxSessionStore.verify(target.record, owned.workspaces, store)
         }
         val headline = "Upgrading OpenCode…"
         noteStartupStage(headline, UPGRADE_TIMEOUT_MILLIS)

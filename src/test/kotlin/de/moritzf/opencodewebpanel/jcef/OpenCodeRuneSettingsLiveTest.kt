@@ -688,73 +688,15 @@ class OpenCodeRuneSettingsLiveTest {
                 moveAway: Boolean = false,
                 hover: Boolean = true,
             ) {
-                // CDP targets this browser even after a previous click gave Swing focus to the
-                // editor or Project View. Wait for layout to settle, then send exactly one press.
-                var previous = ""
-                OpenCodeJcefTestHelper.awaitCondition("stable Rune target: $expression", 15) {
-                    val rect =
-                        evaluate(
-                            """JSON.stringify((() => {
-                                const target = $expression;
-                                if (!target) return null;
-                                const rect = target.getBoundingClientRect();
-                                if (!rect.width || !rect.height) return null;
-                                const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-                                if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return null;
-                                for (let node = target.startContainer?.parentElement || target; node; node = node.parentElement) {
-                                  const style = getComputedStyle(node);
-                                  if (node.inert || node.getAttribute('aria-hidden') === 'true' ||
-                                      style.visibility !== 'visible' || style.opacity === '0') return null;
-                                  if (style.overflow === 'visible') continue;
-                                  const box = node.getBoundingClientRect();
-                                  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
-                                }
-                                return { x, y };
-                            })())""",
-                        )
-                    val settled = rect != "null" && rect == previous
-                    previous = rect
-                    settled
-                }
-                val point = JsonParser.parseString(previous).asJsonObject
-                fun dispatch(type: String, at: JsonObject = point, buttons: Int? = null) {
-                    val input =
-                        JsonObject().apply {
-                            addProperty("type", type)
-                            addProperty("x", at.get("x").asDouble)
-                            addProperty("y", at.get("y").asDouble)
-                            addProperty(
-                                "button",
-                                if (type == "mouseMoved") "none" else "left",
-                            )
-                            addProperty(
-                                "buttons",
-                                buttons ?: if (type == "mousePressed") 1 else 0,
-                            )
-                            addProperty("pointerType", "mouse")
-                            addProperty("clickCount", if (type == "mouseMoved") 0 else 1)
-                            addProperty(
-                                "modifiers",
-                                if (type == "mouseReleased") releaseModifiers else modifiers,
-                            )
-                        }
-                    devTools()
-                        .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
-                        .get(5, TimeUnit.SECONDS)
-                }
-                if (hover) dispatch("mouseMoved")
-                dispatch("mousePressed")
-                if (moveAway) {
-                    val moved =
-                        JsonObject().apply {
-                            addProperty("x", point.get("x").asDouble + 20)
-                            addProperty("y", point.get("y").asDouble)
-                        }
-                    dispatch("mouseMoved", moved, 1)
-                    Thread.sleep(250)
-                    dispatch("mouseMoved", point, 1)
-                }
-                dispatch("mouseReleased")
+                check(controller.content() === panel)
+                OpenCodeJcefTestHelper.clickElement(
+                    browser,
+                    expression,
+                    modifiers,
+                    releaseModifiers,
+                    moveAway,
+                    hover,
+                )
             }
 
             fun fileRow(text: String) =

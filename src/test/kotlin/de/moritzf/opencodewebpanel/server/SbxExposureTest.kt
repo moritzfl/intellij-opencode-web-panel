@@ -26,6 +26,222 @@ class SbxExposureTest {
     }
 
     @Test
+    fun conflictingGuestPathsAndAccessModesAreRejectedBeforeReset() {
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val first = temp.newFolder("first").canonicalPath
+        val second = temp.newFolder("second").canonicalPath
+        val guest = "/home/agent/docs"
+        val spec = base(project.toString())
+        val docs = SbxExtraMount(first, guest, readOnly = true)
+        fun review(vararg mounts: SbxExtraMount) =
+            SbxExposure.of(spec.copy(extraMounts = mounts.toList()), project.toString())
+        review(docs, docs.copy(sandboxPath = "/home/agent/more"))
+        for (conflict in
+            listOf(
+                SbxExtraMount(second, guest),
+                SbxExtraMount(second, "/home/agent/./docs/"),
+                SbxExtraMount(second, SbxCli.guestBindPath(first)),
+                SbxExtraMount(second, SbxCli.guestBindPath(project.toString())),
+                SbxExtraMount(first, "/home/agent/writable"),
+                SbxExtraMount("./", "/home/agent/repo", readOnly = true),
+            )) {
+            for (mounts in listOf(listOf(docs, conflict), listOf(conflict, docs))) {
+                val error =
+                    org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                        review(*mounts.toTypedArray())
+                    }
+                assertTrue(error.message.orEmpty(), error.message.orEmpty().contains("mount"))
+            }
+        }
+    }
+
+    @Test
+    fun anAliasRetargetedBetweenInventoryReadsCannotDuplicateAWorkspace() {
+        val workspace = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val link = workspace.resolveSibling("alias")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(link, other) }.isSuccess,
+        )
+        val binds = listOf(workspace.toString(), "$link:ro")
+        fun matches() = SbxCli.hasExactWorkspace(binds, workspace.toString(), readOnly = false)
+        assertTrue(matches())
+        assertFalse(
+            OpenCodeServerProtocol.isSameFilesystemPath(link.toString(), workspace.toString()),
+        )
+        Files.delete(link)
+        Files.createSymbolicLink(link, workspace)
+        assertFalse(matches())
+        val mount = SbxExtraMount(link.toString(), "/home/agent/project", readOnly = true)
+        val spec = base(workspace.toString()).copy(extraMounts = listOf(mount))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SbxExposure.of(spec, workspace.toString())
+        }
+        Files.delete(link)
+        Files.createSymbolicLink(link, other)
+        assertTrue(matches())
+        SbxExposure.of(spec, workspace.toString())
+    }
+
+    @Test
+    fun provisioningUsesTheCurrentHostEvenIfTheAliasOncePointedAtTheProject() {
+        val workspace = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val link = workspace.resolveSibling("alias")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(link, workspace) }.isSuccess,
+        )
+        val root = workspace.toString()
+        val alias = SbxCli.posixPath(link.toString())
+        val mount = SbxExtraMount(alias, "/home/agent/docs")
+        val record = SbxSandboxRecord("id", "example", "opencode", root)
+        assertTrue(OpenCodeServerProtocol.isSameFilesystemPath(alias, root))
+        Files.delete(link)
+        Files.createSymbolicLink(link, other)
+        val source = SbxCli.posixPath(other.toString())
+        assertEquals(listOf(source), SbxCli.extraMountCreateArgs(listOf(mount), root))
+        fun reasons(listed: List<String>, mounts: List<SbxExtraMount>) =
+            SbxCli.recreateReasons(record, listed, root, "", false, mounts, emptyList(), null)
+        assertEquals(listOf("new mount $source"), reasons(listOf(root), listOf(mount)))
+        assertTrue(reasons(listOf(root, alias), emptyList()).single().contains("removed"))
+        // A bare alias in the inventory cannot prove which host folder Docker originally bound.
+        assertTrue(reasons(listOf(root, alias), listOf(mount)).isNotEmpty())
+        assertTrue(reasons(listOf(root, source), listOf(mount)).isEmpty())
+        assertTrue(reasons(listOf(root, source, "$alias:ro"), listOf(mount)).isNotEmpty())
+        Files.delete(link)
+        Files.createSymbolicLink(link, temp.newFolder("changed").toPath().toRealPath())
+        assertTrue(reasons(listOf(root, source), listOf(mount)).isNotEmpty())
+    }
+
+    @Test
+    fun resolvedBindCannotBeCoveredByAnotherGuestLink() {
+        val workspace = temp.newFolder("repo").toPath().toRealPath()
+        val original = temp.newFolder("docs").toPath().toRealPath()
+        val alias = workspace.resolve("linked-docs")
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(alias, original) }.isSuccess,
+        )
+        val root = workspace.toString()
+        val other = temp.newFolder("other").toPath().toRealPath()
+        val mounts =
+            listOf(
+                SbxExtraMount("./linked-docs", "/home/agent/docs"),
+                SbxExtraMount(other.toString(), SbxCli.guestBindPath(original.toString())),
+            )
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SbxExposure.of(base(root).copy(extraMounts = mounts), root)
+        }
+    }
+
+    @Test
+    fun protectedKitsUseOneReadOnlyBindPerResolvedFolder() {
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val root = project.toString()
+        val control = Files.createDirectories(project.resolve("opencode-sbx"))
+        val kit = temp.newFolder("kit").toPath().toRealPath()
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(project.resolve("kit"), kit) }.isSuccess,
+        )
+        Files.createSymbolicLink(control.resolve("external"), kit)
+        Files.createSymbolicLink(project.resolve("control"), control)
+        val refs = listOf("./kit", kit.toString(), "./control")
+        val expected = listOf(control, kit).map { SbxCli.posixPath(it.toString()) + ":ro" }
+        for (kits in listOf(refs, listOf("./opencode-sbx/external"))) {
+            val protected = SbxCli.sandboxProtectMounts(root, kits)
+            assertEquals(expected, SbxCli.extraMountCreateArgs(protected, root))
+        }
+    }
+
+    @Test
+    fun movingAProtectedKitChangesTheReviewedFolderEvenWithIdenticalContents() {
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val first = temp.newFolder("first").toPath().toRealPath()
+        val second = temp.newFolder("second").toPath().toRealPath()
+        for (kit in listOf(first, second)) Files.writeString(
+            kit.resolve("spec.yml"),
+            "kind: mixin\n",
+        )
+        val link = project.resolve("kit")
+        org.junit.Assume.assumeTrue(runCatching { Files.createSymbolicLink(link, first) }.isSuccess)
+        val spec = base(project.toString()).copy(kits = listOf("./kit"), protectSandboxFiles = true)
+        fun exposure() = SbxExposure.of(spec, project.toString())
+        val initial = exposure()
+        assertTrue(initial.reviewMessage().contains(SbxCli.posixPath(first.toString())))
+        Files.delete(link)
+        Files.createSymbolicLink(link, second)
+        assertNotEquals(initial.fingerprint, exposure().fingerprint)
+        assertTrue(exposure().reviewMessage().contains(SbxCli.posixPath(second.toString())))
+    }
+
+    @Test
+    fun aLegacySpecCannotReplaceAVmWithALinkedLauncherDirectory() {
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val other = temp.newFolder("external").toPath().toRealPath()
+        val control = SbxLaunchSpec.projectControlDir(project.toString())
+        org.junit.Assume.assumeTrue(
+            runCatching { Files.createSymbolicLink(control, other) }.isSuccess,
+        )
+        for (protect in listOf(false, true)) {
+            val spec = base(project.toString()).copy(protectSandboxFiles = protect)
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                SbxExposure.of(spec, project.toString())
+            }
+        }
+    }
+
+    @Test
+    fun invalidProtectedKitBindIsRejectedEvenWithoutOtherMounts() {
+        org.junit.Assume.assumeTrue(java.io.File.separatorChar == '/')
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val kit = Files.createDirectory(project.resolve("kit:dir"))
+        Files.writeString(kit.resolve("spec.yaml"), "kind: mixin\n")
+        val spec =
+            base(project.toString())
+                .copy(
+                    kits = listOf("./kit:dir"),
+                    persistSandboxSessions = false,
+                    protectSandboxFiles = true,
+                )
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SbxExposure.of(spec, project.toString())
+        }
+    }
+
+    @Test
+    fun aGuestLinkCannotHideTheWorkspaceOrAnotherMount() {
+        val project = temp.newFolder("repo").toPath().toRealPath()
+        val first = temp.newFolder("first").canonicalPath
+        val second = temp.newFolder("second").canonicalPath
+        val working = Files.createDirectories(project.resolve("src/main"))
+        val spec =
+            base(project.toString())
+                .copy(
+                    workingDirectory = "./src/main",
+                    persistSandboxSessions = false,
+                )
+        val docs = SbxExtraMount(first, "/home/agent/docs")
+        for (path in
+            listOf(
+                "/",
+                SbxCli.guestBindPath(project.parent.toString()),
+                SbxCli.guestBindPath(working.toString()),
+                SbxCli.guestBindPath(working.parent.toString()),
+                "/home/agent/docs/nested",
+                "/home/agent",
+            )) {
+            val link = SbxExtraMount(second, path)
+            for (mounts in listOf(listOf(link, docs), listOf(docs, link))) {
+                org.junit.Assert.assertThrows(path, IllegalArgumentException::class.java) {
+                    SbxExposure.of(spec.copy(extraMounts = mounts), project.toString())
+                }
+            }
+        }
+        val sibling =
+            SbxExtraMount(second, SbxCli.guestBindPath(project.resolve("docs").toString()))
+        SbxExposure.of(spec.copy(extraMounts = listOf(docs, sibling)), project.toString())
+    }
+
+    @Test
     fun mcpReviewCoversOnlyTheUsableIdePortAndIncludesTheScopeOfAccess() {
         val project = temp.root.toPath().toRealPath().toString()
         val spec = base(project).copy(useSandbox = true, enableIntellijMcp = true)
@@ -129,6 +345,81 @@ class SbxExposureTest {
     }
 
     @Test
+    fun extraMountsCannotCoverTheSessionBindOrTheGuestDirectoryDuringReset() {
+        val project = temp.newFolder("project").toPath().toRealPath().toString()
+        val spec = base(project)
+        val store = SbxCli.sandboxPersistDataHome(spec.name)
+        val guest = SbxCli.persistSandboxGuestPath()
+        for (mount in
+            listOf(
+                SbxExtraMount("./docs", guest),
+                SbxExtraMount("./docs", "$guest/child"),
+                SbxExtraMount("./docs", "$guest/../opencode"),
+                SbxExtraMount("./docs", "/home/agent/.local"),
+                SbxExtraMount("./docs", store),
+                SbxExtraMount(store, "/elsewhere", readOnly = true),
+            )) {
+            val configured = spec.copy(extraMounts = listOf(mount))
+            val error =
+                org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                    SbxExposure.of(configured, project)
+                }
+            assertTrue(
+                error.message.orEmpty(),
+                error.message.orEmpty().contains("conversation storage"),
+            )
+            val disabled = configured.copy(persistSandboxSessions = false)
+            SbxExposure.of(disabled, project)
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                SbxExposure.of(
+                    disabled,
+                    project,
+                    activeStore = SbxCli.persistSandboxMount(spec.name),
+                )
+            }
+        }
+        SbxExposure.of(
+            spec.copy(extraMounts = listOf(SbxExtraMount("./docs", "$guest-backup"))),
+            project,
+        )
+    }
+
+    @Test
+    fun namedStoresRequireReviewAndCannotBeOverlappedByProjectMounts() {
+        val project = temp.newFolder("named").toPath().toRealPath().toString()
+        val spec = base(project).copy(name = "legacy-name")
+        val path = SbxCli.sandboxPersistDataHome(spec.name)
+        val exposure = SbxExposure.of(spec, project)
+        assertTrue(exposure.reviewMessage().contains(path))
+        assertNotEquals(
+            exposure.fingerprint,
+            SbxExposure.of(spec.copy(name = "other-name"), project).fingerprint,
+        )
+        assertTrue(SbxExposure.of(spec.copy(persistSandboxSessions = false), project).isEmpty)
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            SbxExposure.of(spec.copy(extraMounts = listOf(SbxExtraMount("./docs", path))), project)
+        }
+    }
+
+    @Test
+    fun incompleteStoreOrInvalidDestinationBlocksRecreation() {
+        val project = temp.newFolder("project").toPath().toRealPath().toString()
+        val store = temp.newFolder("store").toPath().toRealPath()
+        val active = SbxExtraMount(store.toString(), SbxCli.persistSandboxGuestPath())
+        val spec = base(project)
+        fun checkStore() = SbxExposure.of(spec, project, activeStore = active)
+        checkStore()
+        val marker = Files.createDirectory(store.resolve(".ocwp-copy-pending"))
+        val error =
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { checkStore() }
+        assertTrue(error.message.orEmpty().contains(".ocwp-copy-pending"))
+        Files.delete(marker)
+        Files.delete(store)
+        Files.writeString(store, "not a directory")
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) { checkStore() }
+    }
+
+    @Test
     fun inventoryRechecksTheRealPathOfOtherBindsIncludingMissingDescendants() {
         val shared = temp.newFolder("config").toPath().toRealPath()
         val other = temp.newFolder("other").toPath().toRealPath()
@@ -214,6 +505,7 @@ class SbxExposureTest {
     fun deepAndLateFilesAreIncluded() {
         val project = temp.newFolder("deep").toPath()
         val kit = Files.createDirectories(project.resolve("kit/a/b/c/d/e"))
+        Files.writeString(project.resolve("kit/spec.yaml"), "kind: mixin\n")
         repeat(260) { Files.writeString(kit.resolve("file$it"), "initial") }
         val spec = base(project.toString()).copy(kits = listOf("./kit"))
         val before = SbxExposure.of(spec, project.toString()).fingerprint
@@ -241,6 +533,7 @@ class SbxExposureTest {
     fun linkedDirectoryContentsAreIncludedAndBrokenLinksFail() {
         val project = temp.newFolder("links").toPath()
         val kit = Files.createDirectories(project.resolve("kit"))
+        Files.writeString(kit.resolve("spec.yaml"), "kind: mixin\n")
         val target = temp.newFolder("target").toPath()
         val file = Files.writeString(target.resolve("setup.sh"), "before")
         try {

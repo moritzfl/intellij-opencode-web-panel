@@ -21,7 +21,6 @@ import com.intellij.psi.search.FilenameIndex
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.search.GlobalSearchScopesCore
 import com.intellij.util.concurrency.AppExecutorUtil
-import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
@@ -49,7 +48,7 @@ internal class OpenCodeIdeNavigation(
         // Resolution hits the filesystem and may fall back to a bounded project search, so it
         // must not run on the browser callback thread. Neither caller uses the result.
         ApplicationManager.getApplication().executeOnPooledThread {
-            val projectBasePath = projectDirectory()
+            val projectBasePath = request.sandboxDirectory ?: projectDirectory()
             val baseCandidates =
                 request.resolveBases(payload.basePath, projectBasePath, project.basePath)
                     ?: return@executeOnPooledThread
@@ -65,7 +64,7 @@ internal class OpenCodeIdeNavigation(
                     OpenCodeServerProtocol.resolveLiteralFileLinkWithBases(
                         targetHref,
                         baseCandidates.take(1),
-                        guestToHostPrefixes = guestToHostPrefixes(),
+                        guestToHostPrefixes = request.guestToHostPrefixes,
                         home = pathHome(),
                         allowDirectory = allowDirectory,
                     )
@@ -73,7 +72,7 @@ internal class OpenCodeIdeNavigation(
                     OpenCodeServerProtocol.resolveFileLinkWithBases(
                         targetHref,
                         baseCandidates,
-                        guestToHostPrefixes = guestToHostPrefixes(),
+                        guestToHostPrefixes = request.guestToHostPrefixes,
                         home = pathHome(),
                         guessIncomplete = !directoryLink,
                         allowDirectory = allowDirectory,
@@ -140,11 +139,11 @@ internal class OpenCodeIdeNavigation(
         // Path resolve hits the filesystem and may best-guess an incomplete subpath; keep it
         // off the browser JS-query callback thread.
         ApplicationManager.getApplication().executeOnPooledThread {
-            val projectBasePath = projectDirectory()
+            val projectBasePath = request.sandboxDirectory ?: projectDirectory()
             val bases =
                 request.resolveBases(projectBasePath, project.basePath)
                     ?: return@executeOnPooledThread
-            val prefixes = guestToHostPrefixes()
+            val prefixes = request.guestToHostPrefixes
             val home = pathHome()
             val recordMiss =
                 navigationMissRecorder(
@@ -394,13 +393,6 @@ internal class OpenCodeIdeNavigation(
     }
 
     private fun pathHome(): String? = OpenCodeHostPaths.pathHome(serverManager.backendId)
-
-    private fun guestToHostPrefixes(): List<Pair<String, String>> {
-        val root =
-            OpenCodeProjectSettingsState.getInstance(project)
-                .effectiveProjectDirectory(project.basePath)
-        return OpenCodeHostPaths.guestToHostPrefixes(serverManager.backendId, root)
-    }
 }
 
 /** A project can index sibling worktrees or several content roots with identical class names. */

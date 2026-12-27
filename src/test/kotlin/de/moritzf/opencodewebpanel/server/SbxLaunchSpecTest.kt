@@ -54,7 +54,7 @@ class SbxLaunchSpecTest {
         assertEquals(spec, parsed)
         assertEquals(
             java.nio.file.Path.of("/tmp/project").resolve("app").toString(),
-            parsed!!.hostWorkingDirectory(),
+            parsed!!.workingDirectoryPath().normalize().toString(),
         )
         val ignoredLegacy =
             SbxLaunchSpec.parseYaml(
@@ -524,6 +524,28 @@ class SbxLaunchSpecTest {
         assertEquals("ide-ocwp-test", loaded!!.name)
         assertTrue(loaded.useSandbox)
         assertTrue(loaded.enableIntellijMcp)
+        val migrated = checkNotNull(SbxLaunchSpec.refreshLaunchers(loaded))
+        assertEquals(loaded, SbxLaunchSpec.load(root.toString()))
+        assertFalse(Files.exists(root.resolve(SbxLaunchSpec.LEGACY_PROJECT_SPEC_NAME)))
+        assertEquals(migrated, SbxLaunchSpec.refreshLaunchers(loaded))
+        val edited = loaded.copy(hostPort = 49123)
+        assertEquals(migrated, SbxLaunchSpec.persist(edited))
+        assertEquals(edited, SbxLaunchSpec.load(root.toString()))
+    }
+
+    @Test
+    fun unnamedAbsoluteSpecDerivesItsIdentityFromTheResolvedWorkspace() {
+        val root = Files.createTempDirectory("opencode-sbx-absolute").toRealPath()
+        try {
+            val path = root.resolve(SbxLaunchSpec.PROJECT_SPEC_NAME)
+            for (name in listOf("", "name: ''\n")) {
+                Files.writeString(path, "canonicalDirectory: '$root/.'\n$name")
+                val loaded = SbxLaunchSpec.load(root.toString())!!
+                assertEquals(SbxCli.sandboxName(root.toString()), loaded.name)
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -567,14 +589,15 @@ class SbxLaunchSpecTest {
             assertNotNull(SbxLaunchSpec.persist(spec))
             val loaded = SbxLaunchSpec.load(root.toString())!!
             assertEquals(root.toString(), loaded.canonicalDirectory)
-            assertEquals(workdir.toString(), loaded.hostWorkingDirectory())
+            assertEquals(workdir, loaded.workingDirectoryPath().normalize())
             val projectSettings =
                 de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState()
             assertEquals(
-                workdir.toString(),
-                SbxLaunchSpec.hostOpenCodeDirectory(
-                    projectSettings.effectiveProjectDirectory(root.toString()),
-                ),
+                workdir,
+                OpenCodeHostPaths.configuredWorkspace(
+                        projectSettings.effectiveProjectDirectory(root.toString()),
+                    )
+                    ?.directory,
             )
             assertEquals(
                 root.toString(),
@@ -608,11 +631,7 @@ class SbxLaunchSpecTest {
                     )
             assertNotNull(SbxLaunchSpec.persist(spec))
             val workdir = root.resolve("app")
-            val prefixes =
-                OpenCodeHostPaths.guestToHostPrefixes(
-                    "sbx:${spec.name}",
-                    root.toString(),
-                )
+            val prefixes = SbxCli.guestToHostPathMappings(root.toString())
             val guestPath = SbxCli.guestBindPath(file.toString())
             val fileRef = OpenCodeServerProtocol.parseCodeReference("$guestPath:3")!!
             assertEquals(guestPath, fileRef.path)
@@ -656,7 +675,6 @@ class SbxLaunchSpecTest {
             assertNull(SbxLaunchSpec.refreshLaunchers(original))
             path.editPreservingStamp("./lib", "../xx")
             assertNull(current())
-            assertNull(SbxLaunchSpec.hostOpenCodeDirectory(directory))
             assertNull(SbxLaunchSpec.refreshLaunchers(original))
             Files.delete(path)
             assertNull(SbxLaunchSpec.refreshLaunchers(original))

@@ -1256,6 +1256,11 @@ class OpenCodeProjectSettingsConfigurableTest {
     @Test
     fun sandboxWorkingDirectoryHydratesAndRestartsWithoutChangingTheMountRoot() {
         val workdir = Files.createDirectory(temp.root.toPath().resolve("app")).toRealPath()
+        val nested = Files.createDirectory(workdir.resolve("nested"))
+        val linked = runCatching {
+            Files.createSymbolicLink(workdir.resolveSibling("alias"), nested)
+        }
+            .isSuccess
         ApplicationManager.getApplication().invokeAndWait {
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             configurable.apply()
@@ -1266,12 +1271,15 @@ class OpenCodeProjectSettingsConfigurableTest {
             awaitRestart(2)
             val spec = SbxLaunchSpec.load(project.basePath)!!
             assertEquals(project.basePath, spec.canonicalDirectory)
-            assertEquals(workdir.toString(), spec.hostWorkingDirectory())
+            assertEquals(workdir, spec.workingDirectoryPath().normalize())
             assertFalse(configurable.isModified())
 
-            field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField").text = "../elsewhere"
-            assertThrows(ConfigurationException::class.java) { configurable.apply() }
-            assertEquals("./app", SbxLaunchSpec.load(project.basePath)!!.workingDirectory)
+            for (invalid in listOfNotNull("../elsewhere", "alias/..".takeIf { linked })) {
+                field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField").text = invalid
+                assertThrows(ConfigurationException::class.java) { configurable.apply() }
+                assertEquals("./app", SbxLaunchSpec.load(project.basePath)!!.workingDirectory)
+                assertEquals(2, restarts)
+            }
             configurable.reset()
             assertEquals("./app", field<TextFieldWithBrowseButton>("sbxWorkingDirectoryField").text)
         }
@@ -1357,6 +1365,33 @@ class OpenCodeProjectSettingsConfigurableTest {
     }
 
     @Test
+    fun applyReportsTheMergedSpecLimitBeforeSavingOrDiscardingEdits() {
+        val directory = project.basePath!!
+        val path = writeStampedSpec(directory, "useSandbox: true\nmemory: 4g")
+        val original = (Files.readString(path) + "#").padEnd(1024 * 1024, 'x')
+        Files.writeString(path, original)
+        ApplicationManager.getApplication().invokeAndWait {
+            configurable.createComponent()
+            val memory = field<JTextField>("sbxMemoryField")
+            memory.text = "8g"
+            val error = assertThrows(ConfigurationException::class.java) { configurable.apply() }
+            val message = error.messageHtml.toString()
+            assertTrue(message, message.contains("opencode-sbx.yaml"))
+            assertTrue(message, message.contains("1 MiB"))
+            assertFalse(message, message.contains("permissions"))
+            assertEquals("8g", memory.text)
+            assertTrue(configurable.isModified())
+            assertEquals(0, restarts)
+            assertTrue(SbxSandboxRecordStore.getInstance().state.acknowledgedExposure.isEmpty())
+            assertFalse(Files.exists(path.resolveSibling(SbxLaunchSpec.PROJECT_LAUNCHER_UNIX)))
+            assertEquals(original, Files.readString(path))
+            configurable.reset()
+            assertEquals("4g", memory.text)
+            assertFalse(configurable.isModified())
+        }
+    }
+
+    @Test
     fun anUnreadableSpecDoesNotTrapTheUserInSettingsOrOfferDestructiveActions() {
         val path = SbxLaunchSpec.projectSpecPath(project.basePath!!)
         Files.createDirectories(path)
@@ -1407,6 +1442,54 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertEquals("49125", field<JTextField>("fixedPortField").text)
                 assertEquals(0, restarts)
             }
+        }
+    }
+
+    @Test
+    fun applyProtectsTheInstalledStoreEvenWhenTheNextVmWillNotUseIt() {
+        val directory = project.basePath!!
+        writeStampedSpec(directory, "useSandbox: true")
+        val settings = OpenCodeProjectSettingsApplier(project)
+        val saved = OpenCodeProjectSettingsValues.saved(project)
+        val before = checkNotNull(settings.read(directory))
+        val spec = checkNotNull(before.spec).copy(persistSandboxSessions = false)
+        val name = "legacy-${spec.name}"
+        val path = SbxCli.sandboxPersistDataHome(name)
+        Files.createDirectories(Path.of(path))
+        val installed =
+            SbxSandboxRecord(
+                "fixture-id",
+                name,
+                SbxCli.AGENT,
+                directory,
+                createSnapshot = SbxCli.createSnapshot("4g", "2", true, listOf(path)),
+                sessionStoreLinked = true,
+            )
+        val records = SbxSandboxRecordStore.getInstance()
+        records.save(directory, installed)
+        try {
+            val overlap = spec.copy(extraMounts = listOf(SbxExtraMount("./docs", path)))
+            val error =
+                assertThrows(ConfigurationException::class.java) {
+                    settings.prepare(saved, overlap, before, saved)
+                }
+            assertTrue(error.messageHtml.toString().contains("conversation storage"))
+            val reset =
+                settings.prepare(
+                    saved,
+                    spec.copy(openCodeVersion = SbxOpenCodeVersion.V2),
+                    before,
+                    saved,
+                )
+            assertTrue(reset.plan.preview.message().contains(path))
+            val pending = settings.prepare(saved, spec, before, saved)
+            assertFalse(pending.plan.requiresStop)
+            Files.createDirectory(Path.of(path, ".ocwp-copy-pending"))
+            assertThrows(ConfigurationException::class.java) { settings.apply(pending) }
+            assertEquals(before, settings.read(directory))
+            assertEquals(0, restarts)
+        } finally {
+            records.remove(directory)
         }
     }
 
@@ -1721,9 +1804,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         SwingUtilities.invokeAndWait {
             val directory = temp.root.toPath().toRealPath().toString()
             val customName = "my-own-sandbox-name"
-            // A root-level spec with an absolute canonicalDirectory is the one layout where
-            // load() honors a hand-written name (nested project specs derive it from the
-            // directory on purpose, so a clone cannot hijack another clone's sandbox).
+            // Only absolute specs can opt into a custom name. Relative copies must be portable.
             Files.writeString(
                 temp.root.toPath().resolve(SbxLaunchSpec.PROJECT_SPEC_NAME),
                 "schemaVersion: 1\ncanonicalDirectory: $directory\nname: $customName\n",
@@ -1736,11 +1817,16 @@ class OpenCodeProjectSettingsConfigurableTest {
                 "a hand-written name must not mark the form modified",
                 configurable.isModified(),
             )
-            // Persisting the form must carry the honored name into the machine copy path:
-            // adoptStoredName keeps it instead of silently switching to the derived default.
-            val spec = SbxLaunchSpec.defaults(directory, hostPort = appSettings.hostPortOrNull())
-            assertEquals(customName, spec.adoptStoredName(SbxLaunchSpec.load(directory)!!).name)
+            field<JTextField>("sbxMemoryField").text = "8g"
+            assertTrue(configurable.isModified())
+            configurable.apply()
+            val saved = checkNotNull(SbxLaunchSpec.load(directory))
+            assertEquals("8g", saved.memory)
+            assertEquals(customName, saved.name)
+            assertTrue(Files.isRegularFile(SbxLaunchSpec.projectSpecPath(directory)))
+            configurable.reset()
             assertFalse(configurable.isModified())
+            assertEquals(0, restarts)
         }
     }
 

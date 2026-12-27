@@ -195,6 +195,73 @@ internal object OpenCodeJcefTestHelper {
         return browser
     }
 
+    /** A single physical click in this browser, even after Swing has taken keyboard focus. */
+    fun clickElement(
+        browser: JBCefBrowserBase,
+        expression: String,
+        modifiers: Int = 0,
+        releaseModifiers: Int = modifiers,
+        moveAway: Boolean = false,
+        hover: Boolean = true,
+    ) {
+        var previous = ""
+        awaitCondition("Stable click target: $expression", 20) {
+            val rect =
+                evaluateString(
+                    browser,
+                    """JSON.stringify((() => {
+                        const target = $expression;
+                        if (!target) return null;
+                        const rect = target.getBoundingClientRect();
+                        if (!rect.width || !rect.height) return null;
+                        const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return null;
+                        for (let node = target.startContainer?.parentElement || target; node; node = node.parentElement) {
+                          const style = getComputedStyle(node);
+                          if (node.inert || node.getAttribute('aria-hidden') === 'true' ||
+                              style.visibility !== 'visible' || style.opacity === '0') return null;
+                          if (style.overflow === 'visible') continue;
+                          const box = node.getBoundingClientRect();
+                          if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+                        }
+                        return { x, y };
+                    })())""",
+                )
+            val settled = rect != "null" && rect == previous
+            previous = rect
+            settled
+        }
+        val point = JsonParser.parseString(previous).asJsonObject
+        val devTools = checkNotNull(browser.cefBrowser.devToolsClient)
+        fun dispatch(type: String, offset: Int = 0, buttons: Int = 0) {
+            val input =
+                JsonObject().apply {
+                    addProperty("type", type)
+                    addProperty("x", point.get("x").asDouble + offset)
+                    addProperty("y", point.get("y").asDouble)
+                    addProperty("button", if (type == "mouseMoved") "none" else "left")
+                    addProperty("buttons", buttons)
+                    addProperty("pointerType", "mouse")
+                    addProperty("clickCount", if (type == "mouseMoved") 0 else 1)
+                    addProperty(
+                        "modifiers",
+                        if (type == "mouseReleased") releaseModifiers else modifiers,
+                    )
+                }
+            devTools
+                .executeDevToolsMethod("Input.dispatchMouseEvent", input.toString())
+                .get(5, TimeUnit.SECONDS)
+        }
+        if (hover) dispatch("mouseMoved")
+        dispatch("mousePressed", buttons = 1)
+        if (moveAway) {
+            dispatch("mouseMoved", offset = 20, buttons = 1)
+            Thread.sleep(250)
+            dispatch("mouseMoved", buttons = 1)
+        }
+        dispatch("mouseReleased")
+    }
+
     /** Observe the real CEF menu after the panel handler. The page must still get the event. */
     fun assertPanelContextMenuSuppressed(browser: JBCefBrowser) {
         val devTools = checkNotNull(browser.cefBrowser.devToolsClient)

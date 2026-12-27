@@ -20,7 +20,9 @@ internal object SbxSetupDiagnostics {
                 )
         val inventory = runner.run(SbxCli.buildLsCommand(executable), emptyMap(), 15_000L)
         val entries =
-            if (inventory.exitCode == 0) SbxCli.parseLsJsonOrNull(inventory.stdout) else null
+            if (inventory.exitCode == 0)
+                SbxCli.parseLsJsonOrNull(inventory.stdout, requireUniqueIdentities = true)
+            else null
         if (entries == null)
             return steps +
                 SbxSetupStep(
@@ -28,7 +30,7 @@ internal object SbxSetupDiagnostics {
                     false,
                     "Could not read sandbox inventory; no guest checks ran",
                 )
-        val owned = SbxCli.findOwnedSandbox(entries, record)
+        val owned = entries.singleOrNull(record::canAddress)
         if (owned == null)
             return steps +
                 SbxSetupStep(

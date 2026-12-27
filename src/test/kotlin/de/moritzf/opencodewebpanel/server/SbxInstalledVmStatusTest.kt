@@ -32,7 +32,7 @@ class SbxInstalledVmStatusTest {
     @Test
     fun onlyARecordedKitCanShowAPendingVersionSwitch() {
         val spec = SbxLaunchSpec.defaults("/project").copy(useSandbox = true)
-        val record = SbxSandboxRecord("id", "ide-ocwp-x", "opencode", "/project")
+        val record = SbxSandboxRecord("id", spec.name, "opencode", "/project")
         fun hint(image: String) =
             SbxInstalledVmStatus.hint(
                 SbxInstalledVmStatus.settings(spec, record.copy(openCodeImage = image)),
@@ -42,6 +42,19 @@ class SbxInstalledVmStatusTest {
         val pending = "Pending until Reset Sandbox: OpenCode kit (installed 2.x, desired 1.x)"
         assertEquals(pending, hint(SbxCli.AGENT))
         assertEquals(pending, hint(SbxCli.agentFor(SbxOpenCodeVersion.V2, "2.6.7")))
+    }
+
+    @Test
+    fun aPendingNameChangeIdentifiesBothSandboxesIncludingAdoptedVms() {
+        val spec = SbxLaunchSpec.defaults("/project").copy(name = "next-vm", useSandbox = true)
+        val record = SbxSandboxRecord("id", "current-vm", SbxCli.AGENT, "/project")
+        for (adopted in listOf(false, true)) {
+            val statuses = SbxInstalledVmStatus.settings(spec, record.copy(adopted = adopted))
+            val hint = checkNotNull(SbxInstalledVmStatus.hint(statuses, adopted))
+            assertTrue(hint, hint.contains("current-vm"))
+            assertTrue(hint, hint.contains("next-vm"))
+            assertTrue(hint, hint.contains("Reset Sandbox"))
+        }
     }
 
     @Test

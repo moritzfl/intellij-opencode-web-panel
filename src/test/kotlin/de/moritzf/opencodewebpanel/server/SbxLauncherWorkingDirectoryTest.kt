@@ -262,9 +262,9 @@ class SbxLauncherWorkingDirectoryTest {
                     if [[ "${'$'}{OCWP_TEST_CREATE:-false}" == true ]]; then
                       printf '{"sandboxes":[]}\n'
                     elif [[ -n "${'$'}{OCWP_TEST_SHARED:-}" ]]; then
-                      printf '{"sandboxes":[{"name":"%s","workspaces":["%s","%s:ro"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE" "${'$'}OCWP_TEST_SHARED"
+                      printf '{"sandboxes":[{"id":"owned","agent":"opencode","name":"%s","workspaces":["%s","%s:ro"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE" "${'$'}OCWP_TEST_SHARED"
                     else
-                      printf '{"sandboxes":[{"name":"%s","workspaces":["%s"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE"
+                      printf '{"sandboxes":[{"id":"owned","agent":"opencode","name":"%s","workspaces":["%s"]}]}\n' "${'$'}OCWP_TEST_NAME" "${'$'}OCWP_TEST_WORKSPACE"
                      fi ;;
                   create) printf '<%s>\n' "${'$'}@"; exit 23 ;;
                   exec)

@@ -33,7 +33,7 @@ internal data class OpenCodePromptTarget(
     val directory: String,
 ) {
     fun sameDirectory(first: String, second: String): Boolean =
-        sameServerDirectory(backendId, first, second)
+        samePromptDirectory(backendId, first, second)
 
     fun accessTo(info: OpenCodeSessionInfo): OpenCodeSessionAccess =
         if (info.id != sessionID) OpenCodeSessionAccess.NONE
@@ -98,14 +98,14 @@ internal fun verifiedDraftDirectory(
     if (initial.directory != hostIdentity) return null
     val mapped = initial.serverDirectory
     fun matches(path: String?) =
-        !path.isNullOrBlank() && sameServerDirectory(backendId, mapped, path)
+        !path.isNullOrBlank() && samePromptDirectory(backendId, mapped, path)
     if (route.directory != null && !matches(route.directory)) return null
     val id = route.sessionID
     if (id != null) {
         val info = loadSession(connection, id) ?: return null
         val access =
             OpenCodeSessionApi.sessionAccess(connection, info, mapped) { first, second ->
-                sameServerDirectory(backendId, first, second)
+                samePromptDirectory(backendId, first, second)
             }
         if (info.id != id || access == OpenCodeSessionAccess.NONE || current() != initial)
             return null
@@ -113,7 +113,8 @@ internal fun verifiedDraftDirectory(
     return mapped
 }
 
-private fun sameServerDirectory(backendId: String, first: String, second: String): Boolean =
+/** A prompt must use the current target of a host link, even when the routing cache is warm. */
+internal fun samePromptDirectory(backendId: String, first: String, second: String): Boolean =
     if (OpenCodeServerBackend.isNative(backendId)) {
         runCatching { Files.isSameFile(Path.of(first), Path.of(second)) }.getOrDefault(false)
     } else {

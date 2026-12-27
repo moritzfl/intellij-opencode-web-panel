@@ -97,9 +97,6 @@ class SharedOpenCodeServerManager(
     private var serverProcessDescendants: List<ProcessHandle> = emptyList()
     private var checkScheduledFuture: ScheduledFuture<*>? = null
 
-    // Written when a periodic-check cycle is (re)started and then only touched by the
-    // single-threaded scheduler; volatile covers the cross-thread handoff.
-    @Volatile private var lastPeriodicCheckMillis = 0L
     private var preferredBasePath: String? = null
     private var lastPortArgument = OpenCodeServerProtocol.DYNAMIC_PORT
     private var consecutiveStartFailures = 0
@@ -507,52 +504,22 @@ class SharedOpenCodeServerManager(
         synchronized(lock) {
             if (checkScheduledFuture != null) return
 
-            lastPeriodicCheckMillis = System.currentTimeMillis()
             checkScheduledFuture =
-                scheduler.scheduleAtFixedRate(
-                    {
-                        try {
-                            publishResumeFromSuspendIfDetected()
-                            checkServerHealth()
-                        } catch (e: Exception) {
-                            thisLogger().error("Error during periodic check: ${e.message}")
-                        }
-                    },
-                    OpenCodeServerProtocol.CHECK_INTERVAL_SECONDS,
-                    OpenCodeServerProtocol.CHECK_INTERVAL_SECONDS,
-                    TimeUnit.SECONDS,
-                )
+                OpenCodeHealthCheck(
+                        backendId,
+                        serverGeneration,
+                        ::getConnection,
+                        reconnect = { target ->
+                            synchronized(lock) {
+                                if (target.sameProcess(getConnection()))
+                                    globalEventStream.reconnectNow()
+                            }
+                        },
+                        health = { checkServerHealth(it) },
+                    )
+                    .schedule(scheduler)
         }
         thisLogger().info("Started periodic server health check")
-    }
-
-    /**
-     * The periodic check runs on a fixed monotonic-clock rate, so an oversized wall-clock gap
-     * between two runs means the machine was suspended in between. Listeners use this to recover
-     * sessions whose turn the suspend severed; publish before the health check so the signal is not
-     * lost when the check ends up restarting the server.
-     */
-    private fun publishResumeFromSuspendIfDetected() {
-        val now = System.currentTimeMillis()
-        val previous = lastPeriodicCheckMillis
-        lastPeriodicCheckMillis = now
-        val gap =
-            OpenCodeServerProtocol.detectSuspendGapMillis(
-                previous,
-                now,
-                TimeUnit.SECONDS.toMillis(OpenCodeServerProtocol.CHECK_INTERVAL_SECONDS),
-            ) ?: return
-        thisLogger()
-            .info("Detected resume from a ~${gap / 1000}s system suspend; notifying listeners")
-        globalEventStream.reconnectNow()
-        try {
-            ApplicationManager.getApplication()
-                .messageBus
-                .syncPublisher(OpenCodeSuspendResumeListener.TOPIC)
-                .resumedFromSuspend(lastAliveMillis = previous, resumedAtMillis = now)
-        } catch (e: Exception) {
-            thisLogger().warn("Could not publish OpenCode suspend-resume event: ${e.message}")
-        }
     }
 
     private fun cancelPeriodicCheck(mayInterruptIfRunning: Boolean = false) {

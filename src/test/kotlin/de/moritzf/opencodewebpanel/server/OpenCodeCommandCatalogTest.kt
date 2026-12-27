@@ -277,9 +277,8 @@ class OpenCodeCommandCatalogTest {
         val path = writeStampedSpec(root.toString(), "shareHostOpencodeConfig:  true")
         OpenCodeCommandTestServer(root).use { server ->
             server.backendId = "sbx:fixture"
-            server.connection =
-                server.connection.copy(sandboxSharedConfig = server.global.toString())
             val shared = Files.createDirectories(server.global.resolve("commands"))
+            server.connection = server.withConfigMount()
             Files.writeString(shared.resolve("review.md"), "Shared")
             server.config = JsonArray().apply { add(server.folder(server.global)) }
             val catalog = server.catalog()
@@ -326,6 +325,8 @@ class OpenCodeCommandCatalogTest {
             assertNull(source())
             server.connection =
                 server.connection.copy(sandboxSharedConfig = server.global.toString())
+            assertNull(source())
+            server.connection = server.withConfigMount()
             assertEquals("Shared", source())
             server.connection = server.connection.copy(sandboxShadowedRoots = listOf(shared))
             assertNull(source())

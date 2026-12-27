@@ -1,7 +1,5 @@
 package de.moritzf.opencodewebpanel.configuration
 
-import com.intellij.openapi.util.io.FileUtil
-
 /** Value normalization shared by persisted legacy settings and current sandbox forms/specs. */
 internal object SbxSettingsValues {
     const val DEFAULT_EXECUTABLE = "sbx"
@@ -10,11 +8,23 @@ internal object SbxSettingsValues {
 
     fun parseMemory(value: String?): String? {
         val trimmed = value?.trim()?.lowercase().orEmpty()
-        return trimmed.takeIf { it.matches(Regex("""[1-9]\d*[gm]""")) }
+        if (!trimmed.matches(Regex("""[1-9]\d*[gm]"""))) return null
+        val amount = trimmed.dropLast(1).toLongOrNull() ?: return null
+        // sbx requires at least 512 MiB. Check the byte count without multiplying untrusted input.
+        return trimmed.takeIf {
+            if (it.endsWith('g')) amount <= Long.MAX_VALUE.shr(30)
+            else amount in 512..Long.MAX_VALUE.shr(20)
+        }
+    }
+
+    fun positiveDecimal(value: String?): Int? {
+        val digits = value?.trim()?.removePrefix("+") ?: return null
+        if (digits.any { it !in '0'..'9' }) return null
+        return digits.toIntOrNull()?.takeIf { it > 0 }
     }
 
     fun parseCpus(value: String?): String? {
-        val parsed = value?.trim()?.toIntOrNull() ?: return null
+        val parsed = positiveDecimal(value) ?: return null
         return parsed.takeIf { it in 1..32 }?.toString()
     }
 
@@ -65,5 +75,5 @@ internal object SbxSettingsValues {
             .distinct()
             .joinToString("\n")
 
-    fun posixPath(path: String): String = FileUtil.toSystemIndependentName(path.trim())
+    private fun posixPath(path: String): String = portablePathSeparators(path.trim())
 }

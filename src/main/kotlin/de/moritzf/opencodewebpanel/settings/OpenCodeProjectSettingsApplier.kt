@@ -17,6 +17,7 @@ import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartup
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
+import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
@@ -32,8 +33,9 @@ import de.moritzf.opencodewebpanel.server.SbxSandboxAction
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecord
 import de.moritzf.opencodewebpanel.server.SbxSandboxRecordStore
 import de.moritzf.opencodewebpanel.server.SbxSandboxTarget
+import de.moritzf.opencodewebpanel.server.SbxSessionStore
 import de.moritzf.opencodewebpanel.ui.sandboxSessionRetentionSummary
-import java.nio.file.Files
+import java.io.IOException
 import java.nio.file.Path
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -75,13 +77,13 @@ internal class OpenCodeProjectSettingsApplier(
 
     private fun prepareOnWorker(
         values: OpenCodeProjectSettingsValues,
-        spec: SbxLaunchSpec,
+        proposed: SbxLaunchSpec,
         destination: SbxLaunchSpecSnapshot,
         saved: OpenCodeProjectSettingsValues,
     ): Prepared {
         if (
             project.isDisposed ||
-                spec.canonicalDirectory != destination.directory ||
+                proposed.canonicalDirectory != destination.directory ||
                 saved != OpenCodeProjectSettingsValues.saved(project) ||
                 SbxLaunchSpecSnapshot.read(values.effectiveDirectory) != destination
         )
@@ -92,24 +94,35 @@ internal class OpenCodeProjectSettingsApplier(
                 "${inspection.reason} Check ${inspection.path} and reset this page.",
             )
         }
+        val baseline = saved.baseline(destination)
+        val spec = proposed.adoptStoredName(baseline)
+        try {
+            SbxLaunchSpec.projectYaml(spec, inspection) ?: throw changed()
+        } catch (_: IOException) {
+            throw changed()
+        } catch (error: IllegalArgumentException) {
+            throw ConfigurationException(error.message ?: "Check the sandbox settings.")
+        }
         val workingDirectory = runCatching {
-            Path.of(spec.hostWorkingDirectory()).toRealPath()
+            OpenCodeHostPaths.workingDirectory(Path.of(destination.directory), spec, emptyList())
         }
             .getOrNull()
-        if (
-            SbxLaunchSpec.parseYaml(spec.toYaml()) == null ||
-                workingDirectory == null ||
-                !workingDirectory.startsWith(Path.of(destination.directory)) ||
-                !Files.isDirectory(workingDirectory)
-        ) {
+        if (workingDirectory == null) {
             throw ConfigurationException(
                 "OpenCode working directory must be an existing folder inside the mounted repository.",
             )
         }
+        val store = SbxSandboxRecordStore.getInstance()
+        val record = store.recordFor(destination.directory)
         val exposure =
             try {
                 if (spec.useSandbox)
-                    SbxExposure.of(spec, spec.canonicalDirectory, mcpStatus = intellijMcpStatus)
+                    SbxExposure.of(
+                        spec,
+                        spec.canonicalDirectory,
+                        activeStore = record?.let { SbxSessionStore.installed(it) },
+                        mcpStatus = intellijMcpStatus,
+                    )
                 else SbxExposure(emptyList(), "")
             } catch (cancelled: ProcessCanceledException) {
                 throw cancelled
@@ -120,19 +133,16 @@ internal class OpenCodeProjectSettingsApplier(
             }
         val oldDirectory = saved.effectiveDirectory
         val backend = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
-        val store = SbxSandboxRecordStore.getInstance()
-        val record = store.recordFor(destination.directory)
-        val baseline = saved.baseline(destination)
         val plan =
             OpenCodeProjectSettingsApplyPlan.build(
                 values = values,
-                spec = spec.adoptStoredName(baseline),
+                spec = spec,
                 baselineSpec = baseline,
                 canonicalOldDirectory =
                     OpenCodeServerProtocol.canonicalOpenCodeDirectory(oldDirectory) ?: oldDirectory,
                 oldUsesSandbox = backend is SbxOpenCodeServerBackend,
                 hasVm = record != null,
-                historyNote = sandboxSessionRetentionSummary(record),
+                historyNote = sandboxSessionRetentionSummary(record, spec),
             )
         return Prepared(
             plan,
@@ -165,12 +175,12 @@ internal class OpenCodeProjectSettingsApplier(
                     )
                         throw changed()
                     throw ConfigurationException(
-                        "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log. The file can be up to 1 MiB.",
+                        "Could not save ${SbxLaunchSpec.PROJECT_SPEC_NAME}. Check the project directory permissions and IDE log.",
                     )
                 }
                 val written =
                     SbxLaunchSpecSnapshot.read(plan.values.effectiveDirectory)?.takeIf {
-                        it.spec?.adoptStoredName(plan.spec) == plan.spec
+                        it.spec == plan.spec
                     } ?: throw changed()
                 written to registry.backendForCanonicalDirectory(written.directory)
             }

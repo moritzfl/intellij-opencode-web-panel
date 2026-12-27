@@ -19,7 +19,7 @@ guest_path() {
   local p
   p="$(host_path "$1")"
   if [[ "$p" == [A-Za-z]:/* ]]; then
-    printf '/%s%s' "$(printf '%s' "${p:0:1}" | tr A-Z a-z)" "${p:2}"
+    printf '/%s%s' "$(printf '%s' "${p:0:1}" | LC_ALL=C tr '[:upper:]' '[:lower:]')" "${p:2}"
   else
     printf '%s' "$p"
   fi
@@ -44,7 +44,7 @@ YAML
     name="$(printf '%s' "$canonical" | shasum -a 256 | cut -c1-12)"
   fi
   export SMOKE_LOG="$CASE/log"
-  export SMOKE_INVENTORY="{\"sandboxes\":[{\"name\":\"ide-ocwp-$name\",\"id\":\"owned-id\",\"status\":\"running\",\"workspaces\":[\"$canonical\"]}]}"
+  export SMOKE_INVENTORY="{\"sandboxes\":[{\"name\":\"ide-ocwp-$name\",\"id\":\"owned-id\",\"agent\":\"opencode\",\"status\":\"running\",\"workspaces\":[\"$canonical\"]}]}"
   export HOME="$CASE/home" OCWP_CONFIG_DIR="$CASE/config" OCWP_DATA_DIR="$CASE/data"
   export OCWP_SBX="$CASE/bin/sbx"
   unset BASH_ENV ENV XDG_CONFIG_HOME XDG_DATA_HOME OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD SMOKE_LS_FAIL SMOKE_TTY SMOKE_WEB SMOKE_REMAP
@@ -68,7 +68,13 @@ case "$1" in
     ;;
   ls)
     if [[ "${SMOKE_LS_FAIL:-0}" == 1 ]]; then echo 'inventory unavailable' >&2; exit 9; fi
-    if [[ "${SMOKE_REMAP:-}" == replaced && -f "$SMOKE_LOG/health" ]]; then
+    if [[ "${SMOKE_REMAP:-}" == transient && -f "$SMOKE_LOG/health" && ! -f "$SMOKE_LOG/rechecked" ]]; then
+      touch "$SMOKE_LOG/rechecked"
+      exit 9
+    fi
+    if [[ ( "${SMOKE_REMAP:-}" == replaced && -f "$SMOKE_LOG/health" ) ||
+          ( "${SMOKE_REMAP:-}" == reused && -f "$SMOKE_LOG/published" ) ||
+          ( "${SMOKE_REMAP:-}" == before-health && -f "$SMOKE_LOG/inspected" ) ]]; then
       SMOKE_INVENTORY="${SMOKE_INVENTORY/owned-id/replaced-id}"
       touch "$SMOKE_LOG/rechecked"
     fi
@@ -83,7 +89,8 @@ case "$1" in
     if [[ "${SMOKE_TTY:-0}" != 1 ]]; then cat > "$SMOKE_LOG/input"; fi
     if [[ "${SMOKE_WEB:-0}" == 1 ]]; then
       for ((i=0; i<200; i++)); do
-        [[ -f "$SMOKE_LOG/health" && ( "${SMOKE_REMAP:-}" != success || -f "$SMOKE_LOG/removed" ) &&
+        [[ "${SMOKE_REMAP:-}" == before-health && -f "$SMOKE_LOG/rechecked" ]] && break
+        [[ -f "$SMOKE_LOG/health" && ( ( "${SMOKE_REMAP:-}" != success && "${SMOKE_REMAP:-}" != transient ) || -f "$SMOKE_LOG/removed" ) &&
            ( "${SMOKE_REMAP:-}" != replaced || -f "$SMOKE_LOG/rechecked" ) ]] && break
         sleep 0.01
       done
@@ -102,7 +109,12 @@ case "$1" in
       --json)
         port=49123
         if [[ -n "${SMOKE_REMAP:-}" && ! -f "$SMOKE_LOG/published" ]]; then port=49122; fi
-        printf '[{"host_ip":"127.0.0.1","host_port":%s,"sandbox_port":4096,"protocol":"tcp4"}]\n' "$port" ;;
+        old=''
+        if [[ -f "$SMOKE_LOG/published" ]]; then
+          touch "$SMOKE_LOG/inspected"
+          old=',{"host_ip":"127.0.0.1","host_port":49122,"sandbox_port":4096,"protocol":"tcp4"}'
+        fi
+        printf '[{"host_ip":"127.0.0.1","host_port":%s,"sandbox_port":4096,"protocol":"tcp4"}%s]\n' "$port" "$old" ;;
     esac ;;
   *) echo "Unexpected command: $1" >&2; exit 97 ;;
 esac
@@ -132,7 +144,7 @@ expect_args() {
     cmp -s "$CASE/input" "$SMOKE_LOG/input" &&
     [[ ! -s "$SMOKE_LOG/setup-input" ]] &&
     [[ "$(cat "$CASE/stdout")" == '{"ok":true}' ]] &&
-    [[ "$(cat "$SMOKE_LOG/calls")" == $'version\ndaemon\nls\nexec' ]]
+    [[ "$(cat "$SMOKE_LOG/calls")" == $'version\ndaemon\nls\nls\nexec' ]]
 }
 
 result() {
@@ -161,8 +173,10 @@ result default-tui expect_args
 
 fixture run-pipe
 printf 'piped prompt\n' > "$CASE/input"
-invoke run 'a "quote"; $(false) * \ ä' --model fixture/model
-result run-pipe expect_args run 'a "quote"; $(false) * \ ä' --model fixture/model
+# shellcheck disable=SC2016 # Literal shell metacharacters must survive forwarding.
+literal='a "quote"; $(false) * \ ä'
+invoke run "$literal" --model fixture/model
+result run-pipe expect_args run "$literal" --model fixture/model
 
 fixture export-json
 invoke export ses_fixture
@@ -275,21 +289,29 @@ result web-publish-exit test "$STATUS" -eq 19
 result web-publish-health test -e "$SMOKE_LOG/health"
 result web-publish-url wait_for_url
 
-for remap in success occupied replaced; do
+for remap in success occupied replaced reused before-health transient; do
   fixture "web-port-$remap"
   export SMOKE_WEB=1 SMOKE_REMAP="$remap"
   echo 'hostPort: 49123' >> "$PROJECT/opencode-sbx/opencode-sbx.yaml"
   invoke --web
-  if [[ "$remap" == occupied ]]; then
-    result web-port-occupied test "$STATUS" -eq 1
-    result web-port-occupied-no-serve test ! -f "$SMOKE_LOG/argv"
-  else
+  if [[ "$remap" == occupied || "$remap" == reused ]]; then
+    result "web-port-$remap" test "$STATUS" -eq 1
+    result "web-port-$remap-no-serve" test ! -f "$SMOKE_LOG/argv"
+  elif [[ "$remap" == success || "$remap" == transient ]]; then
     result "web-port-$remap-url" wait_for_url
-    if [[ "$remap" == replaced ]]; then result web-port-rechecked test -f "$SMOKE_LOG/rechecked"; fi
+    if [[ "$remap" == transient ]]; then
+      result web-port-transient-rechecked test -f "$SMOKE_LOG/rechecked"
+    fi
+  else
+    result "web-port-$remap-rechecked" test -f "$SMOKE_LOG/rechecked"
+    if [[ "$remap" == before-health ]]; then
+      result web-port-no-foreign-probe test ! -f "$SMOKE_LOG/health"
+    fi
+    result "web-port-$remap-no-url" test -z "$(grep -F 'http://127.0.0.1:49123' "$CASE/stderr" || true)"
   fi
-  if [[ "$remap" == success ]]; then
-    result web-port-after-health test ! -f "$SMOKE_LOG/early"
-    result web-port-remove-old grep -qxF '127.0.0.1:49122:4096/tcp4' "$SMOKE_LOG/removed"
+  if [[ "$remap" == success || "$remap" == transient ]]; then
+    result "web-port-$remap-after-health" test ! -f "$SMOKE_LOG/early"
+    result "web-port-$remap-remove-old" grep -qxF '127.0.0.1:49122:4096/tcp4' "$SMOKE_LOG/removed"
   else
     result "web-port-$remap-preserved" test ! -f "$SMOKE_LOG/removed"
   fi
@@ -394,6 +416,32 @@ has_mount() {
   done < "$SMOKE_LOG/create-argv"
   return 1
 }
+fixture spec-flow
+export SMOKE_INVENTORY='[]'
+cat >> "$PROJECT/opencode-sbx/opencode-sbx.yaml" <<'YAML'
+cpus: ' 002 '
+kits: ["./münchen #1",'./team''s, kit', .\kit.yaml, './"quoted", kit'] # local kits
+extraMounts: [] # none
+YAML
+invoke --version
+result spec-flow-create test "$STATUS" -eq 23
+result spec-flow-hash has_mount './münchen #1'
+result spec-flow-apostrophe has_mount "\"./team's, kit\""
+result spec-flow-quotes has_mount '"./""quoted"", kit"'
+result spec-flow-backslash has_mount './kit.yaml'
+
+spec_case=0
+for invalid in "name: Default" "name: bad-.name" "cpus: 18446744073709551618" \
+  'hostPort: 18446744073709551617' 'kits: ["a" "b"]' "kits: ['unclosed]" 'kits: [--help]' \
+  $'kits: []\n  - ./kit' $'extraMounts:\n  - host: ./docs\n    readOnly:'; do
+  spec_case=$((spec_case + 1))
+  fixture "spec-invalid-$spec_case"
+  printf '%s\n' "$invalid" >> "$PROJECT/opencode-sbx/opencode-sbx.yaml"
+  invoke --recreate
+  result "spec-invalid-$spec_case" test "$STATUS" -eq 1
+  result "spec-invalid-$spec_case-no-setup" test "$(cat "$SMOKE_LOG/calls")" = version
+done
+
 for mount_case in unset empty custom literal; do
   fixture "mount-$mount_case"
   export SMOKE_INVENTORY='{"sandboxes":[]}'

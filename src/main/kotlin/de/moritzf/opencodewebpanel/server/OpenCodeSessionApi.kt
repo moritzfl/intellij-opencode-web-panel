@@ -2,7 +2,6 @@ package de.moritzf.opencodewebpanel.server
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_FORM_REQUEST_LIST_PATH
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract.CLI_PERMISSION_LIST_PATH
@@ -21,9 +20,6 @@ import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGet
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResult
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpGetResultAndHeader
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpPostJson
-import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport.httpPostResult
-import de.moritzf.opencodewebpanel.server.OpenCodeRecoveryClassifier.normalizeLastMessageForClassification
-import java.net.HttpURLConnection
 import java.nio.charset.StandardCharsets
 
 /** A global 2.x conversation can receive unsent context when its directory is verified. */
@@ -190,12 +186,18 @@ internal object OpenCodeSessionApi {
 
     private fun parseSessionInfoObject(session: JsonObject): OpenCodeSessionInfo? {
         val id = session.stringMember("id")?.takeIf(::isSessionId) ?: return null
+        val parent = session.stringMember("parentID")?.takeIf(::isSessionId)
+        if (session.get("parentID")?.isJsonNull == false && parent == null) return null
+        if (session.has("time") && session.objectMember("time") == null) return null
         return OpenCodeSessionInfo(
             title = session.stringMember("title").orEmpty(),
-            parentID = session.stringMember("parentID")?.takeIf { it.isNotBlank() },
+            parentID = parent,
             id = id,
             directory = sessionDirectory(session),
             projectID = session.stringMember("projectID")?.takeIf { it.isNotBlank() },
+            archived = session.objectMember("time")?.get("archived")?.isJsonNull == false,
+            hasRevert = session.get("revert")?.isJsonNull == false,
+            interruptedByUser = session.stringMember("outcome") == "interrupted",
         )
     }
 
@@ -323,7 +325,7 @@ internal object OpenCodeSessionApi {
     }
 
     private fun responseArray(json: String): JsonArray? {
-        val parsed = runCatching { JsonParser.parseString(json) }.getOrNull() ?: return null
+        val parsed = parseWireJson(json) ?: return null
         if (parsed.isJsonArray) return parsed.asJsonArray
         if (!parsed.isJsonObject) return null
         return parsed.asJsonObject.dataArray()
@@ -928,33 +930,25 @@ internal object OpenCodeSessionApi {
     }
 
     private fun parseSessionPage(json: String, maxAgeMillis: Long, nowMillis: Long): SessionPage? {
-        // Response shape (verified against opencode 1.17.13):
-        // {"data":[SessionV2Info...],"cursor":{...}}
-        // with each session carrying id ("ses_...") and time.{created,updated} epoch millis.
+        // Both CLI generations expose the same session list, with different message stores.
         val root = parseJsonObject(json) ?: return null
         val data = root.get("data")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
         val results = mutableListOf<OpenCodeSessionSummary>()
         for (element in data) {
             val session = element.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-            val id = session.stringMember("id")?.takeIf { it.startsWith("ses_") } ?: continue
             val updated = session.objectMember("time")?.longMember("updated") ?: continue
-            if (nowMillis - updated <= maxAgeMillis) {
-                results.add(
-                    OpenCodeSessionSummary(
-                        id,
-                        updated,
-                        session.stringMember("parentID")?.takeIf { it.isNotBlank() },
-                        sessionDirectory(session),
-                        session.stringMember("title"),
-                    ),
-                )
-            }
+            if (updated !in 1..nowMillis || nowMillis - updated > maxAgeMillis) continue
+            val info = parseSessionInfoObject(session) ?: continue
+            if (info.archived || info.hasRevert || info.interruptedByUser) continue
+            results.add(
+                OpenCodeSessionSummary(info.id, updated, info.parentID, info.directory, info.title),
+            )
         }
         val cursor = root.objectMember("cursor")?.stringMember("next")?.takeIf { it.isNotBlank() }
         return SessionPage(results.distinctBy { it.id }, cursor)
     }
 
-    fun fetchLastMessageJsonResult(
+    fun fetchLastMessageResult(
         serverUrl: String,
         basicAuthHeader: String,
         directory: String,
@@ -962,93 +956,48 @@ internal object OpenCodeSessionApi {
         connectTimeoutMillis: Int = 3000,
         readTimeoutMillis: Int = 3000,
         wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<String?> {
+    ): OpenCodeProtocolResult<OpenCodeRecoveryMessage?> {
         if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
             return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
         }
-        if (!isSessionId(sessionID) || directory.isBlank()) {
+        if (!isSessionId(sessionID) || !OpenCodeApiContract.isAbsoluteDirectory(directory)) {
             return OpenCodeProtocolResult.Failure(
                 OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
             )
         }
         val root = buildServerRootUrl(serverUrl)
-        if (!usesCliHttpApi(wireProtocol)) {
-            val v1Url =
+        val cli = usesCliHttpApi(wireProtocol)
+        val url =
+            if (cli) "$root/api/session/$sessionID/message?order=desc&limit=1"
+            else
                 "$root/session/$sessionID/message" +
                     "?directory=" +
                     java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8) +
                     "&limit=1"
-            when (
-                val v1 =
-                    httpGetResult(v1Url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
-            ) {
-                is OpenCodeProtocolResult.Success -> {
-                    val message = parseLastMessageResponse(v1.value)
-                    if (message !is OpenCodeProtocolResult.Success || message.value != null)
-                        return message
-                    // Empty v1 list → try v2 (session may have been created through the v2 API).
-                }
-                is OpenCodeProtocolResult.Failure -> {
-                    // A missing v1 route falls through to v2; transport failures must surface so
-                    // recovery can retry rather than pretend "no message".
-                    if (v1.statusCode != HttpURLConnection.HTTP_NOT_FOUND) return v1
-                }
-            }
-        }
-        val v2Url =
-            "$root/api/session/$sessionID/message?order=desc&limit=1" +
-                if (usesCliHttpApi(wireProtocol)) ""
-                else "&directory=" + java.net.URLEncoder.encode(directory, StandardCharsets.UTF_8)
         return when (
-            val v2 = httpGetResult(v2Url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
+            val result =
+                httpGetResult(url, basicAuthHeader, connectTimeoutMillis, readTimeoutMillis)
         ) {
-            is OpenCodeProtocolResult.Failure -> v2
-            is OpenCodeProtocolResult.Success -> parseLastMessageResponse(v2.value)
+            is OpenCodeProtocolResult.Failure -> result
+            is OpenCodeProtocolResult.Success ->
+                parseLastMessageResponse(result.value, cli, sessionID)
         }
     }
 
-    fun extractLastMessageRaw(body: String): String? =
-        responseArray(body)?.firstOrNull { it.isJsonObject }?.toString()
-
-    private fun parseLastMessageResponse(body: String): OpenCodeProtocolResult<String?> {
+    internal fun parseLastMessageResponse(
+        body: String,
+        cli: Boolean,
+        sessionID: String,
+    ): OpenCodeProtocolResult<OpenCodeRecoveryMessage?> {
         val invalid =
             OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
-        val messages = responseArray(body) ?: return invalid
+        val messages =
+            (if (cli) parseJsonObject(body)?.dataArray() else parseJsonArray(body))
+                ?: return invalid
         if (messages.isEmpty) return OpenCodeProtocolResult.Success(null)
-        val first = messages.first().takeIf { it.isJsonObject } ?: return invalid
-        val normalized = normalizeLastMessageForClassification(first.toString()) ?: return invalid
-        return OpenCodeProtocolResult.Success(normalized)
-    }
-
-    fun sendContinuePromptResult(
-        serverUrl: String,
-        basicAuthHeader: String,
-        sessionID: String,
-        connectTimeoutMillis: Int = 5000,
-        readTimeoutMillis: Int = 5000,
-        wireProtocol: OpenCodeWireProtocol = OpenCodeWireProtocol.V1_18,
-    ): OpenCodeProtocolResult<Unit> {
-        if (wireProtocol == OpenCodeWireProtocol.UNKNOWN) {
-            return OpenCodeProtocolResult.Failure(OpenCodeProtocolResult.Failure.Kind.INVALID_BODY)
-        }
-        if (!isSessionId(sessionID)) {
-            return OpenCodeProtocolResult.Failure(
-                OpenCodeProtocolResult.Failure.Kind.INVALID_IDENTIFIER,
-            )
-        }
-        val url = buildServerRootUrl(serverUrl) + "/api/session/$sessionID/prompt"
-        val body =
-            if (usesCliHttpApi(wireProtocol)) {
-                """{"text":"Continue","resume":true}"""
-            } else {
-                """{"prompt":{"text":"Continue"},"resume":true}"""
-            }
-        return httpPostResult(
-            url,
-            basicAuthHeader,
-            body,
-            connectTimeoutMillis,
-            readTimeoutMillis,
-        )
+        val first =
+            messages.singleOrNull()?.takeIf { it.isJsonObject }?.asJsonObject ?: return invalid
+        val message = OpenCodeRecoveryClassifier.message(first, cli, sessionID) ?: return invalid
+        return OpenCodeProtocolResult.Success(message)
     }
 }

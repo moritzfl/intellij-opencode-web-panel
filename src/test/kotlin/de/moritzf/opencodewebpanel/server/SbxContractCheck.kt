@@ -61,10 +61,16 @@ object SbxContractCheck {
             }
         }
 
-        surface(
-            listOf("create"),
-            SbxCli.buildCreateCommand(executable, name, workspace, kits = listOf("./mixin")),
-        )
+        val create =
+            SbxCli.buildCreateCommand(
+                executable,
+                name,
+                workspace,
+                kits = listOf("./mixin", "./team, \"local\""),
+            )
+        surface(listOf("create"), create)
+        // --help exercises sbx's flag parser without creating or changing any sandbox.
+        check("Usage:" in run(create.take(2) + "--help" + create.drop(2)))
         val exec = SbxCli.buildExecServeCommand(executable, name, workspace)
         surface(listOf("exec"), exec.take(exec.indexOf(name)))
         // Standalone TUI/ACP flags, absent from the foreground serve command.

@@ -19,8 +19,7 @@ internal object SbxOpencodeConfigOverlay {
     fun hostConfigShareMount(host: Path): SbxExtraMount? {
         if (!Files.isDirectory(host)) return null
         val hostStr = host.toAbsolutePath().normalize().toString()
-        // sbx mounts the host path as-is, read-only (`path:ro`). Do not symlink over
-        // the sandbox agent's managed config directory.
+        // Keep XDG's guest path even when a host symlink requires a different bind source.
         return SbxExtraMount(hostStr, hostStr, readOnly = true)
     }
 
@@ -41,6 +40,7 @@ internal object SbxOpencodeConfigOverlay {
         ideaMcp: URI?,
         idePort: Int?,
         version: SbxOpenCodeVersion,
+        mountedSource: Path? = shared,
         warn: (String) -> Unit = {},
     ): Map<String, String> = buildMap {
         val mcp = JsonObject()
@@ -52,7 +52,8 @@ internal object SbxOpencodeConfigOverlay {
         var nativeIdea = false
         if (shared != null) {
             put(XDG_CONFIG_HOME_ENV, SbxCli.guestBindPath(shared.parent.toString()))
-            val config = sharedServers(shared, version)
+            // Read only the pinned source. Keep guest file substitutions relative to XDG.
+            val config = sharedServers(checkNotNull(mountedSource), version)
             if (config == null) {
                 warn(
                     "Cannot verify shared MCP entries. Check the OpenCode config files (up to 4 MiB each). Loopback URLs were left unchanged.",
