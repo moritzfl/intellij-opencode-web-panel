@@ -7,6 +7,7 @@
 ### Added
 
 - IntelliJ MCP setup guidance with live endpoint status, copy/refresh actions, and direct links to the optional LLM Subscription Usage companion for URL sync and subscription tools.
+- **Explain Selection with OpenCode** and **Explain Stack Trace with OpenCode** send bounded, normalized editor/console context only to the verified conversation and Location currently displayed for the project. Stack traces include only contiguous trace blocks, strip absolute frame paths, and fully redact credential-like lines. Prompts request no edits or shell commands; missing or changed targets produce clear guidance without queued prompts.
 
 ### Fixed
 

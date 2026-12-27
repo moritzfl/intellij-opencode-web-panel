@@ -5,7 +5,13 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.ApplicationRule
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptKind
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
+import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import java.util.concurrent.CompletableFuture
 import javax.swing.JPanel
 import org.junit.Assert.*
@@ -49,6 +55,97 @@ class OpenCodePanelControllerTest {
             Disposer.dispose(controller)
             assertEquals(1, next.disposals)
             assertFalse(chat.activatePanel())
+        }
+    }
+
+    @Test
+    fun explanationFollowsCurrentPanelAndIsNotQueuedOnDisposal() {
+        val first = TestPanel()
+        val next = TestPanel()
+        val candidates = ArrayDeque(listOf(first, next))
+        val project = ProjectManager.getInstance().defaultProject
+        val prompts = OpenCodeDirectPromptService.getInstance(project)
+        fun request(prompt: String) =
+            OpenCodeDirectPromptRequest(
+                prompt,
+                OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
+                prompts.captureTarget()!!,
+            )
+        lateinit var stale: OpenCodePromptTargetSnapshot
+        lateinit var controller: OpenCodePanelController
+        onEdt {
+            controller = OpenCodePanelController(project) { candidates.removeFirst() }
+            controller.ensurePanel()
+            controller.replacePanel()
+            stale = prompts.captureTarget()!!
+            assertTrue(prompts.send(request("first prompt")))
+            assertEquals(listOf("first prompt"), first.explanations)
+            assertTrue(next.explanations.isEmpty())
+        }
+        next.ready.complete(Unit)
+        onEdt {
+            assertFalse(
+                prompts.send(
+                    OpenCodeDirectPromptRequest(
+                        "stale prompt",
+                        OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
+                        stale,
+                    ),
+                ),
+            )
+            assertTrue(next.explanations.isEmpty())
+            assertTrue(prompts.send(request("next prompt")))
+            assertEquals(listOf("next prompt"), next.explanations)
+            Disposer.dispose(controller)
+            assertFalse(
+                prompts.send(
+                    OpenCodeDirectPromptRequest(
+                        "not queued",
+                        OpenCodeDirectPromptKind.EXPLAIN_SELECTION,
+                        stale,
+                    ),
+                ),
+            )
+            assertEquals(listOf("next prompt"), next.explanations)
+        }
+    }
+
+    @Test
+    fun sessionOrRevisionChangeAfterCaptureRejectsCompletion() {
+        val panel = TestPanel()
+        val project = ProjectManager.getInstance().defaultProject
+        val prompts = OpenCodeDirectPromptService.getInstance(project)
+        lateinit var controller: OpenCodePanelController
+        lateinit var captured: OpenCodePromptTargetSnapshot
+        onEdt {
+            controller = OpenCodePanelController(project) { panel }
+            controller.ensurePanel()
+            captured = prompts.captureTarget()!!
+            panel.sessionID = "ses_other"
+            assertFalse(
+                prompts.send(
+                    OpenCodeDirectPromptRequest(
+                        "stale session",
+                        OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE,
+                        captured,
+                    ),
+                ),
+            )
+            assertTrue(panel.explanations.isEmpty())
+
+            panel.sessionID = "ses_test"
+            panel.browserRevision++
+            assertFalse(
+                prompts.send(
+                    OpenCodeDirectPromptRequest(
+                        "stale revision",
+                        OpenCodeDirectPromptKind.EXPLAIN_STACK_TRACE,
+                        captured,
+                    ),
+                ),
+            )
+            assertTrue(panel.explanations.isEmpty())
+            Disposer.dispose(controller)
         }
     }
 
@@ -136,9 +233,21 @@ class OpenCodePanelControllerTest {
         override val preferredFocus = component
         val ready = CompletableFuture<Unit>()
         val deliveries = mutableListOf<OpenCodeChatInputService.Delivery>()
+        val explanations = mutableListOf<String>()
         var loads = 0
         var restarts = 0
         var disposals = 0
+        var sessionID = "ses_test"
+        var browserRevision = 0L
+        private val connection =
+            OpenCodeServerConnection(
+                "http://127.0.0.1:4096",
+                "pw",
+                "2.6.7",
+                OpenCodeWireProtocol.V2_CLI,
+                1L,
+                0L,
+            )
 
         override fun prepareBrowserForReplacement() = ready
 
@@ -148,6 +257,23 @@ class OpenCodePanelControllerTest {
 
         override fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean {
             deliveries += delivery
+            return true
+        }
+
+        override fun captureDirectPromptTarget(panelGeneration: Long) =
+            OpenCodePromptTargetSnapshot(
+                panelGeneration,
+                "test",
+                connection,
+                sessionID,
+                browserRevision,
+            )
+
+        override fun sendDirectPrompt(request: OpenCodeDirectPromptRequest): Boolean {
+            if (!request.target.matches("test", connection, sessionID, browserRevision)) {
+                return false
+            }
+            explanations += request.prompt
             return true
         }
 

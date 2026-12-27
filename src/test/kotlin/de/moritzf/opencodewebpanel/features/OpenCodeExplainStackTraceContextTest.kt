@@ -1,0 +1,299 @@
+package de.moritzf.opencodewebpanel.features
+
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class OpenCodeExplainStackTraceContextTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun normalizesTraceAndExcludesUnrelatedOutputAndSecrets() {
+        val prompt =
+            readyPrompt(
+                """
+                [info] unrelated console output
+                Exception in thread "main" java.lang.IllegalStateException: failed for /Users/test/project/src/Main.kt
+                    at com.example.Main.run(/Users/test/project/src/Main.kt:42) ~[classes/:na]
+                    at com.example.Main.main(Main.kt:10)
+                Caused by: java.io.IOException: Authorization: Bearer dummy-bearer
+                    at java.base/java.io.File.read(File.java:100)
+                Suppressed: java.lang.RuntimeException: token=dummy-token
+                    ... 2 more
+                [debug] also unrelated
+                """
+                    .trimIndent(),
+                listOf("/Users/test", "/Users/test/project"),
+            )
+
+        assertTrue(prompt.contains("failed for <path>/src/Main.kt"))
+        assertTrue(prompt.contains("at com.example.Main.run(Main.kt:42)"))
+        assertTrue(prompt.contains("at com.example.Main.main(Main.kt:10)"))
+        assertTrue(prompt.contains("at java.base/java.io.File.read(File.java:100)"))
+        assertTrue(prompt.contains("... 2 more"))
+        assertTrue(prompt.contains("redacted", ignoreCase = true))
+        assertFalse(prompt.contains("[info]"))
+        assertFalse(prompt.contains("[debug]"))
+        assertFalse(prompt.contains("classes/:na"))
+        assertFalse(prompt.contains("dummy-token"))
+        assertFalse(prompt.contains("[REDACTED:known:abb448b6651c]"))
+        assertFalse(prompt.contains("/Users/test"))
+    }
+
+    @Test
+    fun stripsWindowsAbsoluteAndTraversalPathsButKeepsRelativeFrames() {
+        val prompt =
+            readyPrompt(
+                """
+                java.lang.RuntimeException: boom
+                    at a.B(C:\work\src\A.kt:7)
+                    at a.B(../outside/B.kt:8)
+                    at a.B(src/C.kt:9)
+                    at a.B(Native Method)
+                    at a.B(Unknown Source)
+                """
+                    .trimIndent(),
+            )
+
+        assertTrue(prompt.contains("at a.B(A.kt:7)"))
+        assertTrue(prompt.contains("at a.B(B.kt:8)"))
+        assertTrue(prompt.contains("at a.B(src/C.kt:9)"))
+        assertTrue(prompt.contains("at a.B(Native Method)"))
+        assertTrue(prompt.contains("at a.B(Unknown Source)"))
+        assertFalse(prompt.contains("C:\\work"))
+        assertFalse(prompt.contains("../outside"))
+    }
+
+    @Test
+    fun unrelatedLinesBreakBlocksButIndependentTracesRemainSupported() {
+        val prompt =
+            readyPrompt(
+                """
+                java.lang.RuntimeException: first
+                    at a.B(A.kt:1)
+                [info] unrelated
+                Caused by: unrelatedCause
+                    at a.C(C.kt:2)
+                Suppressed: unrelatedSuppressed
+                java.lang.IllegalStateException: second
+                    at a.D(D.kt:3)
+                """
+                    .trimIndent(),
+            )
+
+        assertTrue(prompt.contains("java.lang.RuntimeException: first"))
+        assertTrue(prompt.contains("at a.B(A.kt:1)"))
+        assertTrue(prompt.contains("java.lang.IllegalStateException: second"))
+        assertTrue(prompt.contains("at a.D(D.kt:3)"))
+        assertFalse(prompt.contains("unrelatedCause"))
+        assertFalse(prompt.contains("unrelatedSuppressed"))
+        assertFalse(prompt.contains("at a.C(C.kt:2)"))
+        assertFalse(prompt.contains("[info]"))
+    }
+
+    @Test
+    fun quotedAndEscapedCredentialLinesFailClosed() {
+        val prompt =
+            readyPrompt(
+                """
+                java.lang.RuntimeException: "token=[REDACTED:known:b462daa9a289]"
+                    at a.B(A.kt:1)
+                Caused by: {\"token\":\"escaped value\"}
+                    at a.C(C.kt:2)
+                Suppressed: {"password":"[REDACTED:env-secret:b462daa9a289]"}
+                    at a.D(D.kt:3)
+                """
+                    .trimIndent(),
+            )
+
+        assertTrue(prompt.contains("redacted", ignoreCase = true))
+        assertTrue(prompt.contains("at a.B(A.kt:1)"))
+        assertTrue(prompt.contains("at a.C(C.kt:2)"))
+        assertTrue(prompt.contains("at a.D(D.kt:3)"))
+        assertFalse(prompt.contains("two words"))
+        assertFalse(prompt.contains("escaped value"))
+        assertFalse(prompt.contains("json secret"))
+    }
+
+    @Test
+    fun camelCaseAssignmentsFailClosedButOrdinaryIdentifiersRemain() {
+        val prompt =
+            readyPrompt(
+                """
+                java.lang.RuntimeException: accessToken=camel-value
+                    at com.example.token.Main.run(A.kt:1)
+                Caused by: {"clientSecret":"json-value"}
+                    at a.C(C.kt:2)
+                """
+                    .trimIndent(),
+            )
+
+        assertTrue(prompt.contains("at com.example.token.Main.run(A.kt:1)"))
+        assertTrue(prompt.contains("at a.C(C.kt:2)"))
+        assertFalse(prompt.contains("camel-value"))
+        assertFalse(prompt.contains("json-value"))
+    }
+
+    @Test
+    fun blankLinesAlsoBreakTraceBlocks() {
+        val prompt =
+            readyPrompt(
+                "java.lang.RuntimeException: first\n" +
+                    "    at a.B(A.kt:1)\n\n" +
+                    "Caused by: unrelatedCause\n" +
+                    "    at a.C(C.kt:2)\n" +
+                    "java.lang.IllegalStateException: second\n" +
+                    "    at a.D(D.kt:3)",
+            )
+
+        assertTrue(prompt.contains("java.lang.RuntimeException: first"))
+        assertTrue(prompt.contains("at a.B(A.kt:1)"))
+        assertTrue(prompt.contains("java.lang.IllegalStateException: second"))
+        assertTrue(prompt.contains("at a.D(D.kt:3)"))
+        assertFalse(prompt.contains("unrelatedCause"))
+        assertFalse(prompt.contains("at a.C(C.kt:2)"))
+    }
+
+    @Test
+    fun windowsRootAliasesAreCaseInsensitive() {
+        val backslash =
+            readyPrompt(
+                "java.lang.RuntimeException: C:\\work\\project\\src\\Main.kt\n    at a.B(A.kt:1)",
+                listOf("C:\\Work\\Project"),
+            )
+        assertFalse(backslash.contains("C:\\work\\project"))
+        assertTrue(backslash.contains("<path>\\src\\Main.kt"))
+
+        val slash =
+            readyPrompt(
+                "java.lang.RuntimeException: C:/work/project/src/Main.kt\n    at a.B(A.kt:1)",
+                listOf("C:\\Work\\Project"),
+            )
+        assertFalse(slash.contains("C:/work/project"))
+        assertTrue(slash.contains("<path>/src/Main.kt"))
+    }
+
+    @Test
+    fun resolverRetainsRawAndCurrentRealPathAliases() {
+        val real = temp.newFolder("real-project").toPath().toRealPath()
+        val link = temp.getRoot().toPath().resolve("project-link")
+        assumeTrue("Symbolic links are required", createLink(link, real))
+
+        val aliases = resolveOpenCodeStackTraceRedactions(listOf(link.toString()))
+
+        assertTrue(aliases.contains(link.toString()))
+        assertTrue(aliases.contains(real.toString()))
+        val prompt =
+            readyPrompt(
+                "java.lang.RuntimeException: $real/Main.kt\n    at a.B(A.kt:1)",
+                aliases,
+            )
+        assertFalse(prompt.contains(real.toString()))
+        assertTrue(prompt.contains("<path>/Main.kt"))
+    }
+
+    @Test
+    fun rejectsEmptyMalformedAndOversizedInput() {
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.EMPTY_SELECTION,
+            build(" ").error(),
+        )
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.NO_STACK_FRAMES,
+            build("java.lang.RuntimeException: no frames").error(),
+        )
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.INVALID_STACK_TRACE,
+            build("java.lang.RuntimeException: x\n    at broken(").error(),
+        )
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.LINE_TOO_LONG,
+            build("x".repeat(4_001)).error(),
+        )
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.SELECTION_TOO_LARGE,
+            build("x".repeat(OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS + 1)).error(),
+        )
+    }
+
+    @Test
+    fun invalidFrameLineNumbersFailClosed() {
+        for (location in
+            listOf(
+                "A.kt:-1",
+                "A.kt:+1",
+                "A.kt:0",
+                "A.kt:1234567890",
+                "A.kt:999999999999999999999",
+            )) {
+            assertEquals(
+                location,
+                OpenCodeExplainStackTraceContextError.INVALID_STACK_TRACE,
+                build("java.lang.RuntimeException: x\n    at a.B($location)").error(),
+            )
+        }
+    }
+
+    @Test
+    fun frameLimitHasAnExplicitBoundary() {
+        val frames = { count: Int ->
+            "java.lang.RuntimeException: x\n" +
+                List(count) { "    at a.B(A.kt:${it + 1})" }.joinToString("\n")
+        }
+        assertTrue(build(frames(80)) is OpenCodeExplainStackTraceContextResult.Ready)
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.TOO_MANY_FRAMES,
+            build(frames(81)).error(),
+        )
+    }
+
+    @Test
+    fun fenceAndTotalPromptSizeCannotBeBrokenByTraceText() {
+        val fenced = readyPrompt("java.lang.RuntimeException: ```\n    at a.B(A.kt:1)")
+        assertTrue(fenced.contains("````text\n"))
+
+        val expandingLine = "Caused by: " + "\t".repeat(1_000) + "x" + "\t".repeat(2_987) + "x"
+        val shorterLine = "Caused by: " + "\t".repeat(900) + "x" + "\t".repeat(998) + "x"
+        val expandingTrace =
+            (listOf("java.lang.RuntimeException: x", "    at a.B(A.kt:1)") +
+                    List(12) { expandingLine } +
+                    shorterLine)
+                .joinToString("\n")
+        assertTrue(expandingTrace.length <= OPEN_CODE_EXPLAIN_STACK_TRACE_MAX_CHARS)
+        assertEquals(
+            OpenCodeExplainStackTraceContextError.PROMPT_TOO_LARGE,
+            build(expandingTrace).error(),
+        )
+    }
+
+    private fun build(selectedText: String?, redactions: List<String> = emptyList()) =
+        buildOpenCodeExplainStackTraceContext(selectedText, redactions)
+
+    private fun readyPrompt(selectedText: String, redactions: List<String> = emptyList()): String {
+        val result = build(selectedText, redactions)
+        assertTrue(result is OpenCodeExplainStackTraceContextResult.Ready)
+        return (result as OpenCodeExplainStackTraceContextResult.Ready).context.prompt
+    }
+
+    private fun OpenCodeExplainStackTraceContextResult.error() =
+        (this as OpenCodeExplainStackTraceContextResult.Failed).error
+
+    private fun createLink(link: Path, target: Path): Boolean =
+        try {
+            Files.createSymbolicLink(link, target)
+            true
+        } catch (_: UnsupportedOperationException) {
+            false
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+}

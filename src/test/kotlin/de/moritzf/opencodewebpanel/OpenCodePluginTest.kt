@@ -68,6 +68,51 @@ class OpenCodePluginTest : BasePlatformTestCase() {
         assertEquals("OpenCode", stripeTitle)
     }
 
+    fun testExplainSelectionActionUsesEditorContextMenu() {
+        val actionID = "OpenCodeWebPanel.ExplainSelection"
+        val action = ActionManager.getInstance().getAction(actionID)
+        assertNotNull(action)
+        assertTrue(action is DumbAware)
+        assertEquals("Explain Selection with OpenCode", action.templatePresentation.text)
+        val pluginXml = javaClass.classLoader.getResource("META-INF/plugin.xml")!!.readText()
+        val registration =
+            Regex(
+                    """<action id="OpenCodeWebPanel.ExplainSelection".*?</action>""",
+                    RegexOption.DOT_MATCHES_ALL,
+                )
+                .find(pluginXml)!!
+                .value
+        assertTrue(registration.contains("group-id=\"EditorPopupMenu\""))
+        assertTrue(
+            registration.contains(
+                "Send the selected code to the current project conversation for a read-only explanation",
+            ),
+        )
+    }
+
+    fun testExplainStackTraceActionUsesEditorAndConsoleContextMenus() {
+        val actionID = "OpenCodeWebPanel.ExplainStackTrace"
+        val action = ActionManager.getInstance().getAction(actionID)
+        assertNotNull(action)
+        assertTrue(action is DumbAware)
+        assertEquals("Explain Stack Trace with OpenCode", action.templatePresentation.text)
+        val pluginXml = javaClass.classLoader.getResource("META-INF/plugin.xml")!!.readText()
+        val registration =
+            Regex(
+                    """<action id="OpenCodeWebPanel.ExplainStackTrace".*?</action>""",
+                    RegexOption.DOT_MATCHES_ALL,
+                )
+                .find(pluginXml)!!
+                .value
+        assertTrue(registration.contains("group-id=\"EditorPopupMenu\""))
+        assertTrue(registration.contains("group-id=\"ConsoleView.PopupMenu\""))
+        assertTrue(
+            registration.contains(
+                "Send the selected JVM stack trace to the current project conversation for a read-only explanation",
+            ),
+        )
+    }
+
     fun testNativeBackendIdIsPrefixedAndDistinct() {
         val first = OpenCodeServerBackend.nativeBackendId("/tmp/project-a")
         val second = OpenCodeServerBackend.nativeBackendId("/tmp/project-b")

@@ -922,7 +922,10 @@ internal object SbxCli {
      * sbx on Windows breaks quotes inside an argv script passed by ProcessBuilder. Decode inside
      * the guest instead.
      */
-    private fun guestScriptCommand(script: String, args: List<String> = emptyList()): List<String> {
+    internal fun guestScriptCommand(
+        script: String,
+        args: List<String> = emptyList(),
+    ): List<String> {
         val body =
             if (args.isEmpty()) script
             else "set -- ${args.joinToString(" ") { shellQuote(it) }}\n$script"

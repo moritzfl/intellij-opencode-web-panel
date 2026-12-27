@@ -65,13 +65,18 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-internal fun startIsolatedService(builder: ProcessBuilder, root: Path): Process =
+internal fun startIsolatedService(
+    builder: ProcessBuilder,
+    root: Path,
+    extraEnvironment: Map<String, String> = emptyMap(),
+): Process =
     builder
         .directory(root.toFile())
         .apply {
             val env = environment()
             val keep = setOf("PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC")
             env.keys.removeIf { it.uppercase() !in keep }
+            env.putAll(extraEnvironment)
             env["HOME"] = root.toString()
             env["USERPROFILE"] = root.toString()
             if (SystemInfo.isWindows) {

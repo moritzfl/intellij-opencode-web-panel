@@ -17,6 +17,9 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.components.BorderLayoutPanel
 import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusState
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
+import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import java.awt.Frame
@@ -36,6 +39,10 @@ internal interface OpenCodePanel : Disposable {
     fun restartServer()
 
     fun dispatchChatBatch(delivery: OpenCodeChatInputService.Delivery): Boolean
+
+    fun sendDirectPrompt(request: OpenCodeDirectPromptRequest): Boolean
+
+    fun captureDirectPromptTarget(panelGeneration: Long): OpenCodePromptTargetSnapshot? = null
 
     fun onHostChanged()
 }
@@ -60,6 +67,7 @@ internal constructor(
         private set
 
     @Volatile private var panel: OpenCodePanel? = null
+    @Volatile private var panelGeneration = 0L
     private var failureCard: OpenCodePanelFailureCard? = null
     private var pendingReplacement: OpenCodePanel? = null
     private var toolWindow: ToolWindow? = null
@@ -100,6 +108,17 @@ internal constructor(
         OpenCodeChatInputService.getInstance(project).apply {
             setDispatcher { delivery -> panel?.dispatchChatBatch(delivery) == true }
             setActivator { activate {} }
+        }
+        OpenCodeDirectPromptService.getInstance(project).apply {
+            setHandler { request ->
+                val current = panel
+                if (current == null || request.target.panelGeneration != panelGeneration) {
+                    false
+                } else {
+                    current.sendDirectPrompt(request)
+                }
+            }
+            setTargetProvider { panel?.captureDirectPromptTarget(panelGeneration) }
         }
     }
 
@@ -329,6 +348,7 @@ internal constructor(
     fun showFailure() {
         if (isDisposed || pendingReplacement != null) return
         val previous = panel
+        panelGeneration++
         panel = null
         OpenCodeChatInputService.getInstance(project).requeueInFlight()
         previous?.let(Disposer::dispose)
@@ -355,6 +375,7 @@ internal constructor(
 
     private fun install(created: OpenCodePanel) {
         failureCard = null
+        panelGeneration++
         panel = created
         component.removeAll()
         component.addToCenter(created.component)
@@ -365,6 +386,7 @@ internal constructor(
 
     override fun dispose() {
         disposed = true
+        panelGeneration++
         if (!project.isDisposed)
             editorFile?.let {
                 project.getServiceIfCreated(FileEditorManager::class.java)?.closeFile(it)
@@ -372,11 +394,16 @@ internal constructor(
         editorFile = null
         isInEditor = false
         editorShell = null
-        if (!project.isDisposed)
+        if (!project.isDisposed) {
             OpenCodeChatInputService.getInstance(project).apply {
                 setDispatcher(null)
                 setActivator(null)
             }
+            OpenCodeDirectPromptService.getInstance(project).apply {
+                setHandler(null)
+                setTargetProvider(null)
+            }
+        }
         pendingReplacement?.let(Disposer::dispose)
         pendingReplacement = null
         panel?.let(Disposer::dispose)

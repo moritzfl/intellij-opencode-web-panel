@@ -36,6 +36,7 @@ import de.moritzf.opencodewebpanel.browser.solid.OpenCodeSolidFrontend
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeFileDropHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeWaylandClipboard
 import de.moritzf.opencodewebpanel.server.OpenCodeProcessTerminator
@@ -873,6 +874,10 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             browser.cefBrowser.executeJavaScript(script, origins[0], 0)
                             return true
                         }
+
+                        override fun sendDirectPrompt(
+                            request: OpenCodeDirectPromptRequest,
+                        ): Boolean = false
 
                         override fun onHostChanged() {
                             browser.cefBrowser.notifyScreenInfoChanged()

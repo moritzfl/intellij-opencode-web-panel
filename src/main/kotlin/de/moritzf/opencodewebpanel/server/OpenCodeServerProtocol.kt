@@ -919,6 +919,24 @@ internal object OpenCodeServerProtocol {
             ::isSameFilesystemPath,
         )
 
+    internal fun sendPromptToVerifiedSession(
+        connection: OpenCodeServerConnection,
+        sessionID: String,
+        directory: String,
+        prompt: String,
+        stillCurrent: () -> Boolean,
+        sameDirectory: (String, String) -> Boolean = ::isSameFilesystemPath,
+    ): OpenCodeSessionPromptResult =
+        OpenCodeSessionPrompt.send(
+            connection,
+            buildBasicAuthHeader(connection.password),
+            sessionID,
+            directory,
+            prompt,
+            stillCurrent,
+            sameDirectory,
+        )
+
     fun isPermissionId(value: String): Boolean = OpenCodeApiContract.isPermissionId(value)
 
     private fun parseFileLink(

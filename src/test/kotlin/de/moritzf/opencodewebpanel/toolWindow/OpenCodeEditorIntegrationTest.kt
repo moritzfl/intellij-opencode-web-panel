@@ -15,6 +15,7 @@ import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OPEN_CODE_TOOL_WINDOW_ID
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import java.awt.Container
 import java.awt.Dimension
 import java.lang.reflect.Proxy
@@ -287,6 +288,8 @@ class OpenCodeEditorIntegrationTest : FileEditorManagerTestCase() {
             deliveries += delivery
             return true
         }
+
+        override fun sendDirectPrompt(request: OpenCodeDirectPromptRequest): Boolean = false
 
         override fun onHostChanged() = Unit
 

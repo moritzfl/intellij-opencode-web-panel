@@ -99,8 +99,14 @@ While the panel is in an editor, clicking the OpenCode tool window icon returns 
 
 - **Add to OpenCode Chat** (project view, editor tabs) - Insert `@path` references for the selected project files into the chat.
 - **Add Selection to OpenCode Chat** (editor) - Insert the file reference plus the selected lines as a code snippet.
+- **Explain Selection with OpenCode** (editor) - Send the selected code and its project-relative location to the conversation currently displayed for this project.
+- **Explain Stack Trace with OpenCode** (editor, console) - Send a normalized JVM stack trace to the conversation currently displayed for this project.
 
-Both actions activate the panel wherever it is currently placed and deliver the input once OpenCode has finished loading. They follow the **Drop and paste files into chat** setting.
+The two add actions activate the panel wherever it is currently placed and deliver the input once OpenCode has finished loading. They follow the **Drop and paste files into chat** setting.
+
+Both explanation actions require a trusted project and an already open conversation. They re-verify the session, full connection, and live project Location before sending, and never queue a prompt for a cold or changed panel. Selections over 50,000 characters are rejected rather than truncated. The prompt asks OpenCode not to edit files, run shell commands, or change configuration; this wording is not a permission sandbox.
+
+Explain Stack Trace sends only contiguous exception, cause, and frame blocks, excluding unrelated console output. It strips absolute frame paths, resolves canonical and case-aware path aliases, and fully redacts credential-like lines, including quoted or escaped values. Limits are 50,000 characters, 4,000 characters per line, and 80 frames; oversized or malformed input is rejected rather than truncated. Redaction is not guaranteed for every secret format.
 
 ## Settings
 

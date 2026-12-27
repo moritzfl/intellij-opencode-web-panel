@@ -42,6 +42,7 @@ import de.moritzf.opencodewebpanel.features.OpenCodeAgentStatusTracker
 import de.moritzf.opencodewebpanel.features.OpenCodeCefFileDialogHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeDiffNavigation
+import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
 import de.moritzf.opencodewebpanel.features.OpenCodeFileDropHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
@@ -51,9 +52,12 @@ import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMiss
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationRequests
 import de.moritzf.opencodewebpanel.features.OpenCodePermissionAutoResponder
+import de.moritzf.opencodewebpanel.features.OpenCodePromptTargetSnapshot
 import de.moritzf.opencodewebpanel.features.OpenCodeReleaseUpdates
 import de.moritzf.opencodewebpanel.features.OpenCodeSystemNotifications
 import de.moritzf.opencodewebpanel.features.OpenCodeWorkspaceRefreshCoordinator
+import de.moritzf.opencodewebpanel.features.notifyOpenCodeDirectPrompt
+import de.moritzf.opencodewebpanel.features.resolveOpenCodePromptTarget
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEvent
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
 import de.moritzf.opencodewebpanel.server.OpenCodeHostPaths
@@ -68,6 +72,7 @@ import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionInfo
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionPromptResult
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeSuspendResumeListener
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
@@ -190,6 +195,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private val browserCursorEpoch = AtomicLong()
     private val serverManager = OpenCodeServerBackendRegistry.getInstance().backendFor(project)
     private var startingNavigationAnalysis = false
+    private val explanationGeneration = AtomicLong()
+    @Volatile private var explanationInFlight = false
     private val pageLifecycle = OpenCodePageLifecycle()
     private val navigationRequests =
         OpenCodeNavigationRequests(
@@ -1220,6 +1227,184 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         return true
     }
 
+    override fun captureDirectPromptTarget(
+        panelGeneration: Long,
+    ): OpenCodePromptTargetSnapshot? {
+        if (
+            isContentDisposed() ||
+                !host.isCurrent(this) ||
+                !TrustedProjects.isProjectTrusted(project)
+        ) {
+            return null
+        }
+        val connection = serverManager.getConnection() ?: return null
+        val sessionID =
+            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
+                ?: return null
+        if (displayedSession.displayedSessionID != sessionID) return null
+        return OpenCodePromptTargetSnapshot(
+            panelGeneration,
+            serverManager.backendId,
+            connection,
+            sessionID,
+            pageLifecycle.browserRevision,
+        )
+    }
+
+    override fun sendDirectPrompt(request: OpenCodeDirectPromptRequest): Boolean {
+        val expected = request.target
+        val prompt = request.prompt
+        val kind = request.kind
+        fun notify(message: String) = notifyOpenCodeDirectPrompt(project, kind, message)
+        if (isContentDisposed() || !host.isCurrent(this)) return false
+        val connection = serverManager.getConnection()
+        if (connection == null) {
+            notify(
+                "Start this project's OpenCode server and open a conversation, then try again. No prompt was sent.",
+            )
+            return true
+        }
+        val currentSessionID =
+            OpenCodeServerProtocol.sessionIdForPage(connection.browserUrl, currentPageUrl())
+        if (currentSessionID == null) {
+            notify(
+                "Open a conversation for this project in OpenCode Web Panel, then try again. No prompt was sent.",
+            )
+            return true
+        }
+        if (displayedSession.displayedSessionID != currentSessionID) {
+            notify(
+                "Wait for OpenCode to finish changing conversations, then try again. No prompt was sent.",
+            )
+            return true
+        }
+        if (
+            !expected.matches(
+                serverManager.backendId,
+                connection,
+                currentSessionID,
+                pageLifecycle.browserRevision,
+            ) || displayedSession.displayedSessionID != expected.sessionID
+        ) {
+            notify(
+                "The conversation target changed. No prompt was sent; try again in the current conversation.",
+            )
+            return true
+        }
+        if (!TrustedProjects.isProjectTrusted(project)) {
+            notify(
+                "${kind.actionName} requires a trusted IDE project. Nothing was sent.",
+            )
+            return true
+        }
+        if (explanationInFlight) {
+            notify(
+                "OpenCode is still confirming the previous request. Wait before trying again; no additional prompt was sent.",
+            )
+            return true
+        }
+        val sessionID = expected.sessionID
+        val workspaceDirectory = sandboxWorkspaceDirectory()
+        val generation = explanationGeneration.incrementAndGet()
+        explanationInFlight = true
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result = runCatching {
+                if (!TrustedProjects.isProjectTrusted(project)) {
+                    OpenCodeSessionPromptResult.Failure.WORKSPACE_CHANGED
+                } else {
+                    val hostDirectory = SbxLaunchSpec.hostOpenCodeDirectory(workspaceDirectory)
+                    val target =
+                        resolveOpenCodePromptTarget(
+                            serverManager.backendId,
+                            connection,
+                            sessionID,
+                            hostDirectory,
+                        )
+                    if (target == null) {
+                        OpenCodeSessionPromptResult.Failure.SESSION_NOT_VERIFIED
+                    } else {
+                        fun stillCurrent(): Boolean {
+                            if (
+                                isContentDisposed() ||
+                                    project.isDisposed ||
+                                    !host.isCurrent(this) ||
+                                    explanationGeneration.get() != generation ||
+                                    pageLifecycle.browserRevision != expected.browserRevision
+                            ) {
+                                return false
+                            }
+                            val currentBackend =
+                                OpenCodeServerBackendRegistry.getInstance().backendFor(project)
+                            if (serverManager !== currentBackend) return false
+                            val currentSessionID =
+                                OpenCodeServerProtocol.sessionIdForPage(
+                                    connection.browserUrl,
+                                    currentPageUrl(),
+                                )
+                            return displayedSession.displayedSessionID == sessionID &&
+                                currentSessionID == sessionID &&
+                                target.isCurrent(
+                                    currentBackend.backendId,
+                                    serverManager.getConnection(),
+                                    currentSessionID,
+                                    rawOpenCodeProjectDirectory(),
+                                    TrustedProjects.isProjectTrusted(project),
+                                )
+                        }
+                        OpenCodeServerProtocol.sendPromptToVerifiedSession(
+                            target.connection,
+                            target.sessionID,
+                            target.directory,
+                            prompt,
+                            ::stillCurrent,
+                            sameDirectory = target::sameDirectory,
+                        )
+                    }
+                }
+            }
+                .onFailure { error ->
+                    thisLogger().warn("Could not send an explanation prompt", error)
+                }
+                .getOrDefault(
+                    OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED,
+                )
+            ApplicationManager.getApplication().invokeLater {
+                if (
+                    explanationGeneration.get() != generation ||
+                        isContentDisposed() ||
+                        !host.isCurrent(this)
+                ) {
+                    return@invokeLater
+                }
+                explanationInFlight = false
+                when (result) {
+                    OpenCodeSessionPromptResult.Sent -> Unit
+                    OpenCodeSessionPromptResult.Failure.INVALID_REQUEST ->
+                        notify(
+                            "The explanation request was invalid. Select a smaller region and try again. No prompt was sent.",
+                        )
+                    OpenCodeSessionPromptResult.Failure.UNSUPPORTED_SERVER ->
+                        notify(
+                            "This OpenCode version does not support ${kind.actionName}. Nothing was sent.",
+                        )
+                    OpenCodeSessionPromptResult.Failure.WORKSPACE_CHANGED ->
+                        notify(
+                            "Project trust or the conversation target changed. No prompt was sent; try again in the current trusted project.",
+                        )
+                    OpenCodeSessionPromptResult.Failure.SESSION_NOT_VERIFIED ->
+                        notify(
+                            "OpenCode could not verify this conversation's project and Location. No prompt was sent.",
+                        )
+                    OpenCodeSessionPromptResult.Failure.PROMPT_NOT_CONFIRMED ->
+                        notify(
+                            "OpenCode did not confirm the prompt. Check the conversation before trying again.",
+                        )
+                }
+            }
+        }
+        return true
+    }
+
     private fun scheduleFlushPendingChatInput(
         delayMillis: Int = PENDING_CHAT_INPUT_FLUSH_DELAY_MILLIS,
     ) {
@@ -2081,8 +2266,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
     }
 
+    private fun rawOpenCodeProjectDirectory(): String? =
+        SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory())
+
     private fun openCodeProjectDirectory(): String? {
-        val raw = SbxLaunchSpec.hostOpenCodeDirectory(sandboxWorkspaceDirectory()) ?: return null
+        val raw = rawOpenCodeProjectDirectory() ?: return null
         return OpenCodeServerProtocol.canonicalOpenCodeDirectory(raw) ?: raw
     }
 
@@ -2500,7 +2688,13 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         contentPanel.repaint()
     }
 
+    private fun invalidateExplanation() {
+        explanationGeneration.incrementAndGet()
+        explanationInFlight = false
+    }
+
     private fun clearDisplayedSession() {
+        invalidateExplanation()
         sessionRetryAlarm.cancelAllRequests()
         clearAutoAcceptPreview()
         nativeAutoAcceptRevision++
@@ -2544,6 +2738,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             (url?.let(OpenCodeServerProtocol::navigationRoute) ?: return clearDisplayedSession())
                 .sessionID
         val changed = sessionID != displayedSession.displayedSessionID
+        if (changed) invalidateExplanation()
         // Returning from an unrelated tab to Home also restores the global permission report.
         if (!changed && !force && sessionID != null) return
         sessionRetryAlarm.cancelAllRequests()

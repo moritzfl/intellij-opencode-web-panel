@@ -4,21 +4,30 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.intellij.execution.impl.ConsoleViewImpl
+import com.intellij.execution.ui.ConsoleViewContentType
 import com.intellij.ide.browsers.BrowserLauncher
 import com.intellij.ide.browsers.BrowserLauncherAppless
 import com.intellij.ide.browsers.WebBrowser
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
+import com.intellij.openapi.actionSystem.ActionGroup
+import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ex.ProjectManagerEx
 import com.intellij.openapi.project.impl.ProjectImpl
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
@@ -28,12 +37,18 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.features.OpenCodeExplainSelectionAction
+import de.moritzf.opencodewebpanel.features.OpenCodeExplainStackTraceAction
 import de.moritzf.opencodewebpanel.features.OpenCodeNavigationMissLog
+import de.moritzf.opencodewebpanel.server.IntellijMcpTransport
+import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
+import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxLaunchSpec
@@ -51,11 +66,13 @@ import java.awt.Component
 import java.awt.Container
 import java.awt.event.ActionEvent
 import java.net.HttpURLConnection
+import java.net.ServerSocket
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -83,12 +100,74 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         @ClassRule @JvmField val application = ApplicationRule()
     }
 
+    private data class IdentifiedProcess(
+        val handle: ProcessHandle,
+        val startedAt: java.time.Instant,
+    ) {
+        fun isCurrent(): Boolean = runCatching {
+            handle.isAlive && handle.info().startInstant().orElse(null) == startedAt
+        }
+            .getOrDefault(false)
+    }
+
+    private class IsolatedSharedService(
+        val launcher: Process,
+        val discovery: OpenCodeSharedServiceDiscovery,
+    ) {
+        @Volatile var endpoint: OpenCodeSharedServiceDiscovery.Endpoint? = null
+        @Volatile var launcherIdentity: IdentifiedProcess? = null
+        @Volatile var launcherCaptureComplete: Boolean = true
+        val owners = ConcurrentLinkedQueue<IdentifiedProcess>()
+        val descendants = ConcurrentLinkedQueue<IdentifiedProcess>()
+    }
+
     @get:Rule val disposable = DisposableRule()
     @get:Rule val temp = TemporaryFolder()
 
     @Test
     fun recordsOnlyOptedInMissesAndRunsOnePrivateSearchConversation() {
         smoke(sandbox = false)
+    }
+
+    @Test
+    fun explainsSelectionInVerifiedPanelSession() {
+        smoke(sandbox = false, withExplainSelection = true)
+    }
+
+    @Test
+    fun explainsStackTraceInVerifiedPanelSession() {
+        smoke(sandbox = false, withExplainStackTrace = true)
+    }
+
+    @Test
+    fun explainsSelectionInSharedServiceSession() {
+        smoke(sandbox = false, sharedService = true, withExplainSelection = true)
+    }
+
+    @Test
+    fun explainsStackTraceInSharedServiceSession() {
+        smoke(sandbox = false, sharedService = true, withExplainStackTrace = true)
+    }
+
+    @Test
+    fun explainsSelectionAndStackTraceWithStreamableMcpInDisposableDockerSandbox() {
+        assumeTrue(
+            "Opt in to a disposable sandbox with -PsbxJcef",
+            System.getProperty("openCode.sbxJcefTests") == "true",
+        )
+        IntellijMcpTransportLiveTest().withMcpServer { status ->
+            assumeTrue("Sandbox MCP requires Streamable HTTP", status.streamUrl != null)
+            assertEquals(
+                IntellijMcpTransport.STREAMABLE_HTTP,
+                status.transportFor(SbxOpenCodeVersion.V2),
+            )
+            smoke(
+                sandbox = true,
+                intellijMcp = true,
+                withExplainSelection = true,
+                withExplainStackTrace = true,
+            )
+        }
     }
 
     @Test
@@ -110,7 +189,14 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         smoke(sandbox = false, liveModel = model)
     }
 
-    private fun smoke(sandbox: Boolean, liveModel: String? = null) {
+    private fun smoke(
+        sandbox: Boolean,
+        liveModel: String? = null,
+        sharedService: Boolean = false,
+        intellijMcp: Boolean = false,
+        withExplainSelection: Boolean = false,
+        withExplainStackTrace: Boolean = false,
+    ) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val app = ApplicationManager.getApplication()
         val cli =
@@ -122,16 +208,28 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 ) {
                     "Install OpenCode or set OPENCODE_JCEF_EXECUTABLE"
                 }
+        val versionText =
+            if (cli == null) "2"
+            else
+                ProcessBuilder(cli, "--version").start().inputStream.bufferedReader().use {
+                    it.readText()
+                }
         val v2 =
             if (cli == null) true
-            else
-                Regex("""(?:^|\s)[vV]?2\.\d+\.\d+\b""")
-                    .containsMatchIn(
-                        ProcessBuilder(cli, "--version").start().inputStream.bufferedReader().use {
-                            it.readText()
-                        },
-                    )
+            else Regex("""(?:^|\s)[vV]?2\.\d+\.\d+\b""").containsMatchIn(versionText)
+        val legacyProvider =
+            v2 && Regex("""(?:^|\s)[vV]?2\.0\.\d+\b""").containsMatchIn(versionText)
         if (liveModel != null) assertTrue("The live provider check uses OpenCode 2.x", v2)
+        if (sharedService) {
+            check(!sandbox && liveModel == null) {
+                "Shared Service smoke is an isolated fixture-model host lane"
+            }
+            val version = OpenCodeExecutableProbes.openCode(checkNotNull(cli)).version
+            assumeTrue(
+                "Shared Service requires OpenCode 2.x from ${OpenCodeSharedServiceDiscovery.MINIMUM_VERSION}",
+                OpenCodeSharedServiceDiscovery.supportsPairing(version),
+            )
+        }
         val ide = temp.newFolder("ide project").toPath().toRealPath()
         val root = temp.newFolder("opencode project").toPath().toRealPath()
         val workspace = root.resolve("app")
@@ -167,7 +265,12 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         }
         val sbx =
             if (sandbox) checkNotNull(OpenCodeServerProtocol.detectExecutablePath("sbx")) else null
-        val runtime = if (sandbox) "Docker Sandbox" else "Dedicated Server"
+        val runtime =
+            when {
+                sandbox -> "Docker Sandbox"
+                sharedService -> "Shared Service"
+                else -> "Dedicated Server"
+            }
         val guestPort = 41237
         val name = SbxCli.sandboxName(root.toString())
         val node = System.getenv("OPENCODE_NAVIGATION_SBX_NODE")
@@ -189,7 +292,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             useSandbox = true,
                             openCodeVersion = SbxOpenCodeVersion.V2,
                             workingDirectory = "./app",
-                            enableIntellijMcp = false,
+                            enableIntellijMcp = intellijMcp,
                             protectSandboxFiles = false,
                             persistSandboxSessions = false,
                         ),
@@ -249,16 +352,195 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         var model =
             if (sandbox || liveModel != null) null
             else startModel(listOf("node", modelScript.toString()))
+        val sharedServices = ConcurrentLinkedQueue<IsolatedSharedService>()
+        var sharedRegistry: OpenCodeServerBackendRegistry? = null
+        var primaryFailure: Throwable? = null
+        fun descendantHandles(process: Process): List<ProcessHandle>? = runCatching {
+            process.toHandle().descendants().use { it.toList() }
+        }
+            .getOrNull()
+
+        fun identify(handle: ProcessHandle): IdentifiedProcess? = runCatching {
+            val startedAt = handle.info().startInstant().orElse(null) ?: return@runCatching null
+            IdentifiedProcess(handle, startedAt).takeIf { it.isCurrent() }
+        }
+            .getOrNull()
+
+        fun captureDescendants(
+            fixture: IsolatedSharedService,
+            additionalOwners: List<IdentifiedProcess> = emptyList(),
+        ): Boolean {
+            if (additionalOwners.any { !it.isCurrent() }) return false
+            val owners = (fixture.owners + additionalOwners).filter { it.isCurrent() }
+            val ownerCaptured = mutableListOf<IdentifiedProcess>()
+            for (owner in owners) {
+                val children =
+                    runCatching { owner.handle.descendants().use { it.toList() } }.getOrNull()
+                        ?: return false
+                for (child in children) {
+                    val identity = identify(child)
+                    if (identity == null && child.isAlive) return false
+                    identity?.let(ownerCaptured::add)
+                }
+            }
+            if (owners.any { !it.isCurrent() }) return false
+            fixture.descendants.addAll(ownerCaptured)
+
+            val launcherIdentity = fixture.launcherIdentity
+            if (launcherIdentity == null || !launcherIdentity.isCurrent()) {
+                fixture.launcherCaptureComplete = false
+                return true
+            }
+            val launcherCaptured = mutableListOf<IdentifiedProcess>()
+            val launcherChildren = descendantHandles(fixture.launcher)
+            if (launcherChildren == null) {
+                fixture.launcherCaptureComplete = false
+                return true
+            }
+            for (child in launcherChildren) {
+                val identity = identify(child)
+                if (identity == null && child.isAlive) {
+                    fixture.launcherCaptureComplete = false
+                    return true
+                }
+                identity?.let(launcherCaptured::add)
+            }
+            if (!launcherIdentity.isCurrent()) {
+                fixture.launcherCaptureComplete = false
+                return true
+            }
+            fixture.descendants.addAll(launcherCaptured)
+            fixture.launcherCaptureComplete = true
+            return true
+        }
+
+        fun sameEndpoint(
+            first: OpenCodeSharedServiceDiscovery.Endpoint,
+            second: OpenCodeSharedServiceDiscovery.Endpoint,
+        ) =
+            first.instance == second.instance &&
+                first.pid == second.pid &&
+                first.url == second.url &&
+                first.version == second.version
+
+        fun verifiedEndpoint(
+            fixture: IsolatedSharedService,
+        ): OpenCodeSharedServiceDiscovery.Endpoint? {
+            val first =
+                runCatching { fixture.discovery.discover(fixture.endpoint) }.getOrNull()
+                    ?: return null
+            val firstOwner =
+                identify(ProcessHandle.of(first.pid).orElse(null) ?: return null) ?: return null
+            val second =
+                runCatching { fixture.discovery.discover(first) }.getOrNull() ?: return null
+            if (!sameEndpoint(first, second)) return null
+            val secondOwner =
+                identify(ProcessHandle.of(second.pid).orElse(null) ?: return null) ?: return null
+            if (firstOwner.startedAt != secondOwner.startedAt) return null
+            if (!captureDescendants(fixture, listOf(firstOwner, secondOwner))) return null
+            fixture.endpoint = second
+            fixture.owners.add(secondOwner)
+            return second
+        }
+
+        fun awaitExit(identity: IdentifiedProcess, deadlineNanos: Long) {
+            if (!identity.isCurrent()) return
+            val remaining = deadlineNanos - System.nanoTime()
+            if (remaining > 0) {
+                runCatching { identity.handle.onExit().get(remaining, TimeUnit.NANOSECONDS) }
+            }
+        }
+
+        fun destroyCaptured(
+            fixture: IsolatedSharedService,
+            captured: List<IdentifiedProcess>,
+            destroyLauncher: Boolean,
+        ) {
+            fun launcherAlive() =
+                destroyLauncher &&
+                    fixture.launcher.isAlive &&
+                    fixture.launcherIdentity?.isCurrent() == true
+            captured
+                .filter { it.isCurrent() }
+                .forEach { identity -> runCatching { identity.handle.destroy() } }
+            if (launcherAlive()) fixture.launcher.destroy()
+            val gracefulDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            captured.forEach { awaitExit(it, gracefulDeadline) }
+            if (launcherAlive()) {
+                val remaining = gracefulDeadline - System.nanoTime()
+                if (remaining > 0) {
+                    runCatching { fixture.launcher.waitFor(remaining, TimeUnit.NANOSECONDS) }
+                }
+            }
+            captured
+                .filter { it.isCurrent() }
+                .forEach { identity -> runCatching { identity.handle.destroyForcibly() } }
+            if (launcherAlive()) fixture.launcher.destroyForcibly()
+            val forceDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            captured.forEach { awaitExit(it, forceDeadline) }
+            if (launcherAlive()) {
+                val remaining = forceDeadline - System.nanoTime()
+                if (remaining > 0) {
+                    runCatching { fixture.launcher.waitFor(remaining, TimeUnit.NANOSECONDS) }
+                }
+            }
+        }
         try {
             val settings =
                 OpenCodeSettingsState().apply {
-                    useSharedService = false
+                    useSharedService = sharedService
+                    if (sharedService) autoStartSharedService = false
                     if (cli != null) {
                         binaryMode = OpenCodeBinaryMode.CUSTOM.name
                         val config =
-                            if (liveModel == null) modelConfig(v2, modelPort(checkNotNull(model)))
+                            if (liveModel == null)
+                                modelConfig(v2, modelPort(checkNotNull(model)), legacyProvider)
                             else liveModelConfig(liveModel)
-                        binaryPath = isolatedLauncher(cli, config, liveModel != null).toString()
+                        if (sharedService) {
+                            val serviceRoot =
+                                temp.newFolder("isolated shared service").toPath().toRealPath()
+                            val serviceConfig = serviceRoot.resolve("config/opencode/service.json")
+                            val registration = serviceRoot.resolve("state/opencode/service.json")
+                            Files.createDirectories(serviceConfig.parent)
+                            Files.writeString(
+                                serviceConfig,
+                                """{"port":${ServerSocket(0).use { it.localPort }}}""",
+                            )
+                            Files.writeString(
+                                serviceConfig.parent.resolve("opencode.json"),
+                                config,
+                            )
+                            val discovery =
+                                OpenCodeSharedServiceDiscovery(
+                                    registration,
+                                    serviceConfig,
+                                    launch = {
+                                        error("Fixture service must be started by the test")
+                                    },
+                                )
+                            val launcher =
+                                startIsolatedService(
+                                    OpenCodeServerProtocol.sharedServiceProcessBuilder(cli),
+                                    serviceRoot,
+                                    mapOf("FIXTURE_KEY" to "fixture-key"),
+                                )
+                            val fixture = IsolatedSharedService(launcher, discovery)
+                            sharedServices.add(fixture)
+                            fixture.launcherIdentity = identify(launcher.toHandle())
+                            OpenCodeJcefTestHelper.awaitCondition(
+                                "isolated Shared Service ready",
+                                30,
+                            ) {
+                                verifiedEndpoint(fixture) != null
+                            }
+                            sharedRegistry =
+                                OpenCodeServerBackendRegistry(
+                                    OpenCodeSharedServiceConnection(discovery),
+                                )
+                            binaryPath = cli
+                        } else {
+                            binaryPath = isolatedLauncher(cli, config, liveModel != null).toString()
+                        }
                     }
                     waitForIntellijMcpServer = false
                     enableServerLogs = false
@@ -266,6 +548,13 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     enableSystemNotifications = false
                 }
             app.replaceService(OpenCodeSettingsState::class.java, settings, disposable.disposable)
+            sharedRegistry?.let {
+                app.replaceService(
+                    OpenCodeServerBackendRegistry::class.java,
+                    it,
+                    disposable.disposable,
+                )
+            }
             val contact = AtomicReference<String>()
             app.replaceService(
                 BrowserLauncher::class.java,
@@ -319,6 +608,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     if (sandbox) SbxCli.guestBindPath(workspace.toString())
                     else workspace.toString()
                 if (sbx != null) {
+                    if (node.isNullOrBlank()) provisionGuestNode(sbx, name, root)
                     val guestModel =
                         startModel(
                             listOf(
@@ -335,6 +625,29 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     model = guestModel
                     assertEquals(guestPort, modelPort(guestModel))
                 }
+                if (intellijMcp) {
+                    val directory = URLEncoder.encode(serverWorkspace, StandardCharsets.UTF_8)
+                    OpenCodeJcefTestHelper.awaitCondition(
+                        "guest IntelliJ MCP connected after tools/list",
+                        60,
+                    ) {
+                        val response =
+                            api(connection, "/api/mcp?location[directory]=$directory").asJsonObject
+                        val locationMatches =
+                            response.getAsJsonObject("location")?.get("directory")?.asString ==
+                                serverWorkspace
+                        locationMatches &&
+                            response.getAsJsonArray("data").any { element ->
+                                val server = element.asJsonObject
+                                server.get("name")?.asString == "idea" &&
+                                    server.getAsJsonObject("status")?.get("status")?.asString ==
+                                        "connected"
+                            }
+                    }
+                    println(
+                        "Sandbox IntelliJ MCP connected after tools/list: OpenCode ${connection.version}",
+                    )
+                }
                 val content = checkNotNull(controller.content())
                 fun field(name: String, panel: OpenCodeWebToolWindowContent = content) =
                     OpenCodeWebToolWindowContent::class
@@ -345,7 +658,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 val browser = field("browser") as JBCefBrowser
                 val lifecycle = field("pageLifecycle") as OpenCodePageLifecycle
                 await("the panel's initial OpenCode document") {
-                    browser.cefBrowser.url.orEmpty().startsWith("${connection.url}/") &&
+                    browser.cefBrowser.url.orEmpty().startsWith("${connection.browserUrl}/") &&
                         lifecycle.loadSucceeded
                 }
                 val query =
@@ -394,11 +707,21 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     "$base/$originalId/" + if (v2) "prompt" else "prompt_async$query",
                     prompt,
                 )
-                await("fixture model Markdown") {
-                    val messages =
-                        api(connection, "$base/$originalId/message" + if (v2) "" else query)
-                    if (liveModel == null) messages.toString().contains("MissingFile.kt")
-                    else assistantText(messages).contains("[Missing file](src/MissingFile.kt)")
+                var fixtureMessages = ""
+                try {
+                    await("fixture model Markdown") {
+                        val messages =
+                            api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                        fixtureMessages = messages.toString()
+                        if (liveModel == null) messages.toString().contains("MissingFile.kt")
+                        else assistantText(messages).contains("[Missing file](src/MissingFile.kt)")
+                    }
+                } catch (error: AssertionError) {
+                    val modelLogText = runCatching { Files.readString(modelLog) }.getOrDefault("")
+                    throw AssertionError(
+                        "Fixture messages: $fixtureMessages\nModel log: $modelLogText",
+                        error,
+                    )
                 }
                 app.invokeAndWait {
                     OpenCodeWebToolWindowContent::class
@@ -411,14 +734,201 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         .apply { isAccessible = true }
                         .invoke(content, connection, originalId)
                 }
+                val documentReady =
+                    if (withExplainSelection || withExplainStackTrace) {
+                        "!!document.querySelector('[data-component=markdown] code, canvas[data-rune-canvas]')"
+                    } else {
+                        "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled"
+                    }
                 await("live Markdown and navigation handlers") {
                     lifecycle.loadSucceeded &&
                         OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
                             originalId &&
+                        js(browser, documentReady) == "true"
+                }
+                if (withExplainSelection) {
+                    assertTrue("Explain Selection smoke uses the fixture model", liveModel == null)
+                    val selectedCode = "fun main() = Unit"
+                    val source = workspace.resolve("src/Main.kt")
+                    VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
+                    val virtualFile =
+                        checkNotNull(
+                            LocalFileSystem.getInstance()
+                                .refreshAndFindFileByIoFile(source.toFile()),
+                        )
+                    app.invokeAndWait {
+                        FileEditorManager.getInstance(project).openFile(virtualFile, true)
+                        val editor =
+                            checkNotNull(FileEditorManager.getInstance(project).selectedTextEditor)
+                        editor.selectionModel.setSelection(0, selectedCode.length)
+                        val explainAction = OpenCodeExplainSelectionAction()
+                        val context =
+                            SimpleDataContext.builder()
+                                .add(CommonDataKeys.PROJECT, project)
+                                .add(CommonDataKeys.EDITOR, editor)
+                                .add(CommonDataKeys.VIRTUAL_FILE, virtualFile)
+                                .build()
+                        val explainEvent =
+                            AnActionEvent.createEvent(
+                                explainAction,
+                                context,
+                                null,
+                                ActionPlaces.EDITOR_POPUP,
+                                ActionUiKind.NONE,
+                                null,
+                            )
+                        explainAction.update(explainEvent)
+                        assertTrue(explainEvent.presentation.isEnabledAndVisible)
+                        explainAction.actionPerformed(explainEvent)
+                    }
+                    await("Explain Selection reached the original session") {
+                        val messages =
+                            api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                                .toString()
+                        messages.contains("Explain the selected code") &&
+                            messages.contains(selectedCode) &&
+                            messages.contains("Selection explained: fun main() = Unit") &&
+                            OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
+                                originalId
+                    }
+                    val explainedMessages =
+                        api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                            .toString()
+                    assertEquals(
+                        1,
+                        Regex("Explain the selected code").findAll(explainedMessages).count(),
+                    )
+                    val sessions = api(connection, base + if (v2) "" else query)
+                    assertEquals(
+                        1,
+                        if (v2) sessions.asJsonObject.getAsJsonArray("data").size()
+                        else sessions.asJsonArray.size(),
+                    )
+                    await("Explain Selection response rendered in the production panel") {
                         js(
                             browser,
-                            "!!document.querySelector('[data-component=markdown] code') && !!window.__opencodeIntellijCodeNavInstalled",
+                            "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
+                                ".some(el => el.textContent.includes('Selection explained: fun main() = Unit'))",
                         ) == "true"
+                    }
+                    println("Explain Selection smoke passed: OpenCode ${connection.version}")
+                    if (!withExplainStackTrace) return
+                }
+                if (withExplainStackTrace) {
+                    assertTrue(
+                        "Explain Stack Trace smoke uses the fixture model",
+                        liveModel == null,
+                    )
+                    val trace =
+                        """
+                        Exception in thread "main" java.lang.IllegalStateException: failed for ${workspace}/src/Main.kt token=abc123
+                            at com.example.Main.run(${workspace}/src/Main.kt:42)
+                        Caused by: java.io.IOException: Authorization: Bearer abc.def
+                            at com.example.Main.main(Main.kt:10)
+                        """
+                            .trimIndent()
+                    val console = ConsoleViewImpl(project, true)
+                    Disposer.register(disposable.disposable, console)
+                    app.invokeAndWait {
+                        console.component
+                        console.print(trace, ConsoleViewContentType.NORMAL_OUTPUT)
+                        console.flushDeferredText()
+                        val editor = checkNotNull(console.editor)
+                        editor.selectionModel.setSelection(0, editor.document.textLength)
+                        val editorContext = (editor as EditorEx).dataContext
+                        val projectContext =
+                            SimpleDataContext.getSimpleContext(
+                                CommonDataKeys.PROJECT,
+                                project,
+                                editorContext,
+                            )
+                        val dataContext =
+                            SimpleDataContext.getSimpleContext(
+                                CommonDataKeys.EDITOR,
+                                editor,
+                                projectContext,
+                            )
+                        assertTrue(CommonDataKeys.PROJECT.getData(dataContext) === project)
+                        assertTrue(CommonDataKeys.EDITOR.getData(dataContext) != null)
+                        val group =
+                            checkNotNull(
+                                ActionManager.getInstance().getAction("ConsoleView.PopupMenu"),
+                            )
+                                as ActionGroup
+                        val groupEvent =
+                            AnActionEvent.createEvent(
+                                group,
+                                dataContext,
+                                null,
+                                ActionPlaces.UNKNOWN,
+                                ActionUiKind.NONE,
+                                null,
+                            )
+                        val explainAction =
+                            group
+                                .getChildren(groupEvent)
+                                .filterIsInstance<OpenCodeExplainStackTraceAction>()
+                                .single()
+                        val explainEvent =
+                            AnActionEvent.createEvent(
+                                explainAction,
+                                dataContext,
+                                null,
+                                ActionPlaces.UNKNOWN,
+                                ActionUiKind.NONE,
+                                null,
+                            )
+                        explainAction.update(explainEvent)
+                        assertTrue(explainEvent.presentation.isEnabledAndVisible)
+                        explainAction.actionPerformed(explainEvent)
+                    }
+                    await("Explain Stack Trace reached the original session") {
+                        val messages =
+                            api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                                .toString()
+                        messages.contains("Explain this JVM stack trace") &&
+                            messages.contains("Stack trace explained: Main.kt:42") &&
+                            OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
+                                originalId
+                    }
+                    val explainedMessages =
+                        api(connection, "$base/$originalId/message" + if (v2) "" else query)
+                    val explainedPrompt =
+                        directPromptText(explainedMessages, "Explain this JVM stack trace")
+                    assertTrue("Submitted stack trace prompt missing", explainedPrompt.isNotBlank())
+                    assertFalse(
+                        "Project path leaked: $explainedPrompt",
+                        explainedPrompt.contains(workspace.toString()),
+                    )
+                    assertFalse(
+                        "Token leaked: $explainedPrompt",
+                        explainedPrompt.contains("abc123"),
+                    )
+                    assertFalse(
+                        "Bearer token leaked: $explainedPrompt",
+                        explainedPrompt.contains("abc.def"),
+                    )
+                    assertEquals(
+                        1,
+                        Regex("Explain this JVM stack trace")
+                            .findAll(explainedMessages.toString())
+                            .count(),
+                    )
+                    val sessions = api(connection, base + if (v2) "" else query)
+                    assertEquals(
+                        1,
+                        if (v2) sessions.asJsonObject.getAsJsonArray("data").size()
+                        else sessions.asJsonArray.size(),
+                    )
+                    await("Explain Stack Trace response rendered in the production panel") {
+                        js(
+                            browser,
+                            "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
+                                ".some(el => el.textContent.includes('Stack trace explained: Main.kt:42'))",
+                        ) == "true"
+                    }
+                    println("Explain Stack Trace smoke passed: OpenCode ${connection.version}")
+                    return
                 }
                 val log = OpenCodeNavigationMissLog.getInstance(project)
                 val action =
@@ -602,7 +1112,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 assertTrue(log.snapshot().isEmpty())
                 assertFalse(Files.exists(logFile))
-                if (!sandbox && liveModel == null) {
+                if (!sandbox && !sharedService && liveModel == null) {
                     val startAction = OpenCodeRestartServerAction()
                     val startEvent =
                         AnActionEvent.createEvent(
@@ -658,7 +1168,57 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     projects.forceCloseProject(project)
                 }
             }
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
         } finally {
+            val cleanupFailures = mutableListOf<String>()
+            runCatching { sharedRegistry?.dispose() }
+                .onFailure {
+                    cleanupFailures += "Fixture registry disposal failed: ${it::class.simpleName}"
+                }
+            sharedServices.forEach { fixture ->
+                val current = verifiedEndpoint(fixture)
+                val descendantsCurrent = captureDescendants(fixture)
+                if (current == null) {
+                    cleanupFailures += "Current fixture service owner could not be verified"
+                }
+                if (!descendantsCurrent) {
+                    cleanupFailures +=
+                        "Fixture owner tree could not be captured; termination skipped"
+                    return@forEach
+                }
+                val launcherCurrent = fixture.launcherIdentity?.isCurrent() == true
+                if (
+                    !fixture.launcherCaptureComplete ||
+                        (fixture.launcher.isAlive && !launcherCurrent)
+                ) {
+                    cleanupFailures += "Fixture launcher cleanup incomplete"
+                }
+                val identified =
+                    (fixture.owners + fixture.descendants)
+                        .filter { it.isCurrent() }
+                        .distinctBy { it.handle.pid() to it.startedAt }
+                val conflictingPids =
+                    identified.groupBy { it.handle.pid() }.filterValues { it.size > 1 }.keys
+                if (conflictingPids.isNotEmpty()) {
+                    cleanupFailures += "Conflicting fixture process identities; termination skipped"
+                    return@forEach
+                }
+                val captured = identified
+                val destroyLauncher = fixture.launcherCaptureComplete && launcherCurrent
+                runCatching { destroyCaptured(fixture, captured, destroyLauncher) }
+                    .onFailure {
+                        cleanupFailures +=
+                            "Fixture process termination failed: ${it::class.simpleName}"
+                    }
+                if (
+                    (destroyLauncher && fixture.launcher.isAlive && launcherCurrent) ||
+                        captured.any { it.isCurrent() }
+                ) {
+                    cleanupFailures += "Fixture service process survived cleanup"
+                }
+            }
             model?.let {
                 it.destroy()
                 if (!it.waitFor(3, TimeUnit.SECONDS)) it.destroyForcibly()
@@ -681,6 +1241,54 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 SbxSandboxRecordStore.getInstance().remove(root.toString())
             }
+            if (cleanupFailures.isNotEmpty()) {
+                val cleanupFailure = AssertionError(cleanupFailures.joinToString("; "))
+                val primary = primaryFailure
+                if (primary != null) primary.addSuppressed(cleanupFailure) else throw cleanupFailure
+            }
+        }
+    }
+
+    private fun provisionGuestNode(sbx: String, name: String, root: Path) {
+        fun nodeAvailable(): Boolean {
+            val result =
+                SbxProcessRunner.run(
+                    listOf(sbx, "exec", name) + SbxCli.guestScriptCommand("command -v node"),
+                    emptyMap(),
+                    30_000,
+                    root,
+                )
+            return result.exitCode == 0
+        }
+
+        if (nodeAvailable()) return
+        val script =
+            """
+            if command -v apt-get >/dev/null 2>&1; then
+              apt-get update && apt-get install -y nodejs
+            elif command -v apk >/dev/null 2>&1; then
+              apk add --no-cache nodejs
+            elif command -v dnf >/dev/null 2>&1; then
+              dnf install -y nodejs
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y nodejs
+            else
+              echo 'No supported package manager for Node.js' >&2
+              exit 127
+            fi
+            command -v node
+            """
+                .trimIndent()
+        val result =
+            SbxProcessRunner.run(
+                listOf(sbx, "exec", "-u", "root", name) + SbxCli.guestScriptCommand(script),
+                emptyMap(),
+                240_000,
+                root,
+            )
+        assertEquals("Guest Node.js provisioning failed: ${result.output}", 0, result.exitCode)
+        check(nodeAvailable()) {
+            "Guest Node.js is unavailable to the model user after provisioning"
         }
     }
 
@@ -690,10 +1298,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             SbxCli.parseLsJson(it.stdout)
         }
 
-    private fun modelConfig(v2: Boolean, port: Int): String {
+    private fun modelConfig(v2: Boolean, port: Int, legacyProvider: Boolean = false): String {
         val url = "http://127.0.0.1:$port/v1"
         val provider =
-            if (v2) {
+            if (v2 && !legacyProvider) {
                 """"providers":{"fixture":{"name":"Fixture","env":["FIXTURE_KEY"],"package":"@opencode/ai/providers/openai-compatible","settings":{"baseURL":"$url","apiKey":"navigation-fixture"},"models":{"fixture-model":{"name":"Fixture","limit":{"context":100000,"output":2000},"capabilities":{"toolCall":true}}}}}"""
             } else {
                 """"share":"disabled","provider":{"fixture":{"name":"Fixture","env":["FIXTURE_KEY"],"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"$url"},"models":{"fixture-model":{"name":"Fixture","limit":{"context":100000,"output":2000},"tool_call":true}}}}"""
@@ -709,6 +1317,42 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 addProperty("update", "disable")
             }
             .toString()
+
+    private fun directPromptText(messages: JsonElement, instruction: String): String {
+        val entries =
+            if (messages.isJsonArray) {
+                messages.asJsonArray
+            } else {
+                messages.asJsonObject.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?: JsonArray()
+            }
+        return entries
+            .map { it.asJsonObject }
+            .firstOrNull { message ->
+                val info = message.get("info")?.takeIf { it.isJsonObject }?.asJsonObject
+                val user =
+                    message.get("type")?.takeIf { it.isJsonPrimitive }?.asString == "user" ||
+                        info?.get("role")?.takeIf { it.isJsonPrimitive }?.asString == "user"
+                user && messageText(message).contains(instruction)
+            }
+            ?.let(::messageText)
+            .orEmpty()
+    }
+
+    private fun messageText(message: JsonObject): String {
+        fun arrayText(name: String): String? =
+            message
+                .get(name)
+                ?.takeIf { it.isJsonArray }
+                ?.asJsonArray
+                ?.mapNotNull { part ->
+                    part.asJsonObject.get("text")?.takeIf { it.isJsonPrimitive }?.asString
+                }
+                ?.joinToString("\n")
+                ?.takeIf { it.isNotBlank() }
+        val direct = message.get("text")?.takeIf { it.isJsonPrimitive }?.asString
+        return listOfNotNull(direct, arrayText("parts"), arrayText("content")).joinToString("\n")
+    }
 
     private fun assistantParts(messages: JsonElement): List<JsonObject> =
         messages.asJsonObject

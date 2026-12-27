@@ -37,11 +37,17 @@ const server = createServer(async (request, response) => {
     type: "function",
     function: { name: "grep", arguments: JSON.stringify({ pattern: "class Widget", include: "*.kt" }) },
   };
+  const latestUser = [...messages].reverse().find((message) => message.role === "user");
+  const latestContent = JSON.stringify(latestUser?.content ?? "");
   const content = analysis
     ? evidence ? (repository ? `${report}\n\nRepository: ${repository}` : report) : `Diagnostic search permissions wrong: ${tools.join(",")}`
-    : messages.some((message) => message.role === "user" && JSON.stringify(message.content).includes("Render navigation fixture"))
-      ? fixture
-      : "Navigation fixture";
+    : latestContent.includes("Explain this JVM stack trace")
+      ? "Stack trace explained: Main.kt:42"
+      : latestContent.includes("Explain the selected code")
+        ? "Selection explained: fun main() = Unit"
+        : latestContent.includes("Render navigation fixture")
+        ? fixture
+        : "Navigation fixture";
   const message = search
     ? { role: "assistant", content: null, tool_calls: [call] }
     : { role: "assistant", content };
