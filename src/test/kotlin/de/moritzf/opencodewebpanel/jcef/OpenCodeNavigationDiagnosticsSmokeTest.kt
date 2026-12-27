@@ -54,7 +54,6 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.approval
 import de.moritzf.opencodewebpanel.features.ApprovedCustomCommand
 import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
-import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandSendResult
 import de.moritzf.opencodewebpanel.features.OpenCodeCustomCommandService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptService
 import de.moritzf.opencodewebpanel.features.OpenCodeDisplayedSession
@@ -70,13 +69,16 @@ import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeCommandApi
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeGlobalEventListener
+import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeNavigationAnalysis
 import de.moritzf.opencodewebpanel.server.OpenCodeProjectRuntime
+import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleListener
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeSessionCommand
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
@@ -115,7 +117,6 @@ import java.awt.Dimension
 import java.awt.event.ActionEvent
 import java.awt.event.MouseEvent
 import java.lang.reflect.Proxy
-import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.URI
 import java.net.URLEncoder
@@ -129,6 +130,7 @@ import java.time.Duration
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Action
 import javax.swing.JButton
@@ -433,7 +435,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             val git = checkNotNull(OpenCodeServerProtocol.detectExecutablePath("git"))
             val clone =
                 ProcessBuilder(git, "clone", "-q", "--depth", "1", "$publicRepo.git", "$workspace")
-                    .inheritIO()
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                     .start()
             if (!clone.waitFor(60, TimeUnit.SECONDS)) {
                 clone.destroyForcibly()
@@ -462,7 +465,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         "OPENCODE_NAVIGATION_SBX_IMAGE requires a disposable sandbox lane"
                     }
                     check(SbxCli.openCodeImageProblem(it, SbxOpenCodeVersion.V2) == null) {
-                        "Invalid OpenCode 2.x sandbox image: $it"
+                        "Invalid OpenCode 2.x sandbox image"
                     }
                 }
         val runtime =
@@ -650,6 +653,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val modelLog = temp.newFile("model.log").toPath()
         fun startModel(command: List<String>) =
             ProcessBuilder(if (mcpMarker == null) command else command + ide.toString())
+                .apply {
+                    // The local Node fixture needs no provider credentials or user Node options.
+                    // sbx authenticates on the host and runs Node inside the disposable VM.
+                    if (!sandbox) {
+                        environment().keys.removeIf {
+                            !it.equals("PATH", true) && !it.equals("SystemRoot", true)
+                        }
+                    }
+                }
                 .redirectErrorStream(true)
                 .redirectOutput(modelLog.toFile())
                 .start()
@@ -657,7 +669,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             var port: Int? = null
             await("local model") {
                 val output = Files.readString(modelLog)
-                assertTrue(output, model.isAlive)
+                assertTrue("Local model exited before reporting its port", model.isAlive)
                 port = Regex("fixture port=(\\d+)").find(output)?.groupValues?.get(1)?.toInt()
                 port != null
             }
@@ -892,17 +904,17 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 )
                             binaryPath = cli
                         } else {
+                            val serverRoot = temp.newFolder("isolated server").toPath()
                             binaryPath =
-                                isolatedLauncher(
+                                isolatedNavigationLauncher(
                                         cli,
+                                        serverRoot,
                                         config,
-                                        liveModel != null,
+                                        liveModel,
                                         disableProjectConfig = !withApprovedCommand,
                                     )
-                                    .also {
-                                        configureHost(it.parent.resolve("XDG_CONFIG_HOME/opencode"))
-                                    }
                                     .toString()
+                            configureHost(serverRoot.resolve("config/opencode"))
                         }
                     }
                     waitForIntellijMcpServer = intellijMcp != null
@@ -969,7 +981,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             var frame: JFrame? = null
             try {
                 val controller = OpenCodePanelController.getInstance(project)
-                val draftWarnings = ConcurrentLinkedQueue<String>()
+                val draftWarnings = AtomicInteger()
                 app.invokeAndWait {
                     if (withDraft) {
                         project.messageBus
@@ -979,7 +991,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                                 object : Notifications {
                                     override fun notify(notification: Notification) {
                                         if (notification.title == "Add to OpenCode Chat")
-                                            draftWarnings.add(notification.content)
+                                            draftWarnings.incrementAndGet()
                                     }
                                 },
                             )
@@ -1213,10 +1225,16 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "$base?directory=" +
                                 URLEncoder.encode(directory, StandardCharsets.UTF_8)
                     val seed = api(connection, path, body)
-                    return (if (v2) seed.asJsonObject.getAsJsonObject("data")
-                        else seed.asJsonObject)
-                        .get("id")
-                        .asString
+                    val session =
+                        checkNotNull(
+                            OpenCodeSessionApi.parseSessionInfo(
+                                seed.toString(),
+                                connection.wireProtocol,
+                            ),
+                        )
+                    assertEquals(directory, session.directory)
+                    assertEquals(parentID, session.parentID)
+                    return session.id
                 }
                 val turnNotifications =
                     if (withTurnNotifications) OpenCodeNotificationFixture(project, projectFixtures)
@@ -1239,20 +1257,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     "$base/$originalId/" + if (v2) "prompt" else "prompt_async$query",
                     prompt,
                 )
-                var fixtureMessages = ""
                 var fixtureReply = ""
                 try {
                     await("fixture model Markdown") {
                         val messages =
                             api(connection, "$base/$originalId/message" + if (v2) "" else query)
-                        fixtureMessages = messages.toString()
                         fixtureReply = assistantText(messages)
                         fixtureReply.contains("[Missing file](src/MissingFile.kt)")
                     }
                 } catch (error: AssertionError) {
-                    val modelLogText = runCatching { Files.readString(modelLog) }.getOrDefault("")
+                    // A live provider's reply and tool results must stay out of test artifacts.
                     throw AssertionError(
-                        "Fixture messages: $fixtureMessages\nModel log: $modelLogText",
+                        "Missing fixture Markdown; reply length=${fixtureReply.length}, local model alive=${model?.isAlive}",
                         error,
                     )
                 }
@@ -1261,14 +1277,17 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         Files.readAllLines(modelLog).filter {
                             it.startsWith("MCP directory listing via ")
                         }
-                    assertEquals("$runtime MCP calls: $invocation", 1, invocation.size)
+                    assertEquals("$runtime MCP directory listing count", 1, invocation.size)
                     assertTrue(
-                        "$runtime MCP did not list the IDE-only file: ${Files.readString(modelLog)}",
+                        "$runtime MCP did not list the IDE-only file",
                         fixtureReply.contains("IDE tool result: $mcpMarker"),
                     )
-                    println(
-                        "$runtime IntelliJ MCP listed the IDE-only file via ${invocation.single().substringAfter("via ")}",
+                    val tool = invocation.single().substringAfter("via ")
+                    assertTrue(
+                        "Unexpected MCP fixture tool",
+                        tool in setOf("execute", "idea_list_directory_tree"),
                     )
+                    println("$runtime IntelliJ MCP listed the IDE-only file via $tool")
                 }
                 // The transcript can arrive before the notification worker finishes its checks.
                 // Consume this first completion while the panel is still on Home.
@@ -1314,11 +1333,36 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             "!!document.getElementById('scroll-$originalId') && !!document.querySelector('#composer')"
                         else -> "!!document.querySelector('[data-component=markdown]')"
                     }
-                await("live Markdown and navigation handlers") {
-                    lifecycle.loadSucceeded &&
-                        OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) ==
-                            originalId &&
-                        js(browser, documentReady) == "true"
+                fun onOriginalRoute() =
+                    OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) == originalId
+                try {
+                    await("live Markdown and navigation handlers") {
+                        lifecycle.loadSucceeded &&
+                            onOriginalRoute() &&
+                            js(browser, documentReady) == "true"
+                    }
+                } catch (error: AssertionError) {
+                    if (browser.isDisposed || error.cause != null) throw error
+                    // Report structural signals only. The optional live provider can return private
+                    // text.
+                    val page =
+                        OpenCodeJcefTestHelper.diagnosticSnapshot(
+                            browser,
+                            """({ready: document.readyState, visibility: document.visibilityState,
+                                navigation: $navigationReady,
+                                markdown: !!document.querySelector('[data-component=markdown]'),
+                                code: !!document.querySelector('[data-component=markdown] code'),
+                                transcript: !!document.getElementById('scroll-$originalId'),
+                                composer: !!document.querySelector('#composer, main [contenteditable=true]'),
+                                heartbeat: !!window.__opencodeIntellijRendererHeartbeatInstalled,
+                                bridge: Object.getOwnPropertyNames(window).some(key => key.startsWith('cefQuery'))})""",
+                        )
+                    throw AssertionError(
+                        "${error.message}; loaded=${lifecycle.loadSucceeded} route=${onOriginalRoute()} " +
+                            "sameServer=${connection == backend.getConnection()} " +
+                            "events=${lifecycle.receivesEvents(connection.generation)} page=$page",
+                        error,
+                    )
                 }
                 fun captureTarget(): OpenCodePromptTargetSnapshot? {
                     var target: OpenCodePromptTargetSnapshot? = null
@@ -1788,7 +1832,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val messages = api(restored, messagePath)
                     assertEquals(1, userPrompts(messages).count { it == "Continue" })
                     val other = api(restored, "$base/$stopped/message" + if (v2) "" else query)
-                    assertEquals(listOf("Hold recovery fixture"), userPrompts(other))
+                    assertTrue(
+                        "The other conversation changed",
+                        userPrompts(other) == listOf("Hold recovery fixture"),
+                    )
                     return
                 }
                 if (withDraft) {
@@ -1845,7 +1892,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     addEditorDraft(project, workspace, browser, draftWarnings, projectFixtures)
                     assertEquals(originalId, currentTarget())
                     assertEquals("Adding context submitted the draft", before, messageCount())
-                    assertTrue("Unexpected draft warnings: $draftWarnings", draftWarnings.isEmpty())
+                    assertEquals("Unexpected draft warnings", 0, draftWarnings.get())
                     // This is the same repository and browser, but another working directory.
                     // Even with the optional warning disabled, neither action can use this chat.
                     val nested = createSession("Nested conversation", "$serverWorkspace/src")
@@ -1950,7 +1997,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         assertEquals(true, sandboxBackend.diagnostics().persistActive)
                         val restored = api(restarted, messagePath)
                         assertEquals(before, restored.asJsonObject.getAsJsonArray("data").size())
-                        assertEquals(listOf(text), userPrompts(restored))
+                        assertTrue(
+                            "Unexpected prompts after VM replacement",
+                            userPrompts(restored) == listOf(text),
+                        )
                         assertTrue(restored.toString().contains("MissingFile.kt"))
                         println("Sandbox conversation and reply survived VM replacement")
                         await("interactive panel after sandbox reset") {
@@ -2059,6 +2109,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertEquals(serverWorkspace, target.directory)
                     fun messages() = api(connection, messagePath).toString()
                     val before = messages()
+                    fun assertHistoryUnchanged() =
+                        assertTrue(
+                            "Unexpected change to command fixture history",
+                            before == messages(),
+                        )
                     val sensitiveArguments = "HEAD private-argument-marker"
                     val actions = ActionManager.getInstance()
                     val toolsMenu = actions.getAction("ToolsMenu") as ActionGroup
@@ -2105,7 +2160,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         Files.writeString(source.sourcePath, source.source)
                     }
                     awaitRevision("approved fixture", approval.fingerprint)
-                    assertEquals(before, messages())
+                    assertHistoryUnchanged()
 
                     var preflightChecks = 0
                     assertEquals(
@@ -2120,7 +2175,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         ),
                     )
                     assertEquals(2, preflightChecks)
-                    assertEquals(before, messages())
+                    assertHistoryUnchanged()
 
                     assertEquals(
                         OpenCodeCustomCommandSendResult.Failure.SESSION_NOT_VERIFIED,
@@ -2137,7 +2192,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             first == second
                         },
                     )
-                    assertEquals(before, messages())
+                    assertHistoryUnchanged()
 
                     var transportChecks = 0
                     assertEquals(
@@ -2156,7 +2211,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         },
                     )
                     assertEquals(2, transportChecks)
-                    assertEquals(before, messages())
+                    assertHistoryUnchanged()
 
                     VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
                     val workspaceRoot =
@@ -2220,7 +2275,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                     await("Markdown command confirmation") { cancelledArguments.get() != null }
                     assertEquals(markdownSample, cancelledArguments.get())
-                    assertEquals(before, messages())
+                    assertHistoryUnchanged()
                     val (commitSelectionKey, commitSelection) =
                         vcsSelection("abc123def456", workspaceRoot)
                     val vcsPlace = "Vcs.Log.ContextMenu"
@@ -2415,15 +2470,15 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertFalse(explainedPrompt.contains("Other.kt"))
                     assertFalse(explainedPrompt.contains("unrelated log"))
                     assertFalse(
-                        "Project path leaked: $explainedPrompt",
+                        "The stack trace included a project path",
                         explainedPrompt.contains(workspace.toString()),
                     )
                     assertFalse(
-                        "Token leaked: $explainedPrompt",
+                        "The stack trace included a token",
                         explainedPrompt.contains("abc123"),
                     )
                     assertFalse(
-                        "Bearer token leaked: $explainedPrompt",
+                        "The stack trace included a bearer token",
                         explainedPrompt.contains("abc.def"),
                     )
                     // The 2.0.17 fixture has no archive option. Classic only accepts a timestamp.
@@ -2553,7 +2608,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 await("unresolved class reaching the local log") { log.snapshot().size == 2 }
                 val diskLog = OpenCodeNavigationMissLog(logFile)
                 assertTrue(Files.isRegularFile(logFile))
-                assertEquals(log.snapshot(), diskLog.snapshot())
+                assertTrue("Navigation log changed on disk", log.snapshot() == diskLog.snapshot())
                 assertEquals(
                     listOf(reference, "src/MissingFile.kt"),
                     log.snapshot().map { it.reference },
@@ -2573,7 +2628,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 assertEquals(1, sessionCount())
                 if (liveModel == null) {
-                    assertFalse(Files.readString(modelLog).contains("analysis tools="))
+                    assertFalse(Files.readString(modelLog).contains("analysis evidence="))
                 }
                 action.update(event)
                 assertTrue(event.presentation.isEnabledAndVisible)
@@ -2604,7 +2659,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 useLog { dialog ->
                     val details = (dialogField(dialog, "details") as JTextArea).text
                     assertTrue(
-                        details,
+                        "Missing reference, runtime or version in navigation details",
                         details.contains(reference) &&
                             details.contains(runtime) &&
                             details.contains(connection.version!!),
@@ -2679,17 +2734,25 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 }
                 fun searchEvidence() =
                     Files.readAllLines(modelLog)
-                        .filter { it.startsWith("analysis tools=") }
-                        .map { it.substringAfter(" evidence=") }
+                        .filter { it.startsWith("analysis evidence=") }
+                        .map { it.substringAfter('=').toBooleanStrictOrNull() }
                 try {
                     OpenCodeJcefTestHelper.awaitCondition(
                         "report shown in production panel",
                         timeoutSeconds = if (liveModel == null) 60 else 120,
                     ) {
                         if (liveModel == null) {
-                            Files.readAllLines(modelLog)
-                                .firstOrNull { it.startsWith("Diagnostic search failed:") }
-                                ?.let { fail(it) }
+                            val failure =
+                                Files.readAllLines(modelLog).firstOrNull {
+                                    it.startsWith("Diagnostic search failed:")
+                                }
+                            if (failure != null) {
+                                if (failure.endsWith(": permissions"))
+                                    fail("Unexpected search permissions")
+                                fail(
+                                    "No matching grep result. Check that ripgrep (rg) is on PATH for OpenCode 1.x.",
+                                )
+                            }
                         }
                         js(
                             browser,
@@ -2705,16 +2768,20 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     val routed = OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url)
                     val changed = routed != null && routed != originalId
                     val saved = runCatching {
-                        if (!changed || backend.getConnection() != connection) return@runCatching null
-                        val history = api(connection, "$base/$routed/message" + if (v2) "" else query)
+                        if (!changed || backend.getConnection() != connection)
+                            return@runCatching null
+                        val history =
+                            api(connection, "$base/$routed/message" + if (v2) "" else query)
                         assistantText(history).contains(expectedMatch)
-                    }.getOrNull()
-                    val page = OpenCodeJcefTestHelper.diagnosticSnapshot(
-                        browser,
-                        """({visibility: document.visibilityState,
+                    }
+                        .getOrNull()
+                    val page =
+                        OpenCodeJcefTestHelper.diagnosticSnapshot(
+                            browser,
+                            """({visibility: document.visibilityState,
                             transcript: !!document.getElementById('scroll-$routed'),
                             report: document.body?.innerText.includes('$expectedMatch')})""",
-                    )
+                        )
                     throw AssertionError(
                         "${error.message}; evidence=${searchEvidence()} saved=$saved " +
                             "newRoute=$changed loaded=${lifecycle.loadSucceeded} " +
@@ -2747,7 +2814,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     assertTrue("No saved report", assistantText(history).contains(expectedMatch))
                     assertEquals(
                         "Expected one grep followed by its matching result",
-                        listOf("false", "true"),
+                        listOf(false, true),
                         searchEvidence(),
                     )
                 } else {
@@ -2938,7 +3005,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                             60_000,
                             root,
                         )
-                    assertEquals(removed.output, 0, removed.exitCode)
+                    assertEquals("Remove disposable sandbox", 0, removed.exitCode)
                 }
                 SbxSandboxRecordStore.getInstance().remove(root.toString())
             }
@@ -2978,7 +3045,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 30_000,
                 root,
             )
-        assertEquals(probe.output, 0, probe.exitCode)
+        assertEquals("Verify read-only guest mount", 0, probe.exitCode)
         VfsRootAccess.allowRootAccess(disposable.disposable, mount.hostPath)
         val file =
             checkNotNull(
@@ -3119,7 +3186,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         project: Project,
         workspace: Path,
         browser: JBCefBrowser,
-        warnings: Collection<String>,
+        warnings: AtomicInteger,
         parent: Disposable,
     ) {
         VfsRootAccess.allowRootAccess(disposable.disposable, workspace.toString())
@@ -3239,7 +3306,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 commands.review.doClick()
             }
             await("local command review") { displayed.get() != null }
-            assertEquals(source, displayed.get())
+            assertTrue("Unexpected command definition in review", source == displayed.get())
             app.invokeAndWait {
                 assertTrue(settings.isModified)
                 settings.apply()
@@ -3280,7 +3347,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             val editor = checkNotNull(console.editor)
             val component = editor.contentComponent
             assertTrue(component.isShowing)
-            assertEquals(output, editor.document.text)
+            assertTrue("The inlay changed the console text", output == editor.document.text)
             assertFalse(editor.selectionModel.hasSelection())
             val offset = editor.document.getLineEndOffset(3)
             val link =
@@ -3369,7 +3436,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 240_000,
                 root,
             )
-        assertEquals("Guest Node.js provisioning failed: ${result.output}", 0, result.exitCode)
+        assertEquals("Guest Node.js provisioning failed", 0, result.exitCode)
         check(nodeAvailable()) {
             "Guest Node.js is unavailable to the model user after provisioning"
         }
@@ -3377,7 +3444,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
 
     private fun sandboxInventory(sbx: String, root: Path) =
         SbxProcessRunner.run(SbxCli.buildLsCommand(sbx), emptyMap(), 30_000, root).let {
-            assertEquals(it.output, 0, it.exitCode)
+            assertEquals("Read sandbox inventory", 0, it.exitCode)
             SbxCli.parseLsJson(it.stdout)
         }
 
@@ -3704,7 +3771,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         val input = tokens.get("input").asLong
         val cached = tokens.getAsJsonObject("cache").get("read").asLong
         val output = tokens.get("output").asLong
-        assertTrue("No provider token usage: $tokens", input + cached > 0 && output > 0)
+        assertTrue("No provider token usage", input + cached > 0 && output > 0)
         val messages = api(connection, "/api/session/$sessionId/message")
         val models =
             messages.asJsonObject
@@ -3714,7 +3781,10 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 .map { it.getAsJsonObject("model") }
                 .map { "${it.get("providerID").asString}/${it.get("id").asString}" }
                 .toSet()
-        assertEquals(setOf(model.substringBefore('#')), models)
+        assertTrue(
+            "Unexpected model in the live report",
+            models == setOf(model.substringBefore('#')),
+        )
         val tools = assistantParts(messages).filter { it.get("type").asString == "tool" }
         assertTrue(
             "Expected successful workspace search",
@@ -3725,51 +3795,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             tools.all { it.get("name").asString in setOf("glob", "grep") },
         )
         val report = assistantText(messages)
-        assertTrue(report, report.contains(expectedMatch) && report.contains(publicRepo))
+        assertTrue("Missing source location in the live report", report.contains(expectedMatch))
+        assertTrue("Missing repository in the live report", report.contains(publicRepo))
         println(
-            "Live navigation report ($model, $input input + $cached cached, $output output tokens):\n$report",
+            "Live navigation report verified ($input input + $cached cached, $output output tokens)",
         )
-    }
-
-    private fun isolatedLauncher(
-        cli: String,
-        configJson: String,
-        live: Boolean,
-        disableProjectConfig: Boolean = true,
-    ): Path {
-        val root = temp.newFolder("isolated server").toPath()
-        val env =
-            listOf("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
-                .associateWith { Files.createDirectories(root.resolve(it)) }
-        val config =
-            Files.createDirectories(env.getValue("XDG_CONFIG_HOME").resolve("opencode"))
-                .resolve("opencode.json")
-        Files.writeString(config, configJson)
-        fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
-        val assignments =
-            env.entries.joinToString(" ") { (key, value) -> "$key=${quote(value.toString())}" }
-        val providerEnv =
-            if (live) {
-                // Forward only an explicitly supplied key, never the host configuration or auth DB.
-                """ MISTRAL_API_KEY="${'$'}{MISTRAL_API_KEY:-}" """
-            } else {
-                // 1.x attempts a background npm install. The fixture uses only bundled providers.
-                " OPENCODE_DISABLE_MODELS_FETCH=1 npm_config_offline=true "
-            }
-        val projectConfig = if (disableProjectConfig) " OPENCODE_DISABLE_PROJECT_CONFIG=1 " else " "
-        val wrapper = root.resolve("run-opencode")
-        Files.writeString(
-            wrapper,
-            """
-            #!/bin/sh
-            exec env -i PATH="${'$'}PATH" $assignments OPENCODE_TEST_HOME=${quote(env.getValue("HOME").toString())} OPENCODE_SERVER_PASSWORD="${'$'}OPENCODE_SERVER_PASSWORD" OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 FIXTURE_KEY=local-fixture ${quote(cli)} "${'$'}@"
-            """
-                .trimIndent()
-                .replace(" OPENCODE_DISABLE_PROJECT_CONFIG=1 ", projectConfig)
-                .replace(" OPENCODE_DISABLE_MODELS_FETCH=1 ", providerEnv) + "\n",
-        )
-        assertTrue(wrapper.toFile().setExecutable(true))
-        return wrapper
     }
 
     /** Simulate a second client. The panel must learn about this change from its event stream. */
@@ -3792,7 +3822,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 .build()
         HttpClient.newHttpClient().use { client ->
             val status = client.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
-            assertTrue("PATCH $path returned $status", status in 200..299)
+            assertTrue("PATCH ${path.substringBefore('?')} returned $status", status in 200..299)
         }
         val response = api(connection, path).asJsonObject
         val info = if (v2) response.getAsJsonObject("data") else response
@@ -3803,27 +3833,25 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         connection: OpenCodeServerConnection,
         path: String,
         body: JsonObject? = null,
-    ): com.google.gson.JsonElement {
-        val http = URI(connection.url + path).toURL().openConnection() as HttpURLConnection
-        return try {
-            http.connectTimeout = 5_000
-            http.readTimeout = 5_000
-            http.setRequestProperty(
-                "Authorization",
-                OpenCodeServerProtocol.buildBasicAuthHeader(connection.password),
-            )
-            if (body != null) {
-                http.requestMethod = "POST"
-                http.doOutput = true
-                http.setRequestProperty("Content-Type", "application/json")
-                http.outputStream.use { it.write(body.toString().toByteArray()) }
-            }
-            val status = http.responseCode
-            assertTrue("$path returned $status", status in 200..299)
-            val response = http.inputStream.bufferedReader().use { it.readText() }
-            if (response.isBlank()) JsonObject() else JsonParser.parseString(response)
-        } finally {
-            http.disconnect()
+    ): JsonElement {
+        val url = connection.url + path
+        val auth = OpenCodeServerProtocol.buildBasicAuthHeader(connection.password)
+        val result =
+            if (body == null) OpenCodeHttpTransport.httpGetResult(url, auth, 5_000, 5_000)
+            else
+                OpenCodeHttpTransport.httpPostJsonResponse(
+                    url,
+                    auth,
+                    body.toString(),
+                    5_000,
+                    5_000,
+                    OpenCodeHttpTransport.MAX_HTTP_RESPONSE_CHARS,
+                )
+        return when (result) {
+            is OpenCodeProtocolResult.Failure ->
+                throw AssertionError("${path.substringBefore('?')} failed: $result")
+            is OpenCodeProtocolResult.Success ->
+                if (result.value.isBlank()) JsonObject() else JsonParser.parseString(result.value)
         }
     }
 

@@ -79,9 +79,7 @@ const server = createServer(async (request, response) => {
   const search = analysis && !searched && allowed;
   const evidence = result?.tool_call_id === "call_diagnostic_grep" &&
     /Other\.kt[\s\S]*Line 2/.test(JSON.stringify(result.content));
-  const searchFailure = searched
-    ? "No matching line from grep. Check that ripgrep (rg) is on PATH for OpenCode 1.x."
-    : `Unexpected search permissions: ${tools.join(",")}`;
+  const searchFailure = searched ? "missing result" : "permissions";
   const repository = latestContent.match(/https:\/\/(?:github|gitlab)\.com\/[\w./-]+/)?.[0];
   const mcp = projectPath && latestContent.includes("Render navigation fixture");
   let call;
@@ -97,7 +95,7 @@ const server = createServer(async (request, response) => {
     ? JSON.stringify(result.content ?? "").match(/\bocwp-ide-\d+\.txt\b/)?.[0]
     : undefined;
   if (mcp && !call && !marker) console.log(result ? "MCP marker missing" : "MCP tool unavailable");
-  if (analysis) console.log(`analysis tools=${tools.join(",")} evidence=${evidence}`);
+  if (analysis) console.log(`analysis evidence=${evidence}`);
   if (analysis && !search && !evidence) console.log(`Diagnostic search failed: ${searchFailure}`);
   const recovering = latestContent.includes("Continue") && messages.some((message) =>
     message.role === "user" && JSON.stringify(message.content).includes("Hold recovery fixture"),

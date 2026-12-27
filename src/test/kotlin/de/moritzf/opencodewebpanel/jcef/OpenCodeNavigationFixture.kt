@@ -262,16 +262,24 @@ internal class OpenCodeNavigationFixture(
     }
 }
 
-/** Give both frontend navigation tests the same isolated home and CLI environment. */
-internal fun isolatedNavigationLauncher(cli: String, root: Path): Path {
+/** Give navigation tests an isolated home, with only the requested model and project config. */
+internal fun isolatedNavigationLauncher(
+    cli: String,
+    root: Path,
+    configJson: String? = null,
+    liveModel: String? = null,
+    disableProjectConfig: Boolean = true,
+): Path {
     val home = Files.createDirectories(root.resolve("home"))
     val config = Files.createDirectories(root.resolve("config"))
     val data = Files.createDirectories(root.resolve("data"))
     val cache = Files.createDirectories(root.resolve("cache"))
     val state = Files.createDirectories(root.resolve("state"))
     Files.createDirectories(config.resolve("opencode"))
-    Files.writeString(config.resolve("opencode/opencode.json"), "{}")
+    Files.writeString(config.resolve("opencode/opencode.json"), configJson ?: "{}")
+    val fixtureModel = configJson != null && liveModel == null
     if (SystemInfo.isWindows) {
+        check(liveModel == null) { "Live model navigation requires a POSIX host" }
         val appData = Files.createDirectories(root.resolve("appdata"))
         val localAppData = Files.createDirectories(root.resolve("local-appdata"))
         val cloudSdk = Files.createDirectories(root.resolve("gcloud"))
@@ -310,9 +318,9 @@ internal fun isolatedNavigationLauncher(cli: String, root: Path): Path {
                 set "XDG_DATA_HOME=${envValue(data)}"
                 set "XDG_CACHE_HOME=${envValue(cache)}"
                 set "XDG_STATE_HOME=${envValue(state)}"
-                set "OPENCODE_SERVER_PASSWORD=%OPENCODE_SERVER_PASSWORD%"
-                set "OPENCODE_PASSWORD=%OPENCODE_PASSWORD%"
-                set "OPENCODE_DISABLE_PROJECT_CONFIG=1"
+                ${if (disableProjectConfig) "set \"OPENCODE_DISABLE_PROJECT_CONFIG=1\"" else ""}
+                ${if (fixtureModel) "set \"FIXTURE_KEY=fixture-key\"" else ""}
+                set "npm_config_offline=true"
                 set "OPENCODE_DISABLE_MODELS_FETCH=1"
                 set "OPENCODE_DISABLE_AUTOUPDATE=1"
                 ${command(cli)} %*
@@ -325,16 +333,34 @@ internal fun isolatedNavigationLauncher(cli: String, root: Path): Path {
         return wrapper
     }
     fun quote(value: Any) = "'" + value.toString().replace("'", "'\\''") + "'"
+    // Let env -S expand the allowlist internally. Shell expansion would expose credentials
+    // in the arguments of env, even when the CLI receives them only via its environment.
+    val inherited = buildList {
+        add("PATH")
+        add("OPENCODE_SERVER_PASSWORD")
+        add("OPENCODE_PASSWORD")
+        if (liveModel?.startsWith("mistral/") == true) add("MISTRAL_API_KEY")
+    }
+        .joinToString(" ") { "$it=\${$it}" }
+    val options = buildList {
+        if (disableProjectConfig) add("OPENCODE_DISABLE_PROJECT_CONFIG=1")
+        if (fixtureModel) add("FIXTURE_KEY=fixture-key")
+        if (liveModel == null) {
+            add("OPENCODE_DISABLE_MODELS_FETCH=1")
+            add("npm_config_offline=true")
+        }
+    }
+        .joinToString(" ")
     val wrapper = root.resolve("run-opencode")
     Files.writeString(
         wrapper,
         """
             #!/bin/sh
-            exec env -i PATH="${'$'}PATH" HOME=${quote(home)} OPENCODE_TEST_HOME=${quote(home)} \
+            exec /usr/bin/env -i -S ${quote(inherited)} \
+            HOME=${quote(home)} OPENCODE_TEST_HOME=${quote(home)} \
             XDG_CONFIG_HOME=${quote(config)} XDG_DATA_HOME=${quote(data)} \
             XDG_CACHE_HOME=${quote(cache)} XDG_STATE_HOME=${quote(state)} \
-            OPENCODE_SERVER_PASSWORD="${'$'}OPENCODE_SERVER_PASSWORD" OPENCODE_PASSWORD="${'$'}OPENCODE_PASSWORD" OPENCODE_DISABLE_PROJECT_CONFIG=1 \
-            OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 ${quote(cli)} "${'$'}@"
+            OPENCODE_DISABLE_AUTOUPDATE=1 $options ${quote(cli)} "${'$'}@"
             """
             .trimIndent() + "\n",
     )

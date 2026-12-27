@@ -40,10 +40,14 @@ import de.moritzf.opencodewebpanel.features.OpenCodeChatInputService
 import de.moritzf.opencodewebpanel.features.OpenCodeDirectPromptRequest
 import de.moritzf.opencodewebpanel.features.OpenCodeFileDropHandler
 import de.moritzf.opencodewebpanel.features.OpenCodeWaylandClipboard
+import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
+import de.moritzf.opencodewebpanel.server.OpenCodeProcessLaunch
 import de.moritzf.opencodewebpanel.server.OpenCodeProcessTerminator
+import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
+import de.moritzf.opencodewebpanel.server.OpenCodeSessionApi
 import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
@@ -63,10 +67,8 @@ import java.awt.event.KeyEvent
 import java.awt.image.BufferedImage
 import java.io.File
 import java.lang.reflect.Proxy
-import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
-import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -113,6 +115,8 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
     private lateinit var protocol: OpenCodeWireProtocol
     private lateinit var nativeSession: String
     private val servers = mutableListOf<Process>()
+    private val password = java.util.UUID.randomUUID().toString()
+    private val auth = OpenCodeServerProtocol.buildBasicAuthHeader(password)
 
     @Before
     fun setUp() {
@@ -123,39 +127,33 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         assumeTrue("Install opencode to run the live JCEF tests", cli != null)
         executable = checkNotNull(cli)
         workspace = temp.newFolder("workspace").toPath().toRealPath().toString()
-        origins = listOf(startServer(executable, "native"), startServer(executable, "sandbox"))
-        protocol =
-            OpenCodeServerProtocol.detectWireProtocol(
-                origins[0],
-                "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-            )
+        origins = listOf(startServer("native"), startServer("sandbox"))
+        protocol = OpenCodeServerProtocol.detectWireProtocol(origins[0], auth)
+        check(protocol != OpenCodeWireProtocol.UNKNOWN) {
+            "Could not authenticate the fixture server"
+        }
         val v2 = protocol == OpenCodeWireProtocol.V2_CLI
         val path =
             if (v2) "/api/session"
             else "/session?directory=${URLEncoder.encode(workspace, StandardCharsets.UTF_8)}"
-        val connection = URI("${origins[0]}$path").toURL().openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 15_000
-            connection.requestMethod = "POST"
-            connection.setRequestProperty("Authorization", "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==")
-            connection.setRequestProperty("Content-Type", "application/json")
-            connection.doOutput = true
-            val body =
-                JsonObject().apply {
-                    addProperty("title", "Native fixture session")
-                    if (v2)
-                        add("location", JsonObject().apply { addProperty("directory", workspace) })
-                }
-            connection.outputStream.use { it.write(body.toString().toByteArray()) }
-            nativeSession =
-                connection.inputStream.bufferedReader().use {
-                    val json = JsonParser.parseString(it.readText()).asJsonObject
-                    (if (v2) json.getAsJsonObject("data") else json).get("id").asString
-                }
-        } finally {
-            connection.disconnect()
-        }
+        val body =
+            JsonObject().apply {
+                addProperty("title", "Native fixture session")
+                if (v2) add("location", JsonObject().apply { addProperty("directory", workspace) })
+            }
+        val result =
+            OpenCodeHttpTransport.httpPostJsonResponse(
+                origins[0] + path,
+                auth,
+                body.toString(),
+                5_000,
+                15_000,
+                65_536,
+            )
+        check(result is OpenCodeProtocolResult.Success) { "Session creation failed: $result" }
+        val session = checkNotNull(OpenCodeSessionApi.parseSessionInfo(result.value, protocol))
+        assertEquals(workspace, session.directory)
+        nativeSession = session.id
     }
 
     @After
@@ -173,7 +171,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         }
     }
 
-    private fun startServer(executable: String, name: String): String {
+    private fun startServer(name: String): String {
         val root = temp.newFolder(name).toPath().toRealPath()
         Files.createDirectories(root.resolve("config/opencode"))
         Files.createDirectories(root.resolve("home"))
@@ -213,16 +211,16 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                                 "OPENCODE_DISABLE_MODELS_FETCH" to "1",
                                 "npm_config_offline" to "true",
                                 "OPENCODE_DISABLE_AUTOUPDATE" to "1",
-                                "OPENCODE_SERVER_PASSWORD" to "probe-only",
                             ),
                         )
+                    OpenCodeProcessLaunch.setServePassword(environment(), password)
                 }
                 .start()
         servers += process
         var origin: String? = null
         OpenCodeJcefTestHelper.awaitCondition("isolated $name server", 60) {
             val text = Files.readString(log)
-            assertTrue("Isolated server exited: $text", process.isAlive)
+            assertTrue("Isolated $name server exited", process.isAlive)
             origin =
                 Regex("listening on (http://127\\.0\\.0\\.1:[0-9]+)")
                     .find(text)
@@ -689,12 +687,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
 
             evaluate(browser, "document.querySelector('main [contenteditable=true]').focus()")
             var fieldText = "document.querySelector('main [contenteditable=true]').textContent"
-            if (
-                OpenCodeServerProtocol.detectWireProtocol(
-                    origins[0],
-                    "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-                ) == OpenCodeWireProtocol.V2_CLI
-            ) {
+            if (protocol == OpenCodeWireProtocol.V2_CLI) {
                 // V2's real Home search is an ordinary input, without a custom paste handler.
                 val home = origins[0] + "/"
                 OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, home) { browser.loadURL(home) }
@@ -1021,7 +1014,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         repeat(3) { index ->
             // Test first-document callbacks independently of 1.x stalls after an old page
             // disconnects.
-            val origin = origins.getOrElse(index) { startServer(executable, "heartbeat-$index") }
+            val origin = origins.getOrElse(index) { startServer("heartbeat-$index") }
             val parent = Disposer.newDisposable("heartbeat browser $index")
             Disposer.register(disposable.disposable, parent)
             val beats = List(10) { AtomicInteger() }
@@ -1090,7 +1083,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             OpenCodeServerProtocol.probeServerConnection(
                 OpenCodeServerConnection(
                     origin,
-                    "probe-only",
+                    password,
                     null,
                     OpenCodeWireProtocol.UNKNOWN,
                     0,
@@ -1157,11 +1150,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         }
         created.get(15, TimeUnit.SECONDS)
         browser.jbCefClient.addRequestHandler(
-            OpenCodeJcefAuthHandler(
-                origin,
-                "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-                password = "probe-only",
-            ),
+            OpenCodeJcefAuthHandler(origin, auth, password = password),
             browser.cefBrowser,
         )
         browser.jbCefClient.addLoadHandler(
@@ -1301,7 +1290,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
         val cwd = Path.of(workspace)
         fun run(command: List<String>): String {
             val result = SbxProcessRunner.run(command, emptyMap(), 120_000, cwd)
-            assertEquals("Sandbox probe command failed: ${result.output}", 0, result.exitCode)
+            assertEquals("Sandbox probe command failed", 0, result.exitCode)
             return result.output
         }
         run(SbxCli.buildCreateCommand(sbx!!, name, workspace))
@@ -1319,7 +1308,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     .directory(cwd.toFile())
                     .redirectErrorStream(true)
                     .redirectOutput(temp.newFile("sbx-serve.log"))
-                    .apply { environment()["OPENCODE_SERVER_PASSWORD"] = "probe-only" }
+                    .apply { OpenCodeProcessLaunch.setServePassword(environment(), password) }
                     .start()
             servers += serve
             var sandboxUrl: String? = null
@@ -1330,12 +1319,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                             SbxCli.parsePortsJson(run(SbxCli.buildPortsCommand(sbx, name))),
                         )
                         .map(OpenCodeServerProtocol::publishedSandboxUrl)
-                        .firstOrNull {
-                            OpenCodeServerProtocol.checkServerResponding(
-                                it,
-                                OpenCodeServerProtocol.buildBasicAuthHeader("probe-only"),
-                            )
-                        }
+                        .firstOrNull { OpenCodeServerProtocol.checkServerResponding(it, auth) }
                 sandboxUrl != null
             }
             val sandboxParent = Disposer.newDisposable("real sandbox browser")
@@ -1345,10 +1329,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                     SwingUtilities.invokeAndWait { Disposer.dispose(nativeParent) }
                 }
             assertEquals("2", evaluate(browser, "1 + 1"))
-            OpenCodeServerProtocol.disposeServer(
-                sandboxUrl!!,
-                OpenCodeServerProtocol.buildBasicAuthHeader("probe-only"),
-            )
+            OpenCodeServerProtocol.disposeServer(sandboxUrl!!, auth)
             assertEquals("JCEF after API disposal", "2", evaluate(browser, "1 + 1"))
             val killed =
                 SbxProcessRunner.run(SbxCli.buildRemotePkillCommand(sbx, name), emptyMap(), 15_000)
@@ -1358,8 +1339,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             assertEquals("JCEF after VM stop", "2", evaluate(browser, "1 + 1"))
             OpenCodeProcessTerminator().destroy(serve)
             assertEquals("JCEF after foreground client cleanup", "2", evaluate(browser, "1 + 1"))
-            val returnedOrigin =
-                startServer(OpenCodeServerProtocol.detectExecutablePath()!!, "returned-native")
+            val returnedOrigin = startServer("returned-native")
             val returned =
                 open(returnedOrigin, returnedOrigin + "/") {
                     SwingUtilities.invokeAndWait { Disposer.dispose(sandboxParent) }
@@ -1396,11 +1376,7 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
             }
         }
         browser.jbCefClient.addRequestHandler(
-            OpenCodeJcefAuthHandler(
-                origin,
-                "Basic b3BlbmNvZGU6cHJvYmUtb25seQ==",
-                password = "probe-only",
-            ),
+            OpenCodeJcefAuthHandler(origin, auth, password = password),
             browser.cefBrowser,
         )
         val seed = OpenCodeSolidFrontend.storage.buildOpenProjectScript(workspace, origin)!!
