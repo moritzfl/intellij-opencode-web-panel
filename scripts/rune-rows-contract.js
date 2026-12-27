@@ -39,7 +39,7 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
       step = String(suffix);
       const handle = await tab.waitForFunction(({ suffixes, selected }) => {
         const matches = [...document.querySelectorAll('[data-rune-a11y] button, #popup-menu [role="menuitem"]')]
-          .filter(row => suffixes.some(suffix => row._a11yPath?.endsWith(suffix)) &&
+          .filter(row => suffixes.some(suffix => row._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(suffix)) &&
             (!selected || row.getAttribute('aria-selected') === 'true'));
         return matches.length === 1 && matches[0];
       }, { suffixes: [suffix].flat(), selected }, { timeout: 12000 });
@@ -301,7 +301,7 @@ async (page, { origin, workspace, authorization, snippets, fileNestedSpecialName
     await button(nativeKey);
     await tab.waitForFunction(key => {
       const row = [...document.querySelectorAll('[data-rune-a11y] button')]
-        .find(node => node._a11yPath?.endsWith(key));
+        .find(node => node._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key));
       if (!row || row.disabled || row.getAttribute('aria-disabled') === 'true') return false;
       const box = row.getBoundingClientRect();
       const current = [box.x, box.y, box.width, box.height, row.getAttribute('aria-expanded')].join(':');

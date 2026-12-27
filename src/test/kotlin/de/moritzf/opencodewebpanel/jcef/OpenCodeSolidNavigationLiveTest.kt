@@ -1,6 +1,5 @@
 package de.moritzf.opencodewebpanel.jcef
 
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.diff.contents.DocumentContent
@@ -37,13 +36,12 @@ import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.replaceService
 import com.intellij.ui.jcef.JBCefBrowser
-import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpServer
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
+import de.moritzf.opencodewebpanel.features.OpenCodeDiffNavigation
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
 import de.moritzf.opencodewebpanel.server.OpenCodeHttpTransport
 import de.moritzf.opencodewebpanel.server.OpenCodeProtocolResult
@@ -53,19 +51,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodeWireProtocol
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
 import java.beans.PropertyChangeListener
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Proxy
-import java.net.ProxySelector
-import java.net.SocketAddress
-import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JFrame
 import javax.swing.JPanel
 import org.junit.Assert.assertEquals
@@ -106,12 +95,13 @@ class OpenCodeSolidNavigationLiveTest {
         // have independent, addressable Changes rows even before any lazy folder fetch.
         Files.createDirectories(workspace.resolve("src"))
         Files.writeString(workspace.resolve("src/Tracked.kt"), "package fixture\n")
+        Files.writeString(workspace.resolve("src/ZEmpty.kt"), "fallback\n")
         fun git(vararg args: String) {
             val process = ProcessBuilder("git", *args).directory(workspace.toFile()).start()
             check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
         }
         git("init", "-q")
-        git("add", "README.md", "src/Tracked.kt")
+        git("add", "README.md", "src/Tracked.kt", "src/ZEmpty.kt")
         git(
             "-c",
             "user.name=Test",
@@ -122,7 +112,7 @@ class OpenCodeSolidNavigationLiveTest {
             "Fixture",
         )
         Files.writeString(workspace.resolve("src/Untracked.kt"), "new\n")
-        Files.writeString(workspace.resolve("src/ZEmpty.kt"), "fallback\n")
+        Files.writeString(workspace.resolve("src/ZEmpty.kt"), "changed\n")
 
         val app = ApplicationManager.getApplication()
         app.replaceService(
@@ -227,10 +217,25 @@ class OpenCodeSolidNavigationLiveTest {
                 return evaluate("window.__diffDebug")
             }
 
-            OpenCodeJcefTestHelper.awaitCondition("initial Solid Home") {
-                evaluate(
-                    "!!document.querySelector('main') && document.body.innerText.length > 20",
-                ) == "true"
+            try {
+                OpenCodeJcefTestHelper.awaitCondition("initial Solid Home") {
+                    evaluate(
+                        "document.readyState === 'complete' && " +
+                            "document.body.innerText.trim().length > 20 && " +
+                            "!document.body.innerText.includes('Disconnected')",
+                    ) == "true"
+                }
+            } catch (error: Throwable) {
+                val state =
+                    evaluate(
+                        "JSON.stringify({readyState:document.readyState,title:document.title," +
+                            "url:location.href,html:document.documentElement.outerHTML.slice(0,2000)," +
+                            "text:document.body?.innerText?.slice(-2000) || ''})",
+                    )
+                throw AssertionError(
+                    "Installed IDE Solid Home missing; browserUrl=${browser.cefBrowser.url}; $state",
+                    error,
+                )
             }
             Thread.sleep(1_500)
             OpenCodeJcefTestHelper.assertPanelContextMenuSuppressed(browser)
@@ -289,11 +294,11 @@ class OpenCodeSolidNavigationLiveTest {
             assertTrue("Missing added-file patch: $added", added.patch.orEmpty().contains("+new"))
             val fallback =
                 checkNotNull(addedFiles.singleOrNull { it.file == "src/ZEmpty.kt" }) {
-                    "Missing fallback file before proxying: $addedFiles"
+                    "Missing fallback file before refresh: $addedFiles"
                 }
             assertTrue(
-                "Missing fallback-file patch before proxying: $fallback",
-                fallback.patch.orEmpty().contains("+fallback"),
+                "Missing fallback-file patch before refresh: $fallback",
+                fallback.patch.orEmpty().contains("+changed"),
             )
 
             val untrackedFile =
@@ -388,7 +393,11 @@ class OpenCodeSolidNavigationLiveTest {
             fun reviewActionReady() = elementVisible(reviewAction)
             fun ensureReviewSidebar() {
                 if (reviewChangesReady()) return
-                if (!reviewSidebarVisible()) {
+                if (reviewActionReady()) {
+                    // The installed IDE exposes the Review action before the side pane settles;
+                    // clicking it directly is stable even when the panel toggle is also present.
+                    clickElement(reviewAction, 0)
+                } else if (!reviewSidebarVisible()) {
                     if (evaluate("!!($reviewToggle)") == "true") {
                         clickElement(reviewToggle, 0)
                     } else {
@@ -398,10 +407,6 @@ class OpenCodeSolidNavigationLiveTest {
                             )
                         }
                     }
-                } else if (reviewActionReady()) {
-                    // A different side-pane tab is visible. Switch tabs; never toggle the pane
-                    // shut.
-                    clickElement(reviewAction, 0)
                 }
                 OpenCodeJcefTestHelper.awaitCondition("Solid Review sidebar or action", 20) {
                     reviewChangesReady() || reviewActionReady()
@@ -528,97 +533,119 @@ class OpenCodeSolidNavigationLiveTest {
             )
             assertEquals(listOf("", "new"), diffEditor.embeddedEditors.map { it.document.text })
 
-            EmptyDiffProxy(connection.url, workspace.toString()).use { proxy ->
-                val previousProxy = proxy.installProxySelector()
-                try {
-                    val emptyFile =
-                        checkNotNull(
-                            LocalFileSystem.getInstance()
-                                .refreshAndFindFileByNioFile(workspace.resolve("src/ZEmpty.kt")),
-                        )
-                    val emptyResult =
-                        OpenCodeServerProtocol.fetchVcsDiffResult(
-                            connection.url,
-                            auth,
-                            workspace.toString(),
-                            "working",
-                            wireProtocol = connection.wireProtocol,
-                        )
-                    assertTrue(
-                        "Unexpected proxied diff failure: $emptyResult",
-                        emptyResult is OpenCodeProtocolResult.Success,
-                    )
-                    assertTrue(
-                        "Proxy did not return an empty diff: $emptyResult",
-                        (emptyResult as OpenCodeProtocolResult.Success).value.isEmpty(),
-                    )
-                    app.invokeAndWait {
-                        val manager = FileEditorManager.getInstance(project)
-                        manager.openFile(emptyFile, true)
-                        manager.setSelectedEditor(emptyFile, previewProvider.editorTypeId)
-                        assertTrue(manager.getSelectedEditor(emptyFile) is PreviewEditor)
-                    }
-                    ensureReviewSidebar()
-                    ensureWorkingReviewMode()
-                    expandPierreDirectory("src")
-                    val emptyRow =
-                        try {
-                            awaitPierreRow("src/ZEmpty.kt")
-                        } catch (error: Throwable) {
-                            val state =
-                                evaluate(
-                                    "JSON.stringify({url: location.href, text: document.body.innerText.slice(-3000), " +
-                                        "tree: document.querySelector('file-tree-container')?.shadowRoot?.innerHTML?.slice(0, 5000)})",
-                                )
-                            throw AssertionError(
-                                "Empty-diff row missing; jvmEmptyResponses=${proxy.jvmEmptyResponses.get()}; $state",
-                                error,
-                            )
-                        }
-                    val responsesBeforeClick = proxy.jvmEmptyResponses.get()
-                    clickElement(emptyRow, 0)
-                    lateinit var fallbackEditor: Editor
-                    OpenCodeJcefTestHelper.awaitCondition("empty-diff fallback text editor", 20) {
-                        var match: Editor? = null
-                        app.invokeAndWait {
-                            val editor =
-                                (FileEditorManager.getInstance(project).getSelectedEditor(emptyFile)
-                                        as? TextEditor)
-                                    ?.editor
-                            if (editor?.document?.text == "fallback\n") match = editor
-                        }
-                        val editor = match
-                        if (editor != null) {
-                            fallbackEditor = editor
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    var fallbackText = ""
-                    app.invokeAndWait {
-                        fallbackText = fallbackEditor.document.text
-                        assertEquals("fallback\n", fallbackText)
-                    }
-                    assertTrue(
-                        "Plugin JVM did not get the empty diff response",
-                        proxy.jvmEmptyResponses.get() > responsesBeforeClick,
-                    )
-                    assertEquals(
-                        "Pierre row also switched the native preview",
-                        "true",
-                        evaluate("$header.textContent.includes('Untracked.kt')"),
-                    )
-                    assertEquals(sessionUrl, browser.cefBrowser.url)
-                    println(
-                        "EMPTY_DIFF_PROOF jvmEmptyResponses=${proxy.jvmEmptyResponses.get()} " +
-                            "editor=${fallbackText.replace("\n", "\\n")} " +
-                            "origin=${browser.cefBrowser.url}",
-                    )
-                } finally {
-                    ProxySelector.setDefault(previousProxy)
-                }
+            val emptyPath = workspace.resolve("src/ZEmpty.kt")
+            val emptyFile =
+                checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(emptyPath))
+            app.invokeAndWait {
+                val manager = FileEditorManager.getInstance(project)
+                manager.openFile(emptyFile, true)
+                manager.setSelectedEditor(emptyFile, previewProvider.editorTypeId)
+                assertTrue(manager.getSelectedEditor(emptyFile) is PreviewEditor)
             }
+            ensureReviewSidebar()
+            ensureWorkingReviewMode()
+            expandPierreDirectory("src")
+            val emptyRow =
+                try {
+                    awaitPierreRow("src/ZEmpty.kt")
+                } catch (error: Throwable) {
+                    val state =
+                        evaluate(
+                            "JSON.stringify({url: location.href, text: document.body.innerText.slice(-3000), " +
+                                "tree: document.querySelector('file-tree-container')?.shadowRoot?.innerHTML?.slice(0, 5000)})",
+                        )
+                    throw AssertionError("Empty-diff row missing; $state", error)
+                }
+
+            // Keep the Review row mounted, then restore the tracked file so OpenCode's real
+            // /api/vcs/diff response omits this path. No proxy or synthetic response is involved.
+            Files.writeString(emptyPath, "fallback\n")
+            checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(emptyPath))
+            emptyFile.refresh(false, false)
+            assertEquals(
+                "fallback\n",
+                String(emptyFile.contentsToByteArray(), StandardCharsets.UTF_8),
+            )
+            val naturalResult =
+                OpenCodeServerProtocol.fetchVcsDiffResult(
+                    connection.url,
+                    auth,
+                    workspace.toString(),
+                    "working",
+                    wireProtocol = connection.wireProtocol,
+                )
+            assertTrue(
+                "Unexpected natural diff failure: $naturalResult",
+                naturalResult is OpenCodeProtocolResult.Success,
+            )
+            val naturalDiffs = (naturalResult as OpenCodeProtocolResult.Success).value
+            assertTrue(
+                "OpenCode still returned a diff for restored file: $naturalDiffs",
+                OpenCodeDiffNavigation.selectDiffs(
+                        naturalDiffs,
+                        "src/ZEmpty.kt",
+                        directory = workspace.toString(),
+                    )
+                    ?.isEmpty() == true,
+            )
+
+            clickElement(emptyRow, 0)
+            lateinit var fallbackEditor: Editor
+            try {
+                OpenCodeJcefTestHelper.awaitCondition(
+                    "natural empty-diff fallback text editor",
+                    20,
+                ) {
+                    var match: Editor? = null
+                    app.invokeAndWait {
+                        val editor =
+                            (FileEditorManager.getInstance(project).getSelectedEditor(emptyFile)
+                                    as? TextEditor)
+                                ?.editor
+                        if (editor?.document?.text == "fallback\n") match = editor
+                    }
+                    val editor = match
+                    if (editor != null) {
+                        fallbackEditor = editor
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (error: Throwable) {
+                var selectedEditor = ""
+                var documentText = ""
+                app.invokeAndWait {
+                    val selected =
+                        FileEditorManager.getInstance(project).getSelectedEditor(emptyFile)
+                    selectedEditor = selected?.javaClass?.name ?: "none"
+                    documentText = (selected as? TextEditor)?.editor?.document?.text ?: ""
+                }
+                val state =
+                    evaluate(
+                        "JSON.stringify({url:location.href,header:$header?.textContent," +
+                            "row:!!($emptyRow),body:document.body.innerText.slice(-2000)})",
+                    )
+                throw AssertionError(
+                    "Natural empty-diff editor missing: selected=$selectedEditor text=${documentText.replace("\n", "\\n")}; $state",
+                    error,
+                )
+            }
+            var fallbackText = ""
+            app.invokeAndWait {
+                fallbackText = fallbackEditor.document.text
+                assertEquals("fallback\n", fallbackText)
+            }
+            assertEquals(
+                "Pierre row also switched the native preview",
+                "true",
+                evaluate("$header.textContent.includes('Untracked.kt')"),
+            )
+            assertEquals(sessionUrl, browser.cefBrowser.url)
+            println(
+                "NATURAL_EMPTY_DIFF_PROOF editor=${fallbackText.replace("\n", "\\n")} " +
+                    "origin=${browser.cefBrowser.url}",
+            )
 
             // Exercise the page's actual tool wrapper and the JVM's assistant lookup. A
             // transcript import has no underlying Git snapshot to mask a wrong call ID.
@@ -697,150 +724,6 @@ class OpenCodeSolidNavigationLiveTest {
                 editors?.let(Disposer::dispose)
                 projects.forceCloseProject(project)
             }
-        }
-    }
-
-    /**
-     * JVM-only forward proxy: the real browser origin stays unchanged; working diffs return empty.
-     */
-    private class EmptyDiffProxy(targetUrl: String, directory: String) : AutoCloseable {
-        private val target = URI(targetUrl)
-        private val emptyDiff =
-            JsonObject()
-                .apply {
-                    add("location", JsonObject().apply { addProperty("directory", directory) })
-                    add("data", JsonArray())
-                }
-                .toString()
-                .toByteArray()
-        private val executor = Executors.newCachedThreadPool()
-        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val jvmEmptyResponses = AtomicInteger()
-
-        init {
-            server.executor = executor
-            server.createContext("/", ::handle)
-            server.start()
-        }
-
-        fun installProxySelector(): ProxySelector {
-            val previous = ProxySelector.getDefault()
-            val proxyAddress = InetSocketAddress("127.0.0.1", server.address.port)
-            fun matches(uri: URI?) =
-                uri != null &&
-                    uri.scheme == "http" &&
-                    uri.host == target.host &&
-                    uri.port == target.port
-            ProxySelector.setDefault(
-                object : ProxySelector() {
-                    override fun select(uri: URI): List<Proxy> =
-                        if (matches(uri)) {
-                            listOf(Proxy(Proxy.Type.HTTP, proxyAddress))
-                        } else {
-                            previous?.select(uri) ?: listOf(Proxy.NO_PROXY)
-                        }
-
-                    override fun connectFailed(
-                        uri: URI?,
-                        address: SocketAddress?,
-                        failure: IOException?,
-                    ) {
-                        if (!matches(uri)) previous?.connectFailed(uri, address, failure)
-                    }
-                },
-            )
-            return previous
-        }
-
-        private fun handle(exchange: HttpExchange) {
-            val workingDiff =
-                exchange.requestURI.path == "/api/vcs/diff" &&
-                    exchange.requestURI.rawQuery?.split('&')?.contains("mode=working") == true
-            if (workingDiff) {
-                val body = emptyDiff
-                exchange.responseHeaders.set("Content-Type", "application/json")
-                exchange.sendResponseHeaders(200, body.size.toLong())
-                exchange.responseBody.use { output ->
-                    output.write(body)
-                    output.flush()
-                }
-                jvmEmptyResponses.incrementAndGet()
-                exchange.close()
-                return
-            }
-            proxy(exchange)
-        }
-
-        private fun proxy(exchange: HttpExchange) {
-            var connection: HttpURLConnection? = null
-            try {
-                val upstream =
-                    if (exchange.requestURI.isAbsolute) {
-                        exchange.requestURI
-                    } else {
-                        URI(target.toString() + exchange.requestURI.toString())
-                    }
-                check(upstream.host == target.host && upstream.port == target.port)
-                connection = upstream.toURL().openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                connection.requestMethod = exchange.requestMethod
-                connection.connectTimeout = 5_000
-                connection.readTimeout =
-                    if (exchange.requestURI.path.endsWith("/event")) 0 else 30_000
-                exchange.requestHeaders.forEach { (name, values) ->
-                    if (name.lowercase() !in REQUEST_HEADERS_TO_STRIP) {
-                        values.forEach { connection.addRequestProperty(name, it) }
-                    }
-                }
-                if (exchange.requestMethod != "GET" && exchange.requestMethod != "HEAD") {
-                    val body = exchange.requestBody.readBytes()
-                    connection.doOutput = true
-                    connection.setFixedLengthStreamingMode(body.size)
-                    connection.outputStream.use { it.write(body) }
-                }
-                val status = connection.responseCode
-                connection.headerFields.forEach { (name, values) ->
-                    if (name != null && name.lowercase() !in RESPONSE_HEADERS_TO_STRIP) {
-                        exchange.responseHeaders[name] = values
-                    }
-                }
-                if (status == 204 || status == 304 || exchange.requestMethod == "HEAD") {
-                    exchange.sendResponseHeaders(status, -1)
-                } else {
-                    exchange.sendResponseHeaders(status, 0)
-                    val stream =
-                        if (status >= 400) connection.errorStream else connection.inputStream
-                    if (stream != null) {
-                        stream.use { input ->
-                            exchange.responseBody.use { output ->
-                                val buffer = ByteArray(8192)
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    output.write(buffer, 0, read)
-                                    output.flush()
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-                // Closing the exchange also terminates an SSE reader when its client disconnects.
-            } finally {
-                exchange.close()
-                connection?.disconnect()
-            }
-        }
-
-        override fun close() {
-            server.stop(0)
-            executor.shutdownNow()
-        }
-
-        private companion object {
-            val REQUEST_HEADERS_TO_STRIP =
-                setOf("host", "connection", "content-length", "transfer-encoding", "expect")
-            val RESPONSE_HEADERS_TO_STRIP =
-                setOf("connection", "content-length", "transfer-encoding", "keep-alive", "upgrade")
         }
     }
 

@@ -118,6 +118,12 @@ object OpenCodeBrowserContractExport {
                         enabled = true,
                         openDiffCallback = "window.__diffCalls.push(diffTarget)",
                     ),
+                "runeDiffsSoloWait" to
+                    OpenCodeRuneFrontend.buildDiffNavigationScript(
+                        enabled = true,
+                        openDiffCallback = "window.__diffCalls.push(diffTarget)",
+                        version = "2.6.6",
+                    ),
                 "invalidateNavigation" to
                     OpenCodeBrowserSnippets.buildInvalidateNavigationScript(true),
                 "chunks" to
@@ -162,8 +168,6 @@ object OpenCodeBrowserContractExport {
                     ),
                 "responseModel" to
                     OpenCodeSolidFrontend.buildResponseModelLabelScript(enabled = true),
-                "runeResponseModel" to
-                    OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true),
                 "nativeWatchdog" to
                     OpenCodeBrowserSnippets.buildEventStreamWatchdogScript(
                         enabled = true,

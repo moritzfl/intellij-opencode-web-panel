@@ -63,7 +63,7 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks, buttonP
       if (expanded === 'false') await tab.mouse.click(x, y);
       await tab.waitForFunction(suffix =>
         [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded=true]')]
-          .some(button => button._a11yPath?.endsWith(suffix)), suffix, { timeout: 10000 });
+          .some(button => button._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(suffix)), suffix, { timeout: 10000 });
     }
     // Let the console finish displacing the transcript before measuring the prompt.
     await buttonPoint(tab, '/line/tool-call_console');

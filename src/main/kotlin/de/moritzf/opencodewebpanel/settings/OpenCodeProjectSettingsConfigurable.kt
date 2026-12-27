@@ -86,6 +86,8 @@ import de.moritzf.opencodewebpanel.server.SbxSetupChecklist
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerLifecycleStatusText
 import de.moritzf.opencodewebpanel.server.formatOpenCodeServerStatusDetail
 import de.moritzf.opencodewebpanel.ui.OpenCodeServerAction
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxBinaryUpgrade
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeSandboxReset
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServerRestart
@@ -163,7 +165,7 @@ private constructor(
             isVisible = false
         }
     private val actionsHintLabel = openCodeWrappingText().apply { isVisible = false }
-    private val customCommandPreviewLabel = openCodeWrappingText()
+    private val customCommandStatus = OpenCodeStatusLine()
     private val customCommandApproveButton =
         JButton("Approve Custom Commands").apply {
             toolTipText = "Approve the displayed local command revisions for this project"
@@ -774,7 +776,7 @@ private constructor(
                 row { cell(portControlsPanel).align(AlignX.FILL) }
             }
             group("Custom Commands") {
-                row { cell(customCommandPreviewLabel).resizableColumn().align(AlignX.FILL) }
+                row { cell(customCommandStatus).resizableColumn().align(AlignX.FILL) }
                 row {
                     cell(customCommandApproveButton)
                         .comment(
@@ -1994,22 +1996,30 @@ private constructor(
                     command.preview(directory) { approval -> store.isApproved(approval) }
                 }
         customCommandApproveButton.isEnabled = previews.any { !it.approved }
-        customCommandPreviewLabel.text =
-            if (previews.isEmpty()) {
-                "No project custom commands found in .opencode/commands/."
-            } else {
-                previews.joinToString("\n") { preview ->
-                    "${preview.name} · ${preview.fingerprint.take(12)}… · " +
-                        (if (preview.approved) "approved" else "not approved") +
-                        " · IDE: " +
-                        when {
-                            preview.presentation.hidden -> "hidden"
-                            preview.presentation.contexts == null -> "everywhere"
-                            preview.presentation.contexts.isEmpty() -> "nowhere"
-                            else -> preview.presentation.contexts.joinToString(", ")
-                        }
-                }
-            }
+        if (previews.isEmpty()) {
+            customCommandStatus.show(
+                OpenCodeStatusDot.INACTIVE,
+                "No project custom commands found in .opencode/commands/.",
+            )
+            return
+        }
+        val unapproved = previews.count { !it.approved }
+        customCommandStatus.show(
+            if (unapproved == 0) OpenCodeStatusDot.OK else OpenCodeStatusDot.ATTENTION,
+            if (unapproved == 0) "All project commands are approved"
+            else "$unapproved of ${previews.size} project commands need approval",
+            previews.joinToString("\n") { preview ->
+                "${preview.name} · ${preview.fingerprint.take(12)}… · " +
+                    (if (preview.approved) "approved" else "not approved") +
+                    " · IDE: " +
+                    when {
+                        preview.presentation.hidden -> "hidden"
+                        preview.presentation.contexts == null -> "everywhere"
+                        preview.presentation.contexts.isEmpty() -> "nowhere"
+                        else -> preview.presentation.contexts.joinToString(", ")
+                    }
+            },
+        )
     }
 
     private fun approveDiscoveredCustomCommands() {

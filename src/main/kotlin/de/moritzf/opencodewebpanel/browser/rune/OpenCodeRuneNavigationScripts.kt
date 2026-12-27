@@ -7,7 +7,7 @@ import org.intellij.lang.annotations.Language
 
 /** Match one plain Rune gesture to one live Review or timeline row. */
 internal object OpenCodeRuneNavigationScripts {
-    fun buildDiffNavigationScript(openDiffCallback: String): String {
+    fun buildDiffNavigationScript(openDiffCallback: String, groupsWaitCalls: Boolean): String {
         @Language("JavaScript")
         val script =
             $$"""
@@ -24,6 +24,7 @@ internal object OpenCodeRuneNavigationScripts {
               const contains = runePointInTarget;
               const rows = () => [...document.querySelectorAll('[data-rune-a11y] button[aria-expanded]')];
               $${OpenCodeRuneReview.script}
+              const groupsWaitCalls = $$groupsWaitCalls;
               $${OpenCodeRuneTimeline.script}
               const hitTest = point => {
                 const hit = reviewHit(point) || timelineTargetAt(point);

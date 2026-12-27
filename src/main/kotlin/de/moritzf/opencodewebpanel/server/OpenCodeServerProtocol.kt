@@ -53,12 +53,21 @@ internal object OpenCodeServerProtocol {
     private val minimumSupportedOpenCodeVersion =
         requireNotNull(SemVer.parseFromText(MINIMUM_SUPPORTED_OPENCODE_VERSION))
     private val runeWebUiVersion = requireNotNull(SemVer.parseFromText("2.6.0"))
+    private val runeGroupedWaitVersion = requireNotNull(SemVer.parseFromText("2.6.7"))
 
     /** Rune 2.6 replaced Solid's path router with query-based browser history. */
     fun isRuneWebUi(version: String?): Boolean = runCatching {
         parseOpenCodeVersion(version)?.let { it >= runeWebUiVersion } == true
     }
         .getOrDefault(false)
+
+    /**
+     * Rune 2.6.7 folds `wait` and `request_secret` calls into activity groups like any other tool.
+     * An unreported version gets the newest rules.
+     */
+    fun runeGroupsWaitCalls(version: String?): Boolean =
+        runCatching { parseOpenCodeVersion(version)?.let { it >= runeGroupedWaitVersion } }
+            .getOrNull() != false
 
     fun buildServerRootUrl(serverUrl: String): String =
         OpenCodeApiContract.buildServerRootUrl(serverUrl)

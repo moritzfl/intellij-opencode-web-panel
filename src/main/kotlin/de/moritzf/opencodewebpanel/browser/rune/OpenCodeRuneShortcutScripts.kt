@@ -359,6 +359,12 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
                 if (/^[a-z]$/i.test(binding.key)) return binding.key.toUpperCase();
                 return shiftedKeys[binding.key] || binding.key;
               };
+              // A focused text field keeps chords that could type a layout character (Option on
+              // macOS, Ctrl+Alt elsewhere) while the key is ASCII. A private-use character lets
+              // the commands Rune matches by physical key run from the composer.
+              const dispatchKey = (binding) => binding.altKey && !binding.metaKey && binding.ctrlKey !== isMac &&
+                /^[!-~]$/.test(binding.key) && document.activeElement?.matches('textarea, input')
+                ? '\uE000' : eventKey(binding);
               const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve()));
               const override = readOverride(command);
               // An invalid binding falls back to the default. An explicit "none" parses as [].
@@ -372,7 +378,7 @@ internal object OpenCodeRuneShortcutScripts : OpenCodeShortcutScripts {
                   if (target !== document.querySelector('canvas[data-rune-canvas]')) return;
                   $${if (requireDraft) draftGuard else ""}
                   const event = new KeyboardEvent('keydown', {
-                    ...binding, key: eventKey(binding), location: binding.location || 0,
+                    ...binding, key: dispatchKey(binding), location: binding.location || 0,
                     bubbles: true, cancelable: true, composed: true, repeat: false, isComposing: false,
                   });
                   target.dispatchEvent(event);

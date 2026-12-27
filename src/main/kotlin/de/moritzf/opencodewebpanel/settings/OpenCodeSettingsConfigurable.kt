@@ -22,11 +22,11 @@ import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBRadioButton
-import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.HyperlinkEventAction
 import com.intellij.ui.dsl.builder.MAX_LINE_LENGTH_WORD_WRAP
 import com.intellij.ui.dsl.builder.RightGap
+import com.intellij.ui.dsl.builder.TopGap
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.UIUtil
 import de.moritzf.opencodewebpanel.configuration.OpenCodeBinaryMode
@@ -51,9 +51,10 @@ import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
 import de.moritzf.opencodewebpanel.ui.OpenCodeCompanionLinks
 import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServersRestart
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
-import java.awt.FlowLayout
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.FocusAdapter
@@ -64,7 +65,6 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.swing.ButtonGroup
 import javax.swing.JButton
 import javax.swing.JComponent
-import javax.swing.JPanel
 import javax.swing.JSpinner
 import javax.swing.JToggleButton
 import javax.swing.SpinnerNumberModel
@@ -79,17 +79,11 @@ internal constructor(
     constructor() : this(OpenCodeCompanionLinks::currentAvailability)
 
     private var panel: JComponent? = null
-    private val hostMcpSetupLabel = openCodeWrappingText()
+    private val hostMcpStatus = OpenCodeStatusLine()
     private var hostMcpSetup: OpenCodeHostMcpSetupStatus? = null
     private val hostMcpSetupGeneration = AtomicLong(0)
     private val copyHostMcpEndpointLink = ActionLink("Copy endpoint") { copyHostMcpEndpoint() }
     private val refreshHostMcpSetupLink = ActionLink("Refresh status") { refreshHostMcpSetup() }
-    private val hostMcpSetupActions =
-        JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
-            isOpaque = false
-            add(copyHostMcpEndpointLink)
-            add(refreshHostMcpSetupLink)
-        }
     private val copyHostMcpEndpointFeedbackTimer =
         Timer(1_500) { copyHostMcpEndpointLink.text = "Copy endpoint" }.apply { isRepeats = false }
     private val passwordField =
@@ -136,8 +130,8 @@ internal constructor(
     private val customBinaryRadioButton = JBRadioButton("Custom path")
     private val autoSbxRadioButton = JBRadioButton("Auto detect")
     private val customSbxRadioButton = JBRadioButton("Custom path")
-    private val binaryStatusLabel = openCodeWrappingText()
-    private val sbxStatusLabel = openCodeWrappingText()
+    private val binaryStatus = OpenCodeStatusLine()
+    private val sbxStatus = OpenCodeStatusLine()
     private val probeTimer =
         Timer(PROBE_DELAY_MILLIS) { probeExecutables() }.apply { isRepeats = false }
     private val probeGeneration = AtomicLong(0)
@@ -183,7 +177,7 @@ internal constructor(
     private val enableChatFileDropCheckBox = JBCheckBox("Drop and paste files into chat")
     private val forceCompactLayoutCheckBox = JBCheckBox("Use full-width content or compact layout")
     private val showResponseModelInCompactLayoutCheckBox =
-        JBCheckBox("Show agent and model in narrow panels (OpenCode 2)")
+        JBCheckBox("Show agent and model in narrow panels (OpenCode 2.0–2.5)")
     private val hideWebsiteButtonCheckBox = JBCheckBox("Hide OpenCode's floating website button")
     private val hidePromotionalTipsCheckBox = JBCheckBox("Hide promotional tips (OpenCode 2)")
     private val fasterPathHoverPreviewCheckBox =
@@ -503,7 +497,7 @@ internal constructor(
                         cell(customBinaryRadioButton).gap(RightGap.SMALL)
                         cell(binaryPathField).resizableColumn().align(AlignX.FILL)
                     }
-                    row { cell(binaryStatusLabel).resizableColumn().align(AlignX.FILL) }
+                    row { cell(binaryStatus).resizableColumn().align(AlignX.FILL) }
                 }
             }
             group("Authentication") {
@@ -545,40 +539,43 @@ internal constructor(
                     )
                 }
             }
-            group("Startup and Logs") {
+            group("IntelliJ MCP") {
+                row { cell(hostMcpStatus).resizableColumn().align(AlignX.FILL) }
                 row {
-                    cell(waitForIntellijMcpServerCheckBox)
-                        .comment(
-                            "Wait briefly so OpenCode can find the tools when IntelliJ MCP is enabled.",
-                            MAX_LINE_LENGTH_WORD_WRAP,
-                        )
-                }
-                row { cell(hostMcpSetupLabel).resizableColumn().align(AlignX.FILL) }
-                row { cell(hostMcpSetupActions) }
-                row {
-                    comment(
+                        cell(copyHostMcpEndpointLink)
+                        cell(refreshHostMcpSetupLink)
+                        if (companion == OpenCodeCompanionLinks.Availability.INSTALLED) {
+                            link("Open MCP URL Sync") {
+                                panel?.let { OpenCodeCompanionLinks.openMcpUrlSync(it) }
+                            }
+                        } else {
+                            link("About LLM Subscription Usage") {
+                                OpenCodeCompanionLinks.openMarketplace()
+                            }
+                        }
+                    }
+                    .topGap(TopGap.SMALL)
+                    .rowComment(
                         when (companion) {
                             OpenCodeCompanionLinks.Availability.INSTALLED ->
-                                "LLM Subscription Usage detected. It provides subscription tools and syncs existing IntelliJ MCP URLs, but does not create missing OpenCode entries. Web Panel handles sessions and sandbox access."
+                                "LLM Subscription Usage detected. It syncs existing IntelliJ MCP URLs, but does not create missing OpenCode entries."
                             OpenCodeCompanionLinks.Availability.NOT_INSTALLED ->
-                                "Optional companion: LLM Subscription Usage adds subscription tools and IntelliJ MCP URL sync (IDE 261+). Web Panel handles sessions and sandbox access."
+                                "Optional companion: LLM Subscription Usage adds subscription tools and IntelliJ MCP URL sync (IDE 261+)."
                             OpenCodeCompanionLinks.Availability.UNSUPPORTED_IDE ->
                                 "LLM Subscription Usage and its URL sync require IDE build 261 or newer. Core panel features remain available."
                         },
                         MAX_LINE_LENGTH_WORD_WRAP,
                     )
-                }
                 row {
-                    if (companion == OpenCodeCompanionLinks.Availability.INSTALLED) {
-                        link("Open MCP URL Sync") {
-                            panel?.let { OpenCodeCompanionLinks.openMcpUrlSync(it) }
-                        }
-                    } else {
-                        link("About LLM Subscription Usage") {
-                            OpenCodeCompanionLinks.openMarketplace()
-                        }
+                        cell(waitForIntellijMcpServerCheckBox)
+                            .comment(
+                                "Wait briefly so OpenCode can find the tools when IntelliJ MCP is enabled.",
+                                MAX_LINE_LENGTH_WORD_WRAP,
+                            )
                     }
-                }
+                    .topGap(TopGap.SMALL)
+            }
+            group("Logs") {
                 row {
                     cell(enableServerLogsCheckBox)
                         .comment(
@@ -634,7 +631,7 @@ internal constructor(
                         cell(customSbxRadioButton).gap(RightGap.SMALL)
                         cell(sbxPathField).resizableColumn().align(AlignX.FILL)
                     }
-                    row { cell(sbxStatusLabel).resizableColumn().align(AlignX.FILL) }
+                    row { cell(sbxStatus).resizableColumn().align(AlignX.FILL) }
                 }
             }
             group("Sign-In") {
@@ -811,7 +808,7 @@ internal constructor(
         val generation = hostMcpSetupGeneration.incrementAndGet()
         val app = ApplicationManager.getApplication()
         hostMcpSetup = null
-        hostMcpSetupLabel.text = "Checking IntelliJ MCP setup…"
+        hostMcpStatus.show(OpenCodeStatusDot.ATTENTION, "Checking IntelliJ MCP setup…")
         copyHostMcpEndpointLink.isVisible = false
         refreshHostMcpSetupLink.isEnabled = false
         app.executeOnPooledThread {
@@ -833,7 +830,8 @@ internal constructor(
                     if (generation != hostMcpSetupGeneration.get() || panel == null)
                         return@invokeLater
                     hostMcpSetup = setup
-                    hostMcpSetupLabel.text = hostMcpSetupMessage(setup)
+                    val view = hostMcpSetupView(setup)
+                    hostMcpStatus.show(view.dot, view.summary, view.detail)
                     copyHostMcpEndpointLink.isVisible = setup.endpoint != null
                     copyHostMcpEndpointLink.isEnabled = setup.endpoint != null
                     refreshHostMcpSetupLink.isEnabled = true
@@ -1283,9 +1281,9 @@ internal constructor(
                             probeTimer.stop()
                             probeGeneration.incrementAndGet()
                             if (field === sbxPathField.textField) {
-                                sbxStatusLabel.text = ""
+                                sbxStatus.show(null, "")
                                 invalidatePolicySelection()
-                            } else binaryStatusLabel.text = ""
+                            } else binaryStatus.show(null, "")
                         } else scheduleExecutableProbe()
                     }
                 },
@@ -1464,10 +1462,10 @@ internal constructor(
         val sbxEntered = sbxPath()
         // Label-only update: run even while the settings dialog is modal, before it is showing.
         val modality = ModalityState.any()
-        binaryStatusLabel.foreground = UIUtil.getContextHelpForeground()
-        binaryStatusLabel.text = "Checking…"
-        sbxStatusLabel.foreground = UIUtil.getContextHelpForeground()
-        sbxStatusLabel.text = "Checking…"
+        for (line in listOf(binaryStatus, sbxStatus)) {
+            line.summary.foreground = UIUtil.getContextHelpForeground()
+            line.show(OpenCodeStatusDot.ATTENTION, "Checking…")
+        }
         val app = ApplicationManager.getApplication()
         app.executeOnPooledThread {
             // A probe that throws must end as a status line, never as an IDE error report.
@@ -1497,21 +1495,27 @@ internal constructor(
                     detectedOpenCodePath = autoOpenCode
                     detectedSbxPath = autoSbx
                     showStatus(
-                        binaryStatusLabel,
+                        binaryStatus,
                         openCodeExecutableStatus(openCode, customOpenCode, openCodeEntered),
                     )
-                    showStatus(sbxStatusLabel, sbxExecutableStatus(sbx, customSbx, sbxEntered))
+                    showStatus(sbxStatus, sbxExecutableStatus(sbx, customSbx, sbxEntered))
                 },
                 modality,
             )
         }
     }
 
-    private fun showStatus(label: JBTextArea, status: ExecutableStatus) {
-        label.text = status.text
-        label.caretPosition = 0
-        label.foreground =
+    private fun showStatus(line: OpenCodeStatusLine, status: ExecutableStatus) {
+        line.summary.foreground =
             if (status.problem) UIUtil.getErrorForeground() else UIUtil.getContextHelpForeground()
+        line.show(
+            when {
+                status.problem -> OpenCodeStatusDot.ERROR
+                status.found -> OpenCodeStatusDot.OK
+                else -> OpenCodeStatusDot.INACTIVE
+            },
+            status.text,
+        )
     }
 
     /**

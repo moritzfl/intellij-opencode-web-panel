@@ -6,13 +6,23 @@
 
 ### Added
 
-- IntelliJ MCP setup guidance with live endpoint status, copy/refresh actions, and direct links to the optional LLM Subscription Usage companion for URL sync and subscription tools.
+- An **IntelliJ MCP** settings group with setup guidance, live endpoint status, copy/refresh actions, and direct links to the optional LLM Subscription Usage companion for URL sync and subscription tools.
 - **Explain Selection with OpenCode** and **Explain Stack Trace with OpenCode** send bounded, normalized editor/console context only to the verified conversation and Location currently displayed for the project. Stack traces include only contiguous trace blocks, strip absolute frame paths, and fully redact credential-like lines. Prompts request no edits or shell commands; missing or changed targets produce clear guidance without queued prompts.
 - **Run OpenCode Custom Command…** runs a project command from `.opencode/commands/` in the current conversation after you approve its current local revision. Editor and VCS History menus prefill the selection, a file reference, or commit hashes, and an optional `<command>.ocwp.json` limits where a command appears.
+
+### Changed
+
+- Settings show the executable checks and custom-command approval with the same colored status dot as the server status.
 
 ### Fixed
 
 - IntelliJ MCP setup now negotiates legacy SSE and Streamable HTTP by IDE and OpenCode version, with explicit guidance for unsupported combinations.
+- OpenCode 2.6.7: clicking an inline file path such as `CHANGELOG.md` in a reply opens it again, and clicking an activity summary opens the diff for every file it lists, including edits separated by a `wait` call.
+- OpenCode 2.6+: IDE actions remapped to Alt plus a letter on macOS, or Ctrl+Alt plus a letter elsewhere, now run while the cursor is in the composer, for example Open Settings or Choose Model. Review panel, command palette, open file, session search, MCP and thinking-effort actions still need the cursor outside the composer, because OpenCode reads those chords as text there.
+
+### Removed
+
+- The plugin no longer adds a response-model label in narrow panels on OpenCode 2.6+ (Rune). It could only attach to unformatted replies, and Rune has no native place for it yet. Narrow panels on OpenCode 2.0–2.5 keep the label.
 
 ## [2.16.3] - 2026-12-21
 

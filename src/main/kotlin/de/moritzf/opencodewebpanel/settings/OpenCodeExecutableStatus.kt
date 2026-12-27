@@ -4,7 +4,12 @@ import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.SbxCli
 
 /** Status under an executable choice; [problem] renders it as an error. */
-internal data class ExecutableStatus(val text: String, val problem: Boolean)
+/** [found] is false for a missing executable that is not a problem, so it gets no green dot. */
+internal data class ExecutableStatus(
+    val text: String,
+    val problem: Boolean,
+    val found: Boolean = !problem,
+)
 
 internal fun openCodeExecutableStatus(
     probe: OpenCodeExecutableProbe,
@@ -87,6 +92,7 @@ internal fun sbxExecutableStatus(
             ExecutableStatus(
                 "sbx was not found. Only Docker Sandbox projects need it.",
                 false,
+                found = false,
             )
     }
 }

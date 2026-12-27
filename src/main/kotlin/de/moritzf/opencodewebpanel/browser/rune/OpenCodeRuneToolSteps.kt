@@ -108,7 +108,8 @@ internal object OpenCodeRuneToolSteps {
             const meta = state?.metadata;
             return { id, name, status, source, paths, groupID, assistant: msg.id, file: file?.file,
               recorded: step.recorded, countOnly: file?.status === 'deleted' && !patchCard(file),
-              skip: name === 'wait' && (stopped || status !== 'error' && !waitHasResult(state)),
+              skip: !groupsWaitCalls && name === 'wait' &&
+                (stopped || status !== 'error' && !waitHasResult(state)),
               seedOnly: stopped && !file && !Object.keys(state.input || {}).length,
               shellID: background && meta?.shellID,
               failedBackground: background && !stopped &&

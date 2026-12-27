@@ -76,23 +76,29 @@ async (page, { origin, workspace, authorization, snippets }) => {
           }, { capture: true, once: true });
         });
       }
-      const box = await anchor.boundingBox();
+      // The mirror can rebuild the link, which leaves it without a box for a moment.
+      let box = await anchor.boundingBox();
+      for (let attempt = 0; !box && attempt < 50; attempt++) {
+        await pointer.waitForTimeout(100);
+        box = await anchor.boundingBox();
+      }
+      assert(box, `Rune link never had a position: ${scenario}`);
       await pointer.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await pointer.mouse.down();
       if (scenario === 'pointerup-after-cleanup') {
         await pointer.waitForFunction(() =>
           window.__opencodeIntellijRuneActivationState?.dispatch === null,
-          null, { timeout: 5000 });
+          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 1: ${error.message}`); });
       } else {
         await pointer.waitForFunction(() =>
           window.__openAttempts.includes('https://example.com/microtask'),
-          null, { timeout: 5000 });
+          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 2: ${error.message}`); });
       }
       await pointer.mouse.up();
       await pointer.waitForFunction(() =>
         window.__eventTypes.includes('click') &&
         window.__externalCalls.includes('https://example.com'),
-        null, { timeout: 5000 });
+        null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 3: ${error.message}`); });
       // Finish the click task, its default action, and pending microtasks before exact totals.
       await pointer.evaluate(() => new Promise(resolve =>
         requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -101,7 +107,7 @@ async (page, { origin, workspace, authorization, snippets }) => {
         await pointer.waitForFunction(() =>
           window.__externalCalls.includes('https://example.com/independent') &&
           window.__openAttempts.includes('https://example.com/independent'),
-          null, { timeout: 5000 });
+          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 4: ${error.message}`); });
       }
       const outcome = await pointer.evaluate(() => ({
         calls: window.__externalCalls.slice(),

@@ -17,6 +17,9 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
     const now = Date.now();
     const source = [
       'Open **this** *example*: `CHANGELOG.md` here.',
+      // Kept first: path verification grows paragraphs, which must not move these under a held press.
+      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](./README.md) and [the changelog](./CHANGELOG.md).',
+      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](https://example.com/readme) and [the changelog](./CHANGELOG.md).',
       'See [Makefile](Makefile).',
       'Read `src/Main.kt`:3:7 in the editor.',
       'Open [source](src/Main.kt:3:7), then [source](src/Main.kt:4:2).',
@@ -35,8 +38,6 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
       'The files: `README.md`, `src/Main.kt`, `src/Makefile`, `notes.md`, `src/nested/CHANGELOG.md`, `gradle.properties`, `CHANGELOG.md`.',
       '- Please read **`CHANGELOG.md`** carefully, then check `Makefile` and `src/Main.kt` for tests in [the instructions](README.md).',
       '- Read **`CHANGELOG.md`**, `Makefile` and `README.md` in `src/nested/` and `src/Main.kt` at the bottom.',
-      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](./README.md) and [the changelog](./CHANGELOG.md).',
-      'To update `src/nested/CHANGELOG.md` and `Makefile` see the [detailed readme](https://example.com/readme) and [the changelog](./CHANGELOG.md).',
       'Check `Makefile`, `src/Main.kt`, [file](./README.md) and `gradle.properties` here then [other](./CHANGELOG.md).',
     ].join('\n\n');
     const message = 'msg_nav_assistant';
@@ -75,6 +76,14 @@ async (page, { origin, workspace, authorization, snippets, paintedLinks }) => {
         if (script) await tab.evaluate(script);
       }
       await tab.evaluate(() => document.fonts.ready);
+      // Path verification adds icons and rewraps paragraphs after they first appear.
+      await tab.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('[data-rune-a11y] p')]
+          .map(p => Math.round(p.getBoundingClientRect().top)).join();
+        const seen = window.__layout ||= { rows: '', since: 0 };
+        if (seen.rows !== rows) Object.assign(seen, { rows, since: performance.now() });
+        return performance.now() - seen.since > 750;
+      });
       reads.length = lookups.length = webRequests.length = 0;
     };
     await install(true);

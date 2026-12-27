@@ -3,7 +3,7 @@
 async (page, key) => {
   const handle = await page.waitForFunction(key => {
     const nodes = [...document.querySelectorAll('[data-rune-a11y] button')]
-      .filter(b => b._a11yPath?.endsWith(key));
+      .filter(b => b._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key));
     if (nodes.length !== 1) return false;
     const row = nodes[0], r = row.getBoundingClientRect();
     const x = r.left + r.width / 2, y = r.top + r.height / 2;

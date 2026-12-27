@@ -3,19 +3,44 @@ package de.moritzf.opencodewebpanel.settings
 import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
 import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetupStatus
+import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
 
-internal fun hostMcpSetupMessage(setup: OpenCodeHostMcpSetupStatus): String {
+internal data class HostMcpSetupView(
+    val dot: OpenCodeStatusDot,
+    val summary: String,
+    val detail: String? = null,
+)
+
+internal fun hostMcpSetupView(setup: OpenCodeHostMcpSetupStatus): HostMcpSetupView {
     val server = setup.server
     if (server.state != IntellijMcpServerStartupState.ENABLED) {
-        return "${server.message}. Enable or start IntelliJ MCP, then refresh."
+        return HostMcpSetupView(
+            if (server.state == IntellijMcpServerStartupState.ENABLED_NOT_RUNNING)
+                OpenCodeStatusDot.ATTENTION
+            else OpenCodeStatusDot.INACTIVE,
+            "${server.message}. Enable or start IntelliJ MCP, then refresh.",
+        )
     }
-    val endpoint = setup.endpoint ?: return server.message
+    val endpoint =
+        setup.endpoint ?: return HostMcpSetupView(OpenCodeStatusDot.ATTENTION, server.message)
     return when (setup.entry) {
         OpenCodeHostMcpEntryState.CURRENT ->
-            "IntelliJ MCP is running at $endpoint and matches readable global OpenCode config."
+            HostMcpSetupView(
+                OpenCodeStatusDot.OK,
+                "Running and matches readable global OpenCode config",
+                endpoint,
+            )
         OpenCodeHostMcpEntryState.STALE ->
-            "IntelliJ MCP is running at $endpoint, but readable global OpenCode config has no matching endpoint. Copy it or use companion URL sync."
+            HostMcpSetupView(
+                OpenCodeStatusDot.ATTENTION,
+                "Running, but readable global OpenCode config has no matching endpoint",
+                "$endpoint\nCopy it or use companion URL sync.",
+            )
         OpenCodeHostMcpEntryState.MISSING ->
-            "IntelliJ MCP is running at $endpoint, but no loopback endpoint was found in readable global OpenCode config. Copy it or add an entry."
+            HostMcpSetupView(
+                OpenCodeStatusDot.ATTENTION,
+                "Running, but no loopback endpoint was found in readable global OpenCode config",
+                "$endpoint\nCopy it or add an entry.",
+            )
     }
 }

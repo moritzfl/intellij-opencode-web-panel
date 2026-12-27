@@ -254,6 +254,19 @@ class OpenCodeNavigationScriptsTest {
     }
 
     @Test
+    fun runeWaitGroupingFollowsTheServerVersion() {
+        fun script(version: String?) =
+            OpenCodeRuneFrontend.buildDiffNavigationScript(true, "cb(diffTarget)", version)!!
+
+        for (version in listOf("2.6.0", "2.6.6")) {
+            assertTrue(script(version).contains("const groupsWaitCalls = false;"))
+        }
+        for (version in listOf("2.6.7", "v2.7.0", null)) {
+            assertTrue(script(version).contains("const groupsWaitCalls = true;"))
+        }
+    }
+
+    @Test
     fun buildDiffNavigationScriptSupportsRuneCanvas() {
         val script =
             OpenCodeRuneFrontend.buildDiffNavigationScript(
@@ -276,17 +289,6 @@ class OpenCodeNavigationScriptsTest {
         assertFalse(script.contains("button.closest('[data-rune-scroll-content]')"))
         assertFalse(script.contains("section[aria-label=\"Review\"]"))
         assertFalse(script.contains("[data-component=\"collapsed-tool-group\"]"))
-    }
-
-    @Test
-    fun runeResponseOverlayUsesVisibleStructuralCopyAnchors() {
-        val script = OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true)!!
-
-        assertTrue(script.contains("_a11yPath?.endsWith('/actions/copy')"))
-        assertTrue(script.contains("current.inert"))
-        assertTrue(script.contains("current = current.parentElement"))
-        assertTrue(script.contains("style.visibility === 'hidden'"))
-        assertTrue(script.contains("candidates.length === 1"))
     }
 
     @Test
@@ -316,7 +318,7 @@ class OpenCodeNavigationScriptsTest {
             ),
         )
         assertNull(OpenCodeRuneFrontend.buildCodeNavigationScript(false, "callback(ref)"))
-        assertNull(OpenCodeRuneFrontend.buildResponseModelLabelScript(false))
+        assertNull(OpenCodeRuneFrontend.buildResponseModelLabelScript(true))
         assertNull(OpenCodeRuneFrontend.buildFileLinkHandlerScript("/tmp/project", true, null))
         assertNull(OpenCodeRuneFrontend.buildFileLinkHandlerScript(null, true, "callback(payload)"))
         assertNull(OpenCodeRuneFrontend.buildExternalLinkHandlerScript(true, null))

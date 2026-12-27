@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.browser.rune
 
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeLayoutScripts
+import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 
 internal object OpenCodeRuneFrontend : OpenCodeFrontend {
     override val storage = OpenCodeRuneStorage
@@ -12,8 +13,8 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
     // Rune owns its canvas layout and session hover preview.
     override val layout: OpenCodeLayoutScripts? = null
 
-    override fun buildResponseModelLabelScript(enabled: Boolean): String? =
-        if (enabled) OpenCodeRuneOverlays.buildResponseModelLabelScript() else null
+    // Rune omits the model in narrow panels and offers no web entry point to add it natively.
+    override fun buildResponseModelLabelScript(enabled: Boolean): String? = null
 
     override fun buildFileLinkHandlerScript(
         projectBasePath: String?,
@@ -44,6 +45,9 @@ internal object OpenCodeRuneFrontend : OpenCodeFrontend {
         version: String?,
     ): String? {
         if (!enabled || openDiffCallback == null) return null
-        return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(openDiffCallback)
+        return OpenCodeRuneNavigationScripts.buildDiffNavigationScript(
+            openDiffCallback,
+            groupsWaitCalls = OpenCodeServerProtocol.runeGroupsWaitCalls(version),
+        )
     }
 }

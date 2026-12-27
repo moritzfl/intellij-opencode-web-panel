@@ -23,29 +23,32 @@ internal object OpenCodeRuneTimeline {
           const row = key.slice(start + marker.length);
           const label = button.textContent;
           const base = { node: button, key, label, expanded: button.getAttribute('aria-expanded') };
-          const summary = /^(c-[\w.:|+=-]+)\/#0\/trigger$/.exec(row);
+          // The unnamed child index differs between releases.
+          const summary = /^(c-[\w.:|+=-]+)\/#\d+\/trigger$/.exec(row);
           if (summary) return { ...base, kind: 'summary', group: summary[1] };
           const file = /^(.+)\/files\/(?:files-shown|body-wrap\/files-tail)\/item-([^/]+)\/head\/([^/]+)$/.exec(row);
-          if (!file || !label || label.includes('\0') || file[2] !== label.replace(/[\\/]/g, ':')) return null;
+          // Rune 2.6.7 adds line counts after the path's own span.
+          const name = (button.firstElementChild || button).textContent;
+          if (!file || !name || name.includes('\0') || file[2] !== name.replace(/[\\/]/g, ':')) return null;
           const [, parent, , head] = file;
           const turn = /^td-(msg_[\w-]+)\/session-turn-diffs$/.exec(parent);
           if (turn) {
             const call = 'turn-diff-' + turn[1];
             if (head !== 'tool-' + call &&
                 !(head.startsWith('file-' + call + '-') && /^[1-9]\d*$/.test(head.slice(call.length + 6)))) return null;
-            return { ...base, kind: 'turn', idle: turn[1], path: label };
+            return { ...base, kind: 'turn', idle: turn[1], path: name };
           }
           // A stack can contain both script changes and ordinary edits. Each has a separate
           // run. Validate every key against the corresponding step before resolving its path.
           const card = /^(.+)\/files-([\w.:|+=-]+)\/run-([\w.:|+=-]+)\/(.+)$/.exec(parent);
           if (!card) return null;
           const [, prefix, stack, run, body] = card;
-          const grouped = /^(c-[\w.:|+=-]+)\/#0\/steps-box\/tail-clip\/steps\/rows\/files-([\w.:|+=-]+)\/content$/.exec(prefix);
+          const grouped = /^(c-[\w.:|+=-]+)\/#\d+\/steps-box\/tail-clip\/steps\/rows\/files-([\w.:|+=-]+)\/content$/.exec(prefix);
           if (grouped ? grouped[2] !== stack : !/^p-[\w.:|+=-]+$/.test(prefix)) return null;
           const script = /^change-([\w.:|+=-]+)\/patch-([\w.:|+=-]+)\/tm-\2$/.exec(body);
           if (!script && body !== 'tm-' + run) return null;
           return { ...base, kind: 'file', group: grouped?.[1] || prefix, stack, run,
-            block: script?.[1], patch: script?.[2], head, path: label };
+            block: script?.[1], patch: script?.[2], head, path: name };
         };
         ${OpenCodeRuneStorage.settingsReader}
         ${OpenCodeTimelineEvidence.history}
@@ -94,6 +97,8 @@ internal object OpenCodeRuneTimeline {
             return category === 'commentary' || category === 'subagents' ? 'separate' : 'grouped';
           };
           const commentary = placement('commentary') === 'separate' ? null : commentaryParts(history);
+          // Tools which never join an activity group.
+          const soloTools = groupsWaitCalls ? ['question'] : ['question', 'request_secret'];
           const place = (id, category, change = null, seedOnly = false, shellID = null) => {
             const mode = placement(category);
             if (mode === 'hidden') return;
@@ -172,13 +177,13 @@ internal object OpenCodeRuneTimeline {
               for (const step of part.steps) {
                 const { id, name, status } = step;
                 if (name === 'todowrite' || step.skip || step.seedOnly &&
-                    ['question', 'request_secret', 'subagent', 'task'].includes(name)) continue;
+                    [...soloTools, 'subagent', 'task'].includes(name)) continue;
                 if (name === 'subagent' || name === 'task') {
                   if (placement('subagents') !== 'hidden') group = null;
                   continue;
                 }
                 if (name === 'question' && ['pending', 'running'].includes(status)) continue;
-                if (name === 'question' || name === 'request_secret' || name === 'wait' ||
+                if (soloTools.includes(name) || !groupsWaitCalls && name === 'wait' ||
                     (step.failedBackground && placement('shell') !== 'hidden')) {
                   group = null;
                   continue;

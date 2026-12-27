@@ -81,26 +81,33 @@ internal object OpenCodeRuneMarkdown {
           }
           return false;
         };
+        // Rune's record of a paragraph's runs. 2.6.7 puts its font settings before the list.
+        const markdownRuns = signature => {
+          const match = /^(0:(?:[^[\]{}"]*::)?)(\[[\s\S]*\])$/.exec(signature || '');
+          if (!match) return null;
+          try {
+            const runs = JSON.parse(match[2]);
+            return Array.isArray(runs) ? { layout: match[1], runs } : null;
+          } catch (_) { return null; }
+        };
         // Rune checks inline paths asynchronously. Once verified they count toward the
         // action ordinals of subsequent explicit links. The bridge replaces every anchor
         // in that same paragraph even though the visible runs and URLs are unchanged.
         const reindexedMarkdown = block => {
-          const before = block.signature, after = block.node._sig;
-          if (!before?.startsWith('0:[') || !after?.startsWith('0:[')) return false;
-          try {
-            const old = JSON.parse(before.slice(2)), runs = JSON.parse(after.slice(2));
-            let added = 0;
-            if (runs.length !== old.length || !runs.every((run, i) => {
-              const prior = old[i];
-              if (run.p === block.path && Number.isSafeInteger(prior.i) && prior.i >= 0 &&
-                  Number.isSafeInteger(run.i) && run.i >= prior.i + added && run.i <= block.text.length) {
-                added = run.i - prior.i;
-                run.i = prior.i;
-              }
-              return JSON.stringify(run) === JSON.stringify(prior);
-            })) return false;
-            return added > 0;
-          } catch (_) { return false; }
+          const before = markdownRuns(block.signature), after = markdownRuns(block.node._sig);
+          if (!before || !after || before.layout !== after.layout) return false;
+          const old = before.runs, runs = after.runs;
+          let added = 0;
+          if (runs.length !== old.length || !runs.every((run, i) => {
+            const prior = old[i];
+            if (run.p === block.path && Number.isSafeInteger(prior.i) && prior.i >= 0 &&
+                Number.isSafeInteger(run.i) && run.i >= prior.i + added && run.i <= block.text.length) {
+              added = run.i - prior.i;
+              run.i = prior.i;
+            }
+            return JSON.stringify(run) === JSON.stringify(prior);
+          })) return false;
+          return added > 0;
         };
         const sameMarkdown = (block, event) => {
           const node = block.node;
@@ -189,10 +196,9 @@ internal object OpenCodeRuneMarkdown {
           // Rune run still determines the painted icon and source paragraph. Never relax
           // matching for a second paragraph with identical labels but different URLs.
           let original;
-          if (direct && direct.getAttribute('href') !== '#' && block.signature?.startsWith('0:[')) {
-            const runs = JSON.parse(block.signature.slice(2));
+          if (direct && direct.getAttribute('href') !== '#') {
             let offset = 0;
-            for (const run of runs) {
+            for (const run of markdownRuns(block.signature)?.runs || []) {
               if (anchors.get(offset) === direct && run.p === block.path && run.t === direct.textContent) {
                 original = run.h;
                 break;

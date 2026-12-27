@@ -8,6 +8,7 @@ import com.intellij.diff.editor.DiffEditorViewerFileEditor
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.projectView.ProjectView
+import com.intellij.ide.projectView.impl.ProjectViewImpl
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -71,6 +72,10 @@ import de.moritzf.opencodewebpanel.server.OpenCodeSharedServiceDiscovery
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeAutoAcceptPermissionsAction
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodePanelController
 import de.moritzf.opencodewebpanel.toolWindow.OpenCodeWebToolWindowContent
+import java.awt.BorderLayout
+import java.awt.Desktop
+import java.awt.Dimension
+import java.awt.KeyboardFocusManager
 import java.beans.PropertyChangeListener
 import java.net.ServerSocket
 import java.nio.charset.StandardCharsets
@@ -80,6 +85,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.swing.JFrame
 import javax.swing.JPanel
+import javax.swing.SwingUtilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.cef.browser.CefBrowser
@@ -108,7 +114,11 @@ class OpenCodeRuneSettingsLiveTest {
 
     @Test fun pairedServiceNavigationWorksOnTheProjectOrigin() = runPanel(shared = true)
 
-    private fun runPanel(shared: Boolean) {
+    @Test
+    fun directoryNavigationRevealsAndFocusesProjectView() =
+        runPanel(shared = false, projectViewFocusOnly = true)
+
+    private fun runPanel(shared: Boolean, projectViewFocusOnly: Boolean = false) {
         OpenCodeJcefTestHelper.assumeHarnessEnabled()
         val cli =
             System.getenv("OPENCODE_JCEF_EXECUTABLE")
@@ -276,6 +286,20 @@ class OpenCodeRuneSettingsLiveTest {
                     ),
                 )
                 controller.ensurePanel()
+                if (projectViewFocusOnly) {
+                    // The IDE's tool window factory builds the tree before any activation.
+                    (ProjectView.getInstance(project) as ProjectViewImpl).setupImpl(
+                        checkNotNull(windows.getToolWindow(ToolWindowId.PROJECT_VIEW)),
+                    )
+                    // An IDE hosts the panel and Project View in one frame; focus moves within it.
+                    controller.toolWindowComponent.preferredSize = Dimension(1000, 750)
+                    checkNotNull(editorFrame).apply {
+                        add(controller.toolWindowComponent, BorderLayout.EAST)
+                        setBounds(0, 0, 1500, 800)
+                        validate()
+                    }
+                    return@invokeAndWait
+                }
                 frame =
                     JFrame("Rune Settings live").apply {
                         glassPane = IdeGlassPaneImpl(rootPane)
@@ -304,11 +328,32 @@ class OpenCodeRuneSettingsLiveTest {
             fun settingsOpen() =
                 evaluate("new URLSearchParams(location.search).has('settings')") == "true"
 
-            OpenCodeJcefTestHelper.awaitCondition("initial Rune Home") {
-                evaluate(
-                    "!!document.querySelector('canvas[data-rune-canvas]') && " +
-                        "document.body.innerText.length > 20",
-                ) == "true"
+            // A covered window never paints the Rune canvas and cannot own keyboard focus.
+            app.invokeAndWait {
+                Desktop.getDesktop().requestForeground(true)
+                checkNotNull(frame ?: editorFrame).toFront()
+            }
+            try {
+                OpenCodeJcefTestHelper.awaitCondition("initial Rune Home") {
+                    evaluate(
+                        "!!document.querySelector('canvas[data-rune-canvas]') && " +
+                            "document.body.innerText.length > 20",
+                    ) == "true"
+                }
+            } catch (error: Throwable) {
+                throw AssertionError(
+                    "Rune Home missing; browserUrl=${browser.cefBrowser.url} " +
+                        "loading=${browser.cefBrowser.isLoading} " +
+                        "showing=${browser.component.isShowing} size=${browser.component.size} " +
+                        "connection=${backend.getConnection()?.url} page=" +
+                        evaluate(
+                            "JSON.stringify({visibility: document.visibilityState, " +
+                                "focus: document.hasFocus(), " +
+                                "canvas: !!document.querySelector('canvas[data-rune-canvas]'), " +
+                                "text: document.body.innerText.slice(0, 200)})",
+                        ),
+                    error,
+                )
             }
             // The panel boots Home and finishes its open-project navigation before accepting a
             // test-selected session route. Loading earlier lets that initial navigation win.
@@ -452,110 +497,118 @@ class OpenCodeRuneSettingsLiveTest {
             fun dispatch(command: OpenCodeBrowserCommand) = app.invokeAndWait {
                 panel.dispatchOpenCodeCommand(command)
             }
-
-            evaluate(
-                "(() => { window.__keyEvents = []; " +
-                    "document.addEventListener('keydown', event => window.__keyEvents.push({" +
-                    "key: event.key, code: event.code, altKey: event.altKey, " +
-                    "ctrlKey: event.ctrlKey, metaKey: event.metaKey }), true); return 'ok'; })()",
-            )
-            toggleAndAwait(true)
-            toggleAndAwait(false)
-
-            val initialKeys = keyCount()
-            dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
-            OpenCodeJcefTestHelper.awaitCondition("default Settings chord") {
-                settingsOpen() && keyCount() > initialKeys
-            }
-            evaluate(
-                "(() => { const key = 'opencode.global.dat:settings.v3';" +
-                    "const settings = JSON.parse(localStorage.getItem(key) || '{}');" +
-                    "settings.keybinds = { ...(settings.keybinds || {}), 'settings.open': 'alt+j' };" +
-                    "localStorage.setItem(key, JSON.stringify(settings)); return 'ok'; })()",
-            )
-
-            val blockedKeys = keyCount()
-            assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
-            assertNotNull(panel.autoAcceptUnavailableReason())
-            dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
-            dispatch(OpenCodeBrowserCommand.FOCUS_INPUT)
-            app.invokeAndWait { action.actionPerformed(eventFor(action)) }
-            Thread.sleep(500)
-            assertTrue("Settings route closed while barrier was active", settingsOpen())
-            assertEquals("Synthetic dispatch escaped Settings", blockedKeys, keyCount())
-            assertEquals("false", permissionValue())
-            assertFalse("Auto-Accept preview escaped Settings", checked())
-
             fun devTools() =
                 checkNotNull(browser.cefBrowser.devToolsClient) { "Rune DevTools is unavailable" }
-            for (type in listOf("keyDown", "keyUp")) {
-                devTools()
-                    .executeDevToolsMethod(
-                        "Input.dispatchKeyEvent",
-                        """{"type":"$type","key":"Escape","code":"Escape","windowsVirtualKeyCode":27,"nativeVirtualKeyCode":53}""",
-                    )
-                    .get(5, TimeUnit.SECONDS)
-            }
-            OpenCodeJcefTestHelper.awaitCondition("SPA Settings close") { !settingsOpen() }
 
-            val closedKeys = keyCount()
-            assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
-            assertNotNull(panel.autoAcceptUnavailableReason())
-            dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
-            app.invokeAndWait { action.actionPerformed(eventFor(action)) }
-            Thread.sleep(500)
-            assertFalse("SPA close cleared the Settings barrier", settingsOpen())
-            assertEquals("SPA close allowed synthetic dispatch", closedKeys, keyCount())
-            assertEquals("false", permissionValue())
-            assertFalse("SPA close allowed Auto-Accept preview", checked())
+            if (!projectViewFocusOnly) {
+                evaluate(
+                    "(() => { window.__keyEvents = []; " +
+                        "document.addEventListener('keydown', event => window.__keyEvents.push({" +
+                        "key: event.key, code: event.code, altKey: event.altKey, " +
+                        "ctrlKey: event.ctrlKey, metaKey: event.metaKey }), true); return 'ok'; })()",
+                )
+                toggleAndAwait(true)
+                toggleAndAwait(false)
 
-            val loaded = CountDownLatch(1)
-            val loadHandler =
-                object : CefLoadHandlerAdapter() {
-                    override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
-                        if (
-                            frame?.isMain == true &&
-                                status == 200 &&
-                                frame.url.startsWith(connection.browserUrl)
-                        ) {
-                            loaded.countDown()
+                val initialKeys = keyCount()
+                dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
+                OpenCodeJcefTestHelper.awaitCondition("default Settings chord") {
+                    settingsOpen() && keyCount() > initialKeys
+                }
+                evaluate(
+                    "(() => { const key = 'opencode.global.dat:settings.v3';" +
+                        "const settings = JSON.parse(localStorage.getItem(key) || '{}');" +
+                        "settings.keybinds = { ...(settings.keybinds || {}), 'settings.open': 'alt+j' };" +
+                        "localStorage.setItem(key, JSON.stringify(settings)); return 'ok'; })()",
+                )
+
+                val blockedKeys = keyCount()
+                assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+                assertNotNull(panel.autoAcceptUnavailableReason())
+                dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
+                dispatch(OpenCodeBrowserCommand.FOCUS_INPUT)
+                app.invokeAndWait { action.actionPerformed(eventFor(action)) }
+                Thread.sleep(500)
+                assertTrue("Settings route closed while barrier was active", settingsOpen())
+                assertEquals("Synthetic dispatch escaped Settings", blockedKeys, keyCount())
+                assertEquals("false", permissionValue())
+                assertFalse("Auto-Accept preview escaped Settings", checked())
+
+                for (type in listOf("keyDown", "keyUp")) {
+                    devTools()
+                        .executeDevToolsMethod(
+                            "Input.dispatchKeyEvent",
+                            """{"type":"$type","key":"Escape","code":"Escape","windowsVirtualKeyCode":27,"nativeVirtualKeyCode":53}""",
+                        )
+                        .get(5, TimeUnit.SECONDS)
+                }
+                OpenCodeJcefTestHelper.awaitCondition("SPA Settings close") { !settingsOpen() }
+
+                val closedKeys = keyCount()
+                assertFalse(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+                assertNotNull(panel.autoAcceptUnavailableReason())
+                dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
+                app.invokeAndWait { action.actionPerformed(eventFor(action)) }
+                Thread.sleep(500)
+                assertFalse("SPA close cleared the Settings barrier", settingsOpen())
+                assertEquals("SPA close allowed synthetic dispatch", closedKeys, keyCount())
+                assertEquals("false", permissionValue())
+                assertFalse("SPA close allowed Auto-Accept preview", checked())
+
+                val loaded = CountDownLatch(1)
+                val loadHandler =
+                    object : CefLoadHandlerAdapter() {
+                        override fun onLoadEnd(cef: CefBrowser?, frame: CefFrame?, status: Int) {
+                            if (
+                                frame?.isMain == true &&
+                                    status == 200 &&
+                                    frame.url.startsWith(connection.browserUrl)
+                            ) {
+                                loaded.countDown()
+                            }
                         }
                     }
+                browser.jbCefClient.addLoadHandler(loadHandler, browser.cefBrowser)
+                try {
+                    app.invokeAndWait { panel.reloadOpenCodePage() }
+                    OpenCodeJcefTestHelper.await(loaded, "full Rune reload")
+                } finally {
+                    browser.jbCefClient.removeLoadHandler(loadHandler, browser.cefBrowser)
                 }
-            browser.jbCefClient.addLoadHandler(loadHandler, browser.cefBrowser)
-            try {
-                app.invokeAndWait { panel.reloadOpenCodePage() }
-                OpenCodeJcefTestHelper.await(loaded, "full Rune reload")
-            } finally {
-                browser.jbCefClient.removeLoadHandler(loadHandler, browser.cefBrowser)
-            }
-            OpenCodeJcefTestHelper.awaitCondition("Rune composer after reload") {
+                OpenCodeJcefTestHelper.awaitCondition("Rune composer after reload") {
+                    evaluate(
+                        "!!document.querySelector('canvas[data-rune-canvas]') && " +
+                            "!!document.querySelector('#composer') && " +
+                            "!!window.__opencodeIntellijAutoAcceptStateReport",
+                    ) == "true"
+                }
                 evaluate(
-                    "!!document.querySelector('canvas[data-rune-canvas]') && " +
-                        "!!document.querySelector('#composer') && " +
-                        "!!window.__opencodeIntellijAutoAcceptStateReport",
-                ) == "true"
-            }
-            evaluate(
-                "(() => { window.__keyEvents = []; " +
-                    "document.addEventListener('keydown', event => window.__keyEvents.push({" +
-                    "key: event.key, code: event.code, altKey: event.altKey, " +
-                    "ctrlKey: event.ctrlKey, metaKey: event.metaKey }), true); return 'ok'; })()",
-            )
-            toggleAndAwait(true)
-            toggleAndAwait(false)
+                    "(() => { window.__keyEvents = []; " +
+                        "document.addEventListener('keydown', event => window.__keyEvents.push({" +
+                        "key: event.key, code: event.code, altKey: event.altKey, " +
+                        "ctrlKey: event.ctrlKey, metaKey: event.metaKey }), true); return 'ok'; })()",
+                )
+                toggleAndAwait(true)
+                toggleAndAwait(false)
 
-            assertTrue(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
-            assertEquals(null, panel.autoAcceptUnavailableReason())
-            val reloadedKeys = keyCount()
-            dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
-            OpenCodeJcefTestHelper.awaitCondition("persisted alt+j Settings chord") {
-                settingsOpen() && keyCount() > reloadedKeys
+                assertTrue(panel.isCommandAvailable(OpenCodeBrowserCommand.NEW_SESSION))
+                assertEquals(null, panel.autoAcceptUnavailableReason())
+                val reloadedKeys = keyCount()
+                dispatch(OpenCodeBrowserCommand.OPEN_SETTINGS)
+                OpenCodeJcefTestHelper.awaitCondition("persisted alt+j Settings chord") {
+                    settingsOpen() && keyCount() > reloadedKeys
+                }
+                val lastKey =
+                    evaluate("JSON.stringify(window.__keyEvents[window.__keyEvents.length - 1])")
+                assertTrue(
+                    "Remap did not produce alt+j: $lastKey",
+                    lastKey.contains("\"altKey\":true"),
+                )
+                assertTrue(
+                    "Remap produced the wrong key: $lastKey",
+                    lastKey.contains("\"code\":\"KeyJ\""),
+                )
             }
-            val lastKey =
-                evaluate("JSON.stringify(window.__keyEvents[window.__keyEvents.length - 1])")
-            assertTrue("Remap did not produce alt+j: $lastKey", lastKey.contains("\"altKey\":true"))
-            assertTrue("Remap produced the wrong key: $lastKey", lastKey.contains("\"key\":\"j\""))
 
             loadSessionUrl()
             OpenCodeJcefTestHelper.awaitCondition("live Markdown file link") {
@@ -641,7 +694,7 @@ class OpenCodeRuneSettingsLiveTest {
 
             fun fileRow(text: String) =
                 "[...document.querySelectorAll('#files-tree-rows button[role=\"treeitem\"]')]" +
-                    ".find(row => row.textContent === '$text')"
+                    ".find(row => /(?:^|\\/)ft:([^/]+)$/.exec(row._a11yPath || '')?.[1] === '$text')"
 
             fun inlineRange(name: String) =
                 """(() => {
@@ -662,20 +715,50 @@ class OpenCodeRuneSettingsLiveTest {
                         LocalFileSystem.getInstance()
                             .refreshAndFindFileByNioFile(workspace.resolve(relative)),
                     )
-                OpenCodeJcefTestHelper.awaitCondition("Project View selects $relative", 15) {
-                    var selected = false
-                    app.invokeAndWait {
-                        val pane =
-                            ProjectView.getInstance(project).currentProjectViewPane
-                                ?: return@invokeAndWait
-                        val psi =
-                            PsiManager.getInstance(project).findDirectory(directory)
-                                ?: return@invokeAndWait
-                        val path =
-                            ProjectViewTestUtil.getVisiblePath(psi, pane) ?: return@invokeAndWait
-                        selected = pane.selectionPaths.orEmpty().any { it == path }
+                var selected = false
+                var active = false
+                var focused = false
+                var focusOwnerClass = ""
+                var focusTargetClass = ""
+                try {
+                    OpenCodeJcefTestHelper.awaitCondition(
+                        "Project View selects $relative",
+                        15,
+                    ) {
+                        app.invokeAndWait {
+                            val pane =
+                                ProjectView.getInstance(project).currentProjectViewPane
+                                    ?: return@invokeAndWait
+                            val psi =
+                                PsiManager.getInstance(project).findDirectory(directory)
+                                    ?: return@invokeAndWait
+                            val path =
+                                ProjectViewTestUtil.getVisiblePath(psi, pane)
+                                    ?: return@invokeAndWait
+                            selected = pane.selectionPaths.orEmpty().any { it == path }
+                            val toolWindow =
+                                ToolWindowManager.getInstance(project)
+                                    .getToolWindow(ToolWindowId.PROJECT_VIEW)
+                            active = toolWindow?.isActive == true
+                            val focusOwner =
+                                KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                            val focusTarget = pane.componentToFocus
+                            focusOwnerClass = focusOwner?.javaClass?.name ?: "none"
+                            focusTargetClass = focusTarget.javaClass.name
+                            focused =
+                                focusOwner === focusTarget ||
+                                    (focusOwner != null &&
+                                        SwingUtilities.isDescendingFrom(focusOwner, focusTarget))
+                        }
+                        selected && (!projectViewFocusOnly || active && focused)
                     }
-                    selected
+                } catch (error: Throwable) {
+                    throw AssertionError(
+                        "Project View state for $relative: selected=$selected active=$active " +
+                            "focused=$focused owner=$focusOwnerClass target=$focusTargetClass " +
+                            "window=${KeyboardFocusManager.getCurrentKeyboardFocusManager().focusedWindow}",
+                        error,
+                    )
                 }
             }
 
@@ -764,15 +847,31 @@ class OpenCodeRuneSettingsLiveTest {
 
             // Rune mounts the mirror while the side panel is still sliding onto the canvas.
             Thread.sleep(500)
-            clickElement(notesRow, 0)
-            assertOpensInIde("notes.md", "note\n")
-            clickElement(fileRow(specialName), 0)
-            assertOpensInIde(specialName, "literal\n")
-            clickElement(fileRow("motion.md"), 0, moveAway = true)
-            assertOpensInIde("motion.md", "motion\n")
+            if (!projectViewFocusOnly) {
+                clickElement(notesRow, 0)
+                assertOpensInIde("notes.md", "note\n")
+                clickElement(fileRow(specialName), 0)
+                assertOpensInIde(specialName, "literal\n")
+                clickElement(fileRow("motion.md"), 0, moveAway = true)
+                assertOpensInIde("motion.md", "motion\n")
+            }
 
+            if (projectViewFocusOnly) {
+                // Start with real OS focus in the panel, so the click must move it.
+                app.invokeAndWait {
+                    Desktop.getDesktop().requestForeground(true)
+                    checkNotNull(editorFrame).toFront()
+                    browser.cefBrowser.uiComponent.requestFocus()
+                }
+                OpenCodeJcefTestHelper.awaitCondition("OpenCode panel owns keyboard focus", 15) {
+                    val owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                    owner != null &&
+                        SwingUtilities.isDescendingFrom(owner, controller.toolWindowComponent)
+                }
+            }
             clickElement(toolkitRow, 0)
             assertDirectorySelected("toolkit")
+            if (projectViewFocusOnly) return
             assertEquals(
                 "Plain directory click expanded or replaced the native tree: ${panelState()}",
                 "false",
@@ -863,7 +962,7 @@ class OpenCodeRuneSettingsLiveTest {
                     "button.getAttribute('aria-expanded') !== 'true')"
             val fileRow =
                 "[...document.querySelectorAll('[data-rune-a11y] button')].find(button => " +
-                    "button.textContent === 'src/Main.kt' && " +
+                    "(button.firstElementChild || button).textContent === 'src/Main.kt' && " +
                     "button.getAttribute('aria-expanded') !== 'true')"
             clickElement(summaryRow, 1)
             clickElement(fileRow, 0)

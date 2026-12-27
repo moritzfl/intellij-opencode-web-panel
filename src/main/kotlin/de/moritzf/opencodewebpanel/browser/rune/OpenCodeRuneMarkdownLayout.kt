@@ -35,6 +35,11 @@ internal object OpenCodeRuneMarkdownLayout {
           sample.inert = true;
           sample.style.cssText += ';position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;' +
             'width:' + rect.width + 'px;height:auto;';
+          // Rune 2.6.7 overrides one longhand of a var() font shorthand. Chromium then serializes
+          // the other longhands as empty, so the clone silently loses the paragraph's font.
+          for (const key of ['fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'lineHeight']) {
+            sample.style[key] = style[key];
+          }
           // A single painted line has no wrap points. Chromium's fractional glyph
           // rounding must not move its last word to a nonexistent second line.
           if (Math.abs(rect.height - line) < 1) sample.style.whiteSpace = 'pre';

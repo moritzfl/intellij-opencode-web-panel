@@ -1105,12 +1105,25 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         if (v2) sessions.asJsonObject.getAsJsonArray("data").size()
                         else sessions.asJsonArray.size(),
                     )
-                    await("Explain Selection response rendered in the production panel") {
-                        js(
-                            browser,
-                            "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
-                                ".some(el => el.textContent.includes('Selection explained: fun main() = Unit'))",
-                        ) == "true"
+                    try {
+                        await("Explain Selection response rendered in the production panel") {
+                            js(
+                                browser,
+                                "[...document.querySelectorAll('[data-component=markdown], [data-rune-a11y]')]" +
+                                    ".some(el => el.textContent.includes('Selection explained: fun main() = Unit'))",
+                            ) == "true"
+                        }
+                    } catch (error: AssertionError) {
+                        throw AssertionError(
+                            "${error.message}; showing=${browser.component.isShowing} " +
+                                "size=${browser.component.size} page=" +
+                                js(
+                                    browser,
+                                    "JSON.stringify({url: location.href, visibility: document.visibilityState, " +
+                                        "focus: document.hasFocus(), text: document.body.innerText.slice(-600)})",
+                                ),
+                            error,
+                        )
                     }
                     println("Explain Selection smoke passed: OpenCode ${connection.version}")
                     if (!withExplainStackTrace) return

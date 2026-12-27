@@ -181,13 +181,17 @@ class OpenCodeProjectSettingsConfigurableTest {
             val panel = configurable.createComponent()
             field<JButton>("customCommandApproveButton").isEnabled = true
             configurable.reset()
-            val label = field<com.intellij.ui.components.JBTextArea>("customCommandPreviewLabel")
+            val status =
+                field<de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine>("customCommandStatus")
+            assertEquals("1 of 1 project commands need approval", status.summary.text)
+            val label = status.detail
             assertTrue(label.text.contains("review"))
             assertTrue(label.text.contains("·") && label.text.contains("…"))
             assertTrue(label.text.contains("IDE: everywhere"))
             assertFalse(label.text.contains("PRIVATE SOURCE"))
 
             field<JButton>("customCommandApproveButton").doClick()
+            assertEquals("All project commands are approved", status.summary.text)
             val command = OpenCodeCustomCommandSource.read(root.toString(), "review")!!
             val approval = command.approval(root.toString())!!
             assertTrue(OpenCodeCustomCommandApprovalStore.getInstance().isApproved(approval))

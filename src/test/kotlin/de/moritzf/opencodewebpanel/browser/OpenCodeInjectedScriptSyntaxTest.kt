@@ -212,8 +212,6 @@ class OpenCodeInjectedScriptSyntaxTest {
                         enabled = true,
                         openCodeCallback = callback,
                     ),
-                "runeResponseModel" to
-                    OpenCodeRuneFrontend.buildResponseModelLabelScript(enabled = true),
                 "runeDiffNav" to
                     OpenCodeRuneFrontend.buildDiffNavigationScript(
                         enabled = true,

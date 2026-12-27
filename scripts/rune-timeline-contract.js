@@ -1,6 +1,6 @@
 // Real Rune projection and canvas input. Supply missing Git snapshots for imported turns and
 // exercise both values of the Location's Code Mode flag without changing server configuration.
-async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
+async (page, { origin, workspace, authorization, snippets, buttonPoint, version }) => {
   const context = await page.context().browser().newContext({
     extraHTTPHeaders: { Authorization: authorization }, locale: 'en-US', serviceWorkers: 'block',
     viewport: { width: 1450, height: 1280 },
@@ -79,6 +79,14 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
       }, { settings, general, id });
       await tab.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
       await tab.locator('[id^="scroll-ses_"] button[aria-expanded]').first().waitFor({ timeout: 15000 });
+      // Rows are re-keyed and move while the page is still loading; a press held across that is rejected.
+      await tab.waitForFunction(() => {
+        const rows = [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')]
+          .map(b => b._a11yPath + '@' + Math.round(b.getBoundingClientRect().top)).join();
+        const seen = window.__layout ||= { rows: '', since: 0 };
+        if (seen.rows !== rows) Object.assign(seen, { rows, since: performance.now() });
+        return performance.now() - seen.since > 750;
+      });
       await tab.evaluate(() => {
         window.__fileCalls = []; window.__codeCalls = []; window.__externalCalls = []; window.__diffCalls = [];
       });
@@ -125,7 +133,7 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
       // aria-expanded can change several frames before Rune commits the new row positions.
       if (following) await tab.waitForFunction(({ key, following }) => {
         const rows = [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')];
-        const top = suffix => rows.find(b => b._a11yPath?.endsWith(suffix))?.getBoundingClientRect().top;
+        const top = suffix => rows.find(b => b._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(suffix))?.getBoundingClientRect().top;
         const gap = top(following) - top(key);
         if (!(gap > 0)) return false;
         window.__timelineFold = { gap };
@@ -134,10 +142,10 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
       const before = await click(key, modifier);
       await tab.waitForFunction(({ key, before, following }) => {
         const rows = [...document.querySelectorAll('[id^="scroll-ses_"] button[aria-expanded]')];
-        const trigger = rows.find(b => b._a11yPath?.endsWith(key));
+        const trigger = rows.find(b => b._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(key));
         if (!trigger || trigger.getAttribute('aria-expanded') === before) return false;
         if (!following) return true;
-        const next = rows.find(b => b._a11yPath?.endsWith(following));
+        const next = rows.find(b => b._a11yPath?.replace(/\/#\d+\/trigger$/, '/#0/trigger').endsWith(following));
         const fold = window.__timelineFold;
         const gap = next?.getBoundingClientRect().top - trigger.getBoundingClientRect().top;
         if (!(gap > fold.gap)) return false;
@@ -268,8 +276,13 @@ async (page, { origin, workspace, authorization, snippets, buttonPoint }) => {
         wait('wait_result', 'Job sh_1 (completed):\nCompleted.'),
         tool('call_d', 'edit', 'other.md')), idle(3),
     ]);
-    await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c');
-    await diff(group('call_d'), 'jobs', '', 'call_d');
+    // 2.6.7 treats a wait like any other tool; earlier releases split the group at a result.
+    const [, minor, patch] = version;
+    if (minor > 6 || patch >= 7) await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c,call_d');
+    else {
+      await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c');
+      await diff(group('call_d'), 'jobs', '', 'call_d');
+    }
     await toggle(group('call_a'));
     await diff(row('call_c'), 'jobs', 'Makefile', 'call_c');
 
