@@ -1240,8 +1240,8 @@ internal object SbxCli {
         return listOf(executable, "policy", "allow", "network", "--sandbox", name, target)
     }
 
-    fun ideaMcpConfigContent(port: Int): String {
-        return """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:$port/sse","enabled":true}}}"""
+    fun ideaMcpConfigContent(port: Int, transport: IntellijMcpTransport): String {
+        return """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:$port/${transport.path}","enabled":true}}}"""
     }
 
     fun ideMcpLoopbackPort(statusMessage: String): Int? {

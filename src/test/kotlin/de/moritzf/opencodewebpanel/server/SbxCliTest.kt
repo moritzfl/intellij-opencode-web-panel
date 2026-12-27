@@ -627,7 +627,11 @@ class SbxCliTest {
     fun ideaMcpOverlayUsesHostDockerInternal() {
         assertEquals(
             """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:64342/sse","enabled":true}}}""",
-            SbxCli.ideaMcpConfigContent(64342),
+            SbxCli.ideaMcpConfigContent(64342, IntellijMcpTransport.SSE),
+        )
+        assertEquals(
+            """{"mcp":{"idea":{"type":"remote","url":"http://host.docker.internal:64342/stream","enabled":true}}}""",
+            SbxCli.ideaMcpConfigContent(64342, IntellijMcpTransport.STREAMABLE_HTTP),
         )
         assertEquals(
             64342,

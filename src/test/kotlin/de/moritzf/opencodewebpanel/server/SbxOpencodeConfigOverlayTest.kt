@@ -14,6 +14,7 @@ class SbxOpencodeConfigOverlayTest {
                     SbxOpencodeConfigOverlay.buildContent(
                         shareHostConfig = true,
                         ideaMcpPort = 64342,
+                        ideaMcpTransport = IntellijMcpTransport.SSE,
                         hostConfigJson =
                             """{"mcp":{"other":{"type":"remote","url":"http://[::1]:9999/sse"}}}""",
                     ),
@@ -45,6 +46,7 @@ class SbxOpencodeConfigOverlayTest {
             SbxOpencodeConfigOverlay.buildContent(
                 shareHostConfig = true,
                 ideaMcpPort = 64342,
+                ideaMcpTransport = IntellijMcpTransport.SSE,
                 hostConfigJson =
                     """
                     {
@@ -75,6 +77,7 @@ class SbxOpencodeConfigOverlayTest {
                     SbxOpencodeConfigOverlay.buildContent(
                         shareHostConfig = true,
                         ideaMcpPort = 64342,
+                        ideaMcpTransport = IntellijMcpTransport.SSE,
                         hostConfigJson =
                             """{"mcp":{"other":{"type":"remote","url":"http://localhost:9999/sse","enabled":false,"timeout":1000,"oauth":{"clientId":"example"}}}}""",
                     ),
@@ -96,6 +99,7 @@ class SbxOpencodeConfigOverlayTest {
                     SbxOpencodeConfigOverlay.buildContent(
                         shareHostConfig = true,
                         ideaMcpPort = 64342,
+                        ideaMcpTransport = IntellijMcpTransport.SSE,
                         hostConfigJson =
                             """{"mcp":{"servers":{"other":{"type":"remote","url":"http://localhost:9999/mcp","disabled":true,"timeout":{"startup":1000},"oauth":{"client_id":"example"}}}}}""",
                     ),
@@ -113,6 +117,26 @@ class SbxOpencodeConfigOverlayTest {
     }
 
     @Test
+    fun nativeMcpUsesStreamableHttpWhenSelected() {
+        val overlay =
+            com.google.gson.JsonParser.parseString(
+                    SbxOpencodeConfigOverlay.buildContent(
+                        shareHostConfig = true,
+                        ideaMcpPort = 64342,
+                        ideaMcpTransport = IntellijMcpTransport.STREAMABLE_HTTP,
+                        hostConfigJson = """{"mcp":{"servers":{}}}""",
+                    ),
+                )
+                .asJsonObject
+                .getAsJsonObject("mcp")
+                .getAsJsonObject("servers")
+                .getAsJsonObject("idea")
+
+        assertEquals("http://host.docker.internal:64342/stream", overlay.get("url").asString)
+        assertFalse(overlay.get("disabled").asBoolean)
+    }
+
+    @Test
     fun ideaOnlyOverlayUsesTheLegacySchemaThatOpenCode2Migrates() {
         // Verified with Docker's OpenCode kit (2.2.7): migrated to mcp.servers.idea,
         // disabled=false.
@@ -121,6 +145,7 @@ class SbxOpencodeConfigOverlayTest {
                     SbxOpencodeConfigOverlay.buildContent(
                         shareHostConfig = false,
                         ideaMcpPort = 64342,
+                        ideaMcpTransport = IntellijMcpTransport.SSE,
                     ),
                 )
                 .asJsonObject

@@ -7,6 +7,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.options.ex.Settings
@@ -17,6 +18,7 @@ import com.intellij.openapi.ui.TextFieldWithBrowseButton
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBRadioButton
@@ -34,17 +36,24 @@ import de.moritzf.opencodewebpanel.configuration.OpenCodeRestartScope
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsListener
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.configuration.OpenCodeUiSetting
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupState
+import de.moritzf.opencodewebpanel.server.IntellijMcpServerStartupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbe
 import de.moritzf.opencodewebpanel.server.OpenCodeExecutableProbes
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpEntryState
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetup
+import de.moritzf.opencodewebpanel.server.OpenCodeHostMcpSetupStatus
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackend
 import de.moritzf.opencodewebpanel.server.OpenCodeServerBackendRegistry
 import de.moritzf.opencodewebpanel.server.OpenCodeServerLifecycleState
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import de.moritzf.opencodewebpanel.server.SbxCli
 import de.moritzf.opencodewebpanel.server.SbxProcessRunner
+import de.moritzf.opencodewebpanel.ui.OpenCodeCompanionLinks
 import de.moritzf.opencodewebpanel.ui.OpenCodeCopyButton
 import de.moritzf.opencodewebpanel.ui.confirmOpenCodeServersRestart
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
+import java.awt.FlowLayout
 import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.FocusAdapter
@@ -55,14 +64,34 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.swing.ButtonGroup
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JPanel
 import javax.swing.JSpinner
 import javax.swing.JToggleButton
 import javax.swing.SpinnerNumberModel
 import javax.swing.Timer
 import javax.swing.event.DocumentEvent
 
-class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
+class OpenCodeSettingsConfigurable
+internal constructor(
+    private val companionAvailability: () -> OpenCodeCompanionLinks.Availability,
+    private val hostMcpSetupProvider: () -> OpenCodeHostMcpSetupStatus = OpenCodeHostMcpSetup::load,
+) : Configurable, Configurable.NoMargin {
+    constructor() : this(OpenCodeCompanionLinks::currentAvailability)
+
     private var panel: JComponent? = null
+    private val hostMcpSetupLabel = openCodeWrappingText()
+    private var hostMcpSetup: OpenCodeHostMcpSetupStatus? = null
+    private val hostMcpSetupGeneration = AtomicLong(0)
+    private val copyHostMcpEndpointLink = ActionLink("Copy endpoint") { copyHostMcpEndpoint() }
+    private val refreshHostMcpSetupLink = ActionLink("Refresh status") { refreshHostMcpSetup() }
+    private val hostMcpSetupActions =
+        JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+            isOpaque = false
+            add(copyHostMcpEndpointLink)
+            add(refreshHostMcpSetupLink)
+        }
+    private val copyHostMcpEndpointFeedbackTimer =
+        Timer(1_500) { copyHostMcpEndpointLink.text = "Copy endpoint" }.apply { isRepeats = false }
     private val passwordField =
         JBPasswordField().apply {
             columns = 40
@@ -422,6 +451,7 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
 
     private fun createSettingsComponent(): JComponent {
         installControlListenersOnce()
+        val companion = companionAvailability()
 
         val serverPanel = panel {
             group("Host CLI") {
@@ -522,6 +552,32 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
                             "Wait briefly so OpenCode can find the tools when IntelliJ MCP is enabled.",
                             MAX_LINE_LENGTH_WORD_WRAP,
                         )
+                }
+                row { cell(hostMcpSetupLabel).resizableColumn().align(AlignX.FILL) }
+                row { cell(hostMcpSetupActions) }
+                row {
+                    comment(
+                        when (companion) {
+                            OpenCodeCompanionLinks.Availability.INSTALLED ->
+                                "LLM Subscription Usage detected. It provides subscription tools and syncs existing IntelliJ MCP URLs, but does not create missing OpenCode entries. Web Panel handles sessions and sandbox access."
+                            OpenCodeCompanionLinks.Availability.NOT_INSTALLED ->
+                                "Optional companion: LLM Subscription Usage adds subscription tools and IntelliJ MCP URL sync (IDE 261+). Web Panel handles sessions and sandbox access."
+                            OpenCodeCompanionLinks.Availability.UNSUPPORTED_IDE ->
+                                "LLM Subscription Usage and its URL sync require IDE build 261 or newer. Core panel features remain available."
+                        },
+                        MAX_LINE_LENGTH_WORD_WRAP,
+                    )
+                }
+                row {
+                    if (companion == OpenCodeCompanionLinks.Availability.INSTALLED) {
+                        link("Open MCP URL Sync") {
+                            panel?.let { OpenCodeCompanionLinks.openMcpUrlSync(it) }
+                        }
+                    } else {
+                        link("About LLM Subscription Usage") {
+                            OpenCodeCompanionLinks.openMarketplace()
+                        }
+                    }
                 }
                 row {
                     cell(enableServerLogsCheckBox)
@@ -747,7 +803,51 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
             }
         reset()
         checkSbxPolicy()
+        refreshHostMcpSetup()
         return panel!!
+    }
+
+    private fun refreshHostMcpSetup() {
+        val generation = hostMcpSetupGeneration.incrementAndGet()
+        val app = ApplicationManager.getApplication()
+        hostMcpSetup = null
+        hostMcpSetupLabel.text = "Checking IntelliJ MCP setup…"
+        copyHostMcpEndpointLink.isVisible = false
+        refreshHostMcpSetupLink.isEnabled = false
+        app.executeOnPooledThread {
+            val setup = runCatching {
+                hostMcpSetupProvider()
+            }
+                .getOrElse { error ->
+                    OpenCodeHostMcpSetupStatus(
+                        IntellijMcpServerStartupStatus(
+                            IntellijMcpServerStartupState.UNAVAILABLE,
+                            "Could not read IntelliJ MCP setup: ${error.message ?: error.javaClass.simpleName}",
+                        ),
+                        OpenCodeHostMcpEntryState.MISSING,
+                        null,
+                    )
+                }
+            app.invokeLater(
+                {
+                    if (generation != hostMcpSetupGeneration.get() || panel == null)
+                        return@invokeLater
+                    hostMcpSetup = setup
+                    hostMcpSetupLabel.text = hostMcpSetupMessage(setup)
+                    copyHostMcpEndpointLink.isVisible = setup.endpoint != null
+                    copyHostMcpEndpointLink.isEnabled = setup.endpoint != null
+                    refreshHostMcpSetupLink.isEnabled = true
+                },
+                ModalityState.any(),
+            )
+        }
+    }
+
+    private fun copyHostMcpEndpoint() {
+        val endpoint = hostMcpSetup?.endpoint ?: return
+        CopyPasteManager.getInstance().setContents(StringSelection(endpoint))
+        copyHostMcpEndpointLink.text = "Copied"
+        copyHostMcpEndpointFeedbackTimer.restart()
     }
 
     override fun isModified(): Boolean {
@@ -937,6 +1037,9 @@ class OpenCodeSettingsConfigurable : Configurable, Configurable.NoMargin {
         policyCheckedExecutable = null
         probeGeneration.incrementAndGet()
         probeTimer.stop()
+        hostMcpSetupGeneration.incrementAndGet()
+        copyHostMcpEndpointFeedbackTimer.stop()
+        hostMcpSetup = null
     }
 
     /**

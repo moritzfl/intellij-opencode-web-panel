@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- IntelliJ MCP setup guidance with live endpoint status, copy/refresh actions, and direct links to the optional LLM Subscription Usage companion for URL sync and subscription tools.
+
+### Fixed
+
+- IntelliJ MCP setup now negotiates legacy SSE and Streamable HTTP by IDE and OpenCode version, with explicit guidance for unsupported combinations.
+
 ## [2.16.3] - 2026-12-21
 
 ### Fixed

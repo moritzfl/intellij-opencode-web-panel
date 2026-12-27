@@ -47,6 +47,10 @@ See the [user guide](docs/user-guide.md) for runtime choices, detailed settings,
 - **Adjust the panel:** open **Settings → Tools → OpenCode Web Panel**. Panel actions and shortcuts are remappable under **Settings → Keymap → OpenCode**.
 - **Keep control after updates:** if an optional panel enhancement conflicts with an OpenCode update, disable it on the **Panel** settings tab and reload the page.
 
+## Companion plugin: LLM Subscription Usage
+
+[LLM Subscription Usage](https://plugins.jetbrains.com/plugin/30690-openai-usage-quota) provides subscription/quota MCP tools and synchronizes existing IntelliJ MCP URLs when the port changes (IDE build 261+). It does not create missing OpenCode server entries. Web Panel remains responsible for embedded sessions, navigation, and sandbox MCP provisioning and exposure. When the companion is installed, **Settings → Tools → OpenCode Web Panel → Server → Startup and Logs** shows whether the current endpoint appears in readable global OpenCode config, offers copy/refresh actions, and links directly to its **MCP URL Sync** tab.
+
 ## Quick troubleshooting
 
 - **OpenCode does not start:** check the error card and **View Log**, then verify the executable under **OpenCode Web Panel Settings**. Choose **Custom path** if auto-detection selected the wrong installation.

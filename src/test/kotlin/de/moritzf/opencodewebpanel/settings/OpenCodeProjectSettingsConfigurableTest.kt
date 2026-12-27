@@ -15,6 +15,7 @@ import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.replaceService
+import com.intellij.ui.components.JBLabel
 import com.intellij.ui.table.TableView
 import de.moritzf.opencodewebpanel.configuration.OpenCodePortMode
 import de.moritzf.opencodewebpanel.configuration.OpenCodeProjectDirectoryMode
@@ -1019,6 +1020,47 @@ class OpenCodeProjectSettingsConfigurableTest {
             call("browseWorkingDirectory")
             assertEquals("./", workdir.text)
             assertEquals("The chooser reopens at the current choice", service, starts.last())
+        }
+    }
+
+    @Test
+    fun openCode2OnOldIdeDisablesMcpAndExplainsTheFallback() {
+        SwingUtilities.invokeAndWait {
+            configurable.disposeUIResources()
+            configurable = OpenCodeProjectSettingsConfigurable(project, 253)
+            configurable.reset()
+            configurable.createComponent()
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            field<AbstractButton>("sbxOpenCodeV2RadioButton").isSelected = true
+            configurable.isModified()
+
+            val hint = field<JBLabel>("sbxIntellijMcpCompatibilityHint")
+            val checkBox = field<AbstractButton>("sbxEnableIntellijMcpCheckBox")
+            assertTrue(hint.isVisible)
+            assertTrue(hint.text.contains("IDE 261+"))
+            assertTrue(hint.text.contains("without IntelliJ MCP tools"))
+            assertFalse(checkBox.isEnabled)
+
+            field<AbstractButton>("sbxOpenCodeV1RadioButton").isSelected = true
+            configurable.isModified()
+            assertFalse(hint.isVisible)
+            assertTrue(checkBox.isEnabled)
+        }
+    }
+
+    @Test
+    fun openCode2OnSupportedIdeKeepsMcpAvailable() {
+        SwingUtilities.invokeAndWait {
+            configurable.disposeUIResources()
+            configurable = OpenCodeProjectSettingsConfigurable(project, 261)
+            configurable.reset()
+            configurable.createComponent()
+            field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
+            field<AbstractButton>("sbxOpenCodeV2RadioButton").isSelected = true
+            configurable.isModified()
+
+            assertFalse(field<JBLabel>("sbxIntellijMcpCompatibilityHint").isVisible)
+            assertTrue(field<AbstractButton>("sbxEnableIntellijMcpCheckBox").isEnabled)
         }
     }
 

@@ -8,6 +8,7 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
+import com.intellij.openapi.application.ApplicationInfo
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooser
@@ -103,7 +104,20 @@ import javax.swing.table.TableCellEditor
 import javax.swing.table.TableCellRenderer
 import javax.swing.text.DefaultFormatter
 
-class OpenCodeProjectSettingsConfigurable(private val project: Project) : Configurable {
+class OpenCodeProjectSettingsConfigurable
+private constructor(
+    private val project: Project,
+    private val ideBaselineVersion: () -> Int,
+) : Configurable {
+    constructor(
+        project: Project,
+    ) : this(project, { ApplicationInfo.getInstance().build.baselineVersion })
+
+    internal constructor(
+        project: Project,
+        baselineVersion: Int,
+    ) : this(project, { baselineVersion })
+
     private var panel: JComponent? = null
     private var controlListenersInstalled = false
     private var hydrating = false
@@ -275,6 +289,8 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
         JBCheckBox("Persist sandbox sessions and sign-ins across Reset Sandbox")
     private val sbxEnableIntellijMcpCheckBox =
         JBCheckBox("Let OpenCode in the sandbox use IntelliJ's MCP server")
+    private val sbxIntellijMcpCompatibilityHint =
+        JBLabel().apply { foreground = UIUtil.getContextHelpForeground() }
     /** Tests replace these: they cannot show a chooser or a dialog. */
     internal var chooseFiles: (FileChooserDescriptor, Path?) -> List<Path> = ::chooseWithIde
     internal var editKitSpec: (Path, String?, Boolean) -> Boolean = { spec, template, adding ->
@@ -616,10 +632,11 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             row {
                 cell(sbxEnableIntellijMcpCheckBox)
                     .comment(
-                        "Restarts OpenCode. The standalone launcher (opencode-sbx.sh) runs without it.",
+                        "Restarts OpenCode. OpenCode 2.x uses Streamable HTTP (IDE 261+); 1.x also supports legacy SSE. The standalone launcher (opencode-sbx.sh) runs without it.",
                         maxLineLength = SANDBOX_HELP_COLUMNS,
                     )
             }
+            row { cell(sbxIntellijMcpCompatibilityHint) }
             resourcesGroup =
                 collapsibleGroup("Resources, Mounts and Kits") {
                     row("Memory:") {
@@ -1845,7 +1862,24 @@ class OpenCodeProjectSettingsConfigurable(private val project: Project) : Config
             }
         setupCheckResultLabel.isVisible =
             managedSandbox && !pending && setupCheckResultLabel.text.isNotEmpty()
+        updateIntellijMcpCompatibility()
         updatePortControls()
+    }
+
+    private fun updateIntellijMcpCompatibility() {
+        val unsupported =
+            sbxRuntimeRadioButton.isSelected &&
+                sbxOpenCodeV2RadioButton.isSelected &&
+                ideBaselineVersion() < 261
+        sbxEnableIntellijMcpCheckBox.isEnabled = !unsupported
+        sbxIntellijMcpCompatibilityHint.isVisible = unsupported
+        sbxIntellijMcpCompatibilityHint.text =
+            if (unsupported) {
+                "OpenCode 2.x needs Streamable HTTP (IDE 261+). Select 1.x or upgrade the IDE; " +
+                    "starting continues without IntelliJ MCP tools."
+            } else {
+                ""
+            }
     }
 
     private fun updatePortControls() {

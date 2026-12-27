@@ -1134,13 +1134,29 @@ internal class SbxOpenCodeServerBackend(
                     30_000L,
                 )
             }
-            val mcpPort =
-                if (spec.enableIntellijMcp) {
-                    SbxCli.ideMcpLoopbackPort(IntellijMcpServerStartup.currentStatus().message)
-                } else {
-                    null
-                }
-            if (mcpPort != null) {
+            val mcpStatus =
+                if (spec.enableIntellijMcp) IntellijMcpServerStartup.currentStatus() else null
+            val mcpPort = mcpStatus?.let { SbxCli.ideMcpLoopbackPort(it.message) }
+            val mcpTransport = mcpStatus?.transportFor(spec.openCodeVersion)
+            if (
+                spec.enableIntellijMcp &&
+                    mcpStatus?.state == IntellijMcpServerStartupState.ENABLED &&
+                    mcpTransport == null
+            ) {
+                val requirement =
+                    if (spec.openCodeVersion == SbxOpenCodeVersion.V2) {
+                        "OpenCode 2.x requires Streamable HTTP (IDE 261+)."
+                    } else {
+                        "No usable IntelliJ MCP endpoint was found."
+                    }
+                val warning =
+                    "IntelliJ MCP is unavailable for OpenCode ${spec.openCodeVersion.yamlValue()} on this IDE. " +
+                        "$requirement Continuing without IntelliJ MCP tools."
+                serverLogBuffer.append(warning, startId)
+                startupProgress.output(startId, warning)
+                thisLogger().warn(warning)
+            }
+            if (mcpPort != null && mcpTransport != null) {
                 requiredCommand(
                     "Allow IntelliJ MCP connection",
                     SbxCli.buildPolicyAllowCommand(sbx, name, "localhost:$mcpPort"),
@@ -1150,7 +1166,8 @@ internal class SbxOpenCodeServerBackend(
             val overlay =
                 SbxOpencodeConfigOverlay.buildContent(
                     shareHostConfig = shareHostConfig,
-                    ideaMcpPort = mcpPort,
+                    ideaMcpPort = if (mcpTransport == null) null else mcpPort,
+                    ideaMcpTransport = mcpTransport,
                 )
             val extraEnv = linkedMapOf<String, String>()
             if (overlay != null) {

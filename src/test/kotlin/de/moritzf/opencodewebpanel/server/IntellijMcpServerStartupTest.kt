@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.server
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -10,10 +11,13 @@ class IntellijMcpServerStartupTest {
     class FakeMcpService(
         private val running: Boolean,
         private val url: String? = null,
+        private val streamUrl: String? = null,
     ) {
         fun isRunning(): Boolean = running
 
         fun getServerSseUrl(): String? = url
+
+        fun getServerStreamUrl(): String? = streamUrl
     }
 
     @Test
@@ -41,6 +45,42 @@ class IntellijMcpServerStartupTest {
         assertEquals(IntellijMcpServerStartupState.ENABLED_NOT_RUNNING, stoppedStatus.state)
         assertEquals(IntellijMcpServerStartupState.NOT_CONFIGURED_OR_DISABLED, disabledStatus.state)
         assertEquals(IntellijMcpServerStartupState.UNAVAILABLE, unavailableStatus.state)
+    }
+
+    @Test
+    fun transportSelectionUsesCapabilitiesAndOpenCodeFamily() {
+        val legacy =
+            IntellijMcpServerStartup.statusForRuntimeState(
+                enabled = true,
+                service = FakeMcpService(true, "http://127.0.0.1:64342/sse"),
+            )
+        assertEquals(IntellijMcpTransport.SSE, legacy.transportFor(SbxOpenCodeVersion.V1))
+        assertNull(legacy.transportFor(SbxOpenCodeVersion.V2))
+
+        val current =
+            IntellijMcpServerStartup.statusForRuntimeState(
+                enabled = true,
+                service =
+                    FakeMcpService(
+                        true,
+                        "http://127.0.0.1:64342/sse",
+                        "http://127.0.0.1:64342/stream",
+                    ),
+            )
+        assertEquals("http://127.0.0.1:64342/sse", current.sseUrl)
+        assertEquals("http://127.0.0.1:64342/stream", current.streamUrl)
+        assertEquals(
+            IntellijMcpTransport.STREAMABLE_HTTP,
+            current.transportFor(SbxOpenCodeVersion.V1),
+        )
+        assertEquals(
+            IntellijMcpTransport.STREAMABLE_HTTP,
+            current.transportFor(SbxOpenCodeVersion.V2),
+        )
+        assertEquals(
+            "IntelliJ MCP server is running at http://127.0.0.1:64342/stream",
+            current.message,
+        )
     }
 
     @Test

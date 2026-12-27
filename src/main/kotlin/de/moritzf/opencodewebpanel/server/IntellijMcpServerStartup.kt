@@ -83,11 +83,15 @@ internal object IntellijMcpServerStartup {
                     "IntelliJ MCP server service is unavailable",
                 )
             isMcpServerRunning(service) -> {
-                val url = mcpServerSseUrl(service)
+                val sseUrl = mcpServerUrl(service, "getServerSseUrl")
+                val streamUrl = mcpServerUrl(service, "getServerStreamUrl")
+                val messageUrl = streamUrl ?: sseUrl
                 IntellijMcpServerStartupStatus(
                     IntellijMcpServerStartupState.ENABLED,
-                    if (url == null) "IntelliJ MCP server is running"
-                    else "IntelliJ MCP server is running at $url",
+                    if (messageUrl == null) "IntelliJ MCP server is running"
+                    else "IntelliJ MCP server is running at $messageUrl",
+                    sseUrl = sseUrl,
+                    streamUrl = streamUrl,
                 )
             }
             else ->
@@ -128,9 +132,9 @@ internal object IntellijMcpServerStartup {
         return service.javaClass.getMethod("isRunning").invoke(service) as? Boolean ?: false
     }
 
-    private fun mcpServerSseUrl(service: Any): String? {
+    private fun mcpServerUrl(service: Any, method: String): String? {
         return runCatching {
-            service.javaClass.getMethod("getServerSseUrl").invoke(service) as? String
+            service.javaClass.getMethod(method).invoke(service) as? String
         }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
@@ -148,7 +152,22 @@ internal object IntellijMcpServerStartup {
 internal data class IntellijMcpServerStartupStatus(
     val state: IntellijMcpServerStartupState,
     val message: String,
-)
+    val sseUrl: String? = null,
+    val streamUrl: String? = null,
+) {
+    fun transportFor(openCodeVersion: SbxOpenCodeVersion): IntellijMcpTransport? {
+        if (state != IntellijMcpServerStartupState.ENABLED) return null
+        if (streamUrl != null) return IntellijMcpTransport.STREAMABLE_HTTP
+        if (openCodeVersion == SbxOpenCodeVersion.V1 && sseUrl != null)
+            return IntellijMcpTransport.SSE
+        return null
+    }
+}
+
+internal enum class IntellijMcpTransport(val path: String) {
+    SSE("sse"),
+    STREAMABLE_HTTP("stream"),
+}
 
 internal enum class IntellijMcpServerStartupState {
     ENABLED,

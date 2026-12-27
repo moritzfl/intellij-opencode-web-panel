@@ -50,6 +50,7 @@ internal object SbxOpencodeConfigOverlay {
     fun buildContent(
         shareHostConfig: Boolean,
         ideaMcpPort: Int?,
+        ideaMcpTransport: IntellijMcpTransport? = null,
         hostConfigJson: String? = if (shareHostConfig) readHostConfig() else null,
     ): String? {
         val root = JsonObject()
@@ -71,7 +72,7 @@ internal object SbxOpencodeConfigOverlay {
         }
         if (ideaMcpPort != null) {
             val servers = mcpServersObject(root, nativeV2)
-            servers.add("idea", ideaMcpObject(ideaMcpPort, nativeV2))
+            servers.add("idea", ideaMcpObject(ideaMcpPort, nativeV2, ideaMcpTransport))
         }
         return root.takeUnless { it.size() == 0 }?.toString()
     }
@@ -237,10 +238,15 @@ internal object SbxOpencodeConfigOverlay {
                 ?.asJsonObject
     }
 
-    private fun ideaMcpObject(port: Int, nativeV2: Boolean): JsonObject {
+    private fun ideaMcpObject(
+        port: Int,
+        nativeV2: Boolean,
+        transport: IntellijMcpTransport?,
+    ): JsonObject {
+        checkNotNull(transport) { "ideaMcpTransport is required when ideaMcpPort is set" }
         return JsonObject().apply {
             addProperty("type", "remote")
-            addProperty("url", "http://host.docker.internal:$port/sse")
+            addProperty("url", "http://host.docker.internal:$port/${transport.path}")
             if (nativeV2) addProperty("disabled", false) else addProperty("enabled", true)
         }
     }
