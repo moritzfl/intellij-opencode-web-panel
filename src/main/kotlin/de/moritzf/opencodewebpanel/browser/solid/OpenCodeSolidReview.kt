@@ -185,7 +185,7 @@ internal object OpenCodeSolidReview {
                 }
               }
               listboxes.forEach(syncReviewMode);
-            }).observe(document.documentElement, { childList: true, subtree: true, attributes: true,
+            }).observe(document, { childList: true, subtree: true, attributes: true,
               attributeFilter: ['data-selected', 'aria-selected'] });
             visitMatchingElements(document, listboxSelector, syncReviewMode);
             const reviewSource = panel => {

@@ -26,7 +26,17 @@ async (openContext, { origin, workspace, serverKey, snippets, version, classicSe
       } });
       assert(imported.ok(), `Gesture import failed: ${imported.status()}`);
     }
+    // A queued JCEF injection can land in the next document before <html> exists.
+    // Exercise that installation and the normal post-load retry on the same real gestures.
+    await page.addInitScript({ content: `
+      if (window === window.top && location.origin === ${JSON.stringify(origin)}) {
+        ${snippets.diffs}
+        ${snippets.files}
+        window.__navigationReady = true;
+      }
+    ` });
     await page.goto(`${origin}/server/${serverKey}/session/${id}`);
+    assert(await page.evaluate(() => window.__navigationReady), 'Solid navigation failed at document start');
     const user = classicSessionID ? 'msg_review_2_user' : 'msg_pointer_user';
     const markdown = page.locator(`[data-message-id="${user}"] [data-component="markdown"]`);
     await markdown.locator('code').waitFor();

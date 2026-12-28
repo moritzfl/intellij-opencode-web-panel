@@ -568,7 +568,7 @@ internal object OpenCodeNavigationScripts {
                   if (root) queueInsertToolOpenIcons(root);
                   mutation.addedNodes.forEach(node => visitMatchingElements(node, toolOpenRootSelector, queueInsertToolOpenIcons));
                 }
-              }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+              }).observe(document, { childList: true, subtree: true, characterData: true });
               visitMatchingElements(document, toolOpenRootSelector, queueInsertToolOpenIcons);
               // Solid decodes the path and can turn :25:6 into #L25 or strip #L25:6 entirely.
               // Recover escapes and coordinates only when the rendered destination agrees.
