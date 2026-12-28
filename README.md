@@ -1,11 +1,11 @@
 # OpenCode Web Panel
 
-[Get it on JetBrains Marketplace](https://plugins.jetbrains.com/plugin/32384) · [Report an issue](https://github.com/moritzfl/intellij-opencode-web-panel/issues)
+[![Marketplace version](https://img.shields.io/jetbrains/plugin/v/32384?style=flat&label=version)](https://plugins.jetbrains.com/plugin/32384)
+[![Marketplace downloads](https://img.shields.io/jetbrains/plugin/d/32384?style=flat&label=downloads)](https://plugins.jetbrains.com/plugin/32384)
+[![Marketplace rating](https://img.shields.io/jetbrains/plugin/r/rating/32384?style=flat&label=rating)](https://plugins.jetbrains.com/plugin/32384)
+[![GitHub stars](https://img.shields.io/github/stars/moritzfl/intellij-opencode-web-panel?style=flat&logo=github&label=stars)](https://github.com/moritzfl/intellij-opencode-web-panel/stargazers)
 
-[![JetBrains Marketplace version](https://img.shields.io/jetbrains/plugin/v/32384)](https://plugins.jetbrains.com/plugin/32384)
-[![JetBrains Marketplace downloads](https://img.shields.io/jetbrains/plugin/d/32384)](https://plugins.jetbrains.com/plugin/32384)
-[![JetBrains Marketplace rating](https://img.shields.io/jetbrains/plugin/r/rating/32384)](https://plugins.jetbrains.com/plugin/32384)
-[![Latest GitHub release](https://img.shields.io/github/v/release/moritzfl/intellij-opencode-web-panel?sort=semver)](https://github.com/moritzfl/intellij-opencode-web-panel/releases/latest)
+[Get it on JetBrains Marketplace](https://plugins.jetbrains.com/plugin/32384) · [Report an issue](https://github.com/moritzfl/intellij-opencode-web-panel/issues)
 
 <!-- Plugin description -->
 
