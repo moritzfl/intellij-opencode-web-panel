@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-28
+
 ### Added
 
 - **Explain Selection with OpenCode** sends selected code or documentation, the project-relative path and line numbers to the verified project conversation.
@@ -1638,7 +1640,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.3...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.17.0...HEAD
+[2.17.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.3...2.17.0
 [2.16.3]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.2...2.16.3
 [2.16.2]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...2.16.2
 [2.16.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.0...2.16.1
