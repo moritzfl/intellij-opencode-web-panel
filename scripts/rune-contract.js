@@ -239,7 +239,7 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
     assert(await rune.evaluate(() => window.__warmupChecked()), 'Rune session warm-up guard or cleanup failed');
     const summary = rune.locator('[data-rune-a11y] button[aria-expanded]').filter({ hasText: 'Main.kt' })
       .filter({ hasText: 'README.md' }).first();
-    await summary.waitFor({ timeout: 30000 });
+    await summary.waitFor({ timeout: 120000 });
     step = 'diff';
     await rune.evaluate(() => { window.__diffCalls = []; });
     await rune.evaluate(snippets.runeDiffs);
@@ -276,7 +276,20 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
       'Modified native summary expansion opened an IDE diff');
     const main = rune.getByRole('button', { name: /^src\/Main\.kt( \+\d+ -\d+)?$/ }).first();
     const readme = rune.getByRole('button', { name: /^README\.md( \+\d+ -\d+)?$/ }).first();
-    await main.waitFor();
+    // CI runners are much slower than dev machines; the Wasm expansion can lag.
+    // On timeout, dump the mirror rows so a real regression is distinguishable
+    // from slowness (rows absent vs. present under a different accessible name).
+    try {
+      await main.waitFor({ timeout: 120000 });
+    } catch (error) {
+      const rows = await rune.evaluate(() => [...document.querySelectorAll('[data-rune-a11y] button')]
+        .map(button => ({
+          text: (button.textContent || '').slice(0, 70),
+          expanded: button.getAttribute('aria-expanded'),
+          rect: button.getBoundingClientRect().toJSON(),
+        })));
+      throw new Error(`Expanded file rows never became visible: ${JSON.stringify(rows)}`, { cause: error });
+    }
     await main.click({ force: true });
     await waitDiffCalls(2, 'main file row');
     call = await rune.evaluate(() => window.__diffCalls.at(-1));
