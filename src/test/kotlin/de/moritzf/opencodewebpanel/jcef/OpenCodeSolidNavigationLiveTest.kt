@@ -262,7 +262,16 @@ class OpenCodeSolidNavigationLiveTest {
                 val manager = FileEditorManager.getInstance(project)
                 manager.openFile(untrackedFile, true)
                 manager.setSelectedEditor(untrackedFile, previewProvider.editorTypeId)
-                assertTrue(manager.getSelectedEditor(untrackedFile) is PreviewEditor)
+            }
+            // Editor selection settles asynchronously under CI load; do not assert it inline.
+            OpenCodeJcefTestHelper.awaitCondition("preview editor selected", 60) {
+                var selected = false
+                app.invokeAndWait {
+                    selected =
+                        FileEditorManager.getInstance(project).getSelectedEditor(untrackedFile) is
+                            PreviewEditor
+                }
+                selected
             }
 
             fun clickElement(expression: String, modifiers: Int) =

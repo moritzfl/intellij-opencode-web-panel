@@ -1336,7 +1336,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                 fun onOriginalRoute() =
                     OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) == originalId
                 try {
-                    await("live Markdown and navigation handlers") {
+                    // CI runners boot CEF + server + indexing far slower than dev machines.
+                    await("live Markdown and navigation handlers", 180) {
                         lifecycle.loadSucceeded &&
                             onOriginalRoute() &&
                             js(browser, documentReady) == "true"
@@ -3964,8 +3965,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         checkNotNull(OpenCodeDocumentStartInjector.parseIdentifier(response))
     }
 
-    private fun await(label: String, condition: () -> Boolean) =
-        OpenCodeJcefTestHelper.awaitCondition(label, condition = condition)
+    private fun await(label: String, timeoutSeconds: Long = 60, condition: () -> Boolean) =
+        OpenCodeJcefTestHelper.awaitCondition(label, timeoutSeconds, condition)
 
     private fun js(browser: JBCefBrowser, expression: String): String =
         OpenCodeJcefTestHelper.evaluateString(browser, expression)
