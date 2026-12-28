@@ -1978,7 +1978,14 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
           await composer.route(/\/api\/session\/[^/]+\/prompt(?:_async)?(?:\?|$)/, route => route.fulfill({
             status: 200, contentType: 'application/json', body: '{}',
           }));
-          await composer.goto(`${origin}/?session=${encodeURIComponent(sessionID)}&directory=${encodeURIComponent(workspace)}`);
+          // The textarea can accept input before Rune has a model. In that window Enter
+          // opens the picker, so two otherwise identical runs can submit different counts.
+          const catalog = `${origin}/api/model?location%5Bdirectory%5D=${encodeURIComponent(workspace)}`;
+          const [models] = await Promise.all([
+            composer.waitForResponse(r => r.url() === catalog && r.ok()),
+            composer.goto(`${origin}/?session=${encodeURIComponent(sessionID)}&directory=${encodeURIComponent(workspace)}`),
+          ]);
+          await models.finished();
           await composer.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
           const field = composer.locator('textarea[enterkeyhint="send"]:not([inert])');
           await field.waitFor({ timeout: 15000 });
@@ -2007,10 +2014,11 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
           const shiftRequests = promptRequests.length - beforeShift;
           const beforeEnter = promptRequests.length;
           // The request follows asynchronous work, so await it before counting duplicates.
-          const sent = composer.waitForRequest(request => /\/api\/session\/[^/]+\/prompt/.test(request.url()),
-            { timeout: 5000 }).catch(() => null);
-          await composer.keyboard.press('Enter');
-          await sent;
+          await Promise.all([
+            composer.waitForRequest(request => request.url().startsWith(`${origin}/api/session/${sessionID}/prompt`),
+              { timeout: 5000 }),
+            composer.keyboard.press('Enter'),
+          ]);
           await composer.waitForTimeout(120);
           const enterRequests = promptRequests.length - beforeEnter;
           await composer.keyboard.press('Escape');
@@ -2027,7 +2035,7 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
       const injected = await run(true);
       assert(injected.typed === baseline.typed && injected.typed.includes('abc') &&
         injected.shifted === baseline.shifted && injected.shiftRequests === baseline.shiftRequests &&
-        injected.enterRequests === baseline.enterRequests &&
+        injected.enterRequests === baseline.enterRequests && baseline.enterRequests === 1 &&
         JSON.stringify(injected.keys) === JSON.stringify(baseline.keys),
         `Rune composer keyboard behavior changed with injections: ${JSON.stringify({ baseline, injected })}`);
     }

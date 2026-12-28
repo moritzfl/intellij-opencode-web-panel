@@ -279,12 +279,14 @@ async (openContext, { origin, workspace, snippets, buttonPoint, version }) => {
     ]);
     // 2.6.7 treats a wait like any other tool; earlier releases split the group at a result.
     const [, minor, patch] = version;
-    if (minor > 6 || patch >= 7) await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c,call_d');
+    const groupedWait = minor > 6 || patch >= 7;
+    if (groupedWait) await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c,call_d');
     else {
       await diff(group('call_a'), 'jobs', '', 'call_a,call_b,call_c');
       await diff(group('call_d'), 'jobs', '', 'call_d');
     }
-    await toggle(group('call_a'));
+    // The separate wait result can still cover call_c after that file row stops moving.
+    await toggle(group('call_a'), 'Alt', groupedWait ? '' : group('call_d'));
     await diff(row('call_c'), 'jobs', 'Makefile', 'call_c');
 
     const notice = (i, type) => ({
