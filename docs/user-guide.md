@@ -7,7 +7,7 @@ Detailed settings, panel controls, runtimes, sandboxes, and troubleshooting. For
 - A JetBrains IDE **2025.3 or later** with the embedded Chromium browser (JCEF) available.
 - Host runtime (the default): the standalone **OpenCode 1.x CLI (1.18+)** or **CLI 2.x**, or **OpenCode Desktop 2.2.0+**, which bundles the CLI. Production Desktop 1.18/1.19 needs a separate CLI installation.
 - The plugin auto-detects common CLI and Desktop installations. For other locations, configure **Custom path** in the plugin settings; Desktop-only installations do not need an `opencode` command on `PATH`.
-- Optional: Docker Sandboxes (`sbx` 0.51.0 or later) and a Docker account when **Runtime** is set to Docker Sandbox.
+- Optional: Docker Sandboxes (`sbx`; minimum enforced version in `SbxCli.MINIMUM_SBX_VERSION`) and a Docker account when **Runtime** is set to Docker Sandbox.
 
 ## Choose how Host CLI projects run
 
@@ -205,7 +205,7 @@ Open **Navigation Misses…** in the panel's gear menu while logging is enabled 
 
 ### Docker Sandboxes
 
-- **sbx Executable**: **Auto detect** or a **Custom path**, with the version found. Docker Sandboxes need **sbx 0.51.0** or later.
+- **sbx Executable**: **Auto detect** or a **Custom path**, with the version found. Docker Sandboxes need sbx at or above the plugin's enforced minimum (`SbxCli.MINIMUM_SBX_VERSION`).
 - **Sign-In**: sign in once with `sbx login` in a terminal.
 - **Network Policy**: **Check Network Policy** repeats the live check, for example after starting Docker. If no policy exists, **Set Up Default Network Policy…** offers Docker's balanced default. A failed check does not count as a missing policy.
 
@@ -255,7 +255,7 @@ Available contexts: `tools`, `editor`, `editor-markdown`, `vcs-history`, or `"*"
 
 ##### Choose an OpenCode version
 
-- **OpenCode version** is stored per project as `openCodeVersion: 1.x` or `2.x` (default `1.x`). Both come from Docker's published [`docker.io/sbx/opencode`](https://hub.docker.com/r/sbx/opencode) kits and need **sbx 0.51.0** or later; an older `sbx` stops with an update message.
+- **OpenCode version** is stored per project as `openCodeVersion: 1.x` or `2.x` (default `1.x`). Both come from Docker's published [`docker.io/sbx/opencode`](https://hub.docker.com/r/sbx/opencode) kits and need sbx at or above the plugin's enforced minimum; an older `sbx` stops with an update message.
   - **1.x** uses the `sbx/opencode:1.18.31` kit. **Upgrade OpenCode** (project settings, gear menu, or the update indicator) runs `opencode upgrade` inside the VM and keeps it.
   - **2.x** uses the `opencode` agent, Docker's latest OpenCode 2 kit. Docker's image can trail OpenCode's releases. **Upgrade OpenCode** installs the newest release inside the VM with OpenCode's own installer and keeps it across Stop/Start; the TUI, ACP, and `--web` of the standalone launcher use it too. **Reset Sandbox** (or the launcher's `--recreate`) returns to Docker's latest image. If a new Docker image breaks the sandbox, pin an earlier one under **OpenCode version → Docker image** (`openCodeImage: 2.2.7` or a `sha256:` digest in `opencode-sbx.yaml`); Docker keeps only recent tags, so switch back to `latest` once it is fixed.
   - Each version is a separate image, so switching versions needs a new VM; Apply asks before recreating. A start or launcher run that finds the other version stops with **Recreate Sandbox** (launcher: `--recreate`). Select 2.x before the first start when sharing an OpenCode 2 host configuration.

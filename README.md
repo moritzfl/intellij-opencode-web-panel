@@ -25,7 +25,7 @@ OpenCode Web Panel puts the official OpenCode web UI directly inside JetBrains I
 
 - A JetBrains IDE **2025.3 or later** with the embedded Chromium browser (JCEF) available.
 - **OpenCode 1.x (1.18+) or CLI 2.x**, or **OpenCode Desktop 2.2+** with its bundled CLI. Older Desktop installations may need a separate CLI; see the [user guide](docs/user-guide.md#requirements).
-- Optional: **Docker Sandboxes** (`sbx` 0.51.0 or later) if you want an isolated per-project runtime.
+- Optional: **Docker Sandboxes** (`sbx`; minimum enforced version in `SbxCli.MINIMUM_SBX_VERSION`) if you want an isolated per-project runtime.
 
 ## Install and start
 
