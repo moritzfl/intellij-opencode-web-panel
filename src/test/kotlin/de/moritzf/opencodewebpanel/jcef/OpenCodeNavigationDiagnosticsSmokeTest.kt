@@ -3283,8 +3283,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
             val displayed = AtomicReference<String>()
             app.invokeAndWait {
                 val commands = settings.customCommands
-                commands.names.selectedItem = "/$name"
-                assertEquals(commands.status.summary.text, "/$name", commands.names.selectedItem)
+                commands.names.setSelectedValue("/$name", true)
+                assertEquals(commands.status.summary.text, "/$name", commands.names.selectedValue)
                 assertFalse(commands.status.detail.text.contains("Offline"))
                 assertTrue(
                     commands.status.detail.text.contains(if (global) "Global" else "Project"),

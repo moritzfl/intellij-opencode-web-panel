@@ -6,11 +6,12 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
-import com.intellij.ui.ComboboxSpeedSearch
+import com.intellij.ui.ColoredListCellRenderer
+import com.intellij.ui.ListSpeedSearch
+import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.components.ActionLink
-import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.dsl.builder.Align
@@ -34,12 +35,15 @@ import de.moritzf.opencodewebpanel.ui.OpenCodeStatusDot
 import de.moritzf.opencodewebpanel.ui.OpenCodeStatusLine
 import de.moritzf.opencodewebpanel.ui.openCodeWrappingText
 import java.awt.Font
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
 import javax.swing.Action
-import javax.swing.DefaultComboBoxModel
+import javax.swing.DefaultListModel
+import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
+import javax.swing.ListSelectionModel
 import javax.swing.Timer
-import javax.swing.event.PopupMenuEvent
-import javax.swing.event.PopupMenuListener
 
 /** Snapshot of just the fields that determine where OpenCode looks for project commands. */
 internal data class OpenCodeCommandFolder(
@@ -115,35 +119,71 @@ internal class OpenCodeCustomCommandSettings(
     private var existing = emptyMap<String, OpenCodeCustomCommandApproval>()
     private val changes = mutableMapOf<String, OpenCodeCustomCommandApproval?>()
     val status = OpenCodeStatusLine()
+
+    /** Every discovered or approved command with its approval state; double-click reviews it. */
     val names =
-        ComboBox<String>().apply {
+        JBList<String>().apply {
             accessibleContext.accessibleName = "OpenCode command"
-            prototypeDisplayValue = "/review-current-changes"
-            ComboboxSpeedSearch.installOn(this)
-            addActionListener { render() }
-            addPopupMenuListener(
-                object : PopupMenuListener {
-                    override fun popupMenuWillBecomeVisible(event: PopupMenuEvent) = Unit
-
-                    override fun popupMenuWillBecomeInvisible(event: PopupMenuEvent) =
-                        resumeRefresh()
-
-                    override fun popupMenuCanceled(event: PopupMenuEvent) = resumeRefresh()
+            visibleRowCount = 6
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+            cellRenderer = CommandNameRenderer()
+            ListSpeedSearch.installOn(this) { it }
+            addListSelectionListener { if (!it.valueIsAdjusting) render() }
+            addMouseListener(
+                object : MouseAdapter() {
+                    override fun mouseClicked(e: MouseEvent) {
+                        if (e.clickCount == 2) reviewSelected()
+                    }
                 },
             )
         }
-    val label = JBLabel("Command:").apply { labelFor = names }
+
     // Disabling Review during a read must not move Revoke under the pointer. Only render()
     // and reload() decide whether there is a command to review.
-    val review = ActionLink("Review…") { reviewSelected() }.apply { autoHideOnDisable = false }
+    val review = JButton("Review…").apply { addActionListener { reviewSelected() } }
     val revoke =
-        ActionLink("Revoke Approval") {
-            val name = selectedName ?: return@ActionLink
-            change(name, if (name in changes) existing[name] else null)
+        JButton("Revoke Approval").apply {
+            addActionListener {
+                val name = selectedName ?: return@addActionListener
+                change(name, if (name in changes) existing[name] else null)
+            }
         }
     val refresh = ActionLink("Refresh") { reload() }.apply { autoHideOnDisable = false }
+
+    /** One cell for both buttons: a DSL row overflows when a button's minimum beats its cell. */
+    val commandActions: JComponent =
+        javax.swing.JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 4, 0)).apply {
+            isOpaque = false
+            add(review)
+            add(revoke)
+        }
     private val selectedName
-        get() = (names.selectedItem as? String)?.removePrefix("/")
+        get() = names.selectedValue?.removePrefix("/")
+
+    private inner class CommandNameRenderer : ColoredListCellRenderer<String>() {
+        override fun customizeCellRenderer(
+            list: JList<out String>,
+            value: String,
+            index: Int,
+            selected: Boolean,
+            hasFocus: Boolean,
+        ) {
+            val name = value.removePrefix("/")
+            append(value)
+            val preview = previews[name]
+            val granted = approval(name)
+            val state =
+                when {
+                    name in changes && granted == null -> "Revocation pending"
+                    name in changes -> "Approval pending"
+                    preview == null -> "Unavailable for IDE menus"
+                    granted == null -> "Not approved"
+                    granted.fingerprint != preview.fingerprint -> "Changed since approval"
+                    else -> "Approved"
+                }
+            append("  $state", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+        }
+    }
 
     val isModified
         get() = changes.isNotEmpty()
@@ -199,7 +239,7 @@ internal class OpenCodeCustomCommandSettings(
     }
 
     private fun deferRefresh(): Boolean {
-        if (review.isEnabled && !names.isPopupVisible && !isModified) return false
+        if (review.isEnabled && !isModified) return false
         refreshPending = true
         return true
     }
@@ -238,7 +278,6 @@ internal class OpenCodeCustomCommandSettings(
         folder = target
         if (!keepList) {
             observedKey = null
-            label.isVisible = false
             names.isVisible = false
             review.isVisible = false
             revoke.isVisible = false
@@ -325,15 +364,15 @@ internal class OpenCodeCustomCommandSettings(
                     existing = approved
                     locationKey = key
                     val items = (found.keys + approved.keys).sorted().map { "/$it" }
-                    if (
-                        names.itemCount != items.size ||
-                            items.indices.any { names.getItemAt(it) != items[it] }
-                    ) {
-                        val previous = names.selectedItem as? String
+                    val current = (0 until names.model.size).map { names.model.getElementAt(it) }
+                    if (current != items) {
+                        val previous = names.selectedValue
                         names.model =
-                            DefaultComboBoxModel(items.toTypedArray()).apply {
-                                if (previous in items) selectedItem = previous
-                            }
+                            DefaultListModel<String>().apply { items.forEach(::addElement) }
+                        val index =
+                            items.indexOf(previous).takeIf { it >= 0 }
+                                ?: if (items.isNotEmpty()) 0 else -1
+                        if (index >= 0) names.setSelectedIndex(index)
                     }
                     render(
                         when {
@@ -361,8 +400,7 @@ internal class OpenCodeCustomCommandSettings(
         val name = selectedName
         val preview = previews[name]
         val granted = name?.let(::approval)
-        label.isVisible = name != null
-        names.isVisible = name != null
+        names.isVisible = names.model.size > 0
         review.isVisible = preview != null
         revoke.isVisible = granted != null || name in changes
         revoke.text =
@@ -419,6 +457,8 @@ internal class OpenCodeCustomCommandSettings(
             if (warning == null) summary else "$warning $summary",
             details,
         )
+        // Row states depend on previews, existing approvals and pending changes.
+        names.repaint()
     }
 
     private fun reviewSelected() {

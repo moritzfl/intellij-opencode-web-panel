@@ -37,6 +37,7 @@ import com.intellij.ui.components.ActionLink
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBRadioButton
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.CollapsibleRow
@@ -725,11 +726,9 @@ private constructor(
                     cell(customCommands.refresh)
                 }
                 row {
-                    cell(customCommands.label)
-                    cell(customCommands.names).resizableColumn().align(AlignX.FILL)
-                    cell(customCommands.review)
-                    cell(customCommands.revoke)
+                    cell(JBScrollPane(customCommands.names)).resizableColumn().align(AlignX.FILL)
                 }
+                row { cell(customCommands.commandActions) }
                 row {
                     comment(
                         "Click Apply to save approvals. IDE menus require an open OpenCode 2.x conversation for this project.",

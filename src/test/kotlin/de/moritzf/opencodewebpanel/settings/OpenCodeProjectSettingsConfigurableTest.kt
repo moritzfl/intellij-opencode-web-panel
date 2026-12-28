@@ -184,6 +184,8 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertTrue(ui.status.detail.text.contains("/$name"))
             for (width in listOf(820, 550)) {
                 panel.setSize(width, panel.preferredSize.height)
+                // Button labels change with approval state; measure after a settled pass.
+                layoutTree(panel)
                 layoutTree(panel)
                 val review =
                     SwingUtilities.convertRectangle(ui.review.parent, ui.review.bounds, panel)
@@ -456,10 +458,10 @@ class OpenCodeProjectSettingsConfigurableTest {
         ApplicationManager.getApplication().invokeAndWait {
             val panel = configurable.createComponent()
             val ui = awaitCommands()
-            assertEquals(2, ui.names.itemCount)
+            assertEquals(2, ui.names.model.size)
             assertTrue(SwingUtilities.isDescendingFrom(ui.review, panel))
             assertEquals("0 of 2 approved for IDE menus", ui.status.summary.text)
-            ui.names.selectedItem = "/review"
+            ui.names.setSelectedValue("/review", true)
             val detail = ui.status.detail.text
             assertTrue(detail.contains("/review") && detail.contains(approval.fingerprint.take(12)))
             assertTrue(detail.contains("Tools, Editor, VCS Log"))
@@ -514,7 +516,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             configurable.apply()
             awaitCommands()
             assertFalse(store.isApproved(approval))
-            assertEquals(2, ui.names.itemCount)
+            assertEquals(2, ui.names.model.size)
         }
     }
 
@@ -568,7 +570,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         ApplicationManager.getApplication().invokeAndWait {
             configurable.createComponent()
             val ui = awaitCommands()
-            assertEquals("/team/review", ui.names.selectedItem)
+            assertEquals("/team/review", ui.names.selectedValue)
             assertTrue(ui.status.detail.text.contains("Offline"))
             assertEquals("Review this project", reviewCommand())
             val commands = Files.createDirectories(root.resolve(".opencode/commands/team"))
@@ -617,9 +619,9 @@ class OpenCodeProjectSettingsConfigurableTest {
             ApplicationManager.getApplication().invokeAndWait {
                 configurable.createComponent()
                 val ui = awaitCommands()
-                assertEquals(2, ui.names.itemCount)
+                assertEquals(2, ui.names.model.size)
                 assertTrue(calls.get() >= 3)
-                ui.names.selectedItem = "/team/audit"
+                ui.names.setSelectedValue("/team/audit", true)
                 assertTrue(ui.status.detail.text.contains("Global"))
                 assertFalse(ui.status.detail.text.contains("Global revision"))
                 assertEquals("Global revision", reviewCommand())
@@ -632,7 +634,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                 awaitCommands()
                 assertTrue(ui.status.detail.text.contains("Project"))
                 assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
-                ui.names.selectedItem = "/json"
+                ui.names.setSelectedValue("/json", true)
                 val source = reviewCommand()
                 assertTrue(source.contains("JSON revision"))
                 assertFalse(source.contains("private configuration"))
@@ -681,7 +683,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                     { ui.status.summary.text == "1 of 2 approved for IDE menus" },
                     5,
                 )
-                ui.names.selectedItem = "/more"
+                ui.names.setSelectedValue("/more", true)
                 val events = app.messageBus.syncPublisher(OpenCodeGlobalEventListener.TOPIC)
                 assertEquals(
                     "Use more",
@@ -700,19 +702,19 @@ class OpenCodeProjectSettingsConfigurableTest {
                 )
                 PlatformTestUtil.waitWithEventsDispatching(
                     "command added during review",
-                    { ui.names.itemCount == 3 },
+                    { ui.names.model.size == 3 },
                     5,
                 )
-                assertEquals("/more", ui.names.selectedItem)
+                assertEquals("/more", ui.names.selectedValue)
                 assertFalse(ui.isModified)
                 server.registry = server.registry - "third"
                 events.connected(server.backendId)
                 PlatformTestUtil.waitWithEventsDispatching(
                     "reconnected registry",
-                    { ui.names.itemCount == 2 },
+                    { ui.names.model.size == 2 },
                     5,
                 )
-                assertEquals("/more", ui.names.selectedItem)
+                assertEquals("/more", ui.names.selectedValue)
             }
         }
     }
@@ -750,16 +752,16 @@ class OpenCodeProjectSettingsConfigurableTest {
                         5,
                     )
                     assertTrue(ui.names.isVisible && ui.review.isVisible)
-                    ui.names.selectedItem = "/second"
+                    ui.names.setSelectedValue("/second", true)
                 } finally {
                     resume.countDown()
                 }
                 PlatformTestUtil.waitWithEventsDispatching(
                     "new command",
-                    { ui.names.itemCount == 3 },
+                    { ui.names.model.size == 3 },
                     5,
                 )
-                assertEquals("/second", ui.names.selectedItem)
+                assertEquals("/second", ui.names.selectedValue)
                 assertEquals("Use second", reviewCommand())
                 assertTrue(ui.isModified)
                 server.registry = server.registry - "third"
@@ -771,10 +773,10 @@ class OpenCodeProjectSettingsConfigurableTest {
                 assertFalse(ui.isModified)
                 PlatformTestUtil.waitWithEventsDispatching(
                     "removed command",
-                    { ui.names.itemCount == 2 },
+                    { ui.names.model.size == 2 },
                     5,
                 )
-                assertEquals("/second", ui.names.selectedItem)
+                assertEquals("/second", ui.names.selectedValue)
             }
         }
     }
@@ -824,18 +826,18 @@ class OpenCodeProjectSettingsConfigurableTest {
             app.invokeAndWait {
                 configurable.createComponent()
                 val ui = awaitCommands()
-                assertEquals(1, ui.names.itemCount)
+                assertEquals(1, ui.names.model.size)
                 assertTrue(ui.revoke.isVisible)
                 server.registry = mapOf("review" to null, "other" to null)
                 fire(directory.parent.toString(), "command.updated")
-                assertEquals(1, ui.names.itemCount)
+                assertEquals(1, ui.names.model.size)
                 fire(directory.toString(), "command.updated")
                 PlatformTestUtil.waitWithEventsDispatching(
                     "registered command update",
-                    { ui.names.itemCount == 2 },
+                    { ui.names.model.size == 2 },
                     5,
                 )
-                assertEquals("/review", ui.names.selectedItem)
+                assertEquals("/review", ui.names.selectedValue)
                 server.unavailable = true
                 fire(directory.toString(), "config.updated")
                 PlatformTestUtil.waitWithEventsDispatching(
@@ -845,7 +847,7 @@ class OpenCodeProjectSettingsConfigurableTest {
                 )
                 assertFalse(ui.review.isVisible)
                 assertTrue(ui.revoke.isVisible)
-                assertEquals(1, ui.names.itemCount)
+                assertEquals(1, ui.names.model.size)
                 ui.revoke.doClick()
                 configurable.apply()
                 awaitCommands()
@@ -941,11 +943,11 @@ class OpenCodeProjectSettingsConfigurableTest {
         ApplicationManager.getApplication().invokeAndWait {
             configurable.createComponent()
             val ui = awaitCommands()
-            ui.names.selectedItem = "/review"
+            ui.names.setSelectedValue("/review", true)
             assertEquals("Review", reviewCommand())
-            ui.names.selectedItem = "/retire"
+            ui.names.setSelectedValue("/retire", true)
             ui.revoke.doClick()
-            ui.names.selectedItem = "/audit"
+            ui.names.setSelectedValue("/audit", true)
             assertEquals("Audit before edit", reviewCommand())
             Files.writeString(edited, "Audit after edit")
 
@@ -954,11 +956,11 @@ class OpenCodeProjectSettingsConfigurableTest {
             assertTrue(store.isApproved(retire))
             assertFalse(store.isApproved(review))
             assertTrue(configurable.isModified())
-            assertEquals("/audit", ui.names.selectedItem)
+            assertEquals("/audit", ui.names.selectedValue)
             assertTrue(ui.status.detail.text.contains("Not approved"))
-            ui.names.selectedItem = "/review"
+            ui.names.setSelectedValue("/review", true)
             assertEquals("Undo Approval", ui.revoke.text)
-            ui.names.selectedItem = "/retire"
+            ui.names.setSelectedValue("/retire", true)
             assertEquals("Undo Revocation", ui.revoke.text)
 
             configurable.apply()
@@ -1008,7 +1010,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         SwingUtilities.invokeAndWait {
             configurable.createComponent()
             val ui = awaitCommands()
-            assertEquals("/host", ui.names.selectedItem)
+            assertEquals("/host", ui.names.selectedValue)
             assertEquals("Host", reviewCommand())
             field<AbstractButton>("sbxRuntimeRadioButton").isSelected = true
             field<AbstractButton>("sbxOpenCodeV1RadioButton").isSelected = true
@@ -1021,7 +1023,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             field.text = "missing"
             field.text = "app"
             awaitCommands()
-            assertEquals("/guest", ui.names.selectedItem)
+            assertEquals("/guest", ui.names.selectedValue)
             assertEquals("Guest", reviewCommand())
             assertTrue(ui.isModified)
             configurable.chooseFiles = { _, _ -> listOf(workspace) }
@@ -1036,7 +1038,7 @@ class OpenCodeProjectSettingsConfigurableTest {
             field.text = "app"
             field<AbstractButton>("hostRuntimeRadioButton").isSelected = true
             awaitCommands()
-            assertEquals("/host", ui.names.selectedItem)
+            assertEquals("/host", ui.names.selectedValue)
             assertFalse(OpenCodeCustomCommandApprovalStore.getInstance().hasApprovals())
         }
     }
@@ -1771,7 +1773,7 @@ class OpenCodeProjectSettingsConfigurableTest {
         )
         ApplicationManager.getApplication().invokeAndWait {
             configurable.createComponent()
-            assertEquals("/new", awaitCommands().names.selectedItem)
+            assertEquals("/new", awaitCommands().names.selectedValue)
             configurable.chooseFiles = { _, start ->
                 assertEquals(second, start.toNioPath())
                 emptyList()

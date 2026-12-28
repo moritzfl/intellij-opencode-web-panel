@@ -222,8 +222,8 @@ If the project file changes while Settings is open, Apply preserves the external
 
 #### Custom Commands
 
-1. Connect the panel to OpenCode 2.x. In **This Project → Custom Commands**, select a command and click **Review…**. Use **Refresh** if a recent change has not appeared yet.
-2. Check the source path, definition and menu locations. Click **Approve Revision**, then **Apply**. Approval applies only to this computer and OpenCode working directory. A different definition or source needs a new review, even for global commands.
+1. Connect the panel to OpenCode 2.x. In **This Project → Custom Commands**, the list shows every discovered or approved command with its state (**Approved**, **Not approved**, **Changed since approval**, or a pending change). Select a command and click **Review…** (or double-click it) to view its source path, definition and menu locations. Use **Refresh** if a recent change has not appeared yet.
+2. In the review dialog, click **Approve Revision** to mark that exact revision pending, then **Apply** to save. **Revoke Approval** marks a saved approval for removal (or undoes a pending change); **Apply** saves it. Approval applies only to this computer and OpenCode working directory. A different definition or source needs a new review, even for global commands.
 3. Open a conversation in that project. Use **Tools → Run OpenCode Custom Command…** or **OpenCode Custom Commands** in the editor or VCS Log. The editor prefills selected text or a project-relative `file:` reference. The reference is a text argument; the plugin doesn’t upload the file. VCS Log prefills up to 100 commit hashes from one matching repository. Check the arguments before clicking **Run**.
 
 Context menus show up to eight shortcuts. When more commands apply, choose **All Commands…** and type in the command list to search. The dialog keeps the selection, file reference, or commit hashes from the menu.
