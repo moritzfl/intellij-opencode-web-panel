@@ -1335,9 +1335,18 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                     }
                 fun onOriginalRoute() =
                     OpenCodeServerProtocol.sessionIdFromUrl(browser.cefBrowser.url) == originalId
+                fun browserSize(): String {
+                    var size = ""
+                    app.invokeAndWait {
+                        fun java.awt.Component.dimensions() = "${width}x$height showing=$isShowing"
+                        size =
+                            "panel=${browser.component.dimensions()} " +
+                                "cef=${browser.cefBrowser.uiComponent.dimensions()}"
+                    }
+                    return size
+                }
                 try {
-                    // CI runners boot CEF + server + indexing far slower than dev machines.
-                    await("live Markdown and navigation handlers", 180) {
+                    await("live Markdown and navigation handlers") {
                         lifecycle.loadSucceeded &&
                             onOriginalRoute() &&
                             js(browser, documentReady) == "true"
@@ -1350,6 +1359,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         OpenCodeJcefTestHelper.diagnosticSnapshot(
                             browser,
                             """({ready: document.readyState, visibility: document.visibilityState,
+                                viewport: [innerWidth, innerHeight],
                                 navigation: $navigationReady,
                                 markdown: !!document.querySelector('[data-component=markdown]'),
                                 code: !!document.querySelector('[data-component=markdown] code'),
@@ -1360,7 +1370,7 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         )
                     throw AssertionError(
                         "${error.message}; loaded=${lifecycle.loadSucceeded} route=${onOriginalRoute()} " +
-                            "sameServer=${connection == backend.getConnection()} " +
+                            "sameServer=${connection == backend.getConnection()} ${browserSize()} " +
                             "events=${lifecycle.receivesEvents(connection.generation)} page=$page",
                         error,
                     )
@@ -1524,11 +1534,11 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
                         }
                     } catch (error: AssertionError) {
                         throw AssertionError(
-                            "${error.message}; showing=${browser.component.isShowing} " +
-                                "size=${browser.component.size} current=${currentTarget() == originalId} page=" +
+                            "${error.message}; ${browserSize()} current=${currentTarget() == originalId} page=" +
                                 OpenCodeJcefTestHelper.diagnosticSnapshot(
                                     browser,
-                                    "({visibility: document.visibilityState, focus: document.hasFocus(), " +
+                                    "({visibility: document.visibilityState, viewport: [innerWidth, innerHeight], " +
+                                        "focus: document.hasFocus(), " +
                                         "composer: !!document.querySelector('#composer'), " +
                                         "transcript: !!document.getElementById('scroll-$originalId'), " +
                                         "initialReply: document.body?.innerText.includes('Existing file')})",
@@ -3965,8 +3975,8 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         checkNotNull(OpenCodeDocumentStartInjector.parseIdentifier(response))
     }
 
-    private fun await(label: String, timeoutSeconds: Long = 60, condition: () -> Boolean) =
-        OpenCodeJcefTestHelper.awaitCondition(label, timeoutSeconds, condition)
+    private fun await(label: String, condition: () -> Boolean) =
+        OpenCodeJcefTestHelper.awaitCondition(label, condition = condition)
 
     private fun js(browser: JBCefBrowser, expression: String): String =
         OpenCodeJcefTestHelper.evaluateString(browser, expression)

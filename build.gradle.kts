@@ -1,5 +1,6 @@
 import com.ncorti.ktfmt.gradle.tasks.KtfmtBaseTask
 import java.nio.file.Files
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.jetbrains.changelog.Changelog
 import org.jetbrains.changelog.markdownToHTML
 import org.jetbrains.intellij.platform.gradle.TestFrameworkType
@@ -197,6 +198,8 @@ tasks {
         }
         if (jcef) {
             include("**/jcef/**")
+            // Surface the fixtures' structural timeout diagnostics in the CI job log.
+            testLogging.exceptionFormat = TestExceptionFormat.FULL
             // Track CLI changes when switching compatibility lanes in the same checkout.
             providers.environmentVariable("OPENCODE_JCEF_EXECUTABLE").orNull?.let {
                 environment("OPENCODE_JCEF_EXECUTABLE", it)

@@ -60,10 +60,22 @@ jobs:
         run: |
           node --test scripts/classify-persist-keys.test.mjs
           node scripts/check-browser-contract.mjs
-      - name: Enlarge /dev/shm for Chromium
-        # The hosted runner's default /dev/shm can starve CEF renderers
-        # (TS_PROCESS_CRASHED, pages that never finish rendering).
-        run: sudo mount -o remount,size=2G /dev/shm || true
+      - name: Allow sandboxed JCEF to create user namespaces
+        run: |
+          if unshare --user --map-root-user true; then exit 0; fi
+          # Ubuntu can suspend the embedded browser while page requests still succeed.
+          # Apply JetBrains' JBR-only profile to the IDE extracted by the browser gate.
+          # https://youtrack.jetbrains.com/articles/JBR-A-11
+          for java in "${GRADLE_USER_HOME:-$HOME/.gradle}"/caches/*/transforms/*/transformed/extracted/jbr/bin/java; do
+            test -x "$java" || { echo "Missing extracted JetBrains Runtime"; exit 1; }
+            sudo apparmor_parser -r <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile "$java" flags=(unconfined) {
+            userns,
+          }
+          EOF
+          done
       - name: Exercise real JCEF callbacks, navigation, and recovery
         run: |
           # Keep sandbox and live-provider tests opt-in. These sessions use the local fixture model.
