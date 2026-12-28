@@ -1034,6 +1034,14 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
             window.__nativeRelease = false;
             window.addEventListener('pointerup', event => { window.__nativeRelease = !event.defaultPrevented; }, true);
           });
+          // The mirror can rebuild the link, which leaves it without a box for a moment;
+          // even a force click needs a point. Wait for a fresh box instead of racing it.
+          let linkBox = await link.boundingBox();
+          for (let attempt = 0; !linkBox && attempt < 300; attempt++) {
+            await linkPage.waitForTimeout(100);
+            linkBox = await link.boundingBox();
+          }
+          assert(linkBox, `${platform} Rune link never had a position`);
           await link.click({ modifiers: modifier ? [modifier] : [], force: true });
           if (!modifier) {
             // Rune hides the URL behind an opaque anchor. Wait for the real message read.
@@ -1251,10 +1259,16 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
           await external.evaluate(snippets.runeExternal);
           const modifier = scenario === 'alt' ? 'Alt' : scenario === 'ctrl' ? 'Control' :
             scenario === 'meta' ? 'Meta' : null;
+          // Same mirror-rebuild race as the modifier link suite: wait for a box first.
+          let box = await anchor.boundingBox();
+          for (let attempt = 0; !box && attempt < 300; attempt++) {
+            await external.waitForTimeout(100);
+            box = await anchor.boundingBox();
+          }
+          assert(box, `Rune anchor never had a position: ${scenario}`);
           if (modifier) {
             await anchor.click({ modifiers: [modifier], force: true });
           } else {
-            const box = await anchor.boundingBox();
             await external.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
             await external.mouse.down();
             if (scenario === 'route') {
