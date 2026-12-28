@@ -687,7 +687,18 @@ async (openContext, { origin, serverKey, workspace, snippets, stallOrigin }) => 
       const narrow = await narrowContext.newPage();
       await narrow.addInitScript(seed);
       await narrow.addInitScript({ content: `(${observeMetadataRequests})();\n${snippets.pathHover}\n${early ? snippets.responseModel : ''}` });
-      await narrow.goto(`${origin}/server/${serverKey}/session/${session.id}`);
+      const tabURL = id => `${origin}/server/${serverKey}/session/${id}`;
+      const modelsUrl = dir => '/api/model?location%5Bdirectory%5D=' + encodeURIComponent(dir);
+      const openTranscript = async () => {
+        // The fallback model ID can render before Solid even requests the catalog.
+        // Let this document's workspace read precede the fixture's catalog updates.
+        const [models] = await Promise.all([
+          narrow.waitForResponse(r => r.url() === origin + modelsUrl(workspace) && r.ok()),
+          narrow.goto(tabURL(session.id)),
+        ]);
+        await models.finished();
+      };
+      await openTranscript();
       await narrow.locator('[data-slot="text-part-meta"]').waitFor({ state: 'attached' });
       // OpenCode before #54775 (e.g. 2.0.x) still names the model below 768px.
       const native = (await narrow.evaluate(metaLabel)).text.split(' \u00B7 ').includes('test');
@@ -761,7 +772,6 @@ async (openContext, { origin, serverKey, workspace, snippets, stallOrigin }) => 
         await narrow.keyboard.press('Escape');
         if (!native) {
           const catalog = [{ providerID: 'test', id: 'test', name: 'Catalog model' }];
-          const modelsUrl = dir => '/api/model?location%5Bdirectory%5D=' + encodeURIComponent(dir);
           await supply({ url: modelsUrl('/other'), json: { location: { directory: '/other' }, data: catalog } });
           await supply({ url: modelsUrl(workspace), json: { location: { directory: '/other' }, data: catalog } });
           assert((await narrow.evaluate(metaLabel)).label === before, 'Another checkout supplied a model name');
@@ -817,14 +827,13 @@ async (openContext, { origin, serverKey, workspace, snippets, stallOrigin }) => 
           await narrow.evaluate(ids => localStorage.setItem('opencode.window.browser.dat:tabs',
             JSON.stringify(ids.map(sessionId => ({ type: 'session', server: location.origin, sessionId })))),
           [session.id, second]);
-          const tabURL = id => `${origin}/server/${serverKey}/session/${id}`;
           const waitLabel = label => narrow.waitForFunction(value => document.querySelector('[data-slot="text-part-meta"]')
             ?.getAttribute('data-opencode-intellij-response-model') === value, `Build · ${label} · `, { timeout: 8000 })
             .catch(async error => {
               throw new Error(`Expected ${label} on ${narrow.url()}, saw ${JSON.stringify(await narrow.evaluate(metaLabel))}`,
                 { cause: error });
             });
-          await narrow.goto(tabURL(session.id));
+          await openTranscript();
           await waitLabel('test');
           await supply({ url: modelsUrl(workspace), json: { location: { directory: workspace }, data: catalog } });
           await waitLabel('Catalog model');
