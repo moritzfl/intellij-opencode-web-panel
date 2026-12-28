@@ -1207,13 +1207,16 @@ class OpenCodeJcefLiveRuntimeSwitchTest {
                 "!window.matchMedia('(min-width: 768px)').matches"
             }
         // The layout patch installs asynchronously; do not race its first document.
-        val layoutFlag =
-            if (protocol == OpenCodeWireProtocol.V2_CLI) "__opencodeIntellijFullWidthInstalled"
-            else "__opencodeIntellijCompactInstalled"
-        OpenCodeJcefTestHelper.awaitCondition("layout patch installed", 60) {
-            evaluate(browser, "window.$layoutFlag === true") == "true"
+        // Rune has neither patch (canvas layout), and CI never runs this test there.
+        if (!OpenCodeServerProtocol.isRuneWebUi(connection.version)) {
+            val layoutFlag =
+                if (protocol == OpenCodeWireProtocol.V2_CLI) "__opencodeIntellijFullWidthInstalled"
+                else "__opencodeIntellijCompactInstalled"
+            OpenCodeJcefTestHelper.awaitCondition("layout patch installed", 60) {
+                evaluate(browser, "window.$layoutFlag === true") == "true"
+            }
+            assertEquals("true", evaluate(browser, layoutCheck))
         }
-        assertEquals("true", evaluate(browser, layoutCheck))
         assertEquals("true", evaluate(browser, "!!window.__ocwpDraftActivity"))
         assertEquals((!systemDark).toString(), evaluate(browser, "window.__initialDark"))
         assertEquals(
