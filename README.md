@@ -2,6 +2,11 @@
 
 [Get it on JetBrains Marketplace](https://plugins.jetbrains.com/plugin/32384) · [Report an issue](https://github.com/moritzfl/intellij-opencode-web-panel/issues)
 
+[![JetBrains Marketplace version](https://img.shields.io/jetbrains/plugin/v/32384)](https://plugins.jetbrains.com/plugin/32384)
+[![JetBrains Marketplace downloads](https://img.shields.io/jetbrains/plugin/d/32384)](https://plugins.jetbrains.com/plugin/32384)
+[![JetBrains Marketplace rating](https://img.shields.io/jetbrains/plugin/r/rating/32384)](https://plugins.jetbrains.com/plugin/32384)
+[![Latest GitHub release](https://img.shields.io/github/v/release/moritzfl/intellij-opencode-web-panel?sort=semver)](https://github.com/moritzfl/intellij-opencode-web-panel/releases/latest)
+
 <!-- Plugin description -->
 
 OpenCode Web Panel puts the official OpenCode web UI directly inside JetBrains IDEs. Chat with OpenCode beside your code, keep sessions focused on the current project, and open files or diffs in the editor without switching to a terminal or standalone browser.
