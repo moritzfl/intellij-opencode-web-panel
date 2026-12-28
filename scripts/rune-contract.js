@@ -1,4 +1,4 @@
-async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, snippets, paintedLinks, buttonPoint, suite }) => {
+async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNestedSpecialName, snippets, paintedLinks, buttonPoint, hoverLink, suite }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   let step = 'setup';
   // Rows are re-keyed and move while the page is still loading; a press held across that is rejected.
@@ -49,6 +49,16 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
     throw new Error(`Visible text not found: ${search}`);
   }, { search, length });
   const wideContext = () => openContext({ viewport: { width: 1500, height: 1000 } });
+  const clickLink = async (page, selector, modifier) => {
+    if (modifier) await page.keyboard.down(modifier);
+    try {
+      await hoverLink(page, selector);
+      await page.mouse.down();
+      await page.mouse.up();
+    } finally {
+      if (modifier) await page.keyboard.up(modifier);
+    }
+  };
   const context = await openContext();
   const errors = [];
   try {
@@ -1014,10 +1024,9 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
       const linkPage = await linkContext.newPage();
       try {
         for (const modifier of [null, 'Alt', primaryModifier, rejectedModifier]) {
+          step = `modifiers: ${platform} ${modifier || 'plain'} Markdown link`;
           await linkPage.goto(`${origin}/?session=${encodeURIComponent(modifierID)}&directory=${encodeURIComponent(workspace)}`);
           await linkPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-          const link = linkPage.locator('[data-rune-a11y] a[aria-description="src/Edit.kt"]').first();
-          await link.waitFor({ timeout: 30000 });
           await linkPage.evaluate(() => {
             window.__fileCalls = [];
             window.__diffCalls = [];
@@ -1034,15 +1043,7 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
             window.__nativeRelease = false;
             window.addEventListener('pointerup', event => { window.__nativeRelease = !event.defaultPrevented; }, true);
           });
-          // The mirror can rebuild the link, which leaves it without a box for a moment;
-          // even a force click needs a point. Wait for a fresh box instead of racing it.
-          let linkBox = await link.boundingBox();
-          for (let attempt = 0; !linkBox && attempt < 300; attempt++) {
-            await linkPage.waitForTimeout(100);
-            linkBox = await link.boundingBox();
-          }
-          assert(linkBox, `${platform} Rune link never had a position`);
-          await link.click({ modifiers: modifier ? [modifier] : [], force: true });
+          await clickLink(linkPage, 'a[aria-description="src/Edit.kt"]', modifier);
           if (!modifier) {
             // Rune hides the URL behind an opaque anchor. Wait for the real message read.
             await linkPage.waitForFunction(() => window.__fileCalls.length, null, { timeout: 8000 });
@@ -1250,26 +1251,18 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
           await external.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
           await external.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
           const localStart = ['localized', 'local-external', 'local-detached'].includes(scenario);
-          const anchor = external.locator(localStart
-            ? '[data-rune-a11y] a[href="/src/Main.kt"]' : '[data-rune-a11y] a[href="https://example.com"]').first();
-          await anchor.waitFor({ timeout: 30000 });
-          await anchor.evaluate(element => { element.id = '__gesture_anchor'; });
+          const selector = localStart ? 'a[href="/src/Main.kt"]' : 'a[href="https://example.com"]';
           await external.evaluate(() => { window.__externalCalls = []; window.__fileCalls = []; });
           await external.evaluate(snippets.runeFiles);
           await external.evaluate(snippets.runeExternal);
           const modifier = scenario === 'alt' ? 'Alt' : scenario === 'ctrl' ? 'Control' :
             scenario === 'meta' ? 'Meta' : null;
-          // Same mirror-rebuild race as the modifier link suite: wait for a box first.
-          let box = await anchor.boundingBox();
-          for (let attempt = 0; !box && attempt < 300; attempt++) {
-            await external.waitForTimeout(100);
-            box = await anchor.boundingBox();
-          }
-          assert(box, `Rune anchor never had a position: ${scenario}`);
           if (modifier) {
-            await anchor.click({ modifiers: [modifier], force: true });
+            await clickLink(external, selector, modifier);
           } else {
-            await external.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+            await hoverLink(external, selector);
+            await external.locator(`[data-rune-a11y] ${selector}`)
+              .evaluate(element => { element.id = '__gesture_anchor'; });
             await external.mouse.down();
             if (scenario === 'route') {
               await external.evaluate(() => history.replaceState(history.state, '', '/?session=ses_other&directory=%2Fother'));
@@ -1325,7 +1318,7 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
                 'Rune rejected gesture cooled down an independent direct open');
             }
             // A new pointer gesture re-baselines the same node's current destination.
-            await external.locator('#__gesture_anchor').click({ force: true });
+            await clickLink(external, '#__gesture_anchor');
             if (scenario === 'external-local') {
               await external.waitForFunction(() => window.__fileCalls.length === 1);
               assert(await external.evaluate(() => window.__fileCalls[0].href) === '/src/Main.kt' &&
@@ -2042,11 +2035,10 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
     await rune.evaluate(() => { window.__fileCalls = []; window.__externalCalls = []; });
     await rune.evaluate(snippets.runeFiles);
     await rune.evaluate(snippets.runeExternal);
-    const fileLink = rune.locator('[data-rune-a11y] a[aria-description="src/Main.kt"]').first();
-    await fileLink.waitFor();
-    await fileLink.click({ force: true });
+    const fileLink = 'a[aria-description="src/Main.kt"]';
+    await clickLink(rune, fileLink);
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === 'src/Main.kt', null, { timeout: 5000 });
-    await rune.locator('[data-rune-a11y] a[aria-description="/src/Main.kt"]').first().click({ force: true });
+    await clickLink(rune, 'a[aria-description="/src/Main.kt"]');
     await rune.waitForFunction(() => window.__fileCalls.at(-1)?.href === '/src/Main.kt', null, { timeout: 5000 });
     // The mirror puts the center of "lines" in the gap after the preceding web link.
     // Use the fourth painted target, with only file and external navigation enabled.
@@ -2063,7 +2055,7 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
     // The modified file click can open a side panel, moving the remaining inline targets.
     const fileCalls = await rune.evaluate(() => window.__fileCalls.length);
     const diffCalls = await rune.evaluate(() => window.__diffCalls.length);
-    await fileLink.click({ modifiers: ['Alt'], force: true });
+    await clickLink(rune, fileLink, 'Alt');
     assert(await rune.evaluate(() => window.__fileCalls.length) === fileCalls &&
       await rune.evaluate(() => window.__diffCalls.length) === diffCalls,
       'Modified Rune Markdown link did not keep native file-link behavior');
@@ -2074,16 +2066,9 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
       const dragPage = await dragContext.newPage();
       await dragPage.goto(rune.url());
       await dragPage.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-      const dragLink = dragPage.locator('[data-rune-a11y] a[aria-description="src/Main.kt"]').first();
-      await dragLink.waitFor();
       await dragPage.evaluate(() => { window.__fileCalls = []; window.__diffCalls = []; });
       await dragPage.evaluate(snippets.runeFiles);
-      await dragLink.scrollIntoViewIfNeeded();
-      const dragBox = await dragLink.boundingBox();
-      assert(dragBox, 'Rune ordinary-link drag target has no geometry');
-      const dragX = dragBox.x + dragBox.width / 2;
-      const dragY = dragBox.y + dragBox.height / 2;
-      await dragPage.mouse.move(dragX, dragY);
+      const { x: dragX, y: dragY } = await hoverLink(dragPage, fileLink);
       await dragPage.mouse.down();
       await dragPage.mouse.move(dragX + 20, dragY, { steps: 4 });
       await dragPage.mouse.move(dragX, dragY, { steps: 4 });

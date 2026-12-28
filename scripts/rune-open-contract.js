@@ -1,4 +1,4 @@
-async (openContext, { origin, workspace, snippets }) => {
+async (openContext, { origin, workspace, snippets, hoverLink }) => {
   const assert = (condition, message) => { if (!condition) throw new Error(message); };
   const setup = await openContext();
   let id;
@@ -43,8 +43,6 @@ async (openContext, { origin, workspace, snippets }) => {
     try {
       await pointer.goto(`${origin}/?session=${encodeURIComponent(id)}&directory=${encodeURIComponent(workspace)}`);
       await pointer.locator('canvas[data-rune-canvas]').waitFor({ timeout: 30000 });
-      const anchor = pointer.locator('[data-rune-a11y] a[href="https://example.com"]').first();
-      await anchor.waitFor({ timeout: 30000 });
       await pointer.evaluate(() => {
         window.__externalCalls = [];
         window.__fileCalls = [];
@@ -70,58 +68,23 @@ async (openContext, { origin, workspace, snippets }) => {
           }, { capture: true, once: true });
         });
       }
-      // The mirror can rebuild the link, which leaves it without a box for a moment.
-      let box = await anchor.boundingBox();
-      for (let attempt = 0; !box && attempt < 50; attempt++) {
-        await pointer.waitForTimeout(100);
-        box = await anchor.boundingBox();
+      await hoverLink(pointer, 'a[href="https://example.com"]');
+      await pointer.mouse.down();
+      if (scenario === 'pointerup-after-cleanup') {
+        await pointer.waitForFunction(() =>
+          window.__eventTypes.includes('pointerdown') &&
+          window.__opencodeIntellijRuneActivationState?.dispatch === null);
+      } else {
+        await pointer.waitForFunction(() =>
+          window.__openAttempts.includes('https://example.com/microtask'));
       }
-      assert(box, `Rune link never had a position: ${scenario}`);
-      // A rebuilt mirror can consume a gesture without producing a click (the rebuilt
-      // node replaces the one under the pointer between down and up). Retry the whole
-      // gesture a bounded number of times instead of failing the suite on CI hiccups.
-      let clicked = false;
-      for (let attempt = 0; attempt < 3 && !clicked; attempt++) {
-        const fresh = await anchor.boundingBox();
-        if (!fresh) break;
-        await pointer.mouse.move(fresh.x + fresh.width / 2, fresh.y + fresh.height / 2);
-        await pointer.mouse.down();
-        if (scenario === 'pointerup-after-cleanup') {
-          await pointer.waitForFunction(() =>
-            window.__opencodeIntellijRuneActivationState?.dispatch === null,
-            null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 1: ${error.message}`); });
-        } else {
-          await pointer.waitForFunction(() =>
-            window.__openAttempts.includes('https://example.com/microtask'),
-            null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 2: ${error.message}`); });
-        }
-        await pointer.mouse.up();
-        try {
-          await pointer.waitForFunction(() =>
-            window.__eventTypes.includes('click') &&
-            window.__externalCalls.includes('https://example.com'),
-            null, { timeout: 15000 });
-          clicked = true;
-        } catch (error) {
-          if (attempt === 2) {
-            throw new Error(`rune-open ${scenario} wait 3: ${error.message}`);
-          }
-          await pointer.evaluate(() => {
-            window.__eventTypes = [];
-            window.__externalCalls = [];
-          });
-        }
-      }
-      assert(clicked, `Rune ${scenario} gesture never produced a click`);
+      await pointer.mouse.up();
       // Finish the click task, its default action, and pending microtasks before exact totals.
       await pointer.evaluate(() => new Promise(resolve =>
         requestAnimationFrame(() => requestAnimationFrame(resolve))));
       if (scenario === 'pointerup-after-cleanup') {
+        await pointer.waitForFunction(() => window.__opencodeIntellijRuneActivationState?.dispatch === null);
         await pointer.evaluate(() => window.open('https://example.com/independent', '_blank'));
-        await pointer.waitForFunction(() =>
-          window.__externalCalls.includes('https://example.com/independent') &&
-          window.__openAttempts.includes('https://example.com/independent'),
-          null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 4: ${error.message}`); });
       }
       const outcome = await pointer.evaluate(() => ({
         calls: window.__externalCalls.slice(),

@@ -346,11 +346,13 @@ try {
   if (identity && !rune) suites.push('solid-review', 'solid-timeline');
   if (!rune) suites.push('solid-compact', 'solid-gestures');
   const helpers = [];
-  if (navigationWorkspace) {
-    for (const [name, file] of [['paintedLinks', 'canvas-links'], ['buttonPoint', 'button-point']]) {
+  if (navigationWorkspace || openContractOnly) {
+    for (const [name, file] of [['paintedLinks', 'canvas-links'], ['buttonPoint', 'button-point'], ['hoverLink', 'hover-link']]) {
       const source = await readFile(path.join(repo, `scripts/rune-${file}.js`), 'utf8');
       helpers.push(`args.${name} = (${source});`);
     }
+  }
+  if (navigationWorkspace) {
     suites.push('rune-shortcuts', 'rune-modifiers', 'rune-keyboard', 'rune-navigation', 'rune-references',
       'rune-rows', 'rune-timeline', 'rune-open');
   }
