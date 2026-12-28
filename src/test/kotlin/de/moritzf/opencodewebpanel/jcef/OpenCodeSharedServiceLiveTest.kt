@@ -2,6 +2,7 @@ package de.moritzf.opencodewebpanel.jcef
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.JsonPrimitive
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.Notification
@@ -505,16 +506,14 @@ class OpenCodeSharedServiceLiveTest {
             val siblingPermissions = OpenCodeNotificationFixture(sibling, disposable.disposable)
             assertTrue(connected(sibling) === b)
             // Solid leaves a new window on Home when this origin already has a draft.
-            val siblingPage =
-                if (rune) composer
-                else "!!document.querySelector('main [data-action=home-new-session]')"
+            val solidHome = "!!document.querySelector('main [data-action=home-new-session]')"
             OpenCodeJcefTestHelper.awaitCondition("verified panel for the same Location") {
                 b.verified(sibling) &&
                     OpenCodeServerProtocol.isOpenCodeServerPage(
                         connection.browserUrl,
                         browser(sibling).cefBrowser.url,
                     ) &&
-                    evaluate(sibling, siblingPage) == "true"
+                    evaluate(sibling, if (rune) composer else solidHome) == "true"
             }
             val siblingReview = betaPermissions.verifySharedReview(siblingPermissions)
             close(sibling)
@@ -798,6 +797,10 @@ class OpenCodeSharedServiceLiveTest {
             val g = connected(gamma)
             assertEquals("http://127.0.0.1:$port", g.getServerUrl())
             assertEquals(4, launched.size)
+            // The JVM connection can precede Solid's first write to the tab store. Establish
+            // a real draft before stopping the service so reconnect always has a saved tab.
+            awaitProjectDraft(gamma)
+            val savedDraft = if (rune) null else evaluate(gamma, "location.href")
             app.invokeAndWait { frames.getValue(gamma).isVisible = false }
             terminate(launched.last())
             g.verifyServerNow {}
@@ -807,12 +810,25 @@ class OpenCodeSharedServiceLiveTest {
             val rechecked = CountDownLatch(1)
             g.restartServer(gamma, gamma.basePath, onStarted = {}, onFailed = rechecked::countDown)
             OpenCodeJcefTestHelper.await(rechecked, "Reconnect stays read-only")
+            awaitDisconnected(gamma)
             assertEquals(4, launched.size)
             app.invokeAndWait { frames.getValue(gamma).isVisible = true }
             OpenCodeJcefTestHelper.awaitCondition("reopening the panel starts the service") {
                 g.getConnection() != null
             }
+            if (savedDraft != null) {
+                // Solid opens Home when tabs exist. Reopen the original draft through its tab.
+                OpenCodeJcefTestHelper.awaitCondition("Solid Home after reconnect") {
+                    browser(gamma).cefBrowser.url == "${g.getBrowserUrl()}/" &&
+                        evaluate(gamma, solidHome) == "true"
+                }
+                OpenCodeJcefTestHelper.clickElement(
+                    browser(gamma),
+                    """[...document.querySelectorAll('[data-slot=tab-link]')].find(a => a.href === ${JsonPrimitive(savedDraft)})""",
+                )
+            }
             awaitProjectDraft(gamma)
+            if (savedDraft != null) assertEquals(savedDraft, evaluate(gamma, "location.href"))
             assertEquals(5, launched.size)
             close(gamma)
             val cold = launched.last()
