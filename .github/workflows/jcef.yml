@@ -60,6 +60,10 @@ jobs:
         run: |
           node --test scripts/classify-persist-keys.test.mjs
           node scripts/check-browser-contract.mjs
+      - name: Enlarge /dev/shm for Chromium
+        # The hosted runner's default /dev/shm can starve CEF renderers
+        # (TS_PROCESS_CRASHED, pages that never finish rendering).
+        run: sudo mount -o remount,size=2G /dev/shm || true
       - name: Exercise real JCEF callbacks, navigation, and recovery
         run: |
           # Keep sandbox and live-provider tests opt-in. These sessions use the local fixture model.
