@@ -43,7 +43,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           node --input-type=module <<'JS'
-          import { writeFileSync } from 'node:fs';
+          import { writeFileSync, appendFileSync } from 'node:fs';
           import { createHash } from 'node:crypto';
           const release = process.env.SBX_RELEASE;
           const endpoint = release === 'latest' ? 'latest' : `tags/${release}`;
@@ -61,8 +61,14 @@ jobs:
           const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
           if (!asset.digest || digest !== asset.digest) throw new Error('Release digest mismatch or missing');
           writeFileSync(`${process.env.RUNNER_TEMP}/sbx.tar.gz`, bytes);
+          writeFileSync(`${process.env.RUNNER_TEMP}/sbx-version.txt`, `${metadata.tag_name}\n`);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+              `sbx contract lane \`${release}\` resolved to **${metadata.tag_name}**\n`);
+          }
           JS
           tar -xzf "$RUNNER_TEMP/sbx.tar.gz" -C "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/sbx-version.txt" sbx-version.txt
       - name: Check production argv against the installed CLI
         # No Docker login or VM needed. Live JSON remains an explicit authenticated-host gate.
         run: ./gradlew checkSbxContract -PsbxExecutable="$RUNNER_TEMP/docker-sbx/sbx"
@@ -78,3 +84,35 @@ jobs:
           path: |
             build/sbx-contract
             build/reports/tests/test
+            sbx-version.txt
+  track:
+    name: Track latest sbx release
+    # Scheduled/manual only: push and PR runs must never mutate issues.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Alert on a new sbx release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          known=$(tr -d '[:space:]' < .github/sbx-known-version)
+          latest=$(gh api repos/docker/sbx-releases/releases/latest --jq .tag_name)
+          echo "Recorded sbx: $known; upstream latest: $latest"
+          if [ "$latest" = "$known" ]; then exit 0; fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          title="sbx $latest released — verify the launcher contract and update the pin"
+          existing=$(gh issue list --search "in:title \"sbx $latest released\"" --state open --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Still upstream of the recorded \`$known\`. Latest contract run: $run_url"
+          else
+            gh issue create --title "$title" --body "Docker published [sbx $latest](https://github.com/docker/sbx-releases/releases/tag/$latest); the recorded verified version is \`$known\` (\`.github/sbx-known-version\`).
+
+          The \`latest\` matrix lane tests this release automatically. Latest run: $run_url
+
+          Once the contract (13 CLI surfaces, JSON parsers, standalone launcher smoke) passes for $latest, bump \`.github/sbx-known-version\` and close this issue. If it fails, fix the launcher/argv builders first — do not bump the pin."
+          fi
