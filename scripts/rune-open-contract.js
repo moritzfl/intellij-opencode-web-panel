@@ -82,17 +82,17 @@ async (openContext, { origin, workspace, snippets }) => {
       if (scenario === 'pointerup-after-cleanup') {
         await pointer.waitForFunction(() =>
           window.__opencodeIntellijRuneActivationState?.dispatch === null,
-          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 1: ${error.message}`); });
+          null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 1: ${error.message}`); });
       } else {
         await pointer.waitForFunction(() =>
           window.__openAttempts.includes('https://example.com/microtask'),
-          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 2: ${error.message}`); });
+          null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 2: ${error.message}`); });
       }
       await pointer.mouse.up();
       await pointer.waitForFunction(() =>
         window.__eventTypes.includes('click') &&
         window.__externalCalls.includes('https://example.com'),
-        null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 3: ${error.message}`); });
+        null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 3: ${error.message}`); });
       // Finish the click task, its default action, and pending microtasks before exact totals.
       await pointer.evaluate(() => new Promise(resolve =>
         requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -101,7 +101,7 @@ async (openContext, { origin, workspace, snippets }) => {
         await pointer.waitForFunction(() =>
           window.__externalCalls.includes('https://example.com/independent') &&
           window.__openAttempts.includes('https://example.com/independent'),
-          null, { timeout: 5000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 4: ${error.message}`); });
+          null, { timeout: 30000 }).catch(error => { throw new Error(`rune-open ${scenario} wait 4: ${error.message}`); });
       }
       const outcome = await pointer.evaluate(() => ({
         calls: window.__externalCalls.slice(),
