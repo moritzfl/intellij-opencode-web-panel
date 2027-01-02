@@ -1,6 +1,6 @@
 # Validation summary and retest
 
-## Unreleased · 2027-01-02
+## Release 2.17.1 · 2027-01-02
 
 - [#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26): PyCharm 2026.3.1 backend bridge classes delivered authenticated HTML, JSON and SSE from OpenCode 1.18.0, 2.5.1 and 2.7.0 with absent or stale browser credentials.
 - Chromium emulated frontend delivery on 2.7.0 (1, 16 and 1,024 KiB packets). Startup, live rename, Shared Service alias tickets, rejection of writes while stopped and fixed-port credential rotation passed. Full SSH, WebSockets and the reporter's offline Linux ARM64 Docker relay remain unverified.

@@ -4,9 +4,12 @@
 
 ## [Unreleased]
 
+## [2.17.1] - 2027-01-02
+
 ### Fixed
 
-- JetBrains Remote Development: the panel now authenticates on the IDE backend, receives live updates and reloads after a fixed-port restart. IDE actions follow conversation switches. Previously, a running server could appear as **No OpenCode server found** or **Connect to a server** ([#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26)).
+- In JetBrains Remote Development, the panel now authenticates on the IDE backend. Previously, it could show **No OpenCode server found** or **Connect to a server** even when the server was running ([#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26)).
+- Remote Development panels now receive live updates and reload after a fixed-port restart. IDE actions follow conversation switches.
 - On OpenCode 2.7, clicking the file header in Review opens the selected diff in the IDE again.
 - **Add Selection to OpenCode Chat** keeps large snippets inline in the draft on OpenCode 2.7, including selections over 16 KiB or with 200 or more line breaks.
 
@@ -1646,7 +1649,8 @@
 - Configurable browser-side safeguards for injected UI behaviors, compact layout, project-switch prompt suppression, and system notifications.
 - IntelliJ notification bridge for OpenCode browser notifications.
 
-[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.17.0...HEAD
+[Unreleased]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.17.1...HEAD
+[2.17.1]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.17.0...2.17.1
 [2.17.0]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.3...2.17.0
 [2.16.3]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.2...2.16.3
 [2.16.2]: https://github.com/moritzfl/intellij-opencode-web-panel/compare/2.16.1...2.16.2
