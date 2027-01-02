@@ -1,6 +1,7 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
 import com.intellij.openapi.diagnostic.thisLogger
+import de.moritzf.opencodewebpanel.browser.isSplitBrowser
 import de.moritzf.opencodewebpanel.configuration.OpenCodeSettingsState
 import de.moritzf.opencodewebpanel.features.OpenCodeIdeNavigation
 import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
@@ -11,6 +12,7 @@ import org.cef.browser.CefFrame
 import org.cef.callback.CefAuthCallback
 import org.cef.handler.CefRequestHandler.TerminationStatus
 import org.cef.handler.CefRequestHandlerAdapter
+import org.cef.handler.CefResourceHandler
 import org.cef.handler.CefResourceRequestHandler
 import org.cef.handler.CefResourceRequestHandlerAdapter
 import org.cef.misc.BoolRef
@@ -26,6 +28,29 @@ internal class OpenCodeBrowserRequestHandler(
 ) : CefRequestHandlerAdapter() {
     private val resourceRequestHandler =
         object : CefResourceRequestHandlerAdapter() {
+            // The split bridge calls getResourceHandler directly with a read-only request.
+            // It skips both onBeforeResourceLoad and the backend's auth challenge callback.
+            override fun getResourceHandler(
+                browser: CefBrowser?,
+                frame: CefFrame?,
+                request: CefRequest?,
+            ): CefResourceHandler? {
+                if (!browser.isSplitBrowser() || request == null) return null
+                val target = serverManager.getConnection() ?: return null
+                // During navigation the frame may still report the disconnected document or
+                // the previous port. Only the exact document requested by this panel qualifies.
+                val navigation =
+                    frame?.isMain == true && request.method == "GET" && browser?.url == request.url
+                return OpenCodeRemoteResourceHandler.create(
+                    target,
+                    if (navigation) null else frame?.url,
+                    request,
+                ) {
+                    val live = serverManager.getConnection()
+                    target.sameProcess(live) && live?.browserUrl == target.browserUrl
+                }
+            }
+
             override fun onBeforeResourceLoad(
                 browser: CefBrowser?,
                 frame: CefFrame?,

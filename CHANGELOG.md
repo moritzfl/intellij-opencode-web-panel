@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JetBrains Remote Development: the panel now authenticates requests on the IDE backend. Previously, a running server could appear as **No OpenCode server found** or **Connect to a server** ([#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26)).
+
 ## [2.17.0] - 2026-12-28
 
 ### Added
