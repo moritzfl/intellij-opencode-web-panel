@@ -7,3 +7,8 @@ import org.cef.browser.CefBrowser
 // local, out-of-process JCEF, which also calls itself "remote".
 internal fun CefBrowser?.isSplitBrowser(): Boolean =
     this?.javaClass?.name == "com.jetbrains.rdserver.cef.BackendCefBrowser"
+
+// Only ordinary reload sends a command to the Remote Development frontend.
+internal fun CefBrowser.reloadForRecovery() {
+    if (isSplitBrowser()) reload() else reloadIgnoreCache()
+}

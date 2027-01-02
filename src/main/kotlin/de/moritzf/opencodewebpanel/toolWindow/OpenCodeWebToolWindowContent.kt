@@ -29,6 +29,8 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
+import de.moritzf.opencodewebpanel.browser.isSplitBrowser
+import de.moritzf.opencodewebpanel.browser.reloadForRecovery
 import de.moritzf.opencodewebpanel.browser.shared.DRAFT_ACK_TIMEOUT_MILLIS
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeBrowserCommand
 import de.moritzf.opencodewebpanel.browser.shared.OpenCodeFrontend
@@ -2166,7 +2168,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             beginPageLoad(browser.cefBrowser.url)
             ensureCefBrowser()
             loadAfterDocumentStartScripts(serverUrl) {
-                browser.cefBrowser.reloadIgnoreCache()
+                browser.cefBrowser.reloadForRecovery()
                 armPageLoadWatchdog(serverUrl)
             }
         } else {
@@ -2245,11 +2247,11 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             if (!connection.sameProcess(serverManager.getConnection()))
                 return@loadAfterDocumentStartScripts
             // Same host:port after Stop (fixed port) is a CEF no-op if we only loadURL again.
-            // reloadIgnoreCache retries the dead document; a new port takes the loadURL path.
+            // Explicitly reload the dead document; a new port takes the loadURL path.
             val current = currentPageUrl()
             thisLogger().info("jcef navigate target=$url current=$current")
             if (OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(serverUrl, current, url)) {
-                browser.cefBrowser.reloadIgnoreCache()
+                browser.cefBrowser.reloadForRecovery()
             } else {
                 loadBrowserUrl(url, current)
             }
@@ -2467,6 +2469,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun applyBrowserZoom(
         zoomPercent: Int = OpenCodeSettingsState.getInstance().uiZoomPercent,
     ) {
+        if (browser.cefBrowser.isSplitBrowser()) return
         val zoomPercent = OpenCodeSettingsState.sanitizeUiZoomPercent(zoomPercent)
         browser.cefBrowser.zoomLevel = OpenCodeServerProtocol.toCefZoomLevel(zoomPercent)
     }

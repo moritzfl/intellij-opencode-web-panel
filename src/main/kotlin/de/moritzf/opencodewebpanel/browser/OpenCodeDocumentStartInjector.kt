@@ -50,7 +50,10 @@ internal class OpenCodeDocumentStartInjector(
             },
             browser.cefBrowser,
         )
-        if (hasDocument(browser.cefBrowser)) documentReady.complete(Unit)
+        // Split JCEF has no backend DevTools target. Skip the about:blank bootstrap and
+        // immediately use the onLoadStart fallback.
+        if (browser.cefBrowser.isSplitBrowser() || hasDocument(browser.cefBrowser))
+            documentReady.complete(Unit)
     }
 
     fun installAndWait(script: String, timeoutMillis: Long = 3_000): Boolean {

@@ -172,7 +172,7 @@ internal class OpenCodeRemoteResourceHandler(
             return OpenCodeRemoteResourceHandler(outgoing, current, events)
         }
 
-        private val rejected =
+        val rejected =
             object : CefResourceHandlerAdapter() {
                 override fun processRequest(request: CefRequest?, callback: CefCallback?) = false
             }

@@ -28,6 +28,8 @@ internal class OpenCodeBrowserRequestHandler(
 ) : CefRequestHandlerAdapter() {
     private val resourceRequestHandler =
         object : CefResourceRequestHandlerAdapter() {
+            @Volatile private var splitOrigin: String? = null
+
             // The split bridge calls getResourceHandler directly with a read-only request.
             // It skips both onBeforeResourceLoad and the backend's auth challenge callback.
             override fun getResourceHandler(
@@ -36,7 +38,15 @@ internal class OpenCodeBrowserRequestHandler(
                 request: CefRequest?,
             ): CefResourceHandler? {
                 if (!browser.isSplitBrowser() || request == null) return null
-                val target = serverManager.getConnection() ?: return null
+                val target = serverManager.getConnection()
+                if (target == null) {
+                    // stopLoad is a no-op on the split backend. A parked document may still
+                    // issue writes while its old port is available to another process.
+                    return OpenCodeRemoteResourceHandler.rejected.takeIf {
+                        OpenCodeServerProtocol.isOpenCodeServerPage(splitOrigin, request.url)
+                    }
+                }
+                splitOrigin = target.browserUrl
                 // During navigation the frame may still report the disconnected document or
                 // the previous port. Only the exact document requested by this panel qualifies.
                 val navigation =
