@@ -2925,7 +2925,8 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
         .find(button => button._a11yPath?.endsWith('/inner/file-header'));
       const heading = pane?.querySelector('h2');
       const rect = button?.getBoundingClientRect();
-      return !!button && !!rect?.width && !!rect?.height && heading?.textContent.includes('README.md');
+      return !!button && !!rect?.width && !!rect?.height &&
+        (heading?.getAttribute('aria-label') ?? heading?.textContent)?.includes('README.md');
     });
     const lastTurnPath = nativeLastTurnHeader ? 'README.md' : 'README, 2026 final.md';
     const installHeader = async (headingText, structuralPath = null) => {
@@ -3006,6 +3007,17 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
       'Numeric heading text opened a guessed Review target');
     await installHeader('README.md, 1, 2', 'README.md');
     await assertHeader('review structural numeric heading', 'README.md');
+    await installHeader('M README.md +5 -1', 'README.md');
+    await review.evaluate(() =>
+      window.__syntheticReviewNodes.find(node => node.tagName === 'H2').setAttribute('aria-label', 'README.md, 5 added, 1 removed'));
+    await assertHeader('review accessible name with status and counts', 'README.md');
+    await installHeader('README.md', 'README.md');
+    await review.evaluate(() =>
+      window.__syntheticReviewNodes.find(node => node.tagName === 'H2').setAttribute('aria-label', 'nested/README.md, 1 added'));
+    const conflictingBefore = await review.evaluate(() => window.__diffCalls.length);
+    await clickReviewHeader('review stale accessible name');
+    assert(await review.evaluate(() => window.__diffCalls.length) === conflictingBefore,
+      'A stale accessible name fell back to the rendered text');
     await installHeader('nested/README.md, 1 added', 'README.md');
     const staleHeaderBefore = await review.evaluate(() => window.__diffCalls.length);
     await clickReviewHeader('review stale selection');

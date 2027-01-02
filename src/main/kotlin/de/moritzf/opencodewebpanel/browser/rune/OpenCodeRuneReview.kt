@@ -93,7 +93,9 @@ internal object OpenCodeRuneReview {
             .filter(heading => heading._a11yPath === key);
           if (headings.length !== 1) return '';
           const path = selectedTreePath();
-          const label = headings[0].textContent;
+          // 2.7 renders status and counts as children. The heading's accessible name
+          // still starts with the path. Only corroborate the independently selected file.
+          const label = headings[0].getAttribute('aria-label') ?? headings[0].textContent;
           return path && (label === path || label.startsWith(path + ', ')) ? path : '';
         };
         const reviewHit = (event) => {
