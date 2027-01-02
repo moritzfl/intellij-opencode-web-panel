@@ -81,6 +81,7 @@ This is the detailed reference linked from `AGENTS.md`. The production builders,
 
 - The split JCEF backend (253–263) calls `getResourceHandler` with a read-only request and skips header injection, auth challenges and response callbacks. Keep the workaround scoped to `BackendCefBrowser`. Match the browser origin, then send through the current physical loopback connection with backend-only credentials, no proxy and no redirect following.
 - The bridge waits for a full packet and interprets a short packet as EOF. For uncompressed event streams, flush complete events with SSE comments and retain partial frames. Keep idle reads cancellable and report the main document's Rune subscription through the same page lifecycle as local JCEF.
+- Split JCEF omits `onAddressChange` and remembers only the last backend navigation. For session actions, take the current main-frame URL from the JCEF query callback. The page reports only a document revision and sequence. Reject stale reports and wait for a fresh address after each load.
 
 ### Shared Service recovery
 

@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- JetBrains Remote Development: the panel now authenticates on the IDE backend, receives live updates and reloads after a fixed-port restart. Previously, a running server could appear as **No OpenCode server found** or **Connect to a server** ([#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26)).
+- JetBrains Remote Development: the panel now authenticates on the IDE backend, receives live updates and reloads after a fixed-port restart. IDE actions follow conversation switches. Previously, a running server could appear as **No OpenCode server found** or **Connect to a server** ([#26](https://github.com/moritzfl/intellij-opencode-web-panel/issues/26)).
 - On OpenCode 2.7, clicking the file header in Review opens the selected diff in the IDE again.
 
 ## [2.17.0] - 2026-12-28

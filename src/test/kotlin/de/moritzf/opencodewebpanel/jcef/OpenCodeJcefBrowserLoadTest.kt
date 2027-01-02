@@ -4,6 +4,9 @@ import com.intellij.testFramework.ApplicationRule
 import com.intellij.testFramework.DisposableRule
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
+import de.moritzf.opencodewebpanel.browser.OpenCodeSplitAddress
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -48,6 +51,53 @@ class OpenCodeJcefBrowserLoadTest {
             assertEquals("ready", marker)
             assertTrue(server.requestPaths.contains("/assets/app.js"))
             assertEquals(0, server.unauthorizedCount.get())
+        }
+    }
+
+    @Test
+    fun splitAddressReportsTheMainFrameOncePerHistoryChange() {
+        OpenCodeJcefTestServer(requireAuth = false).use { server ->
+            val browser = OpenCodeJcefTestHelper.createBrowser(disposableRule.disposable)
+            val reports = LinkedBlockingQueue<String>()
+            val address =
+                OpenCodeSplitAddress(browser) { document, sequence, url ->
+                    reports.add("$document:$sequence:$url")
+                }
+            address.register()
+            val root = server.origin + "/"
+            OpenCodeJcefTestHelper.invokeAndWaitForLoad(browser, root) {
+                OpenCodeJcefTestHelper.show(
+                    browser,
+                    javaClass.simpleName,
+                    disposableRule.disposable,
+                )
+                browser.loadURL(root)
+            }
+            fun expect(sequence: Int, suffix: String) =
+                assertEquals("3:$sequence:$root$suffix", reports.poll(5, TimeUnit.SECONDS))
+            fun js(code: String) = browser.cefBrowser.executeJavaScript(code, root, 0)
+            address.observe("http://other.invalid", 2)
+            repeat(2) { address.observe(server.origin, 3) }
+            expect(1, "")
+            // Even a same-origin child cannot report the top-level conversation.
+            js(
+                """
+                (() => {
+                  const child = document.body.appendChild(document.createElement('iframe')).contentWindow;
+                  const name = Object.getOwnPropertyNames(child).find(key => /^ocwpAddress\d+$/.test(key));
+                  child[name]({
+                    request: '3:99',
+                    onFailure: () => history.pushState(null, '', '?session=ses_first')
+                  });
+                })();
+                """,
+            )
+            expect(2, "?session=ses_first")
+            js("history.replaceState({scroll: 1}, '', location.href)")
+            js("history.replaceState(null, '', '?session=ses_second')")
+            expect(3, "?session=ses_second")
+            js("history.back()")
+            expect(4, "")
         }
     }
 

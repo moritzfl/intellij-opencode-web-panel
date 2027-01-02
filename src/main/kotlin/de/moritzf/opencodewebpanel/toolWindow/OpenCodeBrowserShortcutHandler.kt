@@ -92,6 +92,7 @@ internal class OpenCodeBrowserShortcutHandler(
     private val parentDisposable: Disposable,
     private val settingsBarrier: () -> Boolean = { false },
     private val cachedFrontend: () -> OpenCodeFrontend? = { null },
+    private val currentPageUrl: () -> String? = { browser.cefBrowser.url },
 ) {
     /** The gear toggle and this shortcut share one Auto-Accept action and scope check. */
     fun install(paste: () -> Unit, toggleAutoAccept: () -> Unit) {
@@ -188,7 +189,7 @@ internal class OpenCodeBrowserShortcutHandler(
         return isCommandAvailable(
             command,
             connection.browserUrl,
-            browser.cefBrowser.url,
+            currentPageUrl(),
             connection.wireProtocol,
             frontend(connection),
             settingsBarrier(),
@@ -201,7 +202,7 @@ internal class OpenCodeBrowserShortcutHandler(
         permissionTarget: PermissionTarget? = null,
     ): Boolean {
         val connection = serverManager.getConnection() ?: return false
-        val pageUrl = browser.cefBrowser.url ?: return false
+        val pageUrl = currentPageUrl() ?: return false
         val frontend = frontend(connection) ?: return false
         if (
             !isCommandAvailable(
@@ -232,8 +233,7 @@ internal class OpenCodeBrowserShortcutHandler(
             frontend.shortcuts.buildDispatchScript(command, pageUrl) {
                 OpenCodeSettingsState.getInstance().localStorageSnapshot(serverManager.backendId)
             } ?: return false
-        if (connection != serverManager.getConnection() || browser.cefBrowser.url != pageUrl)
-            return false
+        if (connection != serverManager.getConnection() || currentPageUrl() != pageUrl) return false
         browser.cefBrowser.executeJavaScript(
             script,
             OpenCodeServerProtocol.buildServerRootUrl(connection.browserUrl),

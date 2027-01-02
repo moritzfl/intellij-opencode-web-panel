@@ -63,6 +63,7 @@ internal class OpenCodeFileDropHandler(
     private val browserDocumentRevision: () -> Long,
     private val isDisposed: () -> Boolean,
     private val parentDisposable: Disposable,
+    private val currentPageUrl: () -> String? = { browser.cefBrowser.url },
     private val waylandClipboardReader: (() -> OpenCodeWaylandClipboard.Result)? =
         if (OpenCodeWaylandClipboard.isWaylandSession()) OpenCodeWaylandClipboard::read else null,
     private val clipboardContents: () -> Transferable? = {
@@ -252,7 +253,7 @@ internal class OpenCodeFileDropHandler(
                     if (
                         !OpenCodeServerProtocol.isOpenCodeServerPage(
                             serverManager.getBrowserUrl(),
-                            browser.cefBrowser.url,
+                            currentPageUrl(),
                         )
                     )
                         return false
@@ -422,7 +423,7 @@ internal class OpenCodeFileDropHandler(
             dropResultQuery.isAvailable &&
             OpenCodeServerProtocol.isOpenCodeServerPage(
                 serverManager.getBrowserUrl(),
-                browser.cefBrowser.url,
+                currentPageUrl(),
             )
 
     private fun nativePaste() {
@@ -491,7 +492,7 @@ internal class OpenCodeFileDropHandler(
         val workspace = configuredWorkspace()
         val connection = serverManager.getConnection() ?: return false
         val serverUrl = connection.browserUrl
-        val initialPageUrl = browser.cefBrowser.url ?: return false
+        val initialPageUrl = currentPageUrl() ?: return false
         if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, initialPageUrl)) return false
         val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
         val documentRevision = browserDocumentRevision()
@@ -501,7 +502,7 @@ internal class OpenCodeFileDropHandler(
             val current = serverManager.getConnection()
             current == connection &&
                 !isDisposed() &&
-                initialPageUrl == browser.cefBrowser.url &&
+                initialPageUrl == currentPageUrl() &&
                 OpenCodeSettingsState.getInstance().enableChatFileDrop &&
                 dispatchContextMatches(
                     initialDocumentRevision = documentRevision,
@@ -512,7 +513,7 @@ internal class OpenCodeFileDropHandler(
                     currentServerUrl = current.browserUrl,
                     initialDirectory = workspace,
                     currentDirectory = configuredWorkspace(),
-                    browserUrl = browser.cefBrowser.url,
+                    browserUrl = currentPageUrl(),
                 )
         }
         if (clipboardPaste) {

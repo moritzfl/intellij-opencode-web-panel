@@ -58,6 +58,7 @@ internal class OpenCodeSystemNotifications(
     private val panelIsInView: () -> Boolean,
     private val activatePanel: (action: () -> Unit) -> Unit,
     private val documentRevision: () -> Long,
+    private val currentPageUrl: () -> String?,
     private val legacyAutoAccept: (String) -> Boolean,
     parentDisposable: Disposable,
 ) {
@@ -339,7 +340,7 @@ internal class OpenCodeSystemNotifications(
         if (!isPanelInView()) return null
         return OpenCodeServerProtocol.sessionIdForPage(
             serverManager.getBrowserUrl(),
-            browser.cefBrowser.url,
+            currentPageUrl(),
         )
     }
 
@@ -385,7 +386,7 @@ internal class OpenCodeSystemNotifications(
             if (
                 !OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(
                     connection.browserUrl,
-                    browser.cefBrowser.url,
+                    currentPageUrl(),
                     targetUrl,
                 )
             ) {

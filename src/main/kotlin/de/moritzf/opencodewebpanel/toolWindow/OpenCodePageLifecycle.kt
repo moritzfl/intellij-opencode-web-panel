@@ -56,6 +56,21 @@ internal class OpenCodePageLifecycle(
 
     private var lastPromptRoute: OpenCodeServerProtocol.PromptRoute? = null
     private var checkedDocument = -1L
+    private var splitSequence = 0L
+
+    @Volatile
+    var splitAddress: String? = null
+        private set
+
+    /** Remote queries may arrive out of order or after a same-origin reload. */
+    @Synchronized
+    fun recordSplitAddress(document: Long, sequence: Long, url: String): Boolean {
+        if (!loadSucceeded || document != documentRevision || sequence <= splitSequence)
+            return false
+        splitSequence = sequence
+        splitAddress = url
+        return true
+    }
 
     enum class SessionUpdate {
         STALE,
@@ -158,6 +173,8 @@ internal class OpenCodePageLifecycle(
     fun documentStarted(): Long {
         locationCheck = null
         browserEvents = null
+        splitAddress = null
+        splitSequence = 0
         documentRevision++
         addressChanged()
         loadSucceeded = false

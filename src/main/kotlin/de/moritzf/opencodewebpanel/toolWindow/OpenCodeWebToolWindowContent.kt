@@ -28,6 +28,7 @@ import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserScriptScheduler
 import de.moritzf.opencodewebpanel.browser.OpenCodeBrowserSnippets
 import de.moritzf.opencodewebpanel.browser.OpenCodeDocumentStartInjector
 import de.moritzf.opencodewebpanel.browser.OpenCodeJsQuery
+import de.moritzf.opencodewebpanel.browser.OpenCodeSplitAddress
 import de.moritzf.opencodewebpanel.browser.createOpenCodeBrowserBeforeReplacement
 import de.moritzf.opencodewebpanel.browser.isSplitBrowser
 import de.moritzf.opencodewebpanel.browser.reloadForRecovery
@@ -219,9 +220,15 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 }
             },
         )
+    private val splitAddress =
+        if (browser.cefBrowser.isSplitBrowser())
+            OpenCodeSplitAddress(browser) { document, sequence, url ->
+                browserAddressChanged(document, url, sequence)
+            }
+        else null
     private val navigationRequests =
         OpenCodeNavigationRequests(
-            { browser.cefBrowser.url },
+            ::currentPageUrl,
             serverManager::getConnection,
             { pageLifecycle.browserRevision },
             { project.isDisposed || isContentDisposed() },
@@ -289,6 +296,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             panelIsInView = { browser.component.isShowing && host.isPanelInView() },
             activatePanel = host::activate,
             documentRevision = { pageLifecycle.documentRevision },
+            currentPageUrl = ::currentPageUrl,
             legacyAutoAccept = permissionAutoResponder::isEffectivelyEnabled,
             parentDisposable = this,
         )
@@ -307,6 +315,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             this,
             settingsBarrier = { settingsBarrier },
             cachedFrontend = ::knownFrontend,
+            currentPageUrl = ::currentPageUrl,
         )
 
     /** Last known frontend identity; null means unknown, never automatically Solid. */
@@ -430,7 +439,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             resetMirroredBrowserCursor = ::resetMirroredBrowserCursor,
             reloadPage = {
                 pageLifecycle.invalidatePendingLoad()
-                beginPageLoad(browser.cefBrowser.url)
+                beginPageLoad(reloadTarget())
                 browser.cefBrowser.reload()
             },
         )
@@ -618,6 +627,10 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     }
                     pageLoadWatchdogAlarm.cancelAllRequests()
                     updateLifecycleIndicator()
+                    splitAddress?.observe(
+                        OpenCodeServerProtocol.buildOrigin(liveUrl),
+                        completedRevision,
+                    )
 
                     // JBCef's own focus forwarding is transition-based and can be dropped around
                     // loads (e.g. before native browser init); re-sync so the text caret is
@@ -638,7 +651,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     interruptedSessionRecovery.checkAndContinue()
                     // Pair the current URL with its own revision, including SPA redirects.
                     val revision = pageLifecycle.browserRevision
-                    if (completedRevision == pageLifecycle.documentRevision)
+                    if (splitAddress == null && completedRevision == pageLifecycle.documentRevision)
                         onDisplayedSessionChanged(currentPageUrl(), revision = revision)
                 }
             }
@@ -672,6 +685,42 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
             }
         }
 
+    private fun browserAddressChanged(document: Long, url: String?, splitSequence: Long? = null) {
+        if (isContentDisposed()) return
+        val addressRevision =
+            synchronized(pageLifecycle) {
+                if (document != pageLifecycle.documentRevision) return
+                if (
+                    splitSequence != null &&
+                        (url == null ||
+                            !pageLifecycle.recordSplitAddress(document, splitSequence, url))
+                )
+                    return
+                pageLifecycle.addressChanged(
+                    OpenCodeServerProtocol.promptRoute(serverManager.getConnection(), url),
+                )
+                val revision = pageLifecycle.browserRevision
+                // Advance and latch atomically before any EDT handoff.
+                noteSettingsRoute(url, revision)
+                revision
+            }
+        systemNotifications.browserAddressChanged()
+        scheduleBrowserRepaintNudges()
+        ApplicationManager.getApplication().invokeLater {
+            if (isContentDisposed() || addressRevision != pageLifecycle.browserRevision)
+                return@invokeLater
+            onDisplayedSessionChanged(url, revision = addressRevision)
+            if (
+                pageLifecycle.loadSucceeded &&
+                    OpenCodeChatInputService.getInstance(project).queuedCount() > 0
+            )
+                scheduleFlushPendingChatInput(delayMillis = 0)
+            dismissPageOpeningStatus(url)
+        }
+        // CEF OSR can drop Chromium-level focus on SPA redirects/route changes (CEF #3870).
+        browserFocusSync.reassertIfFocused()
+    }
+
     init {
         thisLogger().info("jcef panel construct")
         applyHostLook()
@@ -699,57 +748,24 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         )
         // onAddressChange also fires for the SPA's history-API route changes, which full-load
         // handlers never see.
-        browser.jbCefClient.addDisplayHandler(
-            object : CefDisplayHandlerAdapter() {
-                override fun onAddressChange(
-                    cefBrowser: CefBrowser?,
-                    frame: CefFrame?,
-                    url: String?,
-                ) {
-                    val callbackDocumentRevision = pageLifecycle.documentRevision
-                    if (isContentDisposed()) return
-                    if (frame?.isMain == true) {
-                        thisLogger().info("jcef onAddressChange url=$url")
-                        val addressRevision =
-                            synchronized(pageLifecycle) {
-                                if (callbackDocumentRevision != pageLifecycle.documentRevision)
-                                    return
-                                pageLifecycle.addressChanged(
-                                    OpenCodeServerProtocol.promptRoute(
-                                        serverManager.getConnection(),
-                                        url,
-                                    ),
-                                )
-                                val revision = pageLifecycle.browserRevision
-                                // Advance and latch atomically before any EDT handoff.
-                                noteSettingsRoute(url, revision)
-                                revision
-                            }
-                        systemNotifications.browserAddressChanged()
-                        scheduleBrowserRepaintNudges()
-                        ApplicationManager.getApplication().invokeLater {
-                            if (
-                                isContentDisposed() ||
-                                    addressRevision != pageLifecycle.browserRevision
-                            ) {
-                                return@invokeLater
-                            }
-                            onDisplayedSessionChanged(url, revision = addressRevision)
-                            if (
-                                pageLifecycle.loadSucceeded &&
-                                    OpenCodeChatInputService.getInstance(project).queuedCount() > 0
-                            )
-                                scheduleFlushPendingChatInput(delayMillis = 0)
-                            dismissPageOpeningStatus(url)
+        if (splitAddress != null) splitAddress.register()
+        else
+            browser.jbCefClient.addDisplayHandler(
+                object : CefDisplayHandlerAdapter() {
+                    override fun onAddressChange(
+                        cefBrowser: CefBrowser?,
+                        frame: CefFrame?,
+                        url: String?,
+                    ) {
+                        val callbackDocumentRevision = pageLifecycle.documentRevision
+                        if (frame?.isMain == true) {
+                            thisLogger().info("jcef onAddressChange url=$url")
+                            browserAddressChanged(callbackDocumentRevision, url)
                         }
-                        // CEF OSR can drop Chromium-level focus on SPA redirects/route changes
-                        // (CEF #3870), which hides the text caret while typing still works.
-                        browserFocusSync.reassertIfFocused()
                     }
-                }
-            },
-            browser.cefBrowser,
-        )
+                },
+                browser.cefBrowser,
+            )
         OpenCodeCefFileDialogHandler(project, browser, this)
         ApplicationManager.getApplication()
             .messageBus
@@ -1072,7 +1088,8 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                     return@invokeLater
                 if (!OpenCodeSettingsState.getInstance().recoverFailedChunkLoads) return@invokeLater
                 val serverUrl = serverManager.getBrowserUrl() ?: return@invokeLater
-                val pageUrl = browser.cefBrowser.url
+                // A failed import can precede the first main-frame address report.
+                val pageUrl = reloadTarget()
                 val onLiveOrigin = OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl)
                 val loadedOrigin = loadedServerRootUrl
                 val onLoadedOrigin =
@@ -1132,6 +1149,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 { pageLifecycle.browserRevision },
                 ::isContentDisposed,
                 this,
+                currentPageUrl = ::currentPageUrl,
             )
         fileDropHandler.install()
         shortcutHandler.install(fileDropHandler::paste, ::togglePermissionAutoAccept)
@@ -1187,7 +1205,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
      */
     private fun scheduleBrowserRepaintNudges() {
         if (isContentDisposed() || repaintAlarm.isDisposed) return
-        val nudgedAtUrl = browser.cefBrowser.url
+        val nudgedAtUrl = currentPageUrl()
         val serverUrl = serverManager.getBrowserUrl() ?: return
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         repaintAlarm.cancelAllRequests()
@@ -1216,7 +1234,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
 
     private fun stillOnSamePage(expectedUrl: String?): Boolean {
         if (expectedUrl.isNullOrBlank()) return false
-        return expectedUrl == browser.cefBrowser.url
+        return expectedUrl == currentPageUrl()
     }
 
     /** Draft insertion works before a new chat has an ID or subscribes to response events. */
@@ -1251,7 +1269,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         val homeProtocol = connection.wireProtocol.takeIf { draft.onHome }
         val clipboard = OpenCodeBrowserSnippets.frontend(connection.version).clipboard
         val serverUrl = connection.browserUrl
-        val pageUrl = browser.cefBrowser.url ?: return false
+        val pageUrl = currentPageUrl() ?: return false
         val route = OpenCodeServerProtocol.navigationRoute(pageUrl) ?: return false
         if (
             !OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, pageUrl) ||
@@ -2016,7 +2034,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
         thisLogger().info("Reloading OpenCode page")
         applyBrowserZoom()
-        beginPageLoad(browser.cefBrowser.url)
+        beginPageLoad(reloadTarget())
         ensureCefBrowser()
         loadAfterDocumentStartScripts(serverUrl) {
             browser.cefBrowser.reload()
@@ -2165,7 +2183,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
     private fun reloadOpenCodePageOrLoad() {
         val serverUrl = serverManager.getBrowserUrl()
         if (serverUrl != null && isBrowserOnOpenCodeServerPage(serverUrl)) {
-            beginPageLoad(browser.cefBrowser.url)
+            beginPageLoad(reloadTarget())
             ensureCefBrowser()
             loadAfterDocumentStartScripts(serverUrl) {
                 browser.cefBrowser.reloadForRecovery()
@@ -2187,7 +2205,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         notePanelRecovery("stalled renderer heartbeat")
         thisLogger().info("Reloading stalled OpenCode page")
         rendererWatchdog.noteReloadedForStall()
-        beginPageLoad(browser.cefBrowser.url)
+        beginPageLoad(reloadTarget())
         ensureCefBrowser()
         loadAfterDocumentStartScripts(serverUrl) {
             browser.cefBrowser.reload()
@@ -2248,7 +2266,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
                 return@loadAfterDocumentStartScripts
             // Same host:port after Stop (fixed port) is a CEF no-op if we only loadURL again.
             // Explicitly reload the dead document; a new port takes the loadURL path.
-            val current = currentPageUrl()
+            val current = browser.cefBrowser.url
             thisLogger().info("jcef navigate target=$url current=$current")
             if (OpenCodeServerProtocol.isOpenCodeRouteAlreadyOpen(serverUrl, current, url)) {
                 browser.cefBrowser.reloadForRecovery()
@@ -2260,7 +2278,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         }
     }
 
-    private fun loadBrowserUrl(url: String, current: String? = currentPageUrl()) {
+    private fun loadBrowserUrl(url: String, current: String? = browser.cefBrowser.url) {
         // Stop resets page readiness but keeps the browser. JBCefBrowser can still suppress a
         // return to the original URL after a session change. Only a cold browser needs its queue.
         if (serverManager.ownsProcess && current.isNullOrBlank()) browser.loadURL(url)
@@ -2516,8 +2534,9 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         openProjectScriptScheduled = true
         val rootUrl = OpenCodeServerProtocol.buildServerRootUrl(serverUrl)
         scriptScheduler.schedule(script, rootUrl) {
-            if (!isBrowserOnOpenCodeServerPage(serverUrl)) return@schedule false
-            val frameUrl = browser.cefBrowser.url
+            val frameUrl = currentPageUrl()
+            if (!OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, frameUrl))
+                return@schedule false
             val onProjectRootRoute = isOpenCodeProjectRootRoute(frameUrl)
             val onProjectDestination = isOpenCodeProjectDestination(frameUrl)
             !onProjectDestination || onProjectRootRoute
@@ -2878,7 +2897,7 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         if (!feature.frontendSupported() && !(wasInjected && !enabled)) return
         val serverUrl = serverManager.getBrowserUrl() ?: return
         if (OpenCodeServerProtocol.isOpenCodeServerPage(serverUrl, browser.cefBrowser.url)) {
-            beginPageLoad(browser.cefBrowser.url)
+            beginPageLoad(reloadTarget())
             ensureCefBrowser()
             loadAfterDocumentStartScripts(serverUrl) {
                 browser.cefBrowser.reload()
@@ -3038,7 +3057,12 @@ internal class OpenCodeWebToolWindowContent(private val host: OpenCodePanelContr
         shortcutHandler.dispatch(command)
     }
 
-    internal fun currentPageUrl(): String? = browser.cefBrowser.url
+    // The last backend navigation is useful for recovery, never for targeting a conversation.
+    private fun reloadTarget(): String? = currentPageUrl() ?: browser.cefBrowser.url
+
+    internal fun currentPageUrl(): String? =
+        if (splitAddress == null) browser.cefBrowser.url
+        else pageLifecycle.splitAddress.takeIf { pageLifecycle.loadSucceeded }
 
     internal fun isCommandAvailable(command: OpenCodeBrowserCommand): Boolean =
         shortcutHandler.isAvailable(command)

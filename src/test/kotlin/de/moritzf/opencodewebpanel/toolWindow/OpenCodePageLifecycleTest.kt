@@ -40,6 +40,25 @@ class OpenCodePageLifecycleTest {
     }
 
     @Test
+    fun splitAddressesRejectLateChangesAfterSwitchReloadAndStop() {
+        val first = page.documentStarted()
+        assertFalse(page.recordSplitAddress(first, 1, "loading"))
+        page.visible(first)
+        assertTrue(page.recordSplitAddress(first, 1, "home"))
+        assertTrue(page.recordSplitAddress(first, 3, "second"))
+        assertFalse(page.recordSplitAddress(first, 2, "first"))
+        assertEquals("second", page.splitAddress)
+        val next = page.documentStarted()
+        page.visible(next)
+        assertNull(page.splitAddress)
+        assertFalse(page.recordSplitAddress(first, 4, "stale"))
+        assertTrue(page.recordSplitAddress(next, 1, "new"))
+        page.reset()
+        assertNull(page.splitAddress)
+        assertFalse(page.recordSplitAddress(next, 2, "parked"))
+    }
+
+    @Test
     fun registrationRetriesBelongToOneLoadedDocumentAndServer() {
         val server =
             OpenCodeServerConnection(
