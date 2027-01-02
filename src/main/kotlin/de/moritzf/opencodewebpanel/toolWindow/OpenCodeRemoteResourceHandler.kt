@@ -1,5 +1,6 @@
 package de.moritzf.opencodewebpanel.toolWindow
 
+import de.moritzf.opencodewebpanel.server.OpenCodeApiContract
 import de.moritzf.opencodewebpanel.server.OpenCodeServerConnection
 import de.moritzf.opencodewebpanel.server.OpenCodeServerProtocol
 import java.net.URI
@@ -24,16 +25,21 @@ import org.cef.network.CefResponse
 internal class OpenCodeRemoteResourceHandler(
     private val outgoing: HttpRequest,
     private val current: () -> Boolean,
+    private val events: OpenCodePageLifecycle.EventSubscription? = null,
 ) : CefResourceHandlerAdapter() {
-    private val body = RemoteBody()
+    private val body = RemoteBody(events)
     private var exchange: CompletableFuture<HttpResponse<Flow.Publisher<List<ByteBuffer>>>>? = null
 
     override fun processRequest(request: CefRequest?, callback: CefCallback): Boolean {
-        if (!current()) return false
+        if (!current()) {
+            body.cancel()
+            return false
+        }
         val pending = client.sendAsync(outgoing, HttpResponse.BodyHandlers.ofPublisher())
         exchange = pending
         pending.whenComplete { response, failure ->
             if (failure != null) {
+                body.cancel()
                 callback.cancel()
             } else {
                 response.body().subscribe(body)
@@ -64,6 +70,18 @@ internal class OpenCodeRemoteResourceHandler(
             if (outgoing.method() == "HEAD" || response.status in setOf(204, 304)) 0
             else headers.firstValue("content-length").orElse("").toIntOrNull() ?: -1,
         )
+        body.streamEvents =
+            response.status == 200 &&
+                responseLength.get() == -1 &&
+                response.mimeType.equals("text/event-stream", true) &&
+                headers
+                    .firstValue("content-encoding")
+                    .orElse("identity")
+                    .equals("identity", true) &&
+                outgoing.uri().rawPath in
+                    setOf(OpenCodeApiContract.CLI_EVENT_PATH, OpenCodeApiContract.GLOBAL_EVENT_PATH)
+        // Split JCEF does not forward onResourceResponse or onResourceLoadComplete.
+        events?.response(response.status, response.mimeType)
     }
 
     override fun readResponse(
@@ -71,7 +89,10 @@ internal class OpenCodeRemoteResourceHandler(
         bytesToRead: Int,
         bytesRead: IntRef,
         callback: CefCallback,
-    ): Boolean = body.read(dataOut, bytesToRead, bytesRead, callback)
+    ): Boolean {
+        if (!current()) body.cancel()
+        return body.read(dataOut, bytesToRead, bytesRead, callback)
+    }
 
     override fun cancel() {
         exchange?.cancel(true)
@@ -106,8 +127,10 @@ internal class OpenCodeRemoteResourceHandler(
             target: OpenCodeServerConnection,
             source: String?,
             request: CefRequest,
+            mainPage: OpenCodePageLifecycle?,
             current: () -> Boolean,
         ): CefResourceHandler? {
+            val revision = mainPage?.documentRevision
             val url = request.url ?: return null
             if (!OpenCodeServerProtocol.shouldSendBasicAuthHeader(target.browserUrl, url))
                 return null
@@ -126,8 +149,27 @@ internal class OpenCodeRemoteResourceHandler(
                 }
             // Reject incomplete uploads here. Falling back to the default handler would send
             // the request without its payload.
-            return if (outgoing == null) rejected
-            else OpenCodeRemoteResourceHandler(outgoing, current)
+            if (outgoing == null) return rejected
+            // The bridge supplies no initiator and its header lookup is case-sensitive.
+            // Use the validated main frame and the normalized outgoing headers instead.
+            val events =
+                if (
+                    revision != null &&
+                        outgoing.method() == "GET" &&
+                        outgoing
+                            .headers()
+                            .firstValue("Accept")
+                            .orElse("")
+                            .equals("text/event-stream", true) &&
+                        OpenCodeServerProtocol.isRuneWebUi(target.version) &&
+                        OpenCodeServerProtocol.isOpenCodeServerPage(target.browserUrl, source) &&
+                        url ==
+                            OpenCodeServerProtocol.buildServerRootUrl(target.browserUrl) +
+                                OpenCodeServerProtocol.eventPath(target.wireProtocol)
+                ) {
+                    mainPage.subscribing(revision, target.generation)
+                } else null
+            return OpenCodeRemoteResourceHandler(outgoing, current, events)
         }
 
         private val rejected =
@@ -200,7 +242,10 @@ internal class OpenCodeRemoteResourceHandler(
  * would prevent cancel from closing it. Request at most one HTTP batch at a time and resume the
  * bridge's pending read via its callback.
  */
-private class RemoteBody : Flow.Subscriber<List<ByteBuffer>> {
+private class RemoteBody(private val events: OpenCodePageLifecycle.EventSubscription?) :
+    Flow.Subscriber<List<ByteBuffer>> {
+    var streamEvents = false
+    private var lineStart = true
     private var subscription: Flow.Subscription? = null
     private var buffers = emptyList<ByteBuffer>()
     private var waiting: CefCallback? = null
@@ -233,7 +278,7 @@ private class RemoteBody : Flow.Subscriber<List<ByteBuffer>> {
             size += n
             if (size == limit) break
         }
-        count.set(size)
+        count.set(if (streamEvents) flushEvents(out, size, limit) else size)
         if (size > 0) return true
         if (finished) return false
         waiting = callback
@@ -241,9 +286,37 @@ private class RemoteBody : Flow.Subscriber<List<ByteBuffer>> {
         return true
     }
 
+    // The backend waits for a full packet (normally 16 KiB); the frontend treats short
+    // packets as EOF. Flush through the last complete SSE event with an ignored comment.
+    // Keep an incomplete tail, including any split UTF-8 bytes, for the next packet.
+    private fun flushEvents(out: ByteArray, size: Int, limit: Int): Int {
+        var boundary = 0
+        for (i in 0 until size) {
+            when (out[i].toInt()) {
+                '\n'.code -> {
+                    if (lineStart) boundary = i + 1
+                    lineStart = true
+                }
+                '\r'.code -> Unit
+                else -> lineStart = false
+            }
+        }
+        if (size == limit || boundary == 0) return size
+        // A short read has consumed every buffer in this HTTP batch.
+        if (boundary < size) {
+            buffers = listOf(ByteBuffer.wrap(out.copyOfRange(boundary, size)))
+            lineStart = true
+        }
+        out.fill(' '.code.toByte(), boundary, limit)
+        out[boundary] = ':'.code.toByte()
+        out[limit - 1] = '\n'.code.toByte()
+        return limit
+    }
+
     @Synchronized
     override fun onComplete() {
         finished = true
+        events?.closed()
         val callback = waiting
         waiting = null
         callback?.Continue()
@@ -254,6 +327,7 @@ private class RemoteBody : Flow.Subscriber<List<ByteBuffer>> {
     @Synchronized
     fun cancel() {
         finished = true
+        events?.closed()
         buffers = emptyList()
         subscription?.cancel()
         waiting?.cancel()

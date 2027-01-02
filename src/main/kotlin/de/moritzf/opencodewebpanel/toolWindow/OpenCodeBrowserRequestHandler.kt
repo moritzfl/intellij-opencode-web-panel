@@ -45,6 +45,7 @@ internal class OpenCodeBrowserRequestHandler(
                     target,
                     if (navigation) null else frame?.url,
                     request,
+                    page.takeIf { frame?.isMain == true },
                 ) {
                     val live = serverManager.getConnection()
                     target.sameProcess(live) && live?.browserUrl == target.browserUrl
@@ -126,7 +127,12 @@ internal class OpenCodeBrowserRequestHandler(
     ): CefResourceRequestHandler {
         val revision = page.documentRevision
         val url = request?.url ?: return resourceRequestHandler
-        if (isNavigation || isDownload || !url.endsWith(OpenCodeApiContract.CLI_EVENT_PATH))
+        if (
+            isNavigation ||
+                isDownload ||
+                !url.endsWith(OpenCodeApiContract.CLI_EVENT_PATH) ||
+                browser.isSplitBrowser()
+        )
             return resourceRequestHandler
         val connection = serverManager.getConnection() ?: return resourceRequestHandler
         val origin = OpenCodeServerProtocol.buildServerRootUrl(connection.browserUrl)

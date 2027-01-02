@@ -77,6 +77,11 @@ See [Validation summary and retest steps](validation-limitations.md) for the com
 
 This is the detailed reference linked from `AGENTS.md`. The production builders, parsers, and tests remain authoritative; update this section when their contract changes.
 
+### JetBrains Remote Development
+
+- The split JCEF backend (253–263) calls `getResourceHandler` with a read-only request and skips header injection, auth challenges and response callbacks. Keep the workaround scoped to `BackendCefBrowser`. Match the browser origin, then send through the current physical loopback connection with backend-only credentials, no proxy and no redirect following.
+- The bridge waits for a full packet and interprets a short packet as EOF. For uncompressed event streams, flush complete events with SSE comments and retain partial frames. Keep idle reads cancellable and report the main document's Rune subscription through the same page lifecycle as local JCEF.
+
 ### Shared Service recovery
 
 - One worker verifies the registered loopback service for all attached projects. Only panel open (when enabled) or explicit Start can authorize a cold launch. Health checks, Reconnect and retries are passive. Recheck registration, owner and service policy each time.

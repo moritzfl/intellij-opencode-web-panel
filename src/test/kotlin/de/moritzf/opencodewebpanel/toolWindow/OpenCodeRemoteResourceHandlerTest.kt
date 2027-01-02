@@ -35,6 +35,8 @@ class OpenCodeRemoteResourceHandlerTest {
     private val started = CountDownLatch(1)
     private val release = CountDownLatch(1)
     private val binary = ByteArray(150_003) { it.toByte() }
+    private val firstEvent = "data: greeting\r\n\r\n"
+    private val secondEvent = "data: 中文\ndata: second line\n\n"
 
     @Before
     fun start() {
@@ -69,6 +71,19 @@ class OpenCodeRemoteResourceHandlerTest {
                         started.countDown()
                         release.await(5, TimeUnit.SECONDS)
                         it.sendResponseHeaders(204, -1)
+                    }
+                    "/api/event",
+                    "/global/event" -> {
+                        it.responseHeaders.set("Content-Type", "text/event-stream; charset=utf-8")
+                        it.sendResponseHeaders(200, 0)
+                        val second = secondEvent.toByteArray()
+                        // Split the next frame mid-character. A packet containing the greeting
+                        // must reach the frontend while the rest of the response is stalled.
+                        val split = if (it.requestURI.path == "/api/event") 7 else 0
+                        it.responseBody.write(firstEvent.toByteArray() + second.copyOf(split))
+                        it.responseBody.flush()
+                        release.await(10, TimeUnit.SECONDS)
+                        it.responseBody.write(second, split, second.size - split)
                     }
                     "/binary" -> {
                         it.responseHeaders.set("Content-Type", "application/wasm")
@@ -200,6 +215,52 @@ class OpenCodeRemoteResourceHandlerTest {
     }
 
     @Test
+    fun deliversSmallEventsBeforeEofAndPreservesSplitUtf8AndMultilineData() {
+        val page = OpenCodePageLifecycle()
+        val resource = handler("/api/event", events = page.subscribing(0, target.generation))
+        assertFalse(page.receivesEvents(target.generation))
+        assertEquals(200, resource.open().status)
+        assertTrue(page.receivesEvents(target.generation))
+        assertFalse(page.receivesEvents(target.generation + 1))
+        val packet = resource.packet(16 * 1024)
+        assertTrue(packet.startsWith(firstEvent + ":"))
+        assertEquals("", packet.substring(firstEvent.length + 1).trim())
+        release.countDown()
+        val rest = resource.bytes(1024).decodeToString()
+        assertEquals(secondEvent, rest.substringBefore("\n\n:") + "\n\n")
+        assertFalse(page.receivesEvents(target.generation))
+    }
+
+    @Test
+    fun classicEventsCanEndOneByteBeforeThePacketBoundary() {
+        val resource = handler("/global/event")
+        resource.open()
+        assertEquals(firstEvent + "\n", resource.packet(firstEvent.length + 1))
+        release.countDown()
+        val rest = resource.bytes(5).decodeToString()
+        assertTrue(rest.startsWith(secondEvent))
+    }
+
+    @Test
+    fun cancellationReleasesPendingReadAndCannotDisconnectANewerStream() {
+        val page = OpenCodePageLifecycle()
+        val resource = handler("/api/event", events = page.subscribing(0, target.generation))
+        resource.open()
+        resource.packet(1024)
+        assertTrue(resource.packet(7).startsWith("data: "))
+        val count = IntRef()
+        val buffer = ByteArray(1024)
+        val waiting = Callback()
+        assertTrue(resource.readResponse(buffer, buffer.size, count, waiting))
+        assertEquals(0, count.get())
+        val newer = requireNotNull(page.subscribing(0, target.generation))
+        newer.response(200, "text/event-stream")
+        resource.cancel()
+        assertFalse(waiting.await())
+        assertTrue(page.receivesEvents(target.generation))
+    }
+
+    @Test
     fun cancelledOrSupersededRequestsCannotDeliverLateHeaders() {
         assertFalse(handler("/stale") { false }.processRequest(null, Callback()))
         val current = AtomicBoolean(true)
@@ -229,6 +290,7 @@ class OpenCodeRemoteResourceHandlerTest {
         method: String = "GET",
         headers: Map<String, String> = emptyMap(),
         data: ByteArray? = null,
+        events: OpenCodePageLifecycle.EventSubscription? = null,
         current: () -> Boolean = { true },
     ): OpenCodeRemoteResourceHandler {
         val url = connection.browserUrl
@@ -242,7 +304,7 @@ class OpenCodeRemoteResourceHandlerTest {
             ) {
                 data
             }
-        return OpenCodeRemoteResourceHandler(requireNotNull(outgoing), current)
+        return OpenCodeRemoteResourceHandler(requireNotNull(outgoing), current, events)
     }
 
     private fun OpenCodeRemoteResourceHandler.open(): Response {
@@ -263,6 +325,19 @@ class OpenCodeRemoteResourceHandlerTest {
             else result.write(buffer, 0, count.get())
         }
         return result.toByteArray()
+    }
+
+    private fun OpenCodeRemoteResourceHandler.packet(size: Int): String {
+        val result = ByteArrayOutputStream()
+        while (result.size() < size) {
+            val buffer = ByteArray(size - result.size())
+            val count = IntRef()
+            val callback = Callback()
+            assertTrue(readResponse(buffer, buffer.size, count, callback))
+            if (count.get() == 0) assertTrue(callback.await())
+            else result.write(buffer, 0, count.get())
+        }
+        return result.toByteArray().decodeToString()
     }
 
     private class Callback : CefCallback {
