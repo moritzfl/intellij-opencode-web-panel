@@ -100,13 +100,18 @@ internal object OpenCodeRuneClipboard : OpenCodeClipboardScripts() {
           const actual = target.value;
           return atEnd() && (actual === expected || (actual.length >= 511 && expected.endsWith(actual)));
         };
-        const append = value => paste(value) && appended(value);
         if (!reference) {
           const prefix = original && !original.endsWith('\n') ? '\n' : '';
-          return finish(append(prefix + text + (multiline ? '\n' : '')) ? 'accepted' : 'interrupted');
+          const value = prefix + text + (multiline ? '\n' : '');
+          // Rune 2.7 stages large pastes as uploaded files. Insert IDE snippets as one
+          // text edit and verify the composer before acknowledging the action.
+          const inserted = current() && draftOwner() === owner &&
+            document.execCommand('insertText', false, value) && appended(value);
+          return finish(inserted ? 'accepted' : 'interrupted');
         }
         // Canvas text drops land at the pointer and do not create file attachments. Invoke the
         // native mention picker and activate only the unique row for this literal relative path.
+        const append = value => paste(value) && appended(value);
         const path = text.slice(5);
         const query = path.split(/\s/, 1)[0];
         const prefix = original && !/\s$/.test(original) ? ' ' : '';

@@ -253,10 +253,14 @@ async (openContext, { origin, serverKey, workspace, snippets, rune, classicSessi
       });
       const code = 'X'.repeat(50000);
       await add('draftSnippet', 'accepted', { code });
+      // 2.7 also stages short pastes with 200 or more line breaks as attachments.
+      const lines = 'val x = 1\n'.repeat(200) + 'last';
+      await add('draftSnippet', 'accepted', { batch: 'lines-', code: lines.replaceAll('\n', '\\n') });
       await add('draftFile', 'accepted');
       await add('draftSpacedFile', 'accepted');
       step = 'long Rune draft and attachment offsets';
-      await submit(`${long}\nsrc/Main.kt lines 1:\n\`\`\`kt\n${code}\n\`\`\`\n@src/Main.kt @${draftPath}`);
+      const snippet = body => `src/Main.kt lines 1:\n\`\`\`kt\n${body}\n\`\`\`\n`;
+      await submit(`${long}\n${snippet(code)}${snippet(lines)}@src/Main.kt @${draftPath}`);
     }
 
     // A new context has no tabs to restore. Exercise the same native Home transition as the IDE.
