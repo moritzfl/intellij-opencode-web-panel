@@ -326,7 +326,7 @@ try {
     // Keep repeated basenames and multiple Review rows separate from the single-file fixtures.
     navigationWorkspace = path.join(root, 'navigation-workspace');
     await mkdir(path.join(navigationWorkspace, 'src/nested'), { recursive: true });
-    const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'gradle.properties', 'notes.md', 'src/Main.kt', 'src/Makefile', 'src/other.txt',
+    const files = ['CHANGELOG.md', 'Makefile', 'README.md', 'toolsettings.json', 'notes.md', 'src/Main.kt', 'src/Makefile', 'src/other.txt',
       'src/nested/CHANGELOG.md', 'src/nested/100%20.md', 'src/a~b~1.md'];
     if (process.platform !== 'win32') {
       files.push('line.md:42', ' note.md ', 'src/100%20 #?.md', 'src/nested/100%20 #?:.md');

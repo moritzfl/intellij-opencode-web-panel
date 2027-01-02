@@ -121,7 +121,7 @@ async (openContext, { origin, workspace, snippets, buttonPoint, fileNestedSpecia
     if (expanded !== 'true') await click('/rt:src', ['Alt']);
     await click('/#!rt:src%2Fnested%2FCHANGELOG.md', ['Alt']);
     await tab.waitForFunction(nested => [...document.querySelectorAll('#side-panel h2')]
-      .some(h => h.textContent.startsWith(nested + ', ')), nested);
+      .some(h => (h.getAttribute('aria-label') ?? h.textContent).startsWith(nested + ', ')), nested);
     await click('/inner/file-header');
     await check(['src/'], [[nested, 'working']]);
     const filter = await tab.waitForFunction(() => [...document.querySelectorAll('#side-panel *')]

@@ -3946,17 +3946,22 @@ class OpenCodeNavigationDiagnosticsSmokeTest {
         action.actionPerformed(ActionEvent(dialog, ActionEvent.ACTION_PERFORMED, label))
     }
 
-    /** Simulate loopback-only connectivity and hold the first real Shared Service subscription. */
+    /** Simulate loopback-only connectivity and hold Rune's subscriptions, including retries. */
     private fun holdRuneEvents(browser: JBCefBrowser) {
         val source =
             """
             (() => {
               Object.defineProperty(navigator, 'onLine', { value: false });
               const fetch = window.fetch;
+              let release;
+              const gate = new Promise(resolve => { release = resolve; });
               window.fetch = async function(input, ...rest) {
-                if (new URL(input.url || input, location.href).pathname === '/api/event') {
-                  window.fetch = fetch;
-                  await new Promise(resolve => { window.__releaseEvents = resolve; });
+                if (new URL(input.url || input, location.href).pathname === '/api/event' &&
+                    new Headers(rest[0]?.headers ?? input.headers).get('accept') === 'text/event-stream') {
+                  // A second offline wake can replace the first attempt while history loads.
+                  // Leave the unrelated fetch probe free to complete.
+                  window.__releaseEvents = () => { window.fetch = fetch; release(); };
+                  await gate;
                 }
                 return fetch.call(this, input, ...rest);
               };

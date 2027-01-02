@@ -203,11 +203,11 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
         window.addEventListener('online', () => window.__bootWakes++);
         ${snippets.runeSharedBoot}
       ` });
-      // Force the first paint to precede Rune's stream listeners. The app starts its
-      // event reader only after it has loaded the initial project and session lists.
+      // Hold the catalog through the first retry. Rune 2.7 can connect despite an initially
+      // false navigator.onLine, before the next scheduled wake would otherwise run.
       let held = false;
       await shared.route(snippets.sharedOrigin + '/api/project', async route => {
-        held = await shared.waitForFunction(() => window.__bootWakes > 0, null, { timeout: 15000 })
+        held = await shared.waitForFunction(() => window.__bootWakes >= 2, null, { timeout: 15000 })
           .then(() => true, () => false);
         await route.continue();
       }, { times: 1 });
@@ -236,7 +236,11 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
         'The offline fixture did not exercise a late event listener');
       await shared.locator(`#scroll-${id}`).waitFor({ timeout: 30000 });
       step = 'offline Shared Service network change';
-      await Promise.all([subscribed(), shared.evaluate(() => window.dispatchEvent(new Event('offline')))]);
+      await Promise.all([subscribed(), shared.evaluate(() => {
+        // 2.7 only trusts an offline signal after the first observed online transition.
+        window.dispatchEvent(new Event('online'));
+        window.dispatchEvent(new Event('offline'));
+      })]);
       step = 'offline Shared Service visibility change';
       await Promise.all([subscribed(), shared.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))]);
       assert(await shared.evaluate(() => navigator.onLine === false),
@@ -3293,7 +3297,11 @@ async (openContext, { origin, workspace, fileWorkspace, fileSpecialNames, fileNe
         await files.evaluate(snippets.runeFiles);
         await files.evaluate(snippets.runeExternal);
         await files.evaluate(snippets.runeCode);
-        await files.evaluate(snippets.runeCommands.OpenFile);
+        // Rune 2.7 keeps the tree open beside a preview. Dispatching OpenFile again
+        // would put the switcher over the rows and consume the next native click.
+        if (!await files.locator('#files-tree-rows').isVisible()) {
+          await files.evaluate(snippets.runeCommands.OpenFile);
+        }
         await files.waitForFunction(() =>
           !!document.querySelector('#files-tree-rows, #switcher[role="dialog"]'),
         null, { timeout: 5000 });

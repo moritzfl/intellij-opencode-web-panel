@@ -32,10 +32,11 @@ async (openContext, { origin, workspace, snippets, paintedLinks }) => {
       'Plain README.md is prose. Retry this step.',
       '[invalid](opencode-code-path:CHANGELOG.md) and [session](opencode://session/ses_other).',
       'I checked the new **code formatting settings** and fixed an issue in the `README.md` example before revising `src/Main.kt` and `CHANGELOG.md`.',
-      'The files: `README.md`, `src/Main.kt`, `src/Makefile`, `notes.md`, `src/nested/CHANGELOG.md`, `gradle.properties`, `CHANGELOG.md`.',
+      // 2.7 links bare names only for known extensions. Keep the 17-character wrap boundary.
+      'The files: `README.md`, `src/Main.kt`, `src/Makefile`, `notes.md`, `src/nested/CHANGELOG.md`, `toolsettings.json`, `CHANGELOG.md`.',
       '- Please read **`CHANGELOG.md`** carefully, then check `Makefile` and `src/Main.kt` for tests in [the instructions](README.md).',
       '- Read **`CHANGELOG.md`**, `Makefile` and `README.md` in `src/nested/` and `src/Main.kt` at the bottom.',
-      'Check `Makefile`, `src/Main.kt`, [file](./README.md) and `gradle.properties` here then [other](./CHANGELOG.md).',
+      'Check `Makefile`, `src/Main.kt`, [file](./README.md) and `toolsettings.json` here then [other](./CHANGELOG.md).',
     ].join('\n\n');
     const message = 'msg_nav_assistant';
     await post('/api/experimental/session/import', {
@@ -308,7 +309,7 @@ async (openContext, { origin, workspace, snippets, paintedLinks }) => {
     await click(list[2], 'code', 'src/Main.kt');
     await resize(483);
     const files = await paintedLinks(tab, 'The files:', 7);
-    await click(files[5], 'code', 'gradle.properties');
+    await click(files[5], 'code', 'toolsettings.json');
     await click(files[6], 'code', 'CHANGELOG.md');
     await resize(762);
     const last = await paintedLinks(tab, 'at the bottom.', 5);
@@ -376,13 +377,14 @@ async (openContext, { origin, workspace, snippets, paintedLinks }) => {
     await click(noCode[4], 'files', './CHANGELOG.md');
     // Hold Rune's own file check until the press. The result changes the link ordinals
     // and replaces the armed HTML anchors. Chromium may now omit click altogether.
-    const find = url => url.pathname === '/api/fs/find';
+    // 2.7 checks exact directory entries before falling back to fuzzy search.
+    const pathCheck = url => url.pathname === '/api/fs/list' || url.pathname === '/api/fs/find';
     const paragraph = tab.locator('[data-rune-a11y] p').filter({ hasText: 'To update' }).nth(1);
     const bounds = await paragraph.boundingBox();
     for (const [mode, index] of [['local', 1], ['web', 2], ['changed', 1], ['cancel', 2], ['drag', 1]]) {
       let resume;
       const paused = new Promise(resolve => { resume = resolve; });
-      await tab.route(find, async route => { await paused; await route.continue(); });
+      await tab.route(pathCheck, async route => { await paused; await route.continue(); });
       try {
         await fresh(mode === 'web');
         const [left, top] = noCode[index];
@@ -408,7 +410,7 @@ async (openContext, { origin, workspace, snippets, paintedLinks }) => {
         await verify(`reindexed ${mode}`);
       } finally {
         resume();
-        await tab.unroute(find);
+        await tab.unroute(pathCheck);
       }
     }
 
