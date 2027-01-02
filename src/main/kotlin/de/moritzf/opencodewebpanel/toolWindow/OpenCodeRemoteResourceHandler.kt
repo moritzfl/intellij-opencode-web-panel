@@ -203,11 +203,12 @@ internal class OpenCodeRemoteResourceHandler(
                 val builder = HttpRequest.newBuilder(URI(endpoint)).timeout(Duration.ofMinutes(2))
                 for ((name, value) in headers) {
                     val key = name.lowercase()
-                    if (key == "origin")
-                        require(
-                            OpenCodeServerProtocol.isOpenCodeServerPage(target.browserUrl, value),
-                        )
-                    if (key !in hopByHop && key !in replaced) builder.header(name, value)
+                    if (key == "origin") {
+                        // OpenCode checks Origin against Host for ticket requests. Translate
+                        // the verified browser origin together with the physical authority.
+                        require(value == OpenCodeServerProtocol.buildOrigin(target.browserUrl))
+                        builder.header(name, OpenCodeServerProtocol.buildOrigin(target.url))
+                    } else if (key !in hopByHop && key !in replaced) builder.header(name, value)
                 }
                 val bytes = body()
                 // JetBrains drops unsupported file/multipart elements in the frontend.

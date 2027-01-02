@@ -49,6 +49,7 @@ class OpenCodeRemoteResourceHandlerTest {
                     headers["Authorization"] !=
                         listOf(OpenCodeServerProtocol.buildBasicAuthHeader(target.password)) ||
                         headers.getFirst("Host") != origin.removePrefix("http://") ||
+                        (it.requestMethod != "GET" && headers["Origin"] != listOf(origin)) ||
                         headers.getFirst("Accept-Encoding") != "identity" ||
                         headers.containsKey("Proxy-Authorization") ||
                         headers.containsKey("Cookie")
@@ -170,6 +171,8 @@ class OpenCodeRemoteResourceHandlerTest {
         denied("https://example.invalid/")
         denied(source = "https://example.invalid/")
         denied(headers = mapOf("origin" to "null"))
+        denied(headers = mapOf("Origin" to "$origin/extra"))
+        denied(headers = mapOf("Origin" to origin.replace("127", "user@127")))
         denied(headers = mapOf("oRiGiN" to alias))
         denied(connection = target.copy(url = "http://192.0.2.1:4096"))
         denied(connection = target.copy(browserUrl = alias))
